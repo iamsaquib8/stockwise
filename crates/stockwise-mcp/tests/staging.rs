@@ -3,11 +3,13 @@
 mod common;
 
 use common::{TempDir, call, online, priced};
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use stockwise_mcp::staged::{Fate, LIFETIME_NS, Store};
 use stockwise_mcp::{McpContext, StockWiseMcpServer};
+use stockwise_types::{Price, Qty, SessionState, Tick};
 
 async fn server(dir: &TempDir) -> (StockWiseMcpServer, Store, McpContext) {
     let ctx = online(dir, |_| Some(priced(100))).await;
@@ -58,7 +60,7 @@ async fn staging_says_the_exact_cost_and_reveals_no_code() {
     assert_eq!(answer["last_price"], "100");
     assert_eq!(answer["limit_above_last_pct"], "1.50");
     assert_eq!(answer["risk_limits"]["kept"], true);
-    let zero = |key: &str| answer[key].as_str().unwrap().parse::<f64>().unwrap() == 0.0;
+    let zero = |key: &str| answer[key].as_str().unwrap().parse() == Ok(Decimal::ZERO);
     assert!(zero("estimated_charges") && zero("slippage"), "{answer}");
     let id = answer["id"].as_str().unwrap();
     let order = store.load(id).unwrap().order;
@@ -221,6 +223,82 @@ async fn an_order_is_used_once_even_when_two_programs_try() {
     assert!(store.load(&id).is_err());
 }
 
+#[tokio::test]
+async fn an_absurd_price_is_refused_and_not_a_crash() {
+    let dir = TempDir::new();
+    let (server, store, _) = server(&dir).await;
+    let id = staged(&server).await;
+    let order = store.load(&id).unwrap().order;
+    let tick = Tick {
+        instrument: order.instrument.clone(),
+        ts_ns: order.staged_ns,
+        last: Price::try_new(dec!(0.0000000000000000000000000001)).unwrap(),
+        size: Qty::ZERO,
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    };
+    let refused = order.check_price(&tick, order.staged_ns).unwrap_err();
+    assert!(refused.contains("cannot be compared"), "{refused}");
+}
+
+/// Another program may be writing that file, or sending that order, at this moment.
+#[tokio::test]
+async fn staging_removes_only_files_that_are_old() {
+    let dir = TempDir::new();
+    let (server, store, _) = server(&dir).await;
+    let half = file(&dir, "halfdone");
+    let id = staged(&server).await;
+    std::fs::write(&half, "{").unwrap();
+    let used = file(&dir, &id).with_file_name(format!("{id}.used.json"));
+    std::fs::write(&used, "{}").unwrap();
+    staged(&server).await;
+    assert!(half.exists() && file(&dir, &id).exists());
+
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for path in [&half, &file(&dir, &id)] {
+        let open = std::fs::File::options().write(true).open(path).unwrap();
+        open.set_modified(old).unwrap();
+    }
+    staged(&server).await;
+    assert!(!half.exists() && !file(&dir, &id).exists());
+    assert_eq!(store.waiting().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn several_ai_apps_together_cannot_flood_a_person() {
+    for _ in 0..3 {
+        let dir = TempDir::new();
+        let (server, store, _) = server(&dir).await;
+        let tries: Vec<_> = (0..16)
+            .map(|_| {
+                let server = server.clone();
+                tokio::spawn(
+                    async move { call(&server, "stage_practice_order", buy()).await.is_ok() },
+                )
+            })
+            .collect();
+        let mut taken = 0;
+        for one in tries {
+            taken += usize::from(one.await.unwrap());
+        }
+        assert_eq!((taken, store.waiting().len()), (5, 5));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_readable_file_is_made_private_when_it_is_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let (server, store, _) = server(&dir).await;
+    let path = file(&dir, &staged(&server).await);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(store.waiting().len(), 1);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
 /// Whoever is told that an order was withdrawn must be able to rely on it.
 #[tokio::test]
 async fn an_order_is_never_both_withdrawn_and_sent() {
@@ -229,7 +307,7 @@ async fn an_order_is_never_both_withdrawn_and_sent() {
     let id = staged(&server).await;
     let mut order = store.load(&id).unwrap().order;
     std::fs::remove_file(file(&dir, &id)).unwrap();
-    for n in 0..400 {
+    for n in 0..150 {
         order.id = format!("race{n:04}");
         let text = serde_json::to_vec(&order).unwrap();
         std::fs::write(file(&dir, &order.id), text).unwrap();

@@ -87,6 +87,11 @@ To try it:
    alpaca = true
    ```
 
+   If the settings file is new, or belongs to a project, first run `stockwise connect` with the name of your AI app
+   in that folder, so that the app finds the file. An older StockWise refuses a settings file with this section,
+   so restart every StockWise that still runs, such as `run`. To turn it off again, remove the line and restart
+   the app.
+
 4. Ask your AI app to prepare an order for your Alpaca practice account, such as 1 share of AAPL with a limit
    price near the last one. It answers with an ID. Nothing has been sent.
 5. Within 5 minutes, in your own terminal:
@@ -105,7 +110,11 @@ What is possible:
   holds and buy only with its cash. An account that has sold shares short is refused.
 - Your `[risk]` limits and the kill switch count, together with the holdings, the open orders and today's
   result in the practice account. All of it is read before you see the order, and again after you typed the
-  code. If something cannot be read, is not a share, or changed meanwhile, nothing is sent.
+  code. If something cannot be read or is not a share, nothing is sent. The same goes if the order, your limits, the
+  cash, the number of shares held or the open orders changed meanwhile. Prices always move, so they only have to
+  keep to the limits again.
+- StockWise cannot stop other programs from trading in that account in the moment between the last look and the
+  order. Do not trade there from two places at once.
 - An order is sent once. If no clear answer comes, StockWise says so and never sends it again: look in Alpaca's
   dashboard.
 - Trades there do not show up in StockWise's own paper account. Cancel an order in Alpaca's dashboard.

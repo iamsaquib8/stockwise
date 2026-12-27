@@ -7,7 +7,7 @@ license: MIT
 # StockWise Paper Trading
 
 Every order here is a paper order in `paper.db`. No real money moves and no
-broker is involved. For the user's Alpaca practice account see the last section. Place, sell or cancel only what the user asked for.
+broker is involved. For the user's Alpaca practice account see "Alpaca Practice Account" below. Place, sell or cancel only what the user asked for.
 
 ## MCP Tools
 

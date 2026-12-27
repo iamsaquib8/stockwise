@@ -223,10 +223,14 @@ fn answers_this_order(body: &str, sent: &Value) -> Result<(), VenueError> {
         serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("alpaca order: {e}")))?;
     let words = ["client_order_id", "symbol", "side", "type", "time_in_force"];
     let numbers = ["qty", "limit_price", "stop_price"];
-    let number = |order: &Value, key: &str| parse_decimal_value(&order[key], key).ok();
+    // Left out is the same as null, and what cannot be read equals nothing.
+    let number = |order: &Value, key: &str| match &order[key] {
+        Value::Null => Some(None),
+        value => parse_decimal_value(value, key).ok().map(Some),
+    };
     let same = |key: &&str| {
         if numbers.contains(key) {
-            number(&answer, key) == number(sent, key)
+            number(&answer, key).is_some_and(|n| Some(n) == number(sent, key))
         } else {
             answer[*key].is_string() && answer[*key] == sent[*key]
         }
@@ -359,16 +363,17 @@ impl AlpacaVenue {
         read_checked_body(self.id(), answer).await
     }
 
-    /// Everything the risk limits need. The orders are read before and after the rest, and must be
-    /// the same: an order that fills in between would be missing or counted twice.
+    /// Everything the risk limits need. The orders and the cash are read before and after the holdings,
+    /// and must be the same: an order that fills in between would be missing or counted twice.
     pub async fn account(&self) -> Result<AccountState, VenueError> {
         let orders = format!("/v2/orders?status=open&nested=false&limit={MAX_ORDERS}");
         for _ in 0..3 {
             let before = alpaca_account::parse_open_orders(&self.get(&orders).await?)?;
+            let earlier = alpaca_account::parse_money(&self.get("/v2/account").await?)?;
             let holdings = alpaca_account::parse_holdings(&self.get("/v2/positions").await?)?;
             let money = alpaca_account::parse_money(&self.get("/v2/account").await?)?;
             let open_orders = alpaca_account::parse_open_orders(&self.get(&orders).await?)?;
-            if before == open_orders {
+            if before == open_orders && earlier.cash == money.cash {
                 return Ok(AccountState {
                     holdings,
                     open_orders,

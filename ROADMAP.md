@@ -144,7 +144,7 @@ README, and a person can import a Groww file and see what the shares earned next
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
 | 🚧 | **Ask your AI app "is this strategy overfit?"** and get the computed answer. That works, and the [AI guide](docs/ai.md) lists which tools only read and which place paper orders. Next: a written score of how well a small local model uses the tools. | Unlabelled order tools worry users ([alpaca-mcp-server #127](https://github.com/alpacahq/alpaca-mcp-server/issues/127)) ([#255](https://github.com/iamsaquib8/stockwise/issues/255)) | S |
-| 🚧 | **Let your AI app prepare an order for a practice account, and send it yourself.** You type a code in your own terminal. No real money, and off by default. Alpaca first. | Unattended live trading was not asked for; safe, labelled order tools were ([#485](https://github.com/iamsaquib8/stockwise/issues/485)) | M |
+| 🚧 | **Let your AI app prepare an order for a practice account, and send it yourself.** You type a code in your own terminal. No real money, and off by default. Built for Alpaca. Next: the first order in a real practice account. | Unattended live trading was not asked for; safe, labelled order tools were ([#485](https://github.com/iamsaquib8/stockwise/issues/485)) | M |
 
 Done when: a person can follow a portfolio, get an alert, and backtest and forward-test a
 rebalanced basket of US or Indian shares with dividends, without writing code.

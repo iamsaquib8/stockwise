@@ -212,7 +212,7 @@ async fn orders_that_change_while_the_account_is_read_are_read_again() {
     };
     let fake = steady_after(3).await;
     assert!(fake.account().account().await.is_ok());
-    assert_eq!(fake.requests(), 8, "a second round");
+    assert_eq!(fake.requests(), 10, "a second round");
     let restless = Fake::start(|asked, nth| match asked {
         "GET /v2/account" => ok(money()),
         "GET /v2/positions" => ok(json!([])),
@@ -224,6 +224,24 @@ async fn orders_that_change_while_the_account_is_read_are_read_again() {
     })
     .await;
     assert!(restless.account().account().await.is_err());
+}
+
+/// The last shares are sold after the holdings were read. No open order ever shows it.
+#[tokio::test]
+async fn a_trade_while_the_account_is_read_is_seen() {
+    let fake = Fake::start(|asked, nth| match asked {
+        "GET /v2/account" => {
+            let mut money = money();
+            money["cash"] = json!(if nth < 3 { "5000" } else { "6900" });
+            ok(money)
+        }
+        "GET /v2/positions" if nth < 3 => ok(json!([holding()])),
+        "GET /v2/positions" => ok(json!([])),
+        _ => ok(json!([])),
+    })
+    .await;
+    let state = fake.account().account().await.unwrap();
+    assert_eq!((state.cash, state.holdings.len()), (dec!(6900), 0));
 }
 
 fn buy() -> OrderIntent {
@@ -276,6 +294,7 @@ async fn an_order_is_sent_once_and_the_answer_must_be_about_it() {
         ("type", Value::Null),
         ("time_in_force", json!("gtc")),
         ("stop_price", json!("150")),
+        ("stop_price", json!("invalid")),
     ] {
         let mut other = accepted();
         other[key] = value;

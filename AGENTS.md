@@ -54,7 +54,8 @@ run it with `STOCKWISE_DATA_DIR` set to the full path of a scratch directory. Br
 ## Safety
 
 - Paper is the default. No command trades with real money, and `run --live` is refused. Only
-  `order confirm` sends an order to a broker: to an Alpaca practice account, after a person typed a code.
+  `order confirm` sends an order to a broker: to an Alpaca practice account, after somebody typed a code
+  in a terminal. An AI with a shell could type it too, so this must stay a practice account.
 - AI never places live orders. MCP has no live order tool; do not add one. It can prepare a practice
   order and must never be able to confirm one.
 - Never weaken the risk gate or a confirmation without the owner's decision.

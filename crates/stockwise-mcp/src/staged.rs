@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use stockwise_engine::{CostEstimate, CostModel};
 use stockwise_types::{Currency, InstrumentId, Price, Qty, RiskLimits, Side, Tick, private_fs};
 use stockwise_venues::history::now_ns;
@@ -25,6 +26,8 @@ use stockwise_venues::{MarketFeed, ensure_bookable};
 const SECOND_NS: i64 = 1_000_000_000;
 /// How long a staged order can be confirmed.
 pub const LIFETIME_NS: i64 = 5 * 60 * SECOND_NS;
+/// A waiting file this old can neither be confirmed nor be in use any more.
+const ABANDONED: Duration = Duration::from_nanos(2 * LIFETIME_NS as u64);
 /// How many can wait at a time, so that a person is not flooded.
 const MAX_WAITING: usize = 5;
 /// How long the record of a used order is kept, unless nobody knows what became of it.
@@ -150,7 +153,12 @@ impl StagedOrder {
         if now_ns.saturating_sub(tick.ts_ns) > MAX_PRICE_AGE_NS {
             return Err(format!("the last price of {} is days old", self.instrument));
         }
-        let gap = self.gap_pct(tick);
+        let gap = self.gap_pct(tick).ok_or_else(|| {
+            format!(
+                "the limit {} cannot be compared with the last price {}",
+                self.limit, tick.last
+            )
+        })?;
         let costly = if self.side == Side::Buy { gap } else { -gap };
         if costly > MAX_GAP_PCT {
             return Err(format!(
@@ -168,11 +176,12 @@ impl StagedOrder {
         Ok(())
     }
 
-    /// How far the limit is above the last price, in percent.
+    /// How far the limit is above the last price, in percent. `None` when that is no usable number.
     #[must_use]
-    pub fn gap_pct(&self, tick: &Tick) -> Decimal {
+    pub fn gap_pct(&self, tick: &Tick) -> Option<Decimal> {
         let last = tick.last.as_decimal();
-        (self.limit - last) / last * Decimal::ONE_HUNDRED
+        let gap = self.limit.checked_sub(last)?.checked_div(last)?;
+        gap.checked_mul(Decimal::ONE_HUNDRED)
     }
 }
 
@@ -247,6 +256,7 @@ fn read_file(path: &Path) -> io::Result<Vec<u8>> {
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return Err(io::Error::other("it is not a staged order"));
     }
+    private_fs::tighten(path);
     std::fs::read(path)
 }
 
@@ -278,14 +288,7 @@ impl Store {
     /// same account could break a limit together.
     pub fn lock(&self) -> Result<File, String> {
         let failed = |e: io::Error| format!("the folder of the waiting orders cannot be used: {e}");
-        private_fs::create_dir_all(&self.dir).map_err(failed)?;
-        let path = self.dir.join("confirm.lock");
-        match private_fs::create_new(&path) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(failed(e)),
-        }
-        let file = File::options().write(true).open(&path).map_err(failed)?;
+        let file = self.lock_file("confirm.lock").map_err(failed)?;
         match file.try_lock() {
             Ok(()) => Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -293,6 +296,17 @@ impl Store {
             }
             Err(std::fs::TryLockError::Error(e)) => Err(failed(e)),
         }
+    }
+
+    /// The file with this name, for a lock on it.
+    fn lock_file(&self, name: &str) -> io::Result<File> {
+        private_fs::create_dir_all(&self.dir)?;
+        let path = self.dir.join(name);
+        match private_fs::create_new(&path) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        File::options().write(true).open(&path)
     }
 
     fn waiting_path(&self, id: &str) -> PathBuf {
@@ -337,9 +351,13 @@ impl Store {
     /// Remove what ended long ago. An order that nobody knows the end of stays.
     fn tidy(&self) {
         let now = now_ns();
+        // By the age of the file and not by what is in it: another program may be writing a new one, or
+        // sending the order of an older one, at this moment.
         for id in self.ids(".waiting.json") {
-            if self.load(&id).is_err() {
-                let _ = std::fs::remove_file(self.waiting_path(&id));
+            let path = self.waiting_path(&id);
+            let written = path.symlink_metadata().and_then(|meta| meta.modified());
+            if written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > ABANDONED)) {
+                let _ = std::fs::remove_file(path);
             }
         }
         for (order, fate) in self.used() {
@@ -353,7 +371,10 @@ impl Store {
 
     /// Keep `order` for a person. Its id and time are set here.
     fn put(&self, mut order: StagedOrder) -> Result<StagedOrder, String> {
-        private_fs::create_dir_all(&self.dir)
+        // Until this returns, no other program can add one after the count below.
+        let alone = self.lock_file("stage.lock");
+        let _alone = alone
+            .and_then(|file| file.lock().map(|()| file))
             .map_err(|e| format!("the order could not be staged: {e}"))?;
         self.tidy();
         if self.waiting().len() >= MAX_WAITING {
@@ -466,9 +487,12 @@ impl Claim {
             order: self.order,
             fate,
         };
+        // On the disk before it takes the place of `Sending`, which a crash must not turn into nothing.
         let draft = self.path.with_extension("new");
-        private_fs::write(&draft, &serde_json::to_vec_pretty(&record)?)?;
-        std::fs::rename(&draft, &self.path)
+        let _ = std::fs::remove_file(&draft);
+        create(&draft, &serde_json::to_vec_pretty(&record)?)?;
+        std::fs::rename(&draft, &self.path)?;
+        self.path.parent().map_or(Ok(()), sync_dir)
     }
 }
 
@@ -617,6 +641,7 @@ async fn stage(
         .await
         .map_err(|e| format!("no current price, so nothing was staged: {e}"))?;
     order.check_price(&tick, now_ns())?;
+    let gap = order.gap_pct(&tick).unwrap_or_default().round_dp(2);
 
     let order = store.put(order)?;
     let mut value = facts(&order);
@@ -624,7 +649,7 @@ async fn stage(
         "sent": false,
         "account": "Alpaca practice account, no real money",
         "last_price": tick.last.to_string(),
-        "limit_above_last_pct": order.gap_pct(&tick).round_dp(2).to_string(),
+        "limit_above_last_pct": gap.to_string(),
         "estimated_charges": costs.fees.to_string(),
         "cost_model": costs.model,
         "slippage": costs.slippage.to_string(),

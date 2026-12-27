@@ -347,7 +347,8 @@ impl<'a> Desk<'a> {
                 money(costs.fees)
             ),
         );
-        let gap = order.gap_pct(&checked.tick).round_dp(2).normalize();
+        let gap = order.gap_pct(&checked.tick).unwrap_or_default();
+        let gap = gap.round_dp(2).normalize();
         let compared = if gap.is_zero() {
             "the same".to_string()
         } else {
