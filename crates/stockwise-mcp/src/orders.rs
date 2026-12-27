@@ -4,16 +4,17 @@
 use crate::server::McpContext;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane};
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
     RiskLimits, Side, TimeInForce, private_fs,
 };
-use stockwise_venues::history::{Note, Reporter, day_of, no_lead_text, unofficial_text};
+use stockwise_venues::history::{Note, Reporter, day_of, no_lead_text, odd_texts, unofficial_text};
 use stockwise_venues::risk::ForWaiting;
 use stockwise_venues::{ensure_bookable, ensure_supported, waiting, with_currency};
 
@@ -58,13 +59,33 @@ impl Reporter for Notes {
             )),
             Note::NoLead { id, from_ns, error } => self.push(no_lead_text(id, from_ns, error)),
             Note::Unofficial { bar } => self.push(unofficial_text(bar)),
+            Note::Odd { id, odd } => odd_texts(id, odd).into_iter().for_each(|t| self.push(t)),
         }
     }
 }
 
-fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
-    PaperBackplane::open(&ctx.paper_db_path)
-        .map_err(|e| format!("failed to open paper ledger: {e}"))
+/// By account: that its format changed and where the copy is, until an answer has said so.
+static FORMAT_CHANGES: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+/// What the next answer has to say about the format of the account, whether it is an error or not.
+pub(crate) fn take_format_change(ctx: &McpContext) -> Option<String> {
+    let mut changes = FORMAT_CHANGES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    changes.remove(&ctx.paper_db_path)
+}
+
+/// Open the paper account. See [`take_format_change`].
+pub(crate) fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
+    let paper = PaperBackplane::open(&ctx.paper_db_path)
+        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    if let Some(what) = paper.format_change() {
+        let mut changes = FORMAT_CHANGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        changes.insert(ctx.paper_db_path.clone(), what.to_string());
+    }
+    Ok(paper)
 }
 
 /// Add the current price of `position` to `quotes`, or say why there is none.
@@ -83,22 +104,23 @@ async fn quote_holding(
     fetched.map_err(|e| format!("{e:#}"))
 }
 
-/// Show the waiting orders of `paper` the prices since they were placed.
+/// Correct `paper` for splits, and show its waiting orders the prices since they were placed.
 async fn settle(
     ctx: &McpContext,
     paper: &mut PaperBackplane,
+    now_ns: i64,
     notes: &Notes,
 ) -> Result<Vec<ExecutionEvent>, String> {
     let open = paper
         .open_orders()
         .map_err(|e| format!("failed to read waiting orders: {e}"))?;
-    if open.is_empty() {
-        return Ok(Vec::new());
-    }
     let Some(router) = &ctx.router else {
-        notes.push(
-            "waiting orders were not checked: live quotes are not enabled (offline mode)".into(),
-        );
+        if !open.is_empty() {
+            notes.push(
+                "waiting orders were not checked: live quotes are not enabled (offline mode)"
+                    .into(),
+            );
+        }
         return Ok(Vec::new());
     };
     let limits = |found: &mut Vec<String>| match ctx.limits() {
@@ -117,7 +139,6 @@ async fn settle(
         }
     };
     let mut found = Vec::new();
-    let now_ns = WallClock::new().now_ns();
     let events = waiting::catch_up(router, paper, limits, now_ns, &mut found).await;
     found.into_iter().for_each(|note| notes.push(note));
     Ok(events.unwrap_or_else(|e| {
@@ -136,7 +157,7 @@ pub(crate) async fn settle_waiting(
     if !ctx.paper_db_path.exists() {
         return Ok(Vec::new());
     }
-    settle(ctx, &mut open(ctx)?, notes).await
+    settle(ctx, &mut open(ctx)?, WallClock::new().now_ns(), notes).await
 }
 
 /// A paper order as a tool or a command asks for it.
@@ -188,18 +209,36 @@ fn reduces(order: &Order, held: &[Position], waiting: &[OpenOrder]) -> bool {
         .any(|p| order.qty.as_decimal() + queued <= p.closable_qty(order.side))
 }
 
+/// Said of a split that a preview finds, after what is held then.
+pub const SPLIT_IN_PREVIEW: &str = "The real order corrects the account first and is then not sent, so check \
+     the quantity and send it again";
+
 pub(crate) async fn submit(
     ctx: &McpContext,
     order: &Order,
     notes: &Notes,
 ) -> Result<Outcome, String> {
+    send(ctx, order, false, notes).await
+}
+
+/// `preview` says that `ctx` has a copy of the account.
+async fn send(
+    ctx: &McpContext,
+    order: &Order,
+    preview: bool,
+    notes: &Notes,
+) -> Result<Outcome, String> {
     let id = &order.instrument;
     ensure_supported(id).map_err(|e| e.to_string())?;
-    // A symbol that can never be booked is refused before any request.
-    let saved: Vec<Position> = if ctx.paper_db_path.exists() {
-        open(ctx)?.ledger().positions.values().cloned().collect()
+    let failed = |e| format!("failed to read the splits looked up: {e}");
+    // A symbol that can never be booked is refused before any request. The last split is read here too: the
+    // quantity was chosen by now, and another program can book one during the requests.
+    let (saved, before): (Vec<Position>, _) = if ctx.paper_db_path.exists() {
+        let paper = open(ctx)?;
+        let saved = paper.ledger().positions.values().cloned().collect();
+        (saved, paper.last_split(id).map_err(failed)?)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let known = match &ctx.router {
         Some(router) => with_currency(router, id).await.map_err(|e| {
@@ -225,7 +264,25 @@ pub(crate) async fn submit(
     // What the feed says of the currency counts, also where the symbol names one.
     let id = &tick.instrument;
     let mut paper = open(ctx)?;
-    let settled = settle(ctx, &mut paper, notes).await?;
+    let looked_ns = WallClock::new().now_ns();
+    let settled = settle(ctx, &mut paper, looked_ns, notes).await?;
+    let mut split = waiting::split_unknown(&paper, id, looked_ns).map_err(failed)?;
+    if let Some(what) = waiting::split_just_booked(&paper, id, before).map_err(failed)? {
+        if preview {
+            notes.push(format!("{what}. {SPLIT_IN_PREVIEW}"));
+        } else {
+            split = Some(format!(
+                "{what}. The order was not sent: check its quantity and send it again"
+            ));
+        }
+    }
+    // Until the order is placed, too. A preview goes on with the one it has just found, on its own copy.
+    let known = if preview {
+        paper.last_split(id).map_err(failed)?
+    } else {
+        before
+    };
+    paper.expect_split(id, known);
     let held: Vec<Position> = paper.ledger().positions.values().cloned().collect();
     ensure_bookable(id, order.side, order.qty, &held).map_err(|e| e.to_string())?;
     let currency = id.booking_currency(order.side, order.qty, &held, ctx.default_currency);
@@ -264,7 +321,9 @@ pub(crate) async fn submit(
     }
     // Read last, so that a change made while the quotes were fetched still counts.
     let limits = ctx.limits();
-    let verdict = if let (Err(why), false) = (&limits, reducing) {
+    let verdict = if let Some(why) = split {
+        Err(why)
+    } else if let (Err(why), false) = (&limits, reducing) {
         Err(format!(
             "the risk limits are not known, so only orders that reduce a position are accepted: {why}"
         ))
@@ -306,6 +365,11 @@ pub(crate) async fn submit(
     if paper.clock_in_doubt() {
         notes.push(waiting::CLOCK_IN_DOUBT.into());
     }
+    if let Ok(ExecutionEvent::Accepted { .. }) = &verdict
+        && let Some(note) = waiting::closed_note(&tick, &date, WallClock::new().now_ns())
+    {
+        notes.push(note);
+    }
     Ok(Outcome {
         reference_price,
         currency,
@@ -335,6 +399,8 @@ impl ScratchLedger {
             rusqlite::Connection::open(path)
                 .and_then(|db| db.execute("VACUUM INTO ?1", [target]))
                 .map_err(|e| format!("preview could not copy the paper ledger: {e}"))?;
+            PaperBackplane::update_scratch(&copy.path())
+                .map_err(|e| format!("preview could not use the paper ledger: {e}"))?;
         }
         Ok(copy)
     }
@@ -373,5 +439,5 @@ pub(crate) async fn preview(
         paper_db_path: scratch.path(),
         ..ctx.clone()
     };
-    submit(&copy, order, notes).await
+    send(&copy, order, true, notes).await
 }

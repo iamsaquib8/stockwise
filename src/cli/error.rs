@@ -3,7 +3,7 @@
 use clap::error::ErrorKind;
 use serde_json::json;
 use stockwise_engine::EngineError;
-use stockwise_types::TypesError;
+use stockwise_types::{InstrumentId, TypesError};
 use stockwise_venues::VenueError;
 
 use super::config::ConfigError;
@@ -17,6 +17,16 @@ pub enum CliError {
     /// An argument has a value the command cannot use.
     #[error("{0}")]
     InvalidInput(String),
+    /// The official files of an exchange do not have this share.
+    #[error("{message}")]
+    NotInFiles {
+        /// The share as it was understood.
+        id: InstrumentId,
+        /// What symbols of that exchange end in.
+        suffix: &'static str,
+        /// What to tell the user.
+        message: String,
+    },
 }
 
 /// `bail!` with [`CliError::Rejected`].
@@ -41,6 +51,7 @@ fn engine_code(err: &EngineError) -> &'static str {
         | EngineError::InsufficientCash { .. }
         | EngineError::ShortNotAllowed(_)
         | EngineError::CurrencyChanged(_)
+        | EngineError::SplitUnknown
         | EngineError::LiveNotConfirmed => "rejected",
         EngineError::Types(_)
         | EngineError::InvalidParameter { .. }
@@ -48,7 +59,8 @@ fn engine_code(err: &EngineError) -> &'static str {
         | EngineError::TomlInlineParse(_)
         | EngineError::TomlParse { .. } => "invalid_input",
         EngineError::OrderNotFound(_) => "not_found",
-        EngineError::Io { source, .. } => io_code(source),
+        EngineError::Io { source, .. } | EngineError::PaperFolder { source, .. } => io_code(source),
+        EngineError::PaperCopy { .. } => "io",
         EngineError::VenueError(_) => "venue",
         _ => "error",
     }
@@ -81,7 +93,7 @@ fn error_code(err: &anyhow::Error) -> &'static str {
             if let Some(e) = e.downcast_ref::<CliError>() {
                 Some(match e {
                     CliError::Rejected(_) => "rejected",
-                    CliError::InvalidInput(_) => "invalid_input",
+                    CliError::InvalidInput(_) | CliError::NotInFiles { .. } => "invalid_input",
                 })
             } else if let Some(e) = e.downcast_ref::<VenueError>() {
                 Some(venue_code(e))

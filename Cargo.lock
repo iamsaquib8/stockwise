@@ -2904,6 +2904,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "dirs",
+ "flate2",
  "getrandom 0.4.3",
  "reqwest",
  "rusqlite",
@@ -2941,12 +2942,14 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "rayon",
  "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
  "serde_json",
+ "sha2",
  "stockwise-bus",
  "stockwise-types",
  "thiserror",
@@ -2981,7 +2984,9 @@ name = "stockwise-tui"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "ratatui",
+ "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",
  "stockwise-bus",

@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands, timing_sentence};
 use stockwise_engine::{FillTiming, closed_results};
 use stockwise_types::{Currency, Side};
-use stockwise_venues::{history::unofficial_text, route_venue};
+use stockwise_venues::{history::unofficial_text, venue_label};
 
 const HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -69,7 +69,7 @@ body{font-size:12px}main{max-width:none;padding:0}.scroll{overflow:visible}svg{m
 ";
 
 /// Make `raw` safe in HTML text and in quoted attributes.
-fn esc(raw: &str) -> String {
+pub(super) fn esc(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {
@@ -449,15 +449,14 @@ fn checks_section(output: &BacktestOutput) -> String {
     format!("<section><h2>Checking for luck</h2>{out}</section>")
 }
 
-fn source(run: &Run) -> &'static str {
-    if let Some(source) = run.args.query.source {
-        return source.label();
+/// Where the prices are from, for a reader.
+pub(super) fn source(run: &Run) -> String {
+    if let Some(label) = run.args.query.source_label() {
+        return label.into();
     }
-    match run.ids.first().map(route_venue) {
-        Some("binance") => "Binance",
-        Some("coinbase") => "Coinbase",
-        _ => "Yahoo Finance",
-    }
+    let names = report::source_name(&run.args.query, &run.ids);
+    let labels: Vec<&str> = names.split(',').map(venue_label).collect();
+    labels.join(" and ")
 }
 
 fn costs_text(run: &Run) -> String {
@@ -470,6 +469,12 @@ fn costs_text(run: &Run) -> String {
         (Some(flat), None) => parts.push(format!("brokerage {flat} an order")),
         (None, Some(pct)) => parts.push(format!("fee {pct}%")),
         (None, None) => parts.push("no commission".into()),
+    }
+    if let Some(least) = c.brokerage.least {
+        parts.push(format!(
+            "at least {} or {}% of a smaller order",
+            least.flat, least.pct
+        ));
     }
     for (name, pct) in [
         ("STT on buys", c.stt_buy_pct),
@@ -485,6 +490,9 @@ fn costs_text(run: &Run) -> String {
     }
     if !c.dp_per_sell.is_zero() {
         parts.push(format!("depository charge {} a sale", c.dp_per_sell));
+        if let Some(small) = c.dp_small_sale {
+            parts.push(format!("or {} under {}", small.dp, small.under));
+        }
     }
     format!("{}: {}", c.name, parts.join(", "))
 }
@@ -581,10 +589,14 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
 }
 
 fn limits_section(output: &BacktestOutput, run: &Run) -> String {
-    let mut items = vec![format!(
-        "Prices are free data from {}. They can be wrong, late or incomplete.",
-        source(run)
-    )];
+    let mut items = vec![if run.args.query.own {
+        "Prices are from your own file. StockWise did not compare them with another source.".into()
+    } else {
+        format!(
+            "Prices are free data from {}. They can be wrong, late or incomplete.",
+            source(run)
+        )
+    }];
     items.extend(
         output
             .missing_days
@@ -598,7 +610,7 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
     if let Some(dividends) = &output.assessment.dividends {
         items.push(if dividends.counted {
             "Prices are adjusted for splits, and dividends are added as cash on the ex-date, to the strategy and to buy and hold alike. They are not reinvested and no tax is taken off. In reality the cash comes days or weeks later. Dividends from before a demerger can count a few percent too high. The index name says whether it counts dividends; one that does reinvests them.".into()
-        } else if run.args.query.source.is_some() {
+        } else if run.args.query.source_label().is_some() {
             "Dividends are left out of the strategy, of buy and hold and of the index alike, so holding is understated the most.".into()
         } else {
             "Prices are adjusted for splits but not for dividends. Dividends are left out of the strategy, of buy and hold and of the index alike, so holding is understated the most.".to_string()

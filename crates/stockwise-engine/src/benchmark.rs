@@ -87,7 +87,8 @@ pub struct Assessment {
     pub refused: Vec<RefusedOrders>,
     /// Why nothing was bought, when nothing was.
     pub no_trades_reason: Option<String>,
-    /// What the strategy says it could not do, such as a signal too small for one share.
+    /// What the strategy says it could not do, such as a signal too small for one share, and what the
+    /// costs take for granted.
     pub warnings: Vec<String>,
 }
 
@@ -524,6 +525,12 @@ fn decided_after_first_buy(result: &ReplayResult) -> bool {
     fills.any(|(f, at)| at != first && !(f.side == Side::Buy && unfinished.contains(&f.instrument)))
 }
 
+/// What [`assess`] says about every test of several symbols. StockWise does not know who was in an index
+/// in the past, and has no list of today's members either, so it says the same about every list.
+pub const CHOSEN_TODAY: &str = "this list of symbols was chosen today, most likely without those that did \
+     badly since and left an index or the market. The strategy and buy and hold then look better than \
+     they were, above all with today's members of an index";
+
 /// Put `result`, a replay of `events` with `cfg`, in context.
 ///
 /// `index` holds the bars of the market index, or says why there are none. `warmup` is the number
@@ -536,7 +543,7 @@ pub fn assess(
     index: Result<Vec<Bar>, String>,
     warmup: usize,
     ready: usize,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> Result<Assessment, EngineError> {
     let cost_model = &cfg.cost_model;
     let cash = result.initial_cash.amount;
@@ -548,6 +555,7 @@ pub fn assess(
     } else {
         Decimal::ONE
     };
+    let is_list = symbols.len() > 1;
     let mut buy_and_hold = hold(
         Vec::from_iter(symbols).join(","),
         events,
@@ -598,12 +606,18 @@ pub fn assess(
             result.initial_cash,
         )
     });
+    let no_trades_reason = no_trades_reason(result, &refused, events, warmup, ready, &warnings);
+    // After the reason, which can be the first warning of the strategy.
+    warnings.extend(cost_model.assumption().map(String::from));
+    if is_list {
+        warnings.push(CHOSEN_TODAY.into());
+    }
     Ok(Assessment {
         dividends,
         verdict: verdict(result, &buy_and_hold, index.as_ref()),
         exposure: exposure(result),
         timing_confidence,
-        no_trades_reason: no_trades_reason(result, &refused, events, warmup, ready, &warnings),
+        no_trades_reason,
         warnings,
         buy_and_hold,
         index,
@@ -715,6 +729,24 @@ mod tests {
             "name = \"b\"\nkind = \"breakout\"\norder_qty = \"{qty}\"\nlookback = {lookback}"
         );
         run_replay(parse_toml_strategy(&toml).unwrap().as_mut(), events, &cfg).unwrap()
+    }
+
+    #[test]
+    fn a_test_of_london_shares_says_that_it_counts_stamp_duty() {
+        let id: InstrumentId = "VOD.L".parse().unwrap();
+        let closes = [10, 10, 10, 11, 12, 13].map(Decimal::from);
+        let events = events(flat("VOD.L", &closes));
+        let r = replay(&events, dec!(1000), "1", 2, limits());
+        for (cost_model, told) in [
+            (CostModel::for_instrument(&id), true),
+            (CostModel::us_zero(), false),
+        ] {
+            let mut cfg = config(dec!(1000), limits());
+            cfg.cost_model = cost_model;
+            let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
+            assert_eq!(a.warnings.len(), usize::from(told), "{:?}", a.warnings);
+            assert!(a.warnings.iter().all(|w| w.contains("stamp duty")));
+        }
     }
 
     #[test]
@@ -875,6 +907,22 @@ mod tests {
             .unwrap();
             assert!(a.index.is_none() && a.index_note.is_some(), "{from}+{len}");
         }
+    }
+
+    #[test]
+    fn a_test_of_several_shares_says_that_the_list_is_from_today() {
+        let warnings = |ev: &[MarketEvent]| {
+            let result = replay(ev, dec!(1000), "1", 1, limits());
+            let cfg = config(dec!(1000), limits());
+            let own = vec!["an own warning".to_string()];
+            assess(&result, ev, &cfg, Err("none".into()), 1, 0, own)
+                .unwrap()
+                .warnings
+        };
+        let aapl = flat("AAPL", &[dec!(100), dec!(110)]);
+        assert_eq!(warnings(&events(aapl.clone())), ["an own warning"]);
+        let both = [aapl, flat("MSFT", &[dec!(100), dec!(90)])].concat();
+        assert_eq!(warnings(&events(both)), ["an own warning", CHOSEN_TODAY]);
     }
 
     #[test]

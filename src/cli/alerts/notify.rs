@@ -86,6 +86,8 @@ fn key(notice: &Notice) -> String {
         | Kind::OrderPartlyFilled
         | Kind::OrderRefused
         | Kind::OrderCancelled
+        | Kind::RunFailed
+        | Kind::RunMissed
         | Kind::Test => format!(
             "{}:{subject}:{}:{}",
             notice.kind.name(),
@@ -95,7 +97,8 @@ fn key(notice: &Notice) -> String {
     }
 }
 
-/// What must not be lost in a busy minute: risk limits, and a price feed lost or back.
+/// What must not be lost in a busy minute: risk limits, a price feed lost or back, and trouble of a
+/// strategy that nobody watches.
 fn urgent(kind: Kind) -> bool {
     matches!(
         kind,
@@ -104,6 +107,8 @@ fn urgent(kind: Kind) -> bool {
             | Kind::OrderBlocked
             | Kind::ConnectionLost
             | Kind::ConnectionBack
+            | Kind::RunFailed
+            | Kind::RunMissed
     )
 }
 

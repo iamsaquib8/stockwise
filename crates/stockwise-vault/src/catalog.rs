@@ -310,6 +310,45 @@ impl Catalog {
         tx.commit().map_err(fail)
     }
 
+    /// Take `[from_ns, to_ns]` out of what counts as downloaded.
+    pub(crate) fn cut_coverage(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        range: (i64, i64),
+    ) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("cut coverage".to_string(), err);
+        let tx = conn.transaction().map_err(fail)?;
+        cut_coverage(&tx, instrument, kind.as_str(), range).map_err(fail)?;
+        tx.commit().map_err(fail)
+    }
+
+    /// Forget one month of a series and that it was downloaded.
+    pub(crate) fn forget_month(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        period: &str,
+        range: (i64, i64),
+    ) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("forget a month".to_string(), err);
+        let tx = conn.transaction().map_err(fail)?;
+        tx.execute(
+            "DELETE FROM segments WHERE venue = ?1 AND symbol = ?2 AND kind = ?3 AND period = ?4",
+            params![
+                instrument.venue(),
+                instrument.symbol(),
+                kind.as_str(),
+                period
+            ],
+        )
+        .map_err(fail)?;
+        cut_coverage(&tx, instrument, kind.as_str(), range).map_err(fail)?;
+        tx.commit().map_err(fail)
+    }
+
     /// Time ranges whose dividends are known, ascending and disjoint.
     pub fn dividend_coverage(
         &self,
@@ -425,6 +464,17 @@ impl Catalog {
             .map_err(|err| sqlite_err("delete series".to_string(), err))?;
         }
         Ok(())
+    }
+
+    /// Forget what a listing is quoted in. Only right when nothing is saved in that unit any more.
+    pub(crate) fn forget_unit(&self, instrument: &InstrumentId) -> Result<(), VaultError> {
+        self.lock_conn()?
+            .execute(
+                "DELETE FROM listings WHERE venue = ?1 AND symbol = ?2",
+                params![instrument.venue(), instrument.symbol()],
+            )
+            .map(|_| ())
+            .map_err(|err| sqlite_err("forget the currency of a listing".to_string(), err))
     }
 
     /// Forget everything about a listing, also what it is quoted in, all or nothing.
@@ -806,11 +856,38 @@ fn extend_coverage(
             _ => merged.push((from, to)),
         }
     }
+    store_coverage(conn, instrument, kind, &merged)
+}
+
+fn cut_coverage(
+    conn: &Connection,
+    instrument: &InstrumentId,
+    kind: &str,
+    (cut_from, cut_to): (i64, i64),
+) -> rusqlite::Result<()> {
+    let mut left = Vec::new();
+    for (from, to) in query_coverage(conn, instrument, kind)? {
+        if from < cut_from {
+            left.push((from, to.min(cut_from - 1)));
+        }
+        if to > cut_to {
+            left.push((from.max(cut_to + 1), to));
+        }
+    }
+    store_coverage(conn, instrument, kind, &left)
+}
+
+fn store_coverage(
+    conn: &Connection,
+    instrument: &InstrumentId,
+    kind: &str,
+    ranges: &[(i64, i64)],
+) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM coverage WHERE venue = ?1 AND symbol = ?2 AND kind = ?3",
         params![instrument.venue(), instrument.symbol(), kind],
     )?;
-    for (from, to) in merged {
+    for (from, to) in ranges {
         conn.execute(
             "INSERT INTO coverage (venue, symbol, kind, from_ns, to_ns) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![instrument.venue(), instrument.symbol(), kind, from, to],

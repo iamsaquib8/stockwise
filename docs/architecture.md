@@ -1,6 +1,6 @@
 # Architecture
 
-One binary, `stockwise`, over seven crates. Rust 1.97, edition 2024.
+One binary, `stockwise`, over seven crates. Rust 1.89 or newer, edition 2024.
 
 ```text
 src/                  the CLI
@@ -11,9 +11,11 @@ src/                  the CLI
   cli/config.rs       stockwise.toml
   cli/error.rs        --json error codes
   cli/history.rs      downloading price history
+  cli/holdings/       holdings imported from a broker's file
   cli/orders.rs       order commands
   cli/quotes.rs       quotes
   cli/record.rs       vault record
+  cli/signals/        signal check: loading prices, testing the rule, card and table
   cli/portfolio.rs    watch and statusbar --portfolio
   cli/report*.rs      backtest report, text and HTML
   cli/alerts*         alerts and their targets

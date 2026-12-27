@@ -5,14 +5,18 @@ use crate::http::{
     DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
     parse_optional_price, parse_price_value, read_checked_body,
 };
-use crate::traits::{History, MarketFeed, VenueError, finished_in_range, get_paced};
+use crate::traits::{
+    History, MarketFeed, OddBar, VenueError, finished_in_range, finished_odd_in_range, get_paced,
+};
 use async_trait::async_trait;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::Value;
 use std::time::Duration;
-use stockwise_types::{Bar, Dividend, InstrumentId, Price, Qty, SessionState, Tick};
+use stockwise_types::{
+    Bar, Dividend, InstrumentId, Price, Qty, SessionState, Split, SplitRatio, Tick,
+};
 
 const PACE: Duration = Duration::from_millis(300);
 const DAY_SECS: i64 = 86_400;
@@ -170,11 +174,24 @@ pub fn parse_chart_prev_close_json(body: &str) -> Option<Price> {
 
 /// Parse a Yahoo `/v8/finance/chart/{sym}` JSON payload into ascending OHLCV [`Bar`]s,
 /// preserving exact numeric precision via `Number::to_string()` -> `Decimal`.
+/// Bars at whose open or close nobody can have traded are left out.
 pub fn parse_chart_bars_json(
     body: &str,
     instrument: &InstrumentId,
     interval_secs: i64,
 ) -> Result<Vec<Bar>, VenueError> {
+    parse_bars_and_odd(body, instrument, interval_secs).map(|(bars, _)| bars)
+}
+
+/// With this many bars and not one that fits, the answer is wrong and not a day in it.
+const ALL_ODD: usize = 20;
+
+/// [`parse_chart_bars_json`] plus the bars that were left out or got a wider range.
+fn parse_bars_and_odd(
+    body: &str,
+    instrument: &InstrumentId,
+    interval_secs: i64,
+) -> Result<(Vec<Bar>, Vec<OddBar>), VenueError> {
     let result = chart_result(body)?;
     let instrument = &unit::with_unit(&result, instrument)?;
     let timestamps = result
@@ -204,6 +221,15 @@ pub fn parse_chart_bars_json(
 
     let span_ns = interval_secs.max(1).saturating_mul(1_000_000_000);
     let mut bars = Vec::with_capacity(timestamps.len());
+    let mut odd = Vec::new();
+    let offset = result
+        .pointer("/meta/gmtoffset")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let mut before = None;
+    let before_all = result
+        .pointer("/meta/chartPreviousClose")
+        .and_then(|v| parse_decimal_value(v, "chartPreviousClose").ok());
     for (idx, ts_val) in timestamps.iter().enumerate() {
         let Some(open_v) = opens.get(idx).filter(|v| !v.is_null()) else {
             continue;
@@ -230,29 +256,50 @@ pub fn parse_chart_bars_json(
             .unwrap_or(Decimal::ZERO);
 
         let (open, close) = (
-            parse_price_value(open_v, "open")?,
-            parse_price_value(close_v, "close")?,
+            parse_decimal_value(open_v, "open")?,
+            parse_decimal_value(close_v, "close")?,
         );
-        let (low, high) = unit::range_with(
-            (open, close),
-            parse_price_value(low_v, "low")?,
-            parse_price_value(high_v, "high")?,
+        let quoted = (
+            parse_decimal_value(low_v, "low")?,
+            parse_decimal_value(high_v, "high")?,
         );
+        let repeats = match before.replace(close) {
+            Some(before) => open == before,
+            // This one comes rounded to a few decimals.
+            None => before_all.is_some_and(|b: Decimal| (open - b).abs() <= b * dec!(0.0001)),
+        };
+        let range = unit::range_with((open, close), quoted, repeats);
+        if range != Some(quoted) {
+            odd.push(OddBar {
+                close: Some(close),
+                ..OddBar::new(open_ts_ns, close_ts_ns, offset, range.is_none())
+            });
+        }
+        let Some((low, high)) = range else {
+            continue;
+        };
+        let price = |p| Price::try_new(p).map_err(|e| VenueError::Parse(format!("yahoo: {e}")));
         let bar = Bar {
             instrument: instrument.clone(),
             open_ts_ns,
             close_ts_ns,
-            open,
-            high,
-            low,
-            close,
+            open: price(open)?,
+            high: price(high)?,
+            low: price(low)?,
+            close: price(close)?,
             volume,
         };
         bar.validate()
             .map_err(|e| VenueError::Parse(format!("yahoo bar[{idx}] invariant: {e}")))?;
         bars.push(bar);
     }
-    Ok(bars)
+    if bars.is_empty() && odd.len() >= ALL_ODD {
+        return Err(VenueError::Parse(format!(
+            "yahoo: the open or close of all {} bars of {instrument} lies outside their low and high",
+            odd.len()
+        )));
+    }
+    Ok((bars, odd))
 }
 
 /// Dividends of a chart payload requested with `events=div`.
@@ -288,6 +335,30 @@ fn parse_dividends(result: &Value, instrument: &InstrumentId) -> Result<Vec<Divi
     }
     dividends.sort_by_key(|d| d.ex_ns);
     Ok(dividends)
+}
+
+/// Splits of a chart payload requested with `events=split`.
+///
+/// Yahoo stamps one with the open of the first session in new shares. A bonus issue of one for one is a
+/// split of 2 for 1, and a spin-off is one with an odd ratio such as 1281 for 1000.
+fn parse_splits(result: &Value, instrument: &InstrumentId) -> Vec<Split> {
+    let events = result.pointer("/events/splits").and_then(Value::as_object);
+    let mut splits: Vec<_> = events
+        .into_iter()
+        .flat_map(|events| events.values())
+        .filter_map(|event| {
+            let side = |key: &str| parse_decimal_value(event.get(key)?, key).ok();
+            Some(Split {
+                instrument: instrument.clone(),
+                ex_ns: event.get("date")?.as_i64()?.saturating_mul(1_000_000_000),
+                ratio: side("numerator")
+                    .zip(side("denominator"))
+                    .and_then(|(new, old)| SplitRatio::try_new(new, old)),
+            })
+        })
+        .collect();
+    splits.sort_by_key(|s| s.ex_ns);
+    splits
 }
 
 /// The last listed day when Yahoo has not published its close, which can take 10 hours and more: it
@@ -363,6 +434,7 @@ fn parse_history_page(
     let result = chart_result(body)?;
     let instrument = &unit::with_unit(&result, instrument)?;
     let dividends = parse_dividends(&result, instrument)?;
+    let splits = parse_splits(&result, instrument);
     let session = |key: &str| {
         result
             .pointer(&format!("/meta/currentTradingPeriod/regular/{key}"))
@@ -377,11 +449,12 @@ fn parse_history_page(
     if result.get("timestamp").is_none() {
         return Ok(History {
             dividends,
+            splits,
             hours,
             ..History::default()
         });
     }
-    let mut bars = parse_chart_bars_json(body, instrument, interval_secs(interval))?;
+    let (mut bars, mut odd) = parse_bars_and_odd(body, instrument, interval_secs(interval))?;
     // Yahoo stamps the latest session with its last trade, after an empty row at its open.
     let rows = |path: &str| result.pointer(path).and_then(Value::as_array);
     if interval == "1d"
@@ -391,10 +464,13 @@ fn parse_history_page(
         )
         && let (Some(open), Some(live), true) = (open.as_i64(), live.as_i64(), close.is_null())
         && live - open < DAY_SECS
-        && let Some(bar) = bars.last_mut()
-        && bar.open_ts_ns == live.saturating_mul(1_000_000_000)
     {
-        bar.open_ts_ns = open.saturating_mul(1_000_000_000);
+        let opens = bars.last_mut().map(|b| &mut b.open_ts_ns).into_iter();
+        for stamp in opens.chain(odd.last_mut().map(|b| &mut b.open_ts_ns)) {
+            if *stamp == live.saturating_mul(1_000_000_000) {
+                *stamp = open.saturating_mul(1_000_000_000);
+            }
+        }
     }
     let mut unofficial = (interval == "1d")
         .then(|| unofficial_bar(&result, instrument))
@@ -408,16 +484,17 @@ fn parse_history_page(
         } else {
             length
         };
-        for bar in bars.iter_mut().chain(&mut unofficial) {
-            let length = if bar.open_ts_ns < start {
-                usual
-            } else {
-                length
-            };
-            if bar.open_ts_ns >= start && bar.open_ts_ns < end.saturating_add(day / 2) {
-                bar.open_ts_ns = start;
+        let all = bars.iter_mut().chain(&mut unofficial);
+        let all = all.map(|b| (&mut b.open_ts_ns, &mut b.close_ts_ns));
+        let odd = odd
+            .iter_mut()
+            .map(|b| (&mut b.open_ts_ns, &mut b.close_ts_ns));
+        for (open_ts_ns, close_ts_ns) in all.chain(odd) {
+            let length = if *open_ts_ns < start { usual } else { length };
+            if *open_ts_ns >= start && *open_ts_ns < end.saturating_add(day / 2) {
+                *open_ts_ns = start;
             }
-            bar.close_ts_ns = bar.open_ts_ns.saturating_add(length - 1);
+            *close_ts_ns = open_ts_ns.saturating_add(length - 1);
         }
         // Once Yahoo describes the next session, that length can be wrong for this one: only one of
         // the two may be a half day. Sessions end on the half hour, just before Yahoo's last price.
@@ -447,8 +524,10 @@ fn parse_history_page(
     Ok(History {
         bars,
         dividends,
+        splits,
         unofficial,
         hours,
+        odd,
     })
 }
 
@@ -490,6 +569,10 @@ impl YahooFeed {
         }
     }
 
+    pub(super) fn client(&self) -> &Client {
+        &self.client
+    }
+
     /// Configured REST base URL.
     #[must_use]
     pub fn base_url(&self) -> &str {
@@ -508,7 +591,7 @@ impl YahooFeed {
         let request = self
             .client
             .get(format!("{}/v8/finance/chart/{sym}", self.base_url))
-            .query(&[("interval", interval), ("events", "div")])
+            .query(&[("interval", interval), ("events", "div,split")])
             .query(&[("period1", start), ("period2", stop)]);
         match get_paced(self.id(), request, PACE).await {
             Ok(body) => parse_history_page(&body, instrument, interval),
@@ -599,6 +682,17 @@ impl MarketFeed for YahooFeed {
         resolution: &str,
         limit: usize,
     ) -> Result<Vec<Bar>, VenueError> {
+        self.fetch_bars_and_odd(instrument, resolution, limit)
+            .await
+            .map(|(bars, _)| bars)
+    }
+
+    async fn fetch_bars_and_odd(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        limit: usize,
+    ) -> Result<(Vec<Bar>, Vec<OddBar>), VenueError> {
         let sym = encode_yahoo_path_symbol(&normalize_symbol(instrument));
         let (interval, range) = map_interval_and_range(resolution, limit)?;
         let request = self
@@ -607,12 +701,13 @@ impl MarketFeed for YahooFeed {
             .query(&[("interval", interval), ("range", range)]);
         let resp = self.send(request).await?;
         let body = read_checked_body(self.id(), resp).await?;
-        let mut bars = parse_chart_bars_json(&body, instrument, interval_secs(interval))?;
+        let (mut bars, mut odd) = parse_bars_and_odd(&body, instrument, interval_secs(interval))?;
         if limit > 0 && bars.len() > limit {
             let drop_count = bars.len() - limit;
             bars.drain(..drop_count);
+            odd.retain(|o| o.open_ts_ns >= bars[0].open_ts_ns);
         }
-        Ok(bars)
+        Ok((bars, odd))
     }
 
     async fn fetch_bars_between(
@@ -654,8 +749,9 @@ impl MarketFeed for YahooFeed {
         let now = now_ts_ns() / 1_000_000_000;
         let end = (to_ns.div_euclid(1_000_000_000) + 1).min(now + 1);
         let mut start = from_ns.div_euclid(1_000_000_000);
-        let (mut bars, mut dividends) = (Vec::new(), Vec::new());
+        let (mut bars, mut dividends, mut splits) = (Vec::new(), Vec::new(), Vec::new());
         let (mut unofficial, mut hours) = (None, None);
+        let mut odd = Vec::new();
         let page = if interval == "1m" {
             let oldest = now - MINUTE_HISTORY_SECS;
             // Minute bars saved earlier can be older than Yahoo's; dividends still go back that far.
@@ -675,19 +771,25 @@ impl MarketFeed for YahooFeed {
             let page = self.history_page(instrument, interval, start, stop).await?;
             bars.extend(page.bars);
             dividends.extend(page.dividends);
+            splits.extend(page.splits);
             unofficial = page.unofficial;
             hours = page.hours;
+            odd.extend(page.odd);
             start = stop;
         }
         dividends.retain(|d| (from_ns..=to_ns).contains(&d.ex_ns));
         dividends.sort_by_key(|d| d.ex_ns);
         // Two pages can both report the ex-date they meet on.
         dividends.dedup_by_key(|d| d.ex_ns);
+        splits.retain(|s| (from_ns..=to_ns).contains(&s.ex_ns));
+        splits.dedup();
         Ok(History {
             bars: finished_in_range(bars, from_ns, to_ns),
             dividends,
+            splits,
             unofficial: finished_in_range(unofficial.into_iter().collect(), from_ns, to_ns).pop(),
             hours,
+            odd: finished_odd_in_range(odd, from_ns, to_ns),
         })
     }
 }
@@ -800,6 +902,46 @@ mod tests {
                 .unwrap()
                 .has_dividends(&"^GSPC".parse().unwrap())
         );
+    }
+
+    /// As Yahoo answered for NVIDIA, Reliance's bonus issue of one for one, and General Electric's reverse
+    /// split and later spin-off.
+    #[test]
+    fn splits_bonus_issues_and_spin_offs_are_told_apart() {
+        for (date, sides, want) in [
+            (
+                1_718_026_200,
+                r#""numerator":10.0,"denominator":1.0"#,
+                Some("10 for 1"),
+            ),
+            (
+                1_730_087_100,
+                r#""numerator":2.0,"denominator":1.0"#,
+                Some("2 for 1"),
+            ),
+            (
+                1_627_911_000,
+                r#""numerator":1.0,"denominator":8.0"#,
+                Some("1 for 8"),
+            ),
+            (
+                1_672_842_600,
+                r#""numerator":1281.0,"denominator":1000.0"#,
+                None,
+            ),
+            (1_672_842_600, r#""splitRatio":"?""#, None),
+        ] {
+            let body = format!(
+                r#"{{"chart":{{"result":[{{"meta":{{}},"events":{{"splits":{{"1":{{"date":{date},{sides}}}}}}}}}]}}}}"#
+            );
+            let page = parse_history_page(&body, &"GE".parse().unwrap(), "1d").unwrap();
+            let [split] = &page.splits[..] else {
+                panic!("{:?}", page.splits);
+            };
+            assert_eq!(split.ex_ns, date * 1_000_000_000);
+            let ratio = split.ratio.map(|r| r.to_string());
+            assert_eq!(ratio.as_deref(), want, "{sides}");
+        }
     }
 
     const OPEN: i64 = 1_797_949_800; // 22 December 2026, 09:30 in New York.

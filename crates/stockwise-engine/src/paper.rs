@@ -4,14 +4,16 @@ use crate::costs::CostModel;
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
+use crate::paper_copy;
+use crate::paper_splits::{self, StoredFill};
 use crate::paper_units;
 use crate::session::Broker;
-use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker, WaitingOrder};
+use crate::sim::{FillTiming, NewPrice, OpenOrder, OrderTerms, SimBroker, WaitingOrder};
 use crate::today::{
-    CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, event_day,
-    order_day, session_day, utc_day_index, within_day,
+    CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, after_close,
+    event_day, order_day, session_day, utc_day_index, within_day,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -20,14 +22,16 @@ use std::time::Duration;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
-    Position, Price, Qty, RiskLimits, Side, private_fs,
+    Position, Price, Qty, RiskLimits, Side, SplitRatio, private_fs,
 };
 
-const SCHEMA_SQL: &str = r#"
+const PRAGMAS_SQL: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+";
 
+const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS cash (
     currency TEXT PRIMARY KEY,
     amount   TEXT NOT NULL
@@ -60,7 +64,7 @@ CREATE TABLE IF NOT EXISTS fills (
 "#;
 
 /// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
 /// the bar's open. Until version 3 it was booked at the close, which can be the next day.
@@ -256,35 +260,85 @@ fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
     Ok(found)
 }
 
-fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
-    let found = schema_version(conn)?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    if found < SCHEMA_VERSION {
+/// Bring the account to the format of this version. An account of an earlier one is first copied
+/// beside `path`, and without a copy it stays as it is. Returns what to tell the user about it.
+fn prepare_schema(
+    conn: &mut Connection,
+    path: Option<&Path>,
+) -> Result<Option<String>, EngineError> {
+    let has_tables = |conn: &Connection| {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table')";
+        conn.query_row(sql, [], |r| r.get::<_, bool>(0))
+    };
+    let mut told = None;
+    if schema_version(conn)? < SCHEMA_VERSION {
+        if !has_tables(conn)? {
+            conn.execute_batch(PRAGMAS_SQL)?;
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the file while this one waited for the lock.
         let found = schema_version(&tx)?;
-        for (version, sql) in [
-            (1, MIGRATE_TO_V1_SQL),
-            (2, MIGRATE_TO_V2_SQL),
-            (3, MIGRATE_TO_V3_SQL),
-            (4, MIGRATE_TO_V4_SQL),
-        ] {
-            if found < version {
-                tx.execute_batch(sql)?;
+        let copy = match path {
+            Some(path) if found < SCHEMA_VERSION && has_tables(&tx)? => {
+                Some(paper_copy::save(path, found, SCHEMA_VERSION)?)
             }
+            _ => None,
+        };
+        let changed = migrate(&tx, found).and_then(|()| Ok(tx.commit()?));
+        if let Err(err) = changed {
+            // While the account keeps its format, each new try would leave one more copy.
+            if let Some(copy) = copy
+                && schema_version(conn).is_ok_and(|now| now == found)
+            {
+                let _ = std::fs::remove_file(copy);
+            }
+            return Err(err);
         }
-        if found < 5 {
-            merge_names(&tx)?;
-            tx.execute_batch("PRAGMA user_version = 5;")?;
+        told = copy.map(|copy| {
+            format!(
+                "the paper account changed from format {found} to format {SCHEMA_VERSION}, which \
+                 older versions of stockwise cannot open. A copy from before the change is at {}",
+                copy.display()
+            )
+        });
+        // At once: what follows can fail, and the next start would not say it again.
+        if let Some(what) = &told {
+            notice::warn(format!("note: {what}"));
         }
-        if found < 6 {
-            tx.execute_batch(paper_units::MIGRATE_TO_V6_SQL)?;
-        }
-        tx.commit()?;
-    } else if has_old_names(conn)? {
+    }
+    conn.execute_batch(PRAGMAS_SQL)?;
+    if has_old_names(conn)? {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         merge_names(&tx)?;
         tx.commit()?;
+    }
+    Ok(told)
+}
+
+/// Change the account from format `found` to that of this version.
+fn migrate(conn: &Connection, found: i64) -> Result<(), EngineError> {
+    if found < SCHEMA_VERSION {
+        conn.execute_batch(SCHEMA_SQL)?;
+    }
+    for (version, sql) in [
+        (1, MIGRATE_TO_V1_SQL),
+        (2, MIGRATE_TO_V2_SQL),
+        (3, MIGRATE_TO_V3_SQL),
+        (4, MIGRATE_TO_V4_SQL),
+    ] {
+        if found < version {
+            conn.execute_batch(sql)?;
+        }
+    }
+    if found < 5 {
+        merge_names(conn)?;
+        conn.execute_batch("PRAGMA user_version = 5;")?;
+    }
+    if found < 6 {
+        conn.execute_batch(paper_units::MIGRATE_TO_V6_SQL)?;
+    }
+    if found < 7 {
+        conn.execute_batch(paper_splits::MIGRATE_TO_V7_SQL)?;
     }
     Ok(())
 }
@@ -387,6 +441,16 @@ fn intraday_would_wait(reference_price: Price) -> EngineError {
              orders cannot keep intraday charges; use a market order or a limit that fills \
              now, or leave intraday out"
         ),
+    }
+}
+
+fn intraday_when_closed() -> EngineError {
+    EngineError::InvalidParameter {
+        name: "intraday",
+        detail:
+            "the market is closed, and an order that waits for it to open cannot keep intraday \
+                 charges; send it while the market is open, or leave intraday out"
+                .into(),
     }
 }
 
@@ -534,6 +598,24 @@ struct Loaded {
     now_ns: i64,
 }
 
+/// Every fill in the order they were made, in the shares that trade now, see [`paper_splits`].
+pub(crate) fn load_fills(conn: &Connection) -> Result<Vec<StoredFill>, EngineError> {
+    let mut stmt = conn.prepare(
+        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns,
+                COALESCE(booked_ns, ts_ns), id
+         FROM fills
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row_to_fill(row), row.get(9)?, row.get(10)?)))?;
+    let mut fills = Vec::new();
+    for item in rows {
+        let (fill, booked_ns, id) = item?;
+        fills.push((id, fill?, utc_day_index(booked_ns)));
+    }
+    paper_splits::in_new_shares(conn, &mut fills)?;
+    Ok(fills)
+}
+
 /// Load the account for an operation that counts for `day` at `now_ns`.
 ///
 /// The day never goes back for an old bar. With `by_clock` set `now_ns` is the clock's time. If the
@@ -601,24 +683,13 @@ fn load_ledger_from_conn(
     let order_count: i64 = conn.query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?;
     let fill_seq = max_id.max(order_count).max(0) as u64;
 
-    let mut stmt = conn.prepare(
-        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns,
-                COALESCE(booked_ns, ts_ns)
-         FROM fills
-         ORDER BY id ASC",
-    )?;
-    let rows = stmt.query_map([], |row| Ok((row_to_fill(row), row.get::<_, i64>(9)?)))?;
-    let mut fills = Vec::new();
-    for item in rows {
-        let (fill, booked_ns) = item?;
-        fills.push((fill?, utc_day_index(booked_ns)));
-    }
+    let fills = load_fills(conn)?;
 
     let seen_from = |day: i64| -> Result<PortfolioLedger, EngineError> {
         let mut ledger = cash.clone();
-        let first = fills.iter().position(|(_, booked)| *booked >= day);
+        let first = fills.iter().position(|(.., booked)| *booked >= day);
         let (before, since) = fills.split_at(first.unwrap_or(fills.len()));
-        for (fill, _) in before {
+        for (_, fill, _) in before {
             let currency = fill.fee.currency;
             let mut position = ledger
                 .position_to_update(&fill.instrument, currency)
@@ -630,8 +701,8 @@ fn load_ledger_from_conn(
         }
         ledger.start_day(|instrument| today.price_before(instrument, day));
         load_day_start(conn, day, &mut ledger)?;
-        ledger.doubtful = since.iter().any(|(_, booked)| *booked < day);
-        for (fill, _) in since {
+        ledger.doubtful = since.iter().any(|(.., booked)| *booked < day);
+        for (_, fill, _) in since {
             let late = utc_day_index(fill.ts_ns) < day;
             ledger.book_fill(fill, fill.fee.currency, Decimal::ONE, late)?;
         }
@@ -687,7 +758,7 @@ fn load_ledger_from_conn(
 
 /// Load the open orders in the order they were placed. The flag marks an order stored without the
 /// means to fill it; what it lacks is filled in here and has to be saved.
-fn load_waiting_from_conn(
+pub(crate) fn load_waiting_from_conn(
     conn: &Connection,
     ledger: &PortfolioLedger,
 ) -> Result<Vec<(WaitingOrder, bool)>, EngineError> {
@@ -750,6 +821,7 @@ fn row_to_waiting(
         first_day,
         limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
         closes_only: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
+        charged: None,
     };
     Ok((waiting, incomplete))
 }
@@ -779,7 +851,7 @@ fn insert_order(
 }
 
 /// Save the parts of a waiting order that can change, or that [`insert_order`] leaves out.
-fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), EngineError> {
+pub(crate) fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), EngineError> {
     conn.execute(
         "UPDATE orders SET qty = ?2, order_type = ?3, currency = ?4, cost_model = ?5,
                 eligible_ns = ?6, first_day = ?7, limits_checked = ?8, closes_only = ?9
@@ -828,6 +900,22 @@ fn status_of(conn: &Connection, client_order_id: &str) -> Result<Option<String>,
         )
         .optional()?;
     Ok(status)
+}
+
+/// The fills of an order, the newest first.
+fn fills_of(conn: &Connection, client_order_id: &str) -> Result<Vec<Fill>, EngineError> {
+    let mut stmt = conn.prepare(
+        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns
+         FROM fills
+         WHERE client_order_id = ?1
+         ORDER BY id DESC",
+    )?;
+    let rows = stmt.query_map(params![client_order_id], |row| Ok(row_to_fill(row)))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item??);
+    }
+    Ok(out)
 }
 
 /// Stored status of an order that has ended, from the last thing that happened to it. One that
@@ -938,6 +1026,13 @@ fn announce_orders(
     }
 }
 
+fn announce_cancelled(id: &str, side: &str, qty: &str, instrument: &str) {
+    let (side, symbol) = (side.to_ascii_lowercase(), short_name(instrument));
+    let message = format!("paper order cancelled: {side} {qty} {symbol}");
+    let notice = Notice::new(Kind::OrderCancelled, symbol, message).with("account", "paper");
+    notice::send(notice.with("order_id", id));
+}
+
 /// Tell the alert targets that today's loss is at the daily loss limit.
 fn announce_daily_loss(sim: &SimBroker, limit: Decimal, day: i64) {
     let ledger = &sim.ledger;
@@ -971,13 +1066,21 @@ pub struct PaperBackplane {
     fill_seq: u64,
     allow_short: bool,
     not_current: BTreeSet<InstrumentId>,
-    quote_times: BTreeMap<InstrumentId, i64>,
+    pub(crate) quote_times: BTreeMap<InstrumentId, i64>,
+    /// Priced outside regular trading.
+    off_hours: BTreeSet<InstrumentId>,
     starts: BTreeMap<InstrumentId, StartPrice>,
     clock_in_doubt: bool,
     /// Set when the file is read without locks: where it is and its state before.
     plain_file: Option<(std::path::PathBuf, Option<FileState>)>,
     /// Whether this is the account whose orders the alert targets hear about.
     told: bool,
+    /// Whose splits are not known; see [`Self::set_unknown_splits`].
+    pub(crate) split_unknown: paper_splits::Unknown,
+    /// The last split of a share that the sender of an order knows of; see [`Self::expect_split`].
+    known_split: Option<(InstrumentId, Option<(i64, SplitRatio)>)>,
+    /// See [`Self::format_change`].
+    format_change: Option<String>,
 }
 
 /// What changes when a database file is written: its change counter, size and time.
@@ -1000,19 +1103,32 @@ fn file_state(path: &Path) -> Option<FileState> {
 }
 
 /// Tell `ledger` and `today` what the holdings are worth now and what the day began with.
+///
+/// `splits` has the first moment of the last split of each share. A price made before it is one of an old
+/// share, whoever hands it in.
 fn note_prices<'a>(
     (ledger, today): (&mut PortfolioLedger, &mut TradingDay),
     prices: impl Iterator<Item = (&'a InstrumentId, Price)>,
     times: &BTreeMap<InstrumentId, i64>,
     starts: &BTreeMap<InstrumentId, StartPrice>,
+    splits: &BTreeMap<InstrumentId, (i64, SplitRatio)>,
     (day, now_ns): (i64, i64),
 ) {
+    let of_old_share = |instrument: &InstrumentId, made_ns: i64| {
+        paper_splits::is_of_old_share(Some(made_ns), splits.get(instrument))
+    };
     for (instrument, start) in starts {
-        if start.day == day {
+        if start.day == day && !of_old_share(instrument, start.made_ns) {
             ledger.set_start_price(instrument, start.price, true);
         }
     }
     for (instrument, price) in prices {
+        if times
+            .get(instrument)
+            .is_some_and(|made_ns| of_old_share(instrument, *made_ns))
+        {
+            continue;
+        }
         let date = times.get(instrument).map_or(PriceDate::unknown(day), |ts| {
             PriceDate::seen_at(*ts, now_ns)
         });
@@ -1025,7 +1141,8 @@ struct Operation<'a> {
     limits: &'a RiskLimits,
     terms: OrderTerms,
     last_prices: BTreeMap<InstrumentId, Price>,
-    current: Option<MarketEvent>,
+    /// What the orders meet. The action is given those that can be booked.
+    prices: Vec<NewPrice>,
     /// The UTC day the operation counts for, begun before anything else is done.
     day: i64,
     /// Whether `now_ns` is the clock's time and not that of a bar.
@@ -1037,6 +1154,9 @@ struct Operation<'a> {
 
 impl PaperBackplane {
     /// Open or create a WAL-mode SQLite paper ledger at `path` and restore existing state.
+    ///
+    /// An account of an earlier format is brought to this one, after a copy of it was saved beside
+    /// it. See [`Self::format_change`].
     pub fn open(path: &Path) -> Result<Self, EngineError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -1049,7 +1169,17 @@ impl PaperBackplane {
         private_fs::prepare_sqlite(path);
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        prepare_schema(&mut conn)?;
+        let format_change = prepare_schema(&mut conn, Some(path)).map_err(|err| match err {
+            EngineError::Sqlite(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)
+                ) =>
+            {
+                paper_copy::explain(path, e)
+            }
+            other => other,
+        })?;
         let mut backplane = Self {
             conn,
             ledger: PortfolioLedger::new(),
@@ -1057,19 +1187,36 @@ impl PaperBackplane {
             allow_short: true,
             not_current: BTreeSet::new(),
             quote_times: BTreeMap::new(),
+            off_hours: BTreeSet::new(),
             starts: BTreeMap::new(),
             clock_in_doubt: false,
             plain_file: None,
             told: notice::is_watched(path),
+            split_unknown: paper_splits::Unknown::default(),
+            known_split: None,
+            format_change,
         };
         backplane.reload_ledger()?;
         Ok(backplane)
     }
 
+    /// Bring the copy of an account at `path` to the format of this version. It is thrown away
+    /// later, so nothing is saved from before and nothing is said.
+    pub fn update_scratch(path: &Path) -> Result<(), EngineError> {
+        prepare_schema(&mut Connection::open(path)?, None).map(|_| ())
+    }
+
+    /// What to tell the user when opening the account changed its format: from which to which, and
+    /// where the copy from before is. It is printed as a note too.
+    #[must_use]
+    pub fn format_change(&self) -> Option<&str> {
+        self.format_change.as_deref()
+    }
+
     /// Open an isolated in-memory SQLite paper ledger (ideal for tests and ephemeral sessions).
     pub fn open_in_memory() -> Result<Self, EngineError> {
         let mut conn = Connection::open_in_memory()?;
-        prepare_schema(&mut conn)?;
+        prepare_schema(&mut conn, None)?;
         Ok(Self {
             conn,
             ledger: PortfolioLedger::new(),
@@ -1077,10 +1224,14 @@ impl PaperBackplane {
             allow_short: true,
             not_current: BTreeSet::new(),
             quote_times: BTreeMap::new(),
+            off_hours: BTreeSet::new(),
             starts: BTreeMap::new(),
             clock_in_doubt: false,
             plain_file: None,
             told: false,
+            split_unknown: paper_splits::Unknown::default(),
+            known_split: None,
+            format_change: None,
         })
     }
 
@@ -1133,10 +1284,14 @@ impl PaperBackplane {
             allow_short: true,
             not_current: BTreeSet::new(),
             quote_times: BTreeMap::new(),
+            off_hours: BTreeSet::new(),
             starts: BTreeMap::new(),
             clock_in_doubt: false,
             plain_file,
             told: false,
+            split_unknown: paper_splits::Unknown::default(),
+            known_split: None,
+            format_change: None,
         };
         look.reload_ledger()?;
         Ok(Some(look))
@@ -1164,9 +1319,10 @@ impl PaperBackplane {
     ) -> Result<(), EngineError> {
         let times: Vec<_> = self.quote_times.iter().map(|(i, ts)| (i, *ts)).collect();
         let day = utc_day_index(now_ns);
-        let mut loaded = {
+        let (mut loaded, splits) = {
             let tx = self.conn.transaction()?;
-            load_ledger_from_conn(&tx, day, true, now_ns, &times)?
+            let loaded = load_ledger_from_conn(&tx, day, true, now_ns, &times)?;
+            (loaded, paper_splits::last_splits(&tx)?)
         };
         let current = prices
             .iter()
@@ -1177,6 +1333,7 @@ impl PaperBackplane {
             current.map(|(i, price)| (i, *price)),
             &self.quote_times,
             &self.starts,
+            &splits,
             at,
         );
         self.take(loaded);
@@ -1221,14 +1378,48 @@ impl PaperBackplane {
     /// Without this a price may be from any time before the order. Then it does not tell what the
     /// next day began with, and the daily loss limit counts from the cost or an older price.
     pub fn set_quote_dates(&mut self, dates: &BTreeMap<InstrumentId, QuoteDate>) {
-        let times = dates
-            .iter()
-            .filter_map(|(i, d)| Some((i.clone(), d.ts_ns?)));
-        self.quote_times = times.collect();
-        let starts = dates
-            .iter()
-            .filter_map(|(i, d)| Some((i.clone(), d.start?)));
-        self.starts = starts.collect();
+        self.quote_times.clear();
+        self.off_hours.clear();
+        self.starts.clear();
+        for (instrument, date) in dates {
+            self.set_quote_date(instrument.clone(), *date);
+        }
+    }
+
+    /// [`Self::set_quote_dates`] for one instrument. What was said of the others stays.
+    pub fn set_quote_date(&mut self, instrument: InstrumentId, date: QuoteDate) {
+        match date.ts_ns {
+            Some(ts_ns) => {
+                self.off_hours.remove(&instrument);
+                self.quote_times.insert(instrument.clone(), ts_ns);
+            }
+            None => {
+                self.quote_times.remove(&instrument);
+                self.off_hours.insert(instrument.clone());
+            }
+        }
+        match date.start {
+            Some(start) => self.starts.insert(instrument, start),
+            None => self.starts.remove(&instrument),
+        };
+    }
+
+    /// Say when the newest price of `instrument` was made, for a caller that goes on giving it as a mark.
+    pub fn set_quote_time(&mut self, instrument: InstrumentId, ts_ns: i64) {
+        self.off_hours.remove(&instrument);
+        self.quote_times.insert(instrument, ts_ns);
+    }
+
+    /// Whether to ask for a quote of `instrument` and give its date to [`Self::set_quote_date`]: nobody has yet,
+    /// or it is from before the last split. Then it was one of an old share and counts no more.
+    pub fn needs_quote_date(&self, instrument: &InstrumentId) -> Result<bool, EngineError> {
+        let made_ns = self.quote_times.get(instrument).copied();
+        let start_ns = self.starts.get(instrument).map(|start| start.made_ns);
+        let Some(oldest) = made_ns.into_iter().chain(start_ns).min() else {
+            return Ok(!self.off_hours.contains(instrument));
+        };
+        let last = paper_splits::last_split(&self.conn, instrument)?;
+        Ok(last.is_some_and(|(ex_ns, _)| oldest < ex_ns))
     }
 
     /// Deposit exact `money` into the persistent paper cash ledger.
@@ -1294,6 +1485,9 @@ impl PaperBackplane {
     ///
     /// The order fills at once against that price or waits for a later one, which reaches it
     /// through [`Self::on_market`]. `Ioc` and `Fok` orders that do not fill are cancelled.
+    ///
+    /// When [`Self::set_quote_dates`] says that the price is left over from an earlier session, every
+    /// order waits for the first price of the next one, see [`QuoteDate::is_tradable`].
     pub fn execute_order(
         &mut self,
         intent: &OrderIntent,
@@ -1432,31 +1626,40 @@ impl PaperBackplane {
         };
         let by_clock = quote.is_some();
         let must_fill = quote.is_some() && cost_model.is_intraday();
+        let closed = quote.is_some() && self.is_closed(intent.instrument(), now_ns);
+        let quote = quote.filter(|_| !closed);
         let operation = Operation {
             limits: risk,
             terms: OrderTerms::Fixed {
                 currency,
-                cost_model: cost_model.clone(),
+                cost_model: Box::new(cost_model.clone()),
             },
             last_prices,
-            current: quote,
+            prices: quote.into_iter().map(NewPrice::from).collect(),
             day: today,
             by_clock,
             quoted,
             now_ns,
         };
-        let (mut events, _) = self.operate(operation, Some(intent), |sim, now_ns| {
+        let (mut events, _) = self.operate(operation, Some(intent), |sim, _, now_ns| {
             sim.end_stale_day_orders(today);
             let events = sim.submit_today(intent, now_ns)?;
             let waits = matches!(events[..], [ExecutionEvent::Accepted { .. }]);
             if must_fill && waits && matches!(intent, OrderIntent::Submit { .. }) {
-                return Err(intraday_would_wait(reference_price));
+                return Err(if closed {
+                    intraday_when_closed()
+                } else {
+                    intraday_would_wait(reference_price)
+                });
             }
             // The caller's price has no date: at a weekend it is Friday's. Do not count its day.
             if matches!(intent, OrderIntent::Submit { .. }) {
                 for w in &mut sim.waiting {
                     if w.order.client_order_id == client_order_id {
                         w.first_day = None;
+                        if closed {
+                            w.eligible_ns = after_close(&w.order.instrument, w.eligible_ns);
+                        }
                     }
                 }
             }
@@ -1483,19 +1686,32 @@ impl PaperBackplane {
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        self.meet_market(event, limits, marks, now_ns, |sim, now_ns| {
-            sim.on_market(event, now_ns)
-        })
+        self.on_prices(vec![event.clone().into()], limits, marks, now_ns)
+    }
+
+    /// [`Self::on_market`] for the prices of several instruments that count at the same moment, such as
+    /// one open. When the cash does not pay for every order, they get it in the order they were placed,
+    /// as in a backtest, and not in the order of `prices`.
+    pub fn on_prices(
+        &mut self,
+        prices: Vec<NewPrice>,
+        limits: &RiskLimits,
+        marks: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        self.meet_market(prices, limits, marks, now_ns, SimBroker::on_prices)
     }
 
     fn meet_market(
         &mut self,
-        event: &MarketEvent,
+        prices: Vec<NewPrice>,
         limits: &RiskLimits,
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
-        show: impl FnOnce(&mut SimBroker, i64) -> Vec<ExecutionEvent>,
+        show: impl FnOnce(&mut SimBroker, &[NewPrice], i64) -> Vec<ExecutionEvent>,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        let days = prices.iter().map(|p| event_day(&p.event, now_ns));
+        let is_bar = |p: &NewPrice| matches!(p.event, MarketEvent::Bar(_));
         let operation = Operation {
             limits,
             // Waiting orders carry their own terms.
@@ -1503,14 +1719,15 @@ impl PaperBackplane {
                 fallback: Currency::USD,
             },
             last_prices: marks.clone(),
-            current: Some(event.clone()),
-            day: event_day(event, now_ns),
-            by_clock: !matches!(event, MarketEvent::Bar(_)),
-            // `event` may be an old bar, and the marks newer than it.
+            day: days.max().unwrap_or_else(|| utc_day_index(now_ns)),
+            by_clock: !prices.iter().any(is_bar),
+            prices,
+            // A price may be an old bar, and the marks newer than it.
             quoted: BTreeSet::new(),
             now_ns,
         };
-        let (events, _) = self.operate(operation, None, |sim, now_ns| Ok(show(sim, now_ns)))?;
+        let show = |sim: &mut SimBroker, prices: &[NewPrice], now_ns| Ok(show(sim, prices, now_ns));
+        let (events, _) = self.operate(operation, None, show)?;
         Ok(events)
     }
 
@@ -1523,7 +1740,8 @@ impl PaperBackplane {
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        self.meet_market(event, limits, marks, now_ns, |sim, now_ns| {
+        let price = NewPrice::from(event.clone());
+        self.meet_market(vec![price], limits, marks, now_ns, |sim, _, now_ns| {
             let (mut out, mut stay) = (Vec::new(), Vec::new());
             // One at a time: after a fill, the next may no longer be an exit.
             for waiting in std::mem::take(&mut sim.waiting) {
@@ -1545,6 +1763,22 @@ impl PaperBackplane {
             sim.waiting = stay;
             out
         })
+    }
+
+    /// Say which split of `instrument` was the last, from [`Self::last_split`], when the quantity of the next
+    /// orders in it was chosen. When another program books one before such an order is placed, the order is
+    /// refused: it is for the old number of shares.
+    pub fn expect_split(&mut self, instrument: &InstrumentId, last: Option<(i64, SplitRatio)>) {
+        self.known_split = Some((instrument.canonical(), last));
+    }
+
+    /// Whether the price given with an order for `instrument` is left over from an earlier session.
+    /// Without a date it is taken as current.
+    fn is_closed(&self, instrument: &InstrumentId, now_ns: i64) -> bool {
+        let ts_ns = self.quote_times.get(instrument).copied();
+        let date = QuoteDate { ts_ns, start: None };
+        (ts_ns.is_some() || self.off_hours.contains(instrument))
+            && !date.is_tradable(instrument, now_ns)
     }
 
     /// The last market price seen for `instrument`, however old.
@@ -1572,11 +1806,17 @@ impl PaperBackplane {
         &mut self,
         mut operation: Operation<'_>,
         submitted: Option<&OrderIntent>,
-        action: impl FnOnce(&mut SimBroker, i64) -> Result<Vec<ExecutionEvent>, EngineError>,
+        action: impl FnOnce(
+            &mut SimBroker,
+            &[NewPrice],
+            i64,
+        ) -> Result<Vec<ExecutionEvent>, EngineError>,
     ) -> Result<(Vec<ExecutionEvent>, SimBroker), EngineError> {
         let mut quote_times: Vec<_> = self.quote_times.iter().map(|(i, ts)| (i, *ts)).collect();
-        if let Some(MarketEvent::Tick(tick)) = &operation.current {
-            quote_times.push((&tick.instrument, tick.ts_ns));
+        for price in &operation.prices {
+            if let MarketEvent::Tick(tick) = &price.event {
+                quote_times.push((&tick.instrument, tick.ts_ns));
+            }
         }
         let tx = self
             .conn
@@ -1613,15 +1853,41 @@ impl PaperBackplane {
                 }
             }
         }
+        // Nor does one count that can be of a new share while the holding is still in old ones, or the other
+        // way round. That of the order itself was settled by its sender.
+        let splits = paper_splits::last_splits(&tx)?;
+        let mut looked = paper_splits::look_prices(&tx)?;
+        let own = submitted.map(OrderIntent::instrument);
+        let mut in_doubt = BTreeSet::new();
+        usable.retain(|instrument, price| {
+            let seen = today.seen.get(instrument);
+            let seen = seen.map(|seen| (seen.price, seen.date.ts_ns));
+            let seen =
+                paper_splits::last_known(&ledger, instrument, seen, looked.remove(instrument));
+            let counts = own == Some(instrument)
+                || !self.split_unknown.is_of_other_shares(
+                    instrument,
+                    (seen.map(|(price, _)| price), *price),
+                    self.quote_times.get(instrument).copied(),
+                    splits.get(instrument),
+                    now_ns,
+                );
+            if !counts {
+                changed.insert(instrument.clone(), EngineError::SplitUnknown);
+                in_doubt.insert(instrument.clone());
+            }
+            counts
+        });
         operation.last_prices = usable;
+        let by_clock = operation.by_clock;
         // Nor do orders meet such a price. See `Self::currency_conflict`, which callers show to the user.
-        let mut unusable = false;
-        if let Some(event) = &operation.current
-            && paper_units::conflict(&tx, &ledger, event.instrument())?.is_some()
-        {
-            operation.current = None;
-            unusable = submitted.is_none();
+        let mut prices = Vec::with_capacity(operation.prices.len());
+        for price in operation.prices {
+            if paper_units::conflict(&tx, &ledger, price.event.instrument())?.is_none() {
+                prices.push(price);
+            }
         }
+        let unusable = submitted.is_none() && prices.is_empty();
         let seen_before = today.seen.clone();
         let before = load_waiting_from_conn(&tx, &ledger)?;
         let (fills_before, cash_before) = (ledger.fills.len(), ledger.cash.clone());
@@ -1643,10 +1909,12 @@ impl PaperBackplane {
             quoted.filter_map(|i| Some((i, *operation.last_prices.get(i)?))),
             &self.quote_times,
             &self.starts,
+            &splits,
             (day, now_ns),
         );
         sim.last_prices = operation.last_prices;
-        sim.current = operation.current;
+        sim.in_doubt = in_doubt;
+        sim.current = prices.last().map(|price| price.event.clone());
         sim.waiting = before.iter().map(|(w, _)| w.clone()).collect();
 
         let duplicate = match submitted {
@@ -1656,8 +1924,42 @@ impl PaperBackplane {
             _ => false,
         };
         let began = (sim.today.clone(), sim.ledger.today.clone());
+        // In this transaction, so that no other program can book one in between.
+        let split_since = match (submitted, &self.known_split) {
+            (Some(OrderIntent::Submit { instrument, .. }), Some((id, known)))
+                if instrument.canonical() == *id =>
+            {
+                let last = paper_splits::last_split(&tx, instrument)?;
+                last.filter(|_| last != *known).map(|(_, ratio)| {
+                    let held = sim.ledger.position(instrument).map(Position::net_qty);
+                    paper_splits::split_since(instrument, ratio, held.unwrap_or_default())
+                })
+            }
+            _ => None,
+        };
+        // Its own quote does not have to fit, but it has to be one of the shares that are held. An order decided
+        // on a finished bar has no quote.
+        let old_price = own.filter(|own| {
+            if !by_clock {
+                return false;
+            }
+            let made_ns = self.quote_times.get(*own).copied();
+            paper_splits::is_of_old_share(made_ns, splits.get(*own))
+        });
         let acted = if unusable {
             Ok(Vec::new())
+        } else if let (Some(own), None) = (old_price, &split_since) {
+            Ok(vec![ExecutionEvent::Rejected {
+                client_order_id: submitted.map_or("", OrderIntent::client_order_id).into(),
+                reason: format!(
+                    "the last price of {own} is from before its split. Try again when there is a new one"
+                ),
+            }])
+        } else if let Some(what) = split_since {
+            Ok(vec![ExecutionEvent::Rejected {
+                client_order_id: submitted.map_or("", OrderIntent::client_order_id).into(),
+                reason: format!("{what}. Check the quantity and send it again"),
+            }])
         } else if duplicate {
             let client_order_id = submitted.map_or("", OrderIntent::client_order_id).into();
             Ok(vec![ExecutionEvent::Rejected {
@@ -1665,7 +1967,7 @@ impl PaperBackplane {
                 reason: "an order with this id already exists".into(),
             }])
         } else {
-            action(&mut sim, now_ns)
+            action(&mut sim, &prices, now_ns)
         };
         let events = match acted {
             Ok(events) => events,
@@ -1819,18 +2121,57 @@ impl PaperBackplane {
 
     /// Return all persisted fills for a specific `client_order_id` (newest first).
     pub fn fills_for_order(&self, client_order_id: &str) -> Result<Vec<Fill>, EngineError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns
-             FROM fills
-             WHERE client_order_id = ?1
-             ORDER BY id DESC",
-        )?;
-        let rows = stmt.query_map(params![client_order_id], |row| Ok(row_to_fill(row)))?;
+        fills_of(&self.conn, client_order_id)
+    }
+
+    /// Orders placed to wait for a price from after `ns`, whatever became of them, in the order in which they
+    /// were placed: id, instrument and the time from which a price could fill them then.
+    pub fn orders_after(&self, ns: i64) -> Result<Vec<(String, InstrumentId, i64)>, EngineError> {
+        let sql =
+            "SELECT client_order_id, instrument, ts_ns FROM orders WHERE ts_ns > ?1 ORDER BY rowid";
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![ns], |r| {
+            Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?))
+        })?;
         let mut out = Vec::new();
-        for item in rows {
-            out.push(item??);
+        for row in rows {
+            let (id, instrument, from_ns) = row?;
+            out.push((id, instrument.parse()?, from_ns));
         }
         Ok(out)
+    }
+
+    /// Whether an order was ever placed on this account.
+    pub fn knows_order(&self, client_order_id: &str) -> Result<bool, EngineError> {
+        Ok(self.order_status(client_order_id)?.is_some())
+    }
+
+    /// What became of an order that this program may not have watched, as [`Self::on_market`] would have
+    /// told it. Empty while the order waits. The reason of a refusal is not stored.
+    pub fn outcome(&self, client_order_id: &str) -> Result<Vec<ExecutionEvent>, EngineError> {
+        // Both of the same moment: another program can fill the order in between.
+        let moment = self.conn.unchecked_transaction()?;
+        let status = status_of(&moment, client_order_id)?;
+        let mut fills = fills_of(&moment, client_order_id)?;
+        drop(moment);
+        fills.reverse();
+        let mut events: Vec<_> = fills.into_iter().map(ExecutionEvent::Filled).collect();
+        let client_order_id = client_order_id.to_string();
+        match status.as_deref() {
+            // What the cash did not pay for was refused.
+            Some("rejected") => {}
+            Some("cancelled") if !events.is_empty() => {}
+            Some("cancelled") => {
+                events.push(ExecutionEvent::Cancelled { client_order_id });
+                return Ok(events);
+            }
+            _ => return Ok(events),
+        }
+        events.push(ExecutionEvent::Rejected {
+            client_order_id,
+            reason: "refused when its price came".into(),
+        });
+        Ok(events)
     }
 
     /// Return up to `limit` persisted fills, optionally filtering by `client_order_id` before limiting.
@@ -1879,12 +2220,7 @@ impl PaperBackplane {
                 tx.commit()?;
                 if self.told {
                     let (side, qty, instrument) = order;
-                    let side = side.to_ascii_lowercase();
-                    let symbol = short_name(&instrument);
-                    let message = format!("paper order cancelled: {side} {qty} {symbol}");
-                    let notice = Notice::new(Kind::OrderCancelled, symbol, message);
-                    let notice = notice.with("account", "paper");
-                    notice::send(notice.with("order_id", client_order_id));
+                    announce_cancelled(client_order_id, &side, &qty, &instrument);
                 }
                 Ok(ExecutionEvent::Cancelled {
                     client_order_id: client_order_id.to_string(),
@@ -1895,6 +2231,15 @@ impl PaperBackplane {
                 reason: format!("cannot cancel order in status {other}"),
             }),
             None => Err(EngineError::OrderNotFound(client_order_id.to_string())),
+        }
+    }
+
+    /// Tell the alert targets of an order that a split has ended.
+    pub(crate) fn tell_cancelled(&self, order: &OpenOrder) {
+        if self.told {
+            let (side, qty) = (encode_side(order.side), order.qty.as_decimal().to_string());
+            let instrument = order.instrument.to_string();
+            announce_cancelled(&order.client_order_id, side, &qty, &instrument);
         }
     }
 
@@ -1966,8 +2311,9 @@ impl PaperBackplane {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let loaded = load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns, &[])?;
-        work(&tx, &loaded.ledger)?;
+        let load = || load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns, &[]);
+        work(&tx, &load()?.ledger)?;
+        let loaded = load()?;
         tx.commit()?;
         self.take(loaded);
         Ok(())
@@ -2033,7 +2379,11 @@ impl<'a> PaperBroker<'a> {
         submitted: Option<&OrderIntent>,
         day: i64,
         now_ns: i64,
-        action: impl FnOnce(&mut SimBroker, i64) -> Result<Vec<ExecutionEvent>, EngineError>,
+        action: impl FnOnce(
+            &mut SimBroker,
+            &[NewPrice],
+            i64,
+        ) -> Result<Vec<ExecutionEvent>, EngineError>,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         let operation = Operation {
             limits: &self.limits,
@@ -2041,7 +2391,12 @@ impl<'a> PaperBroker<'a> {
                 fallback: self.fallback,
             },
             last_prices: self.last_prices.clone(),
-            current: self.current.clone(),
+            prices: self
+                .current
+                .clone()
+                .map(NewPrice::from)
+                .into_iter()
+                .collect(),
             day,
             by_clock: !matches!(self.current, Some(MarketEvent::Bar(_))),
             quoted: self.marked.clone(),
@@ -2063,7 +2418,7 @@ impl Broker for PaperBroker<'_> {
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         // Of the event before, whose kind says whether `now_ns` is the clock's time.
         self.current = Some(event.clone());
-        self.operate(None, event_day(event, now_ns), now_ns, |sim, now_ns| {
+        self.operate(None, event_day(event, now_ns), now_ns, |sim, _, now_ns| {
             Ok(sim.on_market(event, now_ns))
         })
     }
@@ -2075,7 +2430,7 @@ impl Broker for PaperBroker<'_> {
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         let day = order_day(self.current.as_ref(), now_ns);
-        let sent = self.operate(Some(intent), day, now_ns, |sim, now_ns| {
+        let sent = self.operate(Some(intent), day, now_ns, |sim, _, now_ns| {
             sim.submit_today(intent, now_ns)
         });
         Ok(sent.unwrap_or_else(|e| {
@@ -2099,7 +2454,7 @@ impl Broker for PaperBroker<'_> {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
-    use stockwise_types::TimeInForce;
+    use stockwise_types::{SessionState, Tick, TimeInForce};
 
     fn test_risk() -> RiskLimits {
         RiskLimits {
@@ -2122,6 +2477,7 @@ mod tests {
         let start = StartPrice {
             price: px(dec!(90)),
             day: today,
+            made_ns: 0,
         };
         // Known to have begun at 90 the day has lost 100; unknown, it counts from the last price seen.
         for (name, start, lost) in [("known", Some(start), dec!(100)), ("last", None, dec!(200))] {
@@ -2193,6 +2549,200 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A time such as `2026-12-21T14:30:00Z`, in December 2026.
+    fn utc(raw: &str) -> i64 {
+        let part = |at: usize| raw[at..at + 2].parse::<i64>().unwrap();
+        assert!(raw.starts_with("2026-12-") && raw.ends_with('Z'));
+        let day = 20_788 + part(8) - 1;
+        (((day * 24 + part(11)) * 60 + part(14)) * 60 + part(17)) * 1_000_000_000
+    }
+
+    fn quote_at(instrument: &str, price: Decimal, ts_ns: i64, session: SessionState) -> Tick {
+        Tick {
+            instrument: instrument.parse().unwrap(),
+            ts_ns,
+            last: Price::try_new(price).unwrap(),
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session,
+        }
+    }
+
+    /// An account with cash in the currency of `quote`, and what became of a buy of 10 at that quote.
+    fn buy_at_quote(
+        quote: &Tick,
+        order_type: OrderType,
+        costs: &CostModel,
+        now_ns: i64,
+    ) -> (PaperBackplane, Result<ExecutionEvent, EngineError>) {
+        let currency = quote.instrument.infer_currency(Currency::USD);
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper.deposit(Money::new(dec!(100000), currency)).unwrap();
+        let date = QuoteDate::of(quote, None, now_ns);
+        paper.set_quote_dates(&BTreeMap::from([(quote.instrument.clone(), date)]));
+        let buy = OrderIntent::Submit {
+            client_order_id: "buy".into(),
+            instrument: quote.instrument.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type,
+            tif: TimeInForce::Day,
+        };
+        let (risk, marks) = (test_risk(), BTreeMap::new());
+        let event =
+            paper.execute_order_at(&buy, quote.last, currency, costs, &risk, &marks, now_ns);
+        (paper, event)
+    }
+
+    #[test]
+    fn an_order_for_a_closed_market_waits_for_the_next_session() {
+        let none = CostModel::none();
+        let limit = OrderType::Limit {
+            price: Price::try_new(dec!(101)).unwrap(),
+        };
+        for order_type in [OrderType::Market, limit] {
+            // Friday's close, on Saturday.
+            let friday = utc("2026-12-18T21:00:01Z");
+            let old = quote_at("AAPL", dec!(100), friday, SessionState::Regular);
+            let saturday = utc("2026-12-19T15:00:00Z");
+            let (mut paper, event) = buy_at_quote(&old, order_type, &none, saturday);
+            assert!(
+                matches!(event, Ok(ExecutionEvent::Accepted { .. })),
+                "{event:?}"
+            );
+
+            let mut show = |tick: Tick, at: &str| {
+                let event = MarketEvent::Tick(tick);
+                let marks = BTreeMap::new();
+                paper
+                    .on_market(&event, &test_risk(), &marks, utc(at))
+                    .unwrap()
+            };
+            // The same old price again, then the first one of Monday.
+            assert_eq!(show(old, "2026-12-21T14:30:00Z"), []);
+            let monday = utc("2026-12-21T14:30:02Z");
+            let open = quote_at("AAPL", dec!(99), monday, SessionState::Regular);
+            let filled = show(open, "2026-12-21T14:30:03Z");
+            let [ExecutionEvent::Filled(fill)] = &filled[..] else {
+                panic!("{filled:?}");
+            };
+            assert_eq!(fill.fill_price.as_decimal(), dec!(99));
+        }
+    }
+
+    #[test]
+    fn only_a_price_of_the_running_session_fills_an_order_at_once() {
+        use SessionState::{PostMarket, Regular};
+        for (symbol, quoted, session, sent, fills) in [
+            // In the session, also when the feed is 15 minutes late.
+            (
+                "AAPL",
+                "2026-12-21T15:00:00Z",
+                Regular,
+                "2026-12-21T15:16:00Z",
+                true,
+            ),
+            (
+                "VOD.L",
+                "2026-12-21T15:00:00Z",
+                Regular,
+                "2026-12-21T15:20:00Z",
+                true,
+            ),
+            // Just after the close in New York and in India.
+            (
+                "AAPL",
+                "2026-12-21T21:00:01Z",
+                Regular,
+                "2026-12-21T21:02:00Z",
+                false,
+            ),
+            (
+                "NSE:INFY",
+                "2026-12-21T09:59:59Z",
+                Regular,
+                "2026-12-21T10:01:30Z",
+                false,
+            ),
+            // Outside regular trading, on a holiday and after a half day.
+            (
+                "AAPL",
+                "2026-12-21T22:00:00Z",
+                PostMarket,
+                "2026-12-21T22:00:01Z",
+                false,
+            ),
+            (
+                "AAPL",
+                "2026-12-24T18:00:01Z",
+                Regular,
+                "2026-12-25T15:00:00Z",
+                false,
+            ),
+            (
+                "AAPL",
+                "2026-12-24T18:00:01Z",
+                Regular,
+                "2026-12-24T19:00:00Z",
+                false,
+            ),
+            // Coins trade all the time.
+            (
+                "BTC-USD",
+                "2026-12-19T03:00:00Z",
+                Regular,
+                "2026-12-19T05:00:00Z",
+                true,
+            ),
+        ] {
+            let quote = quote_at(symbol, dec!(100), utc(quoted), session);
+            let none = CostModel::none();
+            let (_, event) = buy_at_quote(&quote, OrderType::Market, &none, utc(sent));
+            let filled = matches!(event, Ok(ExecutionEvent::Filled(_)));
+            assert_eq!(filled, fills, "{symbol} {quoted} {sent}: {event:?}");
+        }
+    }
+
+    /// The official close comes some minutes after the session, and counts for that session.
+    #[test]
+    fn an_order_sent_just_after_the_close_does_not_fill_at_that_close() {
+        let closed = utc("2026-12-21T21:00:01Z");
+        let quote = quote_at("AAPL", dec!(100), closed, SessionState::Regular);
+        let sent = utc("2026-12-21T21:02:00Z");
+        let none = CostModel::none();
+        let limit = OrderType::Limit {
+            price: Price::try_new(dec!(101)).unwrap(),
+        };
+        for order_type in [OrderType::Market, limit] {
+            let (mut paper, _) = buy_at_quote(&quote, order_type, &none, sent);
+            let mut show = |ts: &str, session| {
+                let tick = quote_at("AAPL", dec!(100), utc(ts), session);
+                let marks = BTreeMap::new();
+                let filled = paper
+                    .on_market(&MarketEvent::Tick(tick), &test_risk(), &marks, utc(ts))
+                    .unwrap();
+                filled.len()
+            };
+            assert_eq!(show("2026-12-21T21:04:00Z", SessionState::Regular), 0);
+            // Nor before the next open, which is when a backtest fills it.
+            assert_eq!(show("2026-12-22T10:00:00Z", SessionState::PreMarket), 0);
+            assert_eq!(show("2026-12-22T14:30:01Z", SessionState::Regular), 1);
+        }
+    }
+
+    #[test]
+    fn an_intraday_order_for_a_closed_market_is_refused() {
+        let friday = utc("2026-12-18T10:00:00Z");
+        let quote = quote_at("NSE:INFY", dec!(100), friday, SessionState::Regular);
+        let sent = utc("2026-12-19T06:00:00Z");
+        let costs = CostModel::in_intraday();
+        let (paper, event) = buy_at_quote(&quote, OrderType::Market, &costs, sent);
+        let why = event.unwrap_err().to_string();
+        assert!(why.contains("closed"), "{why}");
+        assert!(paper.open_orders().unwrap().is_empty());
     }
 
     #[test]

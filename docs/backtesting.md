@@ -42,9 +42,13 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `lookback` | `breakout` | Channel length |
 | `trailing_stop_pct` | all but baskets | Sell when a close is this far below the highest close since entry |
 | `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
+| `exit_after_bars` | all but baskets | Sell after the shares were held for this many bars, such as `10` |
 
-With both stops, the tighter one wins. Unknown keys are an error. Ready files are in
-`examples/strategies/`.
+With both stops, the tighter one wins. `exit_after_bars` counts the finished bars of that symbol, from the
+one the shares were bought on, and sells at the next open. Whichever exit comes first sells everything. If
+the entry conditions still hold then, the next bar buys again; use a cross to avoid that.
+
+Unknown keys are an error. Ready files are in `examples/strategies/`.
 
 ### Size
 
@@ -84,10 +88,38 @@ conditions, or group them with `any_of`.
 | `macd`, `macd_signal`, `macd_hist`, each `(fast, slow, signal)` | All three numbers are required |
 | `bb_upper(n[, k])`, `bb_lower(n[, k])` | Bollinger bands, `k` is 2 by default |
 | `return(n)` | Change of the close over `n` bars (0.10 is 10%) |
+| any of these, then `of SYMBOL` | The same for [another symbol](#rules-that-look-at-another-symbol) |
 
 Conditions are judged on finished bars. While an indicator warms up, its condition is false. Exits
 win over entries on the same bar. After a stop, a level such as `close > sma(200)` can buy again on
 the next bar; use a cross to avoid that.
+
+### Rules that look at another symbol
+
+Put `of` and a symbol behind a price or an indicator. This buys only while the Nifty 50 is above its
+200-day average:
+
+```toml
+filter = ["close of ^NSEI > sma(200) of ^NSEI"]
+```
+
+```bash
+stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS
+```
+
+- The other symbol is not traded, and it may have another currency or exchange. A space or a bracket ends
+  its name. Write the exact symbol, such as `^NSEI` or `^GSPC`.
+- **A bar of the other symbol counts only once it has ended.** When Mumbai closes, New York has not even
+  opened, so a rule on `^GSPC` sees the close of the day before. Shares that close at the same moment as the
+  other symbol see that day's close.
+- On a day without a bar of the other symbol, its last value stays. Before its indicators are ready, the
+  condition is false. The report says so when its earlier bars are too few, or its prices end early.
+- Its bars have the size of the test, so with `--resolution 1m` `sma(200)` is 200 minutes. They come from the
+  default feed, also with `--source` or `--own-prices`.
+- It works in `entry`, `exit`, `filter`, `hold_if` and `rank_by`, not in alerts. `--cpcv` tries other windows
+  for it too.
+- `run` waits up to an hour after the close (20 seconds for minute bars) when the other symbol's bar is late.
+  Then it decides with the bar before and says so.
 
 ### Baskets
 
@@ -119,9 +151,9 @@ min_trade = "0.5%"                # default
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
 A buy that is refused is tried again the next day.
-All symbols share one currency. Only whole shares are bought, never short. Stops and `--size` cannot
-be used. A target above `max_position_weight_pct` (25% by default) is refused, so an equal-weight
-basket needs at least four symbols.
+All symbols share one currency. Only whole shares are bought, never short. Stops, `exit_after_bars` and
+`--size` cannot be used. A target above `max_position_weight_pct` (25% by default) is refused, so an
+equal-weight basket needs at least four symbols.
 
 ## How a backtest runs
 
@@ -144,7 +176,8 @@ basket needs at least four symbols.
   order that fills the moment it is placed, as with `--fill close` or `order buy` at a live price, is
   refused whole. Money from a sale or a dividend counts from the next bar. Buying back a short always
   works. Charges on a small sale can be more than it brings, so cash can end slightly below zero.
-- The [cost model](methodology.md#costs) follows the instrument.
+- The [cost model](methodology.md#costs) follows the instrument, or [your
+  broker](methodology.md#your-brokers-charges) if your settings name one.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.
 
@@ -165,9 +198,10 @@ stockwise backtest sma-cross --symbols AAPL --size 25% --slippage fixed
 - **A buy** keeps what it got on its bar. The rest is cancelled, because a later price is a new decision.
 - **A sell** goes on at the next opens until everything is sold, also when the signal has gone. Until then
   new buy signals are not acted on.
-- **A trailing stop** is such a sell.
+- **A trailing stop** and `exit_after_bars` give such a sell.
 - **A basket** tries the rest of a buy again the next day. It spends the money from a long sell as it
-  comes. A new rebalance replaces a sell that is only partly done.
+  comes. A new rebalance replaces a sell that has not finished, or not even begun, with one for the
+  quantity that is right by then.
 - **Statistics** count all parts of an order as one trade. Each part pays its own charges. With minute bars
   that is too much, because a broker charges some of them once a day.
 
@@ -204,9 +238,52 @@ For Indian shares you can test on the exchanges' own files with `--source nse`. 
 
 None of these proves a strategy will make money.
 
+### Compare several strategies
+
+```bash
+stockwise backtest sma-cross breakout ./my-sma.toml --symbols AAPL --cpcv
+```
+
+Give several strategies to test them side by side: the same bars, the same first day, the same cash and
+costs, each in its own account. The first day is the one that suits the strategy that needs the most
+earlier bars, so without `--from` it can be later than in a test of one strategy alone.
+
+**The more you try, the better the best one looks by luck.** So every check counts all of them:
+
+| Part | How it counts |
+|---|---|
+| `Highest` (always shown) | The strategy with the highest Sharpe ratio, and its [deflated Sharpe](methodology.md#statistics) for the number of strategies compared |
+| `--walkforward` | Also chooses the strategy with the highest Sharpe ratio in each train window, and shows what that choice earned in the test window after it |
+| `--monte-carlo <N>` | Draws the same bars for all, and shows how often each strategy came first |
+| `--cpcv` | Puts the nearby settings of all strategies in one list. The overfitting figure and the deflated Sharpe count every one of them |
+
+It counts only what is in this command. Strategies you tried before and left out count too, but only you
+know them.
+
+Each strategy needs its own `name`. `--size` sets the size of all of them, so it does not work with a basket.
+`--report` saves one strategy only. In `--json`, `strategies` holds the full result of each.
+
+## The trap of today's list
+
+Say you test a strategy on the companies that are in the Nifty 50 today, over the past five years. An index
+keeps the companies that did well and drops those that did badly. So you test on shares that you can only
+know today to have done well, and simply holding them already looks good. That says nothing about the strategy.
+
+Every report on several symbols says this, because StockWise cannot see how you chose them. It does not know
+who was in an index in the past, and it has no list of today's members.
+
+- **Compare the strategy with buy and hold of the same symbols**, not only with the index. Both have the same
+  fault, so the difference between them says more about the strategy. The index itself does not have it.
+- **Use the members of the first day of the test** if you can find that list, with those that left later. A
+  company that left the market often has no prices at Yahoo, so part of the fault stays.
+- **A test on paper from today on does not have this fault.** `stockwise run` starts with today's list
+  and only sees what comes after it.
+
 ## Current limits
 
-This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned.
+This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned. To see what the
+differences between `run` and a backtest did to your own strategy, use
+[`stockwise compare`](paper.md#compare-run-with-its-backtest).
 
 - **Dividends are simplified.** A backtest pays them as cash on the ex-date for the shares held over
   the close before, before tax and not reinvested. `--dividends off` leaves them out. US shares are
@@ -216,11 +293,11 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
-- **When the cash is not enough for every order of a day, `run` and a backtest can choose differently.**
-  `run` fills orders as prices arrive, one symbol after the other, and money from a sale can pay for a
-  buy later that day. A backtest fills them in the order they were placed, and counts that money from
-  the next bar.
-- **Paper orders fill at the last price while the market is closed**, however old it is.
+- **When the cash is not enough for every order of a day, `run` and a backtest can still differ in rare
+  cases.** Both fill orders in the order they were placed, and count money from a sale from the next bar.
+  But `run` waits only a minute for a share without a first price. After an interruption it uses the
+  first minute each share traded, and money from a sale a minute earlier counts. While only the desk is
+  open, orders fill as prices arrive.
 - **With markets that open at different hours in one backtest**, a fill can be checked against an older
   price of another symbol, never against a later one.
 - **With several symbols, a decision can already see that a limit order filled later that day**, at a
@@ -228,12 +305,11 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **When a market closes while `run` is loading**, `run` asks for that close again and decides once Yahoo
   answers.
 - **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
-  exchange files.
+  exchange files. A day with [impossible prices](data.md#days-with-impossible-prices) is named only when
+  it is downloaded.
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
   outside the US saves every day as if it ended early. This matters only in a test with several symbols.
   Move the `vault` folder away and download again on a full trading day.
-- **A damaged or deleted file in the vault blocks its symbol**, and no command repairs it yet. Move the
-  whole `vault` folder away; prices are then downloaded again.
 - **Paper orders and `run` do not look at volume.** The day's volume is not known while it trades, so they
   fill whole at the fixed slippage. A large order does better there than in a backtest.
 - **When the bars of one day end at different times**, an order decided when the first one ends can already
@@ -241,17 +317,22 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
   for the whole day. Bars that end together have no such gap.
 - **BSE prices are as traded**, so a split in them also looks like a large move, and larger orders cost too much for
   20 days after it. Yahoo and NSE prices and volumes are both restated.
-- **A basket sell that waits on a rebalance date because nothing traded keeps its old quantity** until it
-  fills. The next rebalance corrects the rest, unless that is less than `min_trade`.
 - **Buy and hold ignores volume too**: it buys whole on the first day, at the fixed slippage.
 - **The volume of coins from Yahoo is in money, not in coins**, so the volume limit is wrong for them. It is
   right for Binance and Coinbase.
+- **A list of today's shares leaves out those that failed** and left an index or the market, so a backtest on
+  it looks better than it was. The report says so, but cannot correct it. See
+  [the trap of today's list](#the-trap-of-todays-list).
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
-- **A split while you hold a paper position is not handled.**
+- **Paper positions follow splits only as well as Yahoo names them.** A spin-off changes nothing, and
+  when Yahoo names no ratio StockWise only [says so](paper.md#splits-and-bonus-issues). No cash is paid for
+  fractions of a share.
 - **Strategies do not sell short** and are long only. `order sell` can.
 - **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.
   `order` and `backtest` work.
-- **Local taxes outside India are not charged**, such as the UK stamp duty of 0.5% on buying shares.
-- **The AI server backtests one symbol at a time.**
+- **Local taxes are charged only for India and the UK.** Those of other countries, such as France, are not.
+  The [UK stamp duty](methodology.md#uk-stamp-duty) also counts for ETFs and AIM shares, which pay none.
+- **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols and baskets,
+  but it has no `--size`, `--fill close`, `--source` or `--report`.
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**

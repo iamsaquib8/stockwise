@@ -65,11 +65,11 @@
     },
     {
       "name": "run_backtest",
-      "description": "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice."
+      "description": "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them, for one `symbol` or for several `symbols` in one account. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice."
     },
     {
       "name": "get_paper_positions",
-      "description": "Changes local data: first fills or ends waiting PAPER orders against current prices, then returns cash, positions and the orders still waiting."
+      "description": "Changes local data: first corrects all holdings and waiting PAPER orders for new share splits, and fills or ends waiting orders against current prices, then returns cash, positions and the orders still waiting."
     },
     {
       "name": "get_paper_fills",
@@ -81,7 +81,7 @@
     },
     {
       "name": "place_paper_order",
-      "description": "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. NEVER places a live broker order."
+      "description": "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order."
     },
     {
       "name": "cancel_paper_order",

@@ -285,7 +285,14 @@ fn run(seed: u64) -> Seen {
         for (symbol, price) in sim.last_prices() {
             if day > now_ns.div_euclid(24 * HOUR) {
                 let price = *price;
-                paper.set_start(symbol.clone(), StartPrice { price, day });
+                paper.set_start(
+                    symbol.clone(),
+                    StartPrice {
+                        price,
+                        day,
+                        made_ns: 0,
+                    },
+                );
             }
         }
         prices[i] = random.near(prices[i], 12);

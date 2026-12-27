@@ -15,8 +15,11 @@ struct Feed {
     daily: Vec<Bar>,
     quotes: Vec<Tick>,
     down: bool,
+    /// How long a quote takes.
+    slow: std::time::Duration,
     /// What the venue says it does not know.
     gone: Vec<InstrumentId>,
+    splits: Vec<stockwise_types::Split>,
 }
 
 #[async_trait]
@@ -26,6 +29,7 @@ impl MarketFeed for Feed {
     }
 
     async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        tokio::time::sleep(self.slow).await;
         if self.gone.contains(id) {
             return Err(VenueError::NotFound("test".into()));
         }
@@ -43,6 +47,27 @@ impl MarketFeed for Feed {
         _: usize,
     ) -> Result<Vec<Bar>, VenueError> {
         unreachable!()
+    }
+
+    async fn fetch_history(
+        &self,
+        id: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<stockwise_venues::History, VenueError> {
+        if self.gone.contains(id) {
+            return Err(VenueError::NotFound("test".into()));
+        }
+        let bars = self
+            .fetch_bars_between(id, resolution, from_ns, to_ns)
+            .await?;
+        let own = self.splits.iter().filter(|s| s.instrument == *id);
+        Ok(stockwise_venues::History {
+            bars,
+            splits: own.cloned().collect(),
+            ..Default::default()
+        })
     }
 
     async fn fetch_bars_between(
@@ -63,6 +88,13 @@ impl MarketFeed for Feed {
         let wanted = |b: &&Bar| b.instrument == *id && (from_ns..=to_ns).contains(&b.open_ts_ns);
         Ok(bars.iter().filter(wanted).cloned().collect())
     }
+}
+
+/// Opening an account can upgrade its file, which older versions then refuse.
+#[test]
+fn no_test_can_open_the_account_of_the_person_who_runs_it() {
+    let own = dirs::data_local_dir().unwrap();
+    assert!(!db_path().starts_with(own), "{}", db_path().display());
 }
 
 fn px(v: Decimal) -> Price {
@@ -353,6 +385,44 @@ async fn try_order(
     (event, notes)
 }
 
+#[tokio::test]
+async fn a_holding_without_a_current_price_stops_a_buy_that_adds_risk() {
+    let mut paper = with_a_gone_holding();
+    let now_ns = WallClock::new().now_ns();
+    let [infy, tcs] = ["INFY.NS", "TCS.NS"].map(|s| s.parse::<InstrumentId>().unwrap());
+    // The source has a price for what is bought, and fails for one of the holdings. The daily loss
+    // limit needs that one now: a price from before would hide what happened since.
+    let feed = Feed {
+        quotes: vec![
+            quote(&infy, dec!(1000), now_ns),
+            quote(&tcs, dec!(1000), now_ns),
+        ],
+        ..Feed::default()
+    };
+    let mut notes = Vec::new();
+    let quote = market_price(&feed, &tcs, OrderType::Market, false, now_ns, &mut notes)
+        .await
+        .unwrap();
+    let intent = OrderIntent::Submit {
+        client_order_id: "adds-risk".into(),
+        instrument: tcs.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(1)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    let (cfg, free) = (WorkspaceConfig::default(), CostModel::none());
+    let err = submit(&feed, &mut paper, &cfg, &intent, &free, quote, &mut notes)
+        .await
+        .unwrap_err();
+    let said = format!("{err:#}");
+    assert!(
+        said.contains("failed to fetch live mark price for open position AUTO:TATAMOTORS.NS"),
+        "{said}"
+    );
+    assert_eq!(paper.positions().unwrap().len(), 2);
+}
+
 fn with_a_gone_holding() -> PaperBackplane {
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     let inr = Currency::INR;
@@ -517,6 +587,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         vault_dir: dir.join("vault"),
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
+        charges: stockwise_engine::PriceList::default(),
         risk_limits: RiskLimits {
             max_order_notional: dec!(100000),
             max_position_weight_pct: dec!(25),
@@ -657,7 +728,7 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     let known = listed::identify(&feed, &vod, None, false).await.unwrap();
     assert_eq!(known.quote_currency(), Ok(Currency::GBP));
-    let (cfg, free) = (WorkspaceConfig::default(), CostModel::none());
+    let cfg = WorkspaceConfig::default();
     let order = |id: &InstrumentId, tag: &str, side, order_type| OrderIntent::Submit {
         client_order_id: tag.into(),
         instrument: id.clone(),
@@ -671,12 +742,13 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
     let market = OrderType::Market;
     let found = market_price(&feed, &known, market, false, now_ns, &mut notes).await;
     let buy = order(&known, "buy", Side::Buy, market);
+    let uk = CostModel::for_instrument(&known);
     let bought = submit(
         &feed,
         &mut paper,
         &cfg,
         &buy,
-        &free,
+        &uk,
         found.unwrap(),
         &mut notes,
     )
@@ -685,6 +757,8 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
         matches!(bought, Ok(ExecutionEvent::Filled(_))),
         "{bought:?}"
     );
+    let said = std::mem::take(&mut notes);
+    assert!(said.iter().any(|n| n.contains("ETFs")), "{said:?}");
 
     feed.quotes = vec![quote("USD", dec!(1.7))];
     let now_known = listed::identify(&feed, &vod, Some(&paper), true)
@@ -728,7 +802,7 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
     );
     assert_eq!(id.quote_currency(), Ok(Currency::GBP));
     let sell = order(&id, "sell", Side::Sell, limit);
-    let sold = submit(&feed, &mut paper, &cfg, &sell, &free, found, &mut notes).await;
+    let sold = submit(&feed, &mut paper, &cfg, &sell, &uk, found, &mut notes).await;
     let Ok(ExecutionEvent::Filled(fill)) = sold else {
         panic!("{sold:?}");
     };
@@ -736,6 +810,7 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
         (fill.fill_price, fill.fee.currency),
         (px(dec!(1.25)), Currency::GBP)
     );
+    assert!(!notes.iter().any(|n| n.contains("ETFs")), "{notes:?}");
     assert!(paper.positions().unwrap().is_empty());
     // It is gone from the feed: what it was booked in is still known.
     feed.gone = vec![vod.clone()];
@@ -748,6 +823,12 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
             .await
             .is_err()
     );
+}
+
+#[test]
+fn no_test_can_open_the_saved_prices_of_the_person_who_runs_it() {
+    assert_ne!(vault_dir(), stockwise_vault::Vault::default_dir());
+    assert_eq!(vault_dir().parent(), db_path().parent());
 }
 
 #[tokio::test]
@@ -777,4 +858,193 @@ async fn the_feed_counts_also_where_the_symbol_names_a_currency() {
         let checked = ensure_bookable(&id, Side::Buy, Qty::new(dec!(1)), &[]);
         assert_eq!(checked.is_ok(), booked, "{code}: {checked:?}");
     }
+}
+
+#[tokio::test]
+async fn a_dry_run_of_an_unknown_share_keeps_its_first_error_and_code() {
+    // The tables know this name, so nothing is searched.
+    let id: InstrumentId = "NSE:HDFC".parse().unwrap();
+    let feed = Feed {
+        gone: vec![id.clone()],
+        ..Feed::default()
+    };
+    let first = || anyhow::anyhow!("no current quote for NSE:HDFC, so no paper order");
+    let err = explain_preview(&feed, &id, first()).await;
+    let json = crate::cli::error::json_error(&err);
+    assert!(json.contains("did you mean HDFCBANK.NS"), "{json}");
+    assert!(json.contains("no current quote for NSE:HDFC"), "{json}");
+    assert!(json.contains(r#""code":"error""#), "{json}");
+
+    // The feed has it, so the first error is about something else.
+    let err = explain_preview(&Feed::default(), &id, first()).await;
+    assert_eq!(format!("{err:#}"), first().to_string());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dry_run_waits_four_seconds_at_most_for_its_suggestions() {
+    let id: InstrumentId = "NSE:HDFC".parse().unwrap();
+    let feed = Feed {
+        gone: vec![id.clone()],
+        slow: std::time::Duration::from_secs(15),
+        ..Feed::default()
+    };
+    let began = tokio::time::Instant::now();
+    let err = explain_preview(&feed, &id, anyhow::anyhow!("first")).await;
+    let took = began.elapsed();
+    assert!(took <= std::time::Duration::from_secs(4), "{took:?}");
+    assert_eq!(format!("{err:#}"), "first");
+}
+
+#[tokio::test]
+async fn an_order_for_a_closed_market_says_that_it_waits() {
+    let mut paper = account();
+    let now_ns = WallClock::new().now_ns();
+    let old = quote(&aapl(), dec!(100), now_ns - 3 * DAY_NS);
+    let feed = Feed {
+        quotes: vec![old],
+        ..Feed::default()
+    };
+    let mut notes = Vec::new();
+    let market = OrderType::Market;
+    let quote = market_price(&feed, &aapl(), market, false, now_ns, &mut notes).await;
+    let intent = OrderIntent::Submit {
+        client_order_id: "closed".into(),
+        instrument: aapl(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(1)),
+        order_type: market,
+        tif: TimeInForce::Day,
+    };
+    let (cfg, free) = (WorkspaceConfig::default(), CostModel::none());
+    let quote = quote.unwrap();
+    let event = submit(&feed, &mut paper, &cfg, &intent, &free, quote, &mut notes).await;
+    assert!(
+        matches!(event, Ok(ExecutionEvent::Accepted { .. })),
+        "{event:?}"
+    );
+    assert!(
+        notes[0].contains("AAPL") && notes[0].contains("next session"),
+        "{notes:?}"
+    );
+    // The dollar account pays for it only when it fills.
+    assert_eq!(paper.cash_balances().unwrap()[0].amount, DEFAULT_PAPER_CASH);
+}
+
+/// 10 AAPL bought three days ago, and what the command `order` does before it sends an order in AAPL.
+#[tokio::test]
+async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected() {
+    let now = WallClock::new().now_ns();
+    let split = stockwise_types::Split {
+        instrument: aapl(),
+        ex_ns: now - MINUTE_NS,
+        ratio: stockwise_types::SplitRatio::try_new(dec!(1), dec!(5)),
+    };
+    let bought = || {
+        let mut paper = account();
+        let intent = OrderIntent::Submit {
+            client_order_id: "old".into(),
+            instrument: aapl(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        };
+        let (free, none, then) = (CostModel::none(), BTreeMap::new(), now - 3 * DAY_NS);
+        let usd = Currency::USD;
+        paper
+            .submit_for_next_price(&intent, px(dec!(100)), usd, &free, &limits(), &none, then)
+            .unwrap();
+        let price = MarketEvent::Tick(quote(&aapl(), dec!(100), then));
+        paper.on_market(&price, &limits(), &none, then).unwrap();
+        paper
+    };
+    let quotes = || vec![quote(&aapl(), dec!(500), now)];
+    let held = |paper: &PaperBackplane| paper.positions().unwrap()[0].net_qty();
+
+    // No answer.
+    let mut paper = bought();
+    let down = Feed {
+        down: true,
+        quotes: quotes(),
+        ..Feed::default()
+    };
+    let why = settle_first(&down, &mut paper, &limits(), &aapl(), None).await;
+    assert!(
+        why.unwrap_err()
+            .to_string()
+            .contains("not known whether AAPL was split")
+    );
+    assert_eq!(held(&paper), dec!(10));
+
+    // Corrected by this very command, and in order the next time.
+    let feed = Feed {
+        quotes: quotes(),
+        splits: vec![split],
+        ..Feed::default()
+    };
+    let why = settle_first(&feed, &mut paper, &limits(), &aapl(), None).await;
+    assert!(why.unwrap_err().to_string().contains("you hold 2"));
+    assert_eq!(held(&paper), dec!(2));
+    // Booked by another program since the command first read the account, before any look of its own.
+    let why = settle_first(&feed, &mut paper, &limits(), &aapl(), None).await;
+    assert!(why.unwrap_err().to_string().contains("you hold 2"));
+    let known = paper.last_split(&aapl()).unwrap();
+    settle_first(&feed, &mut paper, &limits(), &aapl(), known)
+        .await
+        .unwrap();
+
+    // Another share is not held up, nor is an exit from one that is gone.
+    let mut paper = bought();
+    let msft = "MSFT".parse().unwrap();
+    settle_first(&feed, &mut paper, &limits(), &msft, None)
+        .await
+        .unwrap();
+    // Without an answer a price that fits still values the 10 AAPL, bought at 100, and one that a split can be
+    // the reason of does not. Then only exits go on.
+    for (price, side, sent) in [
+        (dec!(90), Side::Buy, true),
+        (dec!(500), Side::Buy, false),
+        (dec!(20), Side::Buy, false),
+        (dec!(20), Side::Sell, true),
+    ] {
+        let mut paper = bought();
+        settle_first(&down, &mut paper, &limits(), &msft, None)
+            .await
+            .unwrap();
+        // An exit is one from the share itself, whose sender knows of no split either.
+        let id = if side == Side::Buy { &msft } else { &aapl() };
+        let intent = OrderIntent::Submit {
+            client_order_id: "new".into(),
+            instrument: id.clone(),
+            side,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        let feed = Feed {
+            quotes: vec![quote(&aapl(), price, now), quote(&msft, dec!(50), now)],
+            ..Feed::default()
+        };
+        let own = quote(id, if side == Side::Buy { dec!(50) } else { price }, now);
+        let date = QuoteDate::of(&own, None, now);
+        let cfg = WorkspaceConfig {
+            risk: limits(),
+            ..WorkspaceConfig::default()
+        };
+        let (free, mut notes) = (CostModel::none(), Vec::new());
+        let found = Some((own, date));
+        let event = submit(&feed, &mut paper, &cfg, &intent, &free, found, &mut notes).await;
+        let said = format!("{event:?}");
+        assert_eq!(said.contains("Filled"), sent, "{price} {side}: {said}");
+        assert!(sent || said.contains("whether it was split"), "{said}");
+    }
+    let mut paper = bought();
+    let gone = Feed {
+        gone: vec![aapl()],
+        ..Feed::default()
+    };
+    settle_first(&gone, &mut paper, &limits(), &aapl(), None)
+        .await
+        .unwrap();
+    assert_eq!(held(&paper), dec!(10));
 }

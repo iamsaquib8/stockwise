@@ -64,6 +64,9 @@ pub struct StreamSettings {
     /// A subscription ends when many updates in a row have not been read for this long. An app that
     /// went away over HTTP cannot be told from a quiet one in any other way.
     pub unread: Duration,
+    /// An HTTP session ends after this long without traffic. Apps that follow a resource are asked for
+    /// a sign of life before that.
+    pub idle: Duration,
 }
 
 impl Default for StreamSettings {
@@ -78,6 +81,7 @@ impl Default for StreamSettings {
             gather: Duration::from_secs(1),
             book_poll: Duration::from_secs(2),
             unread: Duration::from_secs(600),
+            idle: Duration::from_secs(300),
         }
     }
 }
@@ -197,10 +201,21 @@ fn no_book(id: &InstrumentId) -> Option<String> {
     })
 }
 
+#[derive(Default)]
 struct Book {
     latest: Option<OrderBookL2>,
     answered_at: Option<Instant>,
     error: Option<String>,
+    /// The apps were told that it is late.
+    told_late: bool,
+}
+
+impl Book {
+    /// When the venue last answered, if that is too long ago or it failed since.
+    fn late(&self, poll: Duration) -> Option<Instant> {
+        self.answered_at
+            .filter(|at| self.error.is_some() || at.elapsed() > poll * 3)
+    }
 }
 
 #[derive(Default)]
@@ -378,24 +393,6 @@ impl Hub {
         }
     }
 
-    /// Which of `topics` [`Self::subscribe`] would accept now, one after the other.
-    pub(crate) fn accepts(&self, topics: Vec<Topic>) -> Vec<bool> {
-        let mut state = State {
-            subscribed: self.lock().subscribed.clone(),
-            ..State::default()
-        };
-        let answers = topics.into_iter().zip((0..=u64::MAX).rev());
-        answers
-            .map(|(topic, id)| {
-                let accepted = self.refusal(&state, &topic).is_none();
-                if accepted {
-                    state.subscribed.insert(id, topic);
-                }
-                accepted
-            })
-            .collect()
-    }
-
     /// Must be called inside a Tokio runtime.
     pub(crate) fn subscribe(self: &Arc<Self>, topic: Topic) -> Result<Subscription, String> {
         let mut state = self.lock();
@@ -496,6 +493,7 @@ impl Hub {
                     if let Some(feed) = &feed {
                         self.save_states(feed);
                     }
+                    self.look_at_books();
                     // The first look is told too: something may have changed since the app read it.
                     if risk_followed {
                         self.look_at_risk(&mut risk);
@@ -540,12 +538,16 @@ impl Hub {
                     state.aged.remove(&id);
                 }
                 if let Some(before) = state.quotes.get(&id) {
-                    if (before.stale, before.error.is_some()) != (now.stale, now.error.is_some()) {
-                        turned.push(quote_key(&id));
-                    }
-                    // A feed that has just been restarted knows no price yet.
+                    // A feed that has just been restarted knows no price yet, and has not failed yet.
                     if now.latest.is_none() {
                         now.latest = before.latest.clone();
+                        if now.error.is_none() {
+                            now.error = before.error.clone();
+                            now.stale |= before.stale;
+                        }
+                    }
+                    if (before.stale, before.error.is_some()) != (now.stale, now.error.is_some()) {
+                        turned.push(quote_key(&id));
                     }
                 } else if now.error.is_some() {
                     turned.push(quote_key(&id));
@@ -595,24 +597,25 @@ impl Hub {
             if !state.follows(&Topic::Book(id.clone())) {
                 return;
             }
-            let book = state.books.entry(id.clone()).or_insert(Book {
-                latest: None,
-                answered_at: None,
-                error: None,
-            });
+            let book = state.books.entry(id.clone()).or_default();
             match fetched {
                 Ok(new) => {
+                    // An app may have read that it is late before it was told so.
+                    let late = book.late(self.settings.book_poll).is_some();
                     let failed = book.error.take().is_some();
+                    book.told_late = false;
                     let same = book
                         .latest
                         .as_ref()
                         .is_some_and(|old| (&old.bids, &old.asks) == (&new.bids, &new.asks));
                     book.answered_at = Some(Instant::now());
                     book.latest = Some(new.clone());
-                    (failed || !same).then_some(BusEvent::Market(MarketEvent::BookSnapshot(new)))
+                    (failed || late || !same)
+                        .then_some(BusEvent::Market(MarketEvent::BookSnapshot(new)))
                 }
                 Err(e) => {
                     let first = book.error.replace(e.to_string()).is_none();
+                    book.told_late = true;
                     first.then(|| BusEvent::Changed { what: book_key(id) })
                 }
             }
@@ -620,6 +623,18 @@ impl Hub {
         if let Some(event) = event {
             self.publish(event);
         }
+    }
+
+    /// Tell once of each book that became late because its venue takes long to answer.
+    fn look_at_books(&self) {
+        let mut turned = Vec::new();
+        for (id, book) in &mut self.lock().books {
+            if !book.told_late && book.late(self.settings.book_poll).is_some() {
+                book.told_late = true;
+                turned.push(book_key(id));
+            }
+        }
+        turned.into_iter().for_each(|what| self.tell(what));
     }
 
     /// What the resource shows now: the state of the running feed, or one request without one.
@@ -665,10 +680,7 @@ impl Hub {
         let known = {
             let state = self.lock();
             state.books.get(id).map(|b| {
-                let late = b
-                    .answered_at
-                    .filter(|at| b.error.is_some() || at.elapsed() > (self.settings.book_poll * 3));
-                let note = late.map(|at| {
+                let note = b.late(self.settings.book_poll).map(|at| {
                     let why = b.error.as_deref().unwrap_or("the venue does not answer");
                     format!("this book is {} seconds old: {why}", at.elapsed().as_secs())
                 });

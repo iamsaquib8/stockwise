@@ -4,9 +4,10 @@
 
 use crate::http::parse_decimal_value;
 use crate::traits::VenueError;
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::Value;
-use stockwise_types::{InstrumentId, Price, QuoteUnit};
+use stockwise_types::{InstrumentId, QuoteUnit};
 
 /// Prices beside the bars.
 const META_PRICES: &[&str] = &[
@@ -105,49 +106,49 @@ pub(super) fn with_unit(
     }
 }
 
-/// `low` and `high` of a bar, widened to hold its open and close when those lie at most 1% outside.
-/// Yahoo has such bars for London funds, where the open is a trade its range leaves out. A larger
-/// gap is left as it is, so that the bar is refused.
-pub(super) fn range_with((open, close): (Price, Price), low: Price, high: Price) -> (Price, Price) {
+/// `low` and `high` of a bar as they can be used, or `None` when the bar has to be left out because
+/// nobody can have traded at its open or close. `repeats` when its open is the close of the bar before.
+///
+/// Up to 1% outside, the range is widened to hold them: a London auction is a trade that Yahoo's
+/// range leaves out. Further out it is a wrong price. So is an open outside the range that only
+/// repeats the close before, which Yahoo gives for a share that did not trade at the open.
+pub(super) fn range_with(
+    (open, close): (Decimal, Decimal),
+    (low, high): (Decimal, Decimal),
+    repeats: bool,
+) -> Option<(Decimal, Decimal)> {
     let (least, most) = (low.min(open).min(close), high.max(open).max(close));
-    let near =
-        |a: Price, b: Price| (a.as_decimal() - b.as_decimal()).abs() <= b.as_decimal() * dec!(0.01);
-    if near(least, low) && near(most, high) {
-        (least, most)
-    } else {
-        (low, high)
+    if least <= Decimal::ZERO || low > high {
+        return None;
     }
+    if repeats && !(low..=high).contains(&open) {
+        return None;
+    }
+    let near = |a: Decimal, b: Decimal| (a - b).abs() <= b * dec!(0.01);
+    (near(least, low) && near(most, high)).then_some((least, most))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal::Decimal;
 
     #[test]
-    fn only_a_small_gap_beside_a_bar_is_closed() {
-        let px = |p: Decimal| Price::try_new(p).unwrap();
-        let range = |open, low, high, close| {
-            let (low, high) = range_with((px(open), px(close)), px(low), px(high));
-            (low.as_decimal(), high.as_decimal())
-        };
+    fn a_range_is_widened_only_for_a_price_somebody_can_have_had() {
+        let range =
+            |open, low, high, close, repeats| range_with((open, close), (low, high), repeats);
         // CSPX.L in 2026, as recorded.
-        assert_eq!(
-            range(dec!(726.74), dec!(728.07), dec!(739.16), dec!(735.31)),
-            (dec!(726.74), dec!(739.16))
-        );
-        assert_eq!(
-            range(dec!(5), dec!(4), dec!(6), dec!(5)),
-            (dec!(4), dec!(6))
-        );
-        // A price in another unit, or a wrong one, stays visible.
-        assert_eq!(
-            range(dec!(126), dec!(1.2), dec!(1.3), dec!(1.25)),
-            (dec!(1.2), dec!(1.3))
-        );
-        assert_eq!(
-            range(dec!(90), dec!(95), dec!(99), dec!(97)),
-            (dec!(95), dec!(99))
-        );
+        let (open, low, high, close) = (dec!(726.74), dec!(728.07), dec!(739.16), dec!(735.31));
+        assert_eq!(range(open, low, high, close, false), Some((open, high)));
+        // The same gap, but the open is the close of the day before.
+        assert_eq!(range(open, low, high, close, true), None);
+        // Inside the range such an open is a price like any other.
+        let whole = Some((dec!(4), dec!(6)));
+        assert_eq!(range(dec!(5), dec!(4), dec!(6), dec!(5), true), whole);
+        // A price in another unit, or a wrong one.
+        let pence = range(dec!(126), dec!(1.2), dec!(1.3), dec!(1.25), false);
+        assert_eq!(pence, None);
+        assert_eq!(range(dec!(90), dec!(95), dec!(99), dec!(97), false), None);
+        assert_eq!(range(dec!(5), dec!(6), dec!(4), dec!(5), false), None);
+        assert_eq!(range(dec!(0), dec!(4), dec!(6), dec!(5), false), None);
     }
 }

@@ -2,27 +2,37 @@
 
 mod alerts;
 pub mod bhavcopy;
+mod compare;
 pub mod complete;
 pub mod config;
 mod dashboard;
 pub mod error;
 mod exchange_time;
 pub mod history;
+mod holdings;
 mod kite_order;
 mod last_test;
 mod listed;
+mod monthly;
 mod openalgo;
 mod orders;
 mod output;
+mod own;
 mod paper;
 mod portfolio;
 mod quotes;
 mod record;
+mod references;
 mod report;
 mod report_html;
+mod returns;
 pub mod risk;
 mod run;
+mod run_compare;
+mod run_days;
+mod run_log;
 pub mod runtime;
+mod signals;
 pub mod statusbar;
 pub mod symbols;
 
@@ -249,7 +259,14 @@ pub enum Switch {
     Off,
 }
 
-/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// A question only the user can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum YesNo {
+    Yes,
+    No,
+}
+
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Report`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Signal`, `Run`, `Compare`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -277,10 +294,10 @@ pub enum Command {
         #[arg(long, value_name = "TARGET", requires = "alerts",
               value_parser = alerts::Target::NAMES, value_delimiter = ',')]
         notify: Vec<String>,
-        /// Show what your `[[lots]]` are worth and what they did today.
+        /// Show what your holdings (typed `[[lots]]` and imported ones) are worth and did today.
         #[arg(long, conflicts_with_all = ["symbols", "stream"])]
         portfolio: bool,
-        /// With `--portfolio`: the paper account instead of your `[[lots]]`.
+        /// With `--portfolio`: the paper account instead of your holdings.
         #[arg(long, requires = "portfolio")]
         paper: bool,
     },
@@ -296,6 +313,19 @@ pub enum Command {
         #[arg(long)]
         no_open: bool,
     },
+    /// Write one page about a month: your real shares, each paper strategy, and the index.
+    ///
+    /// Prints the report and saves it as a private page that opens in your browser. Real and paper money are never
+    /// added together. It is a record of the past and gives no advice.
+    #[command(after_help = "Example: stockwise report --month 2026-11")]
+    Report {
+        /// Month to report on (`YYYY-MM`). Default: the last one that is over.
+        #[arg(long)]
+        month: Option<String>,
+        /// Save the page without opening the browser.
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Print one short line of prices for a terminal status bar.
     #[command(after_help = "Example: stockwise statusbar --format tmux")]
     Statusbar {
@@ -305,12 +335,19 @@ pub enum Command {
         /// Show percent changes only, never a price or an amount.
         #[arg(long)]
         pct_only: bool,
-        /// Show your `[[lots]]` as one total value and today's change.
+        /// Show your holdings as one total value and today's change.
         #[arg(long)]
         portfolio: bool,
-        /// With `--portfolio`: the paper account instead of your `[[lots]]`.
+        /// With `--portfolio`: the paper account instead of your holdings.
         #[arg(long, requires = "portfolio")]
         paper: bool,
+    },
+    /// Read your real shares from your broker's file. No login, and no orders.
+    #[command(after_help = "Example: stockwise holdings import holdings.xlsx --broker groww")]
+    Holdings {
+        /// Holdings operation.
+        #[command(subcommand)]
+        action: holdings::HoldingsCommand,
     },
     /// Download, save and export price history kept on this computer.
     #[command(after_help = "Example: stockwise vault pull AAPL --from 2024-01-01")]
@@ -324,8 +361,10 @@ pub enum Command {
         after_help = "Example: stockwise backtest sma-cross --symbols AAPL --from 2022-01-01"
     )]
     Backtest {
-        /// A built-in name such as `sma-cross`, or a `.toml` rule file.
-        strategy: String,
+        /// A built-in name such as `sma-cross`, or a `.toml` rule file. Give several to compare them on
+        /// the same prices and costs.
+        #[arg(required = true)]
+        strategy: Vec<String>,
         /// Run walk-forward validation.
         #[arg(long)]
         walkforward: bool,
@@ -373,6 +412,16 @@ pub enum Command {
         /// and bonuses on NSE. Default: the keyless feed for the symbol.
         #[arg(long, value_enum)]
         source: Option<bhavcopy::Source>,
+        /// Test on the prices you loaded with `vault import`. Downloaded ones are not used.
+        #[arg(long, conflicts_with = "source")]
+        own_prices: bool,
+    },
+    /// See what your rule says about each share today.
+    #[command(after_help = "Example: stockwise signal check sma-cross --symbols AAPL,INFY.NS")]
+    Signal {
+        /// Signal operation.
+        #[command(subcommand)]
+        action: signals::SignalCommand,
     },
     /// Run a strategy on live prices with paper money.
     #[command(after_help = "Example: stockwise run sma-cross --symbols AAPL,MSFT")]
@@ -397,9 +446,37 @@ pub enum Command {
         /// Confirm that you mean `--live`.
         #[arg(long)]
         yes_live: bool,
+        /// Decide on the finished day, place the orders for the next open and end. Start it once between
+        /// each close and the next open, for example with launchd, cron or systemd.
+        #[arg(long, conflicts_with = "live")]
+        once: bool,
         /// Has no effect yet: `run` never opens the desk.
         #[arg(long)]
         headless: bool,
+    },
+    /// Show how far a paper `run` has drifted from its backtest.
+    ///
+    /// Tests a strategy that `run` has traded again on the same days, with the same symbols and settings,
+    /// and lists the trades that only one of them made. It only reads the paper account. If `run` traded
+    /// the strategy with several settings, the last ones count; the options pick others.
+    ///
+    /// To compare several strategies with each other, give them all to `backtest`.
+    #[command(after_help = "Example: stockwise compare sma-cross --symbols AAPL,MSFT")]
+    Compare {
+        /// The strategy as given to `run`: a built-in name, a `.toml` rule file or the name in it.
+        strategy: String,
+        /// The symbols `run` traded, comma separated.
+        #[arg(long, value_delimiter = ',')]
+        symbols: Option<Vec<String>>,
+        /// The bar size of `run`: `1d` or `1m`.
+        #[arg(long)]
+        resolution: Option<String>,
+        /// The `--size` given to `run`.
+        #[arg(long)]
+        size: Option<String>,
+        /// Leave out starts of `run` before this day (`YYYY-MM-DD`).
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Place and review paper orders, checked against your risk limits.
     #[command(after_help = "Example: stockwise order buy AAPL 1 --dry-run")]
@@ -479,15 +556,46 @@ pub enum VaultCommand {
         #[arg(long)]
         duration_secs: Option<u64>,
     },
+    /// Load daily or one-minute bars from your own CSV file, to test on with `--own-prices`.
+    ///
+    /// The first line names the columns: date, open, high, low, close and volume, in any order. A
+    /// file from `vault export` works as it is. Your prices are kept apart from downloaded ones.
+    #[command(after_help = "Example: stockwise vault import AAPL aapl.csv --split-adjusted yes")]
+    Import {
+        /// Symbol the prices are of.
+        symbol: String,
+        /// The CSV file.
+        file: PathBuf,
+        /// Whether the prices are already adjusted for splits. A file from `vault export` is.
+        #[arg(long, value_enum)]
+        split_adjusted: YesNo,
+        /// What the prices are in, such as `GBP` or `GBp` (pence). Needed when the symbol leaves
+        /// it open.
+        #[arg(long, value_name = "CODE")]
+        currency: Option<String>,
+        /// Bar size: `1d` or `1m`.
+        #[arg(long, default_value = "1d")]
+        resolution: String,
+        /// Use this file instead of the one you loaded before for this symbol and bar size.
+        #[arg(long)]
+        replace: bool,
+    },
     /// List the saved price history.
     #[command(after_help = "Example: stockwise vault ls")]
-    Ls,
+    Ls {
+        /// List the prices from your own files instead.
+        #[arg(long)]
+        own: bool,
+    },
     /// Check that saved history files are not damaged.
     #[command(after_help = "Example: stockwise vault verify --symbol AAPL")]
     Verify {
         /// Optional symbol filter.
         #[arg(long)]
         symbol: Option<String>,
+        /// Check the prices from your own files instead.
+        #[arg(long)]
+        own: bool,
     },
     /// Write saved history to a CSV or JSON file.
     #[command(after_help = "Example: stockwise vault export AAPL --out aapl.csv")]
@@ -753,9 +861,10 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         None | Some(Command::Tui { .. }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             if format == OutputFormat::Human {
+                let cfg = holdings::with_imported(&cfg)?;
                 runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols).await
             } else {
-                runtime::run_watch(&cfg, &effective_symbols, false, format).await
+                runtime::run_watch(&cfg, &effective_symbols, false, format, None).await
             }
         }
         Some(Command::Watch {
@@ -764,7 +873,15 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             ..
         }) => {
             reject_watch_list(cli)?;
-            portfolio::run_watch(&cfg, *paper, format).await
+            if *paper {
+                return portfolio::run_watch(&cfg, true, format).await;
+            }
+            let (cfg, notes) = holdings::imported(&cfg)?;
+            portfolio::run_watch(&cfg, false, format).await?;
+            for note in notes {
+                eprintln!("note: {note}");
+            }
+            Ok(())
         }
         Some(Command::Statusbar {
             format: bar,
@@ -773,6 +890,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             paper,
         }) => {
             reject_watch_list(cli)?;
+            let cfg = if *paper {
+                cfg
+            } else {
+                holdings::with_imported(&cfg)?
+            };
             statusbar::run_portfolio(&cfg, *paper, *bar, *pct_only, format).await
         }
         Some(Command::Watch {
@@ -794,15 +916,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             } else {
                 symbols
             };
-            if let Some(name) = symbols::unknown_name(typed) {
-                symbols::offer_matches(&stockwise_venues::YahooFeed::new()?, name).await?;
-            }
-            let watch_list = if symbols.is_empty() {
-                resolve_symbols(&cfg, cli.watch.as_deref())?
-            } else {
-                parse_symbol_list(symbols)?
-            };
-            runtime::run_watch(&cfg, &watch_list, *stream, format).await
+            let choose = symbols::chooser(format);
+            let (watch_list, choose) = typed_symbols(&cfg, typed, choose).await?;
+            runtime::run_watch(&cfg, &watch_list, *stream, format, choose).await
         }
         Some(Command::Statusbar {
             format: bar,
@@ -812,6 +928,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             statusbar::run_statusbar(&effective_symbols, *bar, *pct_only, format).await
         }
+        Some(Command::Holdings { action }) => holdings::run(action, &cfg, format).await,
         Some(Command::Vault { action }) => runtime::run_vault(action, format).await,
         Some(Command::Backtest {
             strategy,
@@ -830,41 +947,54 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             report,
             force,
             source,
+            own_prices,
         }) => {
-            let watch_list = match symbols {
-                Some(list) => parse_symbol_list(list)?,
-                None => resolve_symbols(&cfg, cli.watch.as_deref())?,
+            let typed = symbols.as_deref().or(cli.watch.as_deref());
+            let choose = symbols::chooser(format);
+            let typed = typed.unwrap_or_default();
+            let (watch_list, choose) = if *own_prices && !typed.is_empty() {
+                let (root, kind) = (paper::vault_dir(), history::bar_kind(resolution)?);
+                let has = |id: &stockwise_types::InstrumentId| own::has(&root, id, kind);
+                let settled = symbols::settle_own(typed, &has, choose)?;
+                (parse_symbol_list(&settled)?, None)
+            } else {
+                typed_symbols(&cfg, typed, choose).await?
             };
             let fill_timing = fill.map_or_else(FillTiming::default, FillTiming::from);
-            runtime::run_backtest(
-                &cfg,
-                &report::BacktestArgs {
-                    strategy: strategy.clone(),
-                    walkforward: *walkforward,
-                    cpcv: *cpcv,
-                    monte_carlo: *monte_carlo,
+            let mut args = report::BacktestArgs {
+                strategy: strategy[0].clone(),
+                others: strategy[1..].to_vec(),
+                walkforward: *walkforward,
+                cpcv: *cpcv,
+                monte_carlo: *monte_carlo,
+                fill_timing,
+                fill_model: FillModel::from_options(
+                    slippage.as_deref(),
+                    max_volume.as_deref(),
                     fill_timing,
-                    fill_model: FillModel::from_options(
-                        slippage.as_deref(),
-                        max_volume.as_deref(),
-                        fill_timing,
-                    )?,
-                    dividends: *dividends == Switch::On,
-                    size: size.clone(),
-                    query: history::BarQuery {
-                        symbols: watch_list,
-                        from: from.clone(),
-                        to: to.clone(),
-                        resolution: resolution.clone(),
-                        source: *source,
-                    },
-                    report: report.clone(),
-                    force: *force,
+                )?,
+                dividends: *dividends == Switch::On,
+                size: size.clone(),
+                query: history::BarQuery {
+                    symbols: watch_list,
+                    from: from.clone(),
+                    to: to.clone(),
+                    resolution: resolution.clone(),
+                    source: *source,
+                    own: *own_prices,
                 },
-                format,
-            )
-            .await
+                report: report.clone(),
+                force: *force,
+            };
+            loop {
+                let tested = runtime::run_backtest(&cfg, &args, format).await;
+                let Err(err) = &tested else { return tested };
+                if !symbols::replace_unknown(&mut args.query.symbols, err, choose) {
+                    return tested;
+                }
+            }
         }
+        Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
         Some(Command::Run {
             strategy,
             symbols,
@@ -872,6 +1002,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             size,
             live,
             yes_live,
+            once,
             ..
         }) => {
             cfg.risk
@@ -890,20 +1021,44 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *live {
                 return run::live(&cfg, strategy, *yes_live);
             }
-            let list = match symbols {
-                Some(list) => parse_symbol_list(list)?,
-                None => resolve_symbols(&cfg, cli.watch.as_deref())?,
+            let running = async {
+                // It places paper orders, so it suggests and never offers a choice.
+                let typed = symbols.as_deref().or(cli.watch.as_deref());
+                let (list, _) = typed_symbols(&cfg, typed.unwrap_or_default(), None).await?;
+                run::paper(
+                    &cfg,
+                    cli.config.as_deref(),
+                    strategy,
+                    &list,
+                    size.as_deref(),
+                    resolution,
+                    *once,
+                    format,
+                )
+                .await
             };
-            run::paper(
-                &cfg,
-                cli.config.as_deref(),
-                strategy,
-                &list,
-                size.as_deref(),
-                resolution,
-                format,
-            )
-            .await
+            let ended = running.await;
+            if *once && let Err(e) = &ended {
+                run::tell_failure(strategy, e);
+            }
+            ended
+        }
+        Some(Command::Compare {
+            strategy,
+            symbols,
+            resolution,
+            size,
+            from,
+        }) => {
+            let typed = symbols.as_deref().or(cli.watch.as_deref());
+            let args = run_compare::Args {
+                strategy: strategy.clone(),
+                symbols: typed.map(parse_symbol_list).transpose()?,
+                resolution: resolution.clone(),
+                size: size.clone(),
+                from: from.clone(),
+            };
+            run_compare::run(&cfg, &args, format).await
         }
         Some(Command::Order { action }) => match action {
             OrderCommand::Buy {
@@ -967,6 +1122,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 runtime::run_venue_test(venue, cli.config.as_deref(), format).await
             }
         },
+        Some(Command::Report { month, no_open }) => {
+            monthly::run(month.as_deref(), !no_open, format).await
+        }
         Some(Command::Dashboard { port, no_open }) => {
             dashboard::run(cli.config.as_deref(), cfg, *port, !no_open, format).await
         }
@@ -1038,6 +1196,20 @@ fn parse_symbol_list(raw: &[String]) -> Result<Vec<String>> {
         out.push(id.to_string());
     }
     Ok(out)
+}
+
+/// The symbols typed for a command, or those of the settings file. Only about typed ones is a person
+/// asked: the settings would bring the same question every time.
+async fn typed_symbols<'a>(
+    cfg: &WorkspaceConfig,
+    typed: &[String],
+    choose: symbols::Choose<'a>,
+) -> Result<(Vec<String>, symbols::Choose<'a>)> {
+    if typed.is_empty() {
+        return Ok((resolve_symbols(cfg, None)?, None));
+    }
+    let settled = symbols::settle(typed, choose).await?;
+    Ok((parse_symbol_list(&settled)?, choose))
 }
 
 fn resolve_symbols(cfg: &WorkspaceConfig, watch_flag: Option<&[String]>) -> Result<Vec<String>> {
@@ -1297,6 +1469,9 @@ fn format_costs(side: &str, c: &CostEstimate) -> String {
         Some(price) => format!("  {label}: {price} {ccy}\n"),
         None => format!("  {label}: none, no price recovers the charges\n"),
     });
+    if let Some(note) = &c.note {
+        out.push_str(&format!("  Note          : {note}\n"));
+    }
     out
 }
 
@@ -1405,6 +1580,27 @@ mod tests {
         assert!(Cli::try_parse_from(["stockwise", "venue", "ls", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "mcp"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "connect", "cursor"]).is_ok());
+    }
+
+    #[test]
+    fn a_dry_run_in_london_shows_stamp_duty_and_what_it_assumes() {
+        use rust_decimal_macros::dec;
+        use stockwise_engine::CostModel;
+        use stockwise_types::{Currency, InstrumentId, Price, Qty, Side};
+
+        let id: InstrumentId = "VOD.L".parse().unwrap();
+        let costs = CostModel::for_instrument(&id)
+            .estimate_order(
+                Side::Buy,
+                Price::try_new(dec!(10)).unwrap(),
+                Qty::new(dec!(100)),
+                Currency::GBP,
+                false,
+            )
+            .unwrap();
+        let shown = format_costs("buy", &costs);
+        assert!(shown.contains("Stamp duty  : 5\n"), "{shown}");
+        assert!(shown.contains("Note") && shown.contains("ETFs"), "{shown}");
     }
 
     #[test]

@@ -49,8 +49,8 @@ stockwise order status
 
 - Send `qty` and `limit` to the tools as strings, such as `"10"`.
 - A paper order needs a current quote: a limit price or a saved close is not one.
-  While the market is closed that quote is the last price, however old. Say so
-  when you report such a fill.
+  While the market is closed the order waits for the first price of the next
+  session, and a note says so. Do not report it as filled.
 - A buy must be covered by the paper cash in the share's currency, charges
   included, or it is refused as "not enough cash". A waiting buy that no longer
   fits is cut to what the cash pays for. An order that only reduces a position
