@@ -26,6 +26,8 @@ const DAY_NS: i64 = 86_400 * 1_000_000_000;
 const MINUTE_BARS_NS: i64 = 29 * DAY_NS;
 /// How often prices are copied again when another program replaces them meanwhile.
 const TRIES: usize = 3;
+/// Beside the starts in `run-history`: which share got which new symbol.
+const RENAMES: &str = "renames.log";
 /// How many symbols the output names.
 const SHOWN: usize = 5;
 
@@ -233,8 +235,11 @@ impl Draft {
     /// What `run` notes. Before the [account](Self::account): see the top of this file.
     pub(super) fn notes(&mut self, places: &Places) -> Result<()> {
         // `compare` takes a start for one of another account when the account lacks one of its fills.
-        let history = run_log::dir_beside(&places.account);
-        let history = self.files(&history, "run-history", "jsonl")?;
+        let folder = run_log::dir_beside(&places.account);
+        let mut history = self.files(&folder, "run-history", "jsonl")?;
+        // New symbols of shares, by which earlier starts are found.
+        let renames = Path::new("run-history").join(RENAMES);
+        history += usize::from(self.file(&folder.join(RENAMES), &renames)?);
         let days = self.files(&run_days::dir_beside(&places.account), "run-days", "json")?;
         self.add("run_notes", history + days);
         Ok(())
@@ -301,8 +306,11 @@ impl Draft {
             return Ok(());
         }
         let copy = self.folder.join("vault");
-        let saved = Catalog::open_with_root(&copy.join("catalog.db"), Some(vault))?;
-        let saved = saved.list_segments(None)?;
+        let saved = {
+            // Closed again at the end of this block: Windows removes no folder with an open file.
+            let catalog = Catalog::open_with_root(&copy.join("catalog.db"), Some(vault))?;
+            catalog.list_segments(None)?
+        };
         remove(&copy)?;
         let gone: BTreeSet<(InstrumentId, &str)> = saved
             .iter()

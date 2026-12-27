@@ -13,6 +13,8 @@ use stockwise_vault::{OwnPrices, Vault};
 /// 27 December 2026.
 const NOW: i64 = 20_814 * DAY_NS;
 
+const RENAMED: &str = "{\"old\":\"AUTO:A.NS\",\"new\":\"AUTO:B.NS\",\"at_ns\":1}\n";
+
 struct Home(PathBuf);
 
 impl Drop for Home {
@@ -80,6 +82,14 @@ impl Home {
     fn copy(&self, recorded: bool) -> Result<Report> {
         copy(&self.target(), &self.places(), recorded, NOW)
     }
+
+    /// Of data that is not damaged, so nothing may be missing without a need.
+    fn copy_of_all(&self, recorded: bool) -> Report {
+        let report = self.copy(recorded).unwrap();
+        let failed = |text: &&String| text.contains("could not be copied");
+        assert_eq!(report.left_out.iter().find(failed), None);
+        report
+    }
 }
 
 fn buy(paper: &mut PaperBackplane, id: &str) {
@@ -133,6 +143,7 @@ fn full(tag: &str) -> Home {
     days.unwrap().unwrap().note(&id("AAPL"), 7, None).unwrap();
     home.write("data/run-history/1-1.jsonl", "{}\n");
     home.write("data/run-history/draft.new", "half");
+    home.write("data/run-history/renames.log", RENAMED);
     home.write("data/reports/2026-11.html", "<p>");
     home.write("data/staged/1.waiting.json", "{}");
     home.write("data/runs/1-1.json", "{}");
@@ -180,11 +191,11 @@ fn full(tag: &str) -> Home {
 fn a_copy_has_everything_that_cannot_be_downloaded_again() {
     let home = full("full");
     let before = files(&home.0);
-    let report = home.copy(false).unwrap();
+    let report = home.copy_of_all(false);
     assert_eq!(
         counts(&report),
         [
-            ("run_notes", 2),
+            ("run_notes", 3),
             ("paper_account", 1),
             ("saved_signals", 1),
             ("holdings", 1),
@@ -204,6 +215,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
     let names: Vec<String> = files(&copy)
         .iter()
         .map(|(path, _)| path.strip_prefix(&copy).unwrap().display().to_string())
+        .map(|name| name.replace('\\', "/"))
         .filter(|name| !name.starts_with("vault"))
         .collect();
     let want = [
@@ -213,9 +225,12 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
         "reports/2026-11.html",
         "run-days/sma.json",
         "run-history/1-1.jsonl",
+        "run-history/renames.log",
         "signals.db",
     ];
     assert_eq!(names, want);
+    let renamed = fs::read_to_string(copy.join("run-history/renames.log"));
+    assert_eq!(renamed.unwrap(), RENAMED);
     let paper = PaperBackplane::open_read_only(&copy.join("paper.db"));
     assert_eq!(paper.unwrap().unwrap().ledger().fills.len(), 1);
     let own = OwnPrices::open(&copy.join("vault")).unwrap();
@@ -241,7 +256,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
 #[test]
 fn recorded_prices_come_along_when_asked_for() {
     let home = full("recorded");
-    let report = home.copy(true).unwrap();
+    let report = home.copy_of_all(true);
     assert!(counts(&report).contains(&("recorded_prices", 2)));
     assert!(counts(&report).contains(&("own_prices", 1)));
     assert!(report.left_out.is_empty(), "{:?}", report.left_out);
@@ -260,7 +275,7 @@ fn recorded_prices_come_along_when_asked_for() {
 fn only_the_user_can_read_the_copy() {
     use std::os::unix::fs::PermissionsExt;
     let home = full("private");
-    home.copy(true).unwrap();
+    home.copy_of_all(true);
     let mut folders = vec![home.target()];
     while let Some(folder) = folders.pop() {
         let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
@@ -348,7 +363,7 @@ fn an_interrupted_copy_is_not_taken_for_a_whole_one() {
     assert!(!home.target().exists());
     assert!(left.ends_with("elsewhere/copy.unfinished"));
 
-    let report = home.copy(false).unwrap();
+    let report = home.copy_of_all(false);
     assert!(report.notes[0].contains("copy.unfinished is of another copy"));
     assert!(home.target().join("paper.db").exists() && left.exists());
     let beside = fs::read_dir(home.target().parent().unwrap()).unwrap();
@@ -383,7 +398,7 @@ fn a_damaged_file_of_own_prices_is_named_and_does_not_stop_the_copy() {
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     fs::write(path, bytes).unwrap();
-    let report = home.copy(false).unwrap();
+    let report = home.copy_of_all(false);
     assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
     let note = &report.notes[0];
     assert!(note.contains("MSFT") && note.contains("damaged"), "{note}");
