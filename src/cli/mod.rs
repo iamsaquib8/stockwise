@@ -539,7 +539,7 @@ pub enum Command {
         #[command(subcommand)]
         action: OrderCommand,
     },
-    /// Set up and test where alerts are sent.
+    /// Check your alerts once, and set up and test where they are sent.
     #[command(after_help = "Example: stockwise alert test slack")]
     Alert {
         /// Alert operation.
@@ -991,7 +991,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     let used = used.and_then(|path| std::path::absolute(path).ok());
     let own_webhook = cfg.account_webhook(used.as_deref());
     if let Some(Command::Alert { action }) = &cli.command {
-        return alerts::commands::run(action, own_webhook).await;
+        return alerts::commands::run(&cfg, action, own_webhook, format).await;
     }
     let _notifications = alerts::listen(&cfg.notify, own_webhook.clone());
 
