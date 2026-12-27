@@ -885,3 +885,62 @@ async fn over_http_a_session_without_a_sign_of_life_still_ends() {
     let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
     assert!(ended.is_ok(), "nobody answers and the session goes on");
 }
+
+/// Subscribed to the risk limits, with an open stream, and answering no ping. `ask` is what the app does
+/// for more than twice as long as a silent app gets. Its updates have to go on.
+async fn ignoring_pings(ctx: McpContext, ask: impl AsyncFnOnce(&HttpApp)) {
+    let mut ctx = ctx;
+    let limits = Arc::new(Mutex::new(Ok(ctx.risk_limits)));
+    let now = Arc::clone(&limits);
+    ctx.risk_source = Some(Arc::new(move || now.lock().unwrap().clone()));
+    let app = HttpApp::connect(&http_server_with(ctx.clone(), idle_soon()).await).await;
+    let mut events = app.events().await;
+    assert!(app.call("resources/subscribe", RISK).await["error"].is_null());
+    events.updated().await;
+    ask(&app).await;
+    let mut armed = ctx.risk_limits;
+    armed.kill_switch_armed = true;
+    *limits.lock().unwrap() = Ok(armed);
+    events.updated().await;
+}
+
+#[tokio::test]
+async fn over_http_an_app_that_ignores_pings_and_still_asks_keeps_its_session() {
+    let dir = TempDir::new();
+    // Any request counts, also one that this server does not know.
+    for method in ["resources/read", "prompts/list"] {
+        ignoring_pings(offline(&dir), async |app| {
+            for _ in 0..16 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                app.call(method, RISK).await;
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn over_http_an_app_that_waits_for_a_tool_keeps_its_session() {
+    let dir = TempDir::new();
+    let (venue, ctx) = online(&dir, 100).await;
+    ignoring_pings(ctx, async |app| {
+        venue.stuck.store(true, SeqCst);
+        let params = json!({ "name": "get_quote", "arguments": { "symbol": "AAPL" } });
+        let call = json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": params });
+        let mut answer = app.post(call).await;
+        tokio::time::sleep(Duration::from_millis(4800)).await;
+        venue.stuck.store(false, SeqCst);
+        let answer = loop {
+            // The server also says that it no longer waits for its pings.
+            let message = answer.next().await;
+            if message.get("result").is_some() {
+                break message;
+            }
+        };
+        assert_eq!(
+            answer["result"]["structuredContent"]["last"], "100",
+            "{answer}"
+        );
+    })
+    .await;
+}

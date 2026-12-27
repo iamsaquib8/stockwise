@@ -37,7 +37,7 @@ keyring = "4"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 rayon = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies"] }
-rmcp = { version = "3.7", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 rpassword = "7"
 rusqlite = { version = "0.43", features = ["backup", "bundled"] }
 rust_decimal = { version = "1.36", features = ["serde-with-str"] }
