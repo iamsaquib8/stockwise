@@ -1509,21 +1509,6 @@ fn is_newer(frame: TimeFrame, id: &InstrumentId, open_ns: i64, last_ns: i64) -> 
     }
 }
 
-/// When it was over what `bar` holds: at its close. Only a week whose last days had no trading is over with
-/// the week, because nobody could know sooner that its last trading day was the last one.
-fn over_ns(frame: TimeFrame, bar: &Bar) -> i64 {
-    let (id, close_ns) = (&bar.instrument, bar.close_ts_ns);
-    if frame != TimeFrame::W1 {
-        return close_ns;
-    }
-    let next_week = frame.key(id, bar.open_ts_ns) + 7;
-    if session_day(id, close_ns) + 1 >= next_week {
-        close_ns
-    } else {
-        next_week * DAY_NS
-    }
-}
-
 /// Whether a quote is from the regular session. Others fill no order.
 fn in_session(tick: &Tick) -> bool {
     tick.session == SessionState::Regular
@@ -1547,6 +1532,25 @@ fn drop_unsettled(bars: &mut Vec<Bar>, unofficial: Option<Bar>, now_ns: i64) -> 
     }
     bars.retain(|b| *b != bar);
     None
+}
+
+/// From when on a strategy can decide on `bar`. A `run` that was started before that is in time for it.
+/// A week whose last days had no trading is over with the week, because nobody could know sooner that its
+/// last trading day was the last one.
+fn decidable_ns(frame: TimeFrame, bar: &Bar) -> i64 {
+    let (id, close_ns) = (&bar.instrument, bar.close_ts_ns);
+    match frame {
+        TimeFrame::D1 => hours::close_final_ns(id, bar.open_ts_ns, close_ns),
+        TimeFrame::W1 => {
+            let next_week = frame.key(id, bar.open_ts_ns) + 7;
+            if session_day(id, close_ns) + 1 >= next_week {
+                hours::close_final_ns(id, close_ns - HOUR_NS, close_ns)
+            } else {
+                next_week * DAY_NS
+            }
+        }
+        _ => close_ns,
+    }
 }
 
 /// Bars in the order of time, those that run side by side in one group. As in a backtest, bars that
@@ -1762,7 +1766,7 @@ impl Runner<'_> {
         // A bar that ended while the history was loading is still to be decided on.
         history.retain(|b| match self.settings.decided.get(&b.instrument) {
             Some(open_ns) => b.open_ts_ns <= *open_ns,
-            None => b.close_ts_ns <= self.settings.started_ns,
+            None => decidable_ns(self.settings.frame, b) <= self.settings.started_ns,
         });
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
         let mut broker = WarmUp::default();
@@ -1898,19 +1902,21 @@ impl Runner<'_> {
                 };
                 let begin = now_ns.div_euclid(step) * step;
                 let later = (1..=10 * DAY_NS / step).map(|n| begin + n * step);
-                let mut ended = later.filter_map(|ts| session.newest(id, frame, ts));
-                let next = ended.find(|(_, end)| *end > now_ns)?;
-                return Some(session.final_ns(id, frame, next));
+                let ended = later.filter_map(|ts| session.newest(id, frame, ts));
+                let mut last = ended.map(|bar| session.final_ns(id, frame, bar));
+                return last.find(|ts| *ts > now_ns);
             }
             if kind == SegmentKind::Bars1m && session.contains(now_ns) {
                 return Some((now_ns.div_euclid(MINUTE_NS) + 1) * MINUTE_NS);
             }
             let (open, end) = session.next(now_ns)?;
-            Some(if kind == SegmentKind::Bars1m {
-                open + MINUTE_NS
-            } else {
-                session.final_ns(id, frame, (open, end))
-            })
+            if kind == SegmentKind::Bars1m {
+                return Some(open + MINUTE_NS);
+            }
+            // One that has just ended can still be waited for.
+            let wait_ns = session.final_ns(id, frame, (open, end)) - end;
+            let (_, end) = session.next(now_ns - wait_ns)?;
+            Some(end + wait_ns)
         });
         ends.min()
             .map_or("when its market opens".to_string(), |ts| {
@@ -2179,7 +2185,7 @@ impl Runner<'_> {
                         // A signal is only worth its order while its bar is the latest.
                         let in_time = match &self.settings.once {
                             Some(once) => once.in_time.contains(&id),
-                            None => over_ns(frame, &bar) > self.settings.started_ns,
+                            None => decidable_ns(frame, &bar) > self.settings.started_ns,
                         };
                         let trade = n == newest && in_time;
                         due.push((i, trade, bar));

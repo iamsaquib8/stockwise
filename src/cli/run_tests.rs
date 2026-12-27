@@ -1160,7 +1160,9 @@ async fn an_indian_day_without_trading_is_no_bar() {
     // An order waits over the holiday, a holding is counted over it, and the first bar comes after it.
     for first in [friday, friday - 1, friday + 1] {
         let db = Db::new(&format!("idle-{first}"));
-        let (from, to) = (after(&bars, first - 1), after(&bars, bars.len() - 1));
+        // Half an hour after normal trading the day before is over.
+        let from = after(&bars, first - 1) + 30 * MINUTE_NS;
+        let to = after(&bars, bars.len() - 1);
         let said = session.run(&db, three_bars(), from, to).await;
         let want = backtest_from(three_bars(), &bars, first);
         assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
@@ -1201,6 +1203,19 @@ async fn an_indian_day_is_decided_on_after_the_closing_auction() {
     let said = session.run(&db, sma(), from, end + 31 * MINUTE_NS).await;
     assert!(said.iter().any(|s| s.contains(&head)), "{said:#?}");
     assert_eq!(db.open().open_orders().unwrap().len(), 1, "{said:#?}");
+    // Started again while the auction runs, it is still in time for the day. After that it is too late.
+    for (minutes, orders) in [(15, 1), (29, 1), (31, 0)] {
+        let db = Db::new(&format!("auction-again-{minutes}"));
+        let again = end + minutes * MINUTE_NS;
+        let said = session.run(&db, sma(), again, end + HOUR_NS).await;
+        let waiting = db.open().open_orders().unwrap().len();
+        assert_eq!(waiting, orders, "{minutes}: {said:#?}");
+        let next = said
+            .iter()
+            .find(|s| s.contains("The first bar to trade on ends"));
+        let today = next.unwrap().contains(&format!("ends at {day} 10:30 UTC"));
+        assert_eq!(today, orders == 1, "{said:#?}");
+    }
     // It fills at the next open, as in the backtest, and not at the price of the auction.
     let db = Db::new("auction-fill");
     let to = bars[fill_bar].close_ts_ns;
