@@ -30,7 +30,8 @@ Effort: S under a day, M a few days, L a week or more.
   and never adds rupees to dollars. Why: share prices used to be polled only
 - ✅ Your holdings' value and day's gain on the desk, in `watch --portfolio` and `statusbar`, in one
   currency ([#408](https://github.com/iamsaquib8/stockwise/issues/408)). Why: [ticker #180](https://github.com/achannarasappa/ticker/issues/180), [#9](https://github.com/achannarasappa/ticker/issues/9)
-- ✅ Your real holdings and dated trades from Groww's files: `holdings import`
+- ✅ Your real shares from Groww's holdings file, `holdings import`, and your dated trades from its order
+  history, `holdings trades`
   ([#546](https://github.com/iamsaquib8/stockwise/issues/546), [#547](https://github.com/iamsaquib8/stockwise/issues/547))
 - ✅ What your real shares earned after charges, next to the same money in a Nifty 50 fund on the same days:
   `holdings returns` ([#549](https://github.com/iamsaquib8/stockwise/issues/549))
@@ -42,7 +43,8 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ The source and time of prices in `watch`, `statusbar` and `backtest`. When a source fails, `watch` and
   `statusbar` show the last good price with its age; orders never use it ([#338](https://github.com/iamsaquib8/stockwise/issues/338)). Why: The loudest complaint every year is a source that breaks
 - ✅ A local store of daily and one-minute bars and recorded ticks, with checksums. A range downloads
-  once and only new bars are fetched, and a damaged file is downloaded again ([#278](https://github.com/iamsaquib8/stockwise/issues/278))
+  once and only new bars are fetched. A [damaged file](docs/data.md#damaged-files) of downloaded bars is fetched
+  again where the source still has them ([#278](https://github.com/iamsaquib8/stockwise/issues/278))
 - ✅ Backtests on your own prices from a CSV file ([#514](https://github.com/iamsaquib8/stockwise/issues/514)). Why: The way out when a source breaks
 - ✅ Official NSE daily prices, adjusted for splits and bonuses, and BSE daily prices as traded. Why: Libraries for this break often ([jugaad-data #81](https://github.com/jugaad-py/jugaad-data/issues/81))
 - ✅ Backtests with next-open fills, exact decimals, costs, refused orders explained, and walk-forward,
@@ -66,8 +68,9 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ `run --once`: the computer starts a paper strategy once a day, and nothing has to stay open
   ([#548](https://github.com/iamsaquib8/stockwise/issues/548))
 - ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order. For shares,
-  the daily loss limit counts only what you lost today, or since you bought where the day's starting price
-  is not known
+  the daily loss limit counts only what you lost today. Where the day's starting price is not known, it
+  counts from the [least favourable](docs/methodology.md#todays-loss) of your cost, the last price seen
+  before and the day's first price
 - ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
   with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
 - ✅ Paper positions and waiting orders that follow a split or bonus issue
@@ -94,7 +97,7 @@ What does not work yet is on one page:
 | | Gap | Effort |
 |---|---|---|
 | 📋 | **Adjust BSE prices and follow renamed shares** ([#278](https://github.com/iamsaquib8/stockwise/issues/278)). | M |
-| 📋 | **Decide what paper trading does about size.** A backtest limits an order to a part of the day's volume; a paper order always fills whole ([#510](https://github.com/iamsaquib8/stockwise/issues/510)). | S |
+| 📋 | **Decide what paper trading does about size.** A backtest limits an order to a part of the day's volume; a paper order has no such limit ([#510](https://github.com/iamsaquib8/stockwise/issues/510)). | S |
 
 ## 0.9: install it, trust it, show it
 
