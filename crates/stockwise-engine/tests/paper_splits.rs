@@ -1035,27 +1035,86 @@ fn a_renamed_share_keeps_its_cost_its_orders_and_its_splits() {
     assert!(matches!(again, SplitOutcome::Nothing), "{again:?}");
 }
 
+/// Somebody can name a symbol by mistake that they also hold. No order of the trades in time shows that.
 #[test]
-fn a_holding_joins_what_was_bought_under_the_new_symbol() {
+fn a_symbol_that_is_held_ordered_or_traded_itself_is_not_joined() {
     let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
-    // Split on Monday. The new symbol was bought after that, or before it and corrected.
-    for bought_ns in [MONDAY + 1, MONDAY - 1] {
-        let account = Account::new(&format!("joined-{}", MONDAY - bought_ns));
+    let sell = |paper: &mut PaperBackplane, symbol: &str, qty, at_ns| {
+        place(
+            paper,
+            symbol,
+            ("sale", Side::Sell, qty, None),
+            dec!(210),
+            at_ns,
+        );
+        assert_eq!(quote(paper, symbol, dec!(210), at_ns), 1);
+    };
+    for case in ["held", "ordered", "sold again"] {
+        let account = Account::new(&format!("own-{}", case.replace(' ', "-")));
         let mut paper = account.open();
         fund(&mut paper, old);
-        buy(&mut paper, old, "a", dec!(10), dec!(1000), FRIDAY);
-        if bought_ns < MONDAY {
-            buy(&mut paper, new, "b", dec!(1), dec!(1000), bought_ns);
-            booked(paper.book_split(&split(new, 5, 1), MONDAY + 1).unwrap());
+        buy(&mut paper, old, "a", dec!(10), dec!(100), FRIDAY);
+        if case == "ordered" {
+            let limit = ("b", Side::Buy, dec!(5), Some(dec!(90)));
+            place(&mut paper, new, limit, dec!(200), FRIDAY + 1);
         } else {
-            buy(&mut paper, new, "b", dec!(5), dec!(200), bought_ns);
+            buy(&mut paper, new, "b", dec!(5), dec!(200), FRIDAY + 1);
         }
-        paper.rename(&inst(old), &inst(new)).unwrap();
-        // Finds the split for the first time, or not again.
-        paper.book_split(&split(new, 5, 1), MONDAY + 3).unwrap();
-        let (qty, cost, _) = holding(&paper, new);
-        assert_eq!((qty, cost), (dec!(55), dec!(200)), "{bought_ns}");
+        if case == "sold again" {
+            sell(&mut paper, new, dec!(5), FRIDAY + 2);
+        }
+        let content = account.content();
+        let check = paper.check_rename(&inst(old), &inst(new)).unwrap_err();
+        assert!(check.to_string().contains("Nothing was changed"), "{check}");
+        assert!(paper.rename(&inst(old), &inst(new)).is_err(), "{case}");
+        assert_eq!(account.content(), content, "{case}");
+        assert_eq!(holding(&paper, old).0, dec!(10), "{case}");
     }
+}
+
+#[test]
+fn closed_trades_of_both_symbols_and_their_split_add_up_to_the_same() {
+    let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
+    let account = Account::new("closed");
+    let mut paper = account.open();
+    fund(&mut paper, old);
+    let trade = |paper: &mut PaperBackplane, symbol: &str, n: i64| {
+        let (bought, sold) = (format!("b{n}"), format!("s{n}"));
+        buy(paper, symbol, &bought, dec!(10), dec!(100), FRIDAY + 2 * n);
+        let sale = (sold.as_str(), Side::Sell, dec!(10), None);
+        place(paper, symbol, sale, dec!(110), FRIDAY + 2 * n + 1);
+        assert_eq!(quote(paper, symbol, dec!(110), FRIDAY + 2 * n + 1), 1);
+    };
+    trade(&mut paper, old, 0);
+    // Held over the split, and then sold.
+    buy(&mut paper, new, "b1", dec!(10), dec!(100), FRIDAY + 2);
+    booked(paper.book_split(&split(new, 5, 1), MONDAY + 1).unwrap());
+    place(
+        &mut paper,
+        new,
+        ("s1", Side::Sell, dec!(50), None),
+        dec!(22),
+        MONDAY + 2,
+    );
+    assert_eq!(quote(&mut paper, new, dec!(22), MONDAY + 2), 1);
+    let sums = |paper: &PaperBackplane| {
+        let positions = paper.ledger().positions.values();
+        let gained: Decimal = positions.map(|p| p.realized_pnl).sum();
+        (gained, paper.ledger().cash_balance(currency(old)).amount)
+    };
+    let before = sums(&paper);
+    assert_eq!(before, (dec!(200), dec!(100200)));
+
+    paper.rename(&inst(old), &inst(new)).unwrap();
+    paper = account.open();
+    assert_eq!(sums(&paper), before);
+    assert!(paper.ledger().position(&inst(old)).is_none());
+    assert!(
+        paper
+            .ledger()
+            .position(&inst(new))
+            .is_none_or(|p| p.net_qty().is_zero())
+    );
 }
 
 #[test]
@@ -1111,7 +1170,7 @@ fn programs_that_rename_and_trade_at_once_lose_nothing() {
     let path = account.path();
     let rename = || {
         let mut paper = PaperBackplane::open(&path).unwrap();
-        paper.rename(&inst(old), &inst(new)).unwrap();
+        paper.rename(&inst(old), &inst(new)).is_ok()
     };
     // Like the desk or a `run` on another share. It still knows the holding by the old symbol, so its next
     // order can be refused for want of a price. With the next price it knows the new one, and goes on.
@@ -1148,9 +1207,10 @@ fn programs_that_rename_and_trade_at_once_lose_nothing() {
         }
     };
     std::thread::scope(|threads| {
-        threads.spawn(rename);
-        threads.spawn(rename);
+        let both = [threads.spawn(rename), threads.spawn(rename)];
         threads.spawn(trade);
+        let done = both.map(|one| one.join().unwrap());
+        assert_eq!(done.iter().filter(|ok| **ok).count(), 1, "one of the two");
     });
     let paper = account.open();
     assert_eq!(holding(&paper, new), (dec!(10), dec!(100), dec!(98000)));

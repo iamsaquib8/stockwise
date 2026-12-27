@@ -29,7 +29,7 @@ fn refuse(detail: String) -> EngineError {
     }
 }
 
-/// Why the fills of `old` and `new` cannot be of one share.
+/// Why `old` cannot get the name `new`: they are not one share, or the account would not add up to the same.
 fn check(
     conn: &Connection,
     ledger: &PortfolioLedger,
@@ -50,6 +50,26 @@ fn check(
             .map(|(_, f, _)| f)
             .filter(move |f| f.instrument == id)
     };
+    let held = |id: &InstrumentId| ledger.position(id).is_some_and(|p| !p.net_qty().is_zero());
+    let waits: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM orders WHERE instrument = ?1 AND status IN ('open', 'accepted'))",
+        [new.canonical().to_string()],
+        |r| r.get(0),
+    )?;
+    // With a wrong symbol two companies would become one position, which nothing can separate again.
+    if held(new) || waits {
+        return Err(refuse(format!(
+            "{new} has a position or a waiting order of its own, and the two are never joined. Sell it or cancel the \
+             order first. Nothing was changed"
+        )));
+    }
+    // The oldest shares are sold first, so a sale of the new symbol would count as one of the old shares.
+    if held(old) && of(new).next().is_some() {
+        return Err(refuse(format!(
+            "{new} was traded in this account while {old} was held. Joined, those trades would change what your \
+             {old} cost. `stockwise order sell` with `--limit` closes {old} at a price of your own. Nothing was changed"
+        )));
+    }
     let last_old = of(old).map(|f| f.ts_ns).max();
     let first_new = of(new).map(|f| f.ts_ns).min();
     if last_old.zip(first_new).is_some_and(|(old, new)| new < old) {
@@ -89,7 +109,7 @@ fn move_rows(conn: &Connection, old: &str, new: &str) -> Result<(), EngineError>
         let sql = format!("UPDATE {table} SET instrument = ?2 WHERE instrument = ?1");
         conn.execute(&sql, [old, new])?;
     }
-    // The old shares are from before a split that is booked for the new symbol, and up to its last fill.
+    // Both can have closed trades from before one split, which then counts once for all of them.
     conn.execute(
         "DELETE FROM splits WHERE instrument = ?1 AND EXISTS (
             SELECT 1 FROM splits AS other WHERE other.instrument = ?2
@@ -136,7 +156,8 @@ impl PaperBackplane {
     }
 
     /// Move everything that is booked for `old` to `new`, the symbol the same share has now. Returns what is
-    /// held under `new` then. Nothing changes when the two cannot be one share.
+    /// held under `new` then. Nothing changes when the two cannot be one share, or when `new` is held or
+    /// ordered itself.
     pub fn rename(
         &mut self,
         old: &InstrumentId,

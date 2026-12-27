@@ -91,11 +91,11 @@ impl MarketFeed for Feed {
     }
 }
 
-/// Buys 10 OLD.NS once a price comes.
-fn order(paper: &mut PaperBackplane, client_order_id: &str, at_ns: i64) {
+/// Buys 10 once a price comes.
+fn order(paper: &mut PaperBackplane, symbol: &str, client_order_id: &str, at_ns: i64) {
     let order = OrderIntent::Submit {
         client_order_id: client_order_id.into(),
-        instrument: id("OLD.NS"),
+        instrument: id(symbol),
         side: Side::Buy,
         qty: Qty::new(dec!(10)),
         order_type: OrderType::Market,
@@ -122,7 +122,7 @@ impl World {
             .deposit(Money::new(dec!(100000), Currency::INR))
             .unwrap();
         let at_ns = now_ns() - DAY_NS;
-        order(&mut paper, "a", at_ns);
+        order(&mut paper, "OLD.NS", "a", at_ns);
         let risk = WorkspaceConfig::default().risk;
         let none = BTreeMap::new();
         let event = MarketEvent::Tick(tick("OLD.NS", at_ns));
@@ -357,7 +357,7 @@ async fn a_change_while_the_question_waits_stops_the_rename() {
     };
     let trade = || {
         let mut paper = PaperBackplane::open(&world.paper()).unwrap();
-        order(&mut paper, "b", now_ns());
+        order(&mut paper, "OLD.NS", "b", now_ns());
         true
     };
     let symbols = ["OLD.NS", "NEW.NS"];
@@ -378,4 +378,71 @@ async fn a_change_while_the_question_waits_stops_the_rename() {
     let found = world.rename_after(&feed, symbols, || true).await.unwrap();
     let warned = |n: &String| n.contains("still has a price of OLD.NS");
     assert!(found.notes.iter().any(warned), "{found:?}");
+}
+
+#[tokio::test]
+async fn a_rename_that_fails_half_way_is_taken_back() {
+    let world = World::new("half");
+    let dir = run_days::dir_beside(&world.paper());
+    let days = run_days::Days::claim(&dir, "sma", &[id("OLD.NS")]).unwrap();
+    days.unwrap().note(&id("OLD.NS"), 7, None).unwrap();
+    // The account comes last. Another program has ordered the new symbol just before, so it refuses.
+    let mut paper = PaperBackplane::open(&world.paper()).unwrap();
+    order(&mut paper, "NEW.NS", "b", now_ns());
+    drop(paper);
+    let texts = || -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = world.files();
+        // Locks are empty, and the helper files of the account come and go.
+        files.retain(|path, _| path.extension().is_some_and(|e| e == "json" || e == "log"));
+        files
+    };
+    let before = texts();
+    assert_eq!(before.len(), 4);
+    let places = Places {
+        paper: &world.paper(),
+        holdings: &world.0.join("holdings"),
+        vault: &world.vault(),
+    };
+    let symbols = [&id("OLD.NS"), &id("NEW.NS")];
+    let held = Renaming::hold(&dir, symbols, true).unwrap().unwrap();
+    let failed = change(&places, &held, symbols, true, now_ns()).unwrap_err();
+    let failed = format!("{failed:#}");
+    assert!(failed.contains("nothing was renamed"), "{failed}");
+    assert!(failed.contains("a waiting order of its own"), "{failed}");
+    assert!(texts() == before, "a file changed");
+    let paper = PaperBackplane::open(&world.paper()).unwrap();
+    assert!(paper.ledger().position(&id("OLD.NS")).is_some());
+    drop(held);
+
+    // The command says so before it asks.
+    let asked = || -> bool { panic!("asked although it cannot be done") };
+    let feed = Feed {
+        since_ns: 0,
+        reused: false,
+    };
+    let refused = world.rename_after(&feed, ["OLD.NS", "NEW.NS"], asked).await;
+    assert!(refused.unwrap_err().to_string().contains("never joined"));
+}
+
+/// Two terminals with the same command. One of them must not take back what the other did.
+#[test]
+fn of_two_renames_at_once_one_is_done_whole() {
+    for n in 0..10 {
+        let world = World::new(&format!("two-{n}"));
+        let one = || {
+            let runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = { runtime }.enable_all().build().unwrap();
+            runtime
+                .block_on(world.rename(0, ["OLD.NS", "NEW.NS"], true))
+                .is_ok()
+        };
+        let done = std::thread::scope(|threads| {
+            [threads.spawn(one), threads.spawn(one)].map(|t| t.join().unwrap())
+        });
+        assert_eq!(done.iter().filter(|ok| **ok).count(), 1);
+        assert!(!world.read("groww.json").contains("OLD.NS"));
+        let paper = PaperBackplane::open(&world.paper()).unwrap();
+        let held = paper.ledger().position(&id("NEW.NS")).unwrap();
+        assert_eq!(held.net_qty(), dec!(10));
+    }
 }

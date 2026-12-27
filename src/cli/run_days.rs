@@ -243,6 +243,14 @@ impl Renaming {
             files: Vec::new(),
             held: Vec::new(),
         };
+        if create {
+            // One rename at a time: one that fails puts the files back as it found them.
+            let cannot = || format!("cannot lock {}", dir.join("rename.lock").display());
+            private_fs::create_dir_all(dir).with_context(cannot)?;
+            let one = open_lock(&dir.join("rename.lock")).with_context(cannot)?;
+            one.lock().with_context(cannot)?;
+            all.held.push(one);
+        }
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Ok(all)),

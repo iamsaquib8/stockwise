@@ -9,11 +9,12 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, bail_invalid, bail_rejected};
 use crate::cli::run_days::{self, Renaming};
 use crate::cli::{OutputFormat, holdings, own, paper, run_log, symbols};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use stockwise_engine::{PaperBackplane, price_jumped};
-use stockwise_types::{Bar, InstrumentId, Price};
+use stockwise_types::{Bar, InstrumentId, Price, private_fs};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{DAY_NS, now_ns, session_date};
 use stockwise_venues::{KeylessRouter, MarketFeed, ensure_supported};
@@ -96,6 +97,85 @@ impl Newer for Option<(Price, i64)> {
         let both = self.into_iter().chain(other);
         both.max_by_key(|(_, ts_ns)| *ts_ns).map(|(price, _)| price)
     }
+}
+
+/// The files that a rename changes besides the account, as they were.
+struct Before(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl Before {
+    fn of(places: &Places<'_>) -> Result<Self> {
+        let mut paths = vec![run_log::renames_in(&run_log::dir_beside(places.paper))];
+        for dir in [places.holdings, &run_days::dir_beside(places.paper)] {
+            let entries = match std::fs::read_dir(dir) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                entries => entries.with_context(|| format!("cannot read {}", dir.display()))?,
+            };
+            for entry in entries {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    paths.push(path);
+                }
+            }
+        }
+        // An import can write this one for the first time.
+        paths.push(places.holdings.join(holdings::SYMBOLS));
+        let mut files = Vec::new();
+        for path in paths {
+            let body = match std::fs::read(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                body => Some(body.with_context(|| format!("cannot read {}", path.display()))?),
+            };
+            files.push((path, body));
+        }
+        Ok(Self(files))
+    }
+
+    /// Put back what has changed since.
+    fn restore(&self) -> std::io::Result<()> {
+        for (path, before) in &self.0 {
+            match before {
+                None => match std::fs::remove_file(path) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                },
+                Some(before) if std::fs::read(path).is_ok_and(|now| now == *before) => {}
+                Some(before) => {
+                    let draft = path.with_extension("back");
+                    private_fs::write(&draft, before)?;
+                    std::fs::rename(&draft, path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Change every place, or none.
+fn change(
+    places: &Places<'_>,
+    held: &Renaming,
+    [old, new]: [&InstrumentId; 2],
+    in_account: bool,
+    now_ns: i64,
+) -> Result<()> {
+    let before = Before::of(places)?;
+    // The account last: with it there the command finds the share again if the program is killed in between,
+    // and each of the other steps can be done twice.
+    let change = || -> Result<()> {
+        run_log::note_rename(&run_log::dir_beside(places.paper), old, new, now_ns)?;
+        holdings::rename(places.holdings, old, new, true)?;
+        held.rename([old, new])?;
+        if in_account {
+            PaperBackplane::open(places.paper)?.rename(old, new)?;
+        }
+        Ok(())
+    };
+    change().map_err(|error| match before.restore() {
+        Ok(()) => error.context("nothing was renamed"),
+        Err(why) => error.context(format!(
+            "the rename stopped half way, and could not be taken back ({why}); run the same command again"
+        )),
+    })
 }
 
 /// Where the settings name `id`. That file is the user's own, so it is not changed.
@@ -226,14 +306,7 @@ async fn rename(
             found.old
         );
     }
-    // The account last: with it there the command finds the share again after an interruption, and each of
-    // the other steps can be done twice.
-    run_log::note_rename(&run_log::dir_beside(places.paper), old, new, now_ns)?;
-    holdings::rename(places.holdings, old, new, true)?;
-    held.rename([old, new])?;
-    if paper.is_some() {
-        PaperBackplane::open(places.paper)?.rename(old, new)?;
-    }
+    change(places, &held, [old, new], paper.is_some(), now_ns)?;
     found.renamed = true;
     // The old symbol can go to another company, whose prices must not continue these.
     if places.vault.exists() {

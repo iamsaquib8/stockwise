@@ -190,10 +190,15 @@ stockwise order rename ZOMATO.NS ETERNAL.NS
   from the prices and the account, as after a split, so a basket is brought to its target weights again.
 - `compare` and `report` find earlier runs under the new symbol. The list of saved signals keeps the old symbol
   for old signals.
-- It is refused when the price feed does not know the new symbol, when the two are in different currencies,
-  or when you traded the new one before you last traded the old one. It cannot tell whether both are the same
-  company. If the price differs a lot, or the old symbol still has a price, it says so: check that before you
-  agree.
+- It is refused when you already have a position or a waiting order under the new symbol: two shares are never
+  joined into one. Sell it or cancel the order first. It is also refused when you traded the new symbol while you
+  held the old one, because that would change what the old shares cost.
+- It is refused, too, when the price feed does not know the new symbol or the two are in different currencies. It
+  cannot tell whether both are the same company. If the price differs a lot, or the old symbol still has a price,
+  it says so: check that before you agree.
+- Shares you imported from a broker are added to those that the same import has under the new symbol, and it says
+  so first.
+- It changes everything or nothing.
 - Your settings file is not changed. If it has the old symbol, you are told where.
 
 ## Run

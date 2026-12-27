@@ -357,7 +357,7 @@ struct Rename {
 }
 
 /// One JSON object per line. The files of the runs stay as they were written.
-fn renames_in(dir: &Path) -> PathBuf {
+pub(super) fn renames_in(dir: &Path) -> PathBuf {
     dir.join("renames.log")
 }
 

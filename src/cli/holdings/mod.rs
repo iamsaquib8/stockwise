@@ -26,7 +26,7 @@ use stockwise_types::{InstrumentId, Price, Qty, private_fs};
 use stockwise_venues::YahooFeed;
 
 /// The symbol of each ISIN that was matched.
-const SYMBOLS: &str = "symbols.json";
+pub(super) const SYMBOLS: &str = "symbols.json";
 
 /// Version of the saved files.
 const FORMAT: u32 = 1;
@@ -210,20 +210,27 @@ pub(super) fn rename(
     let (mut lines, mut isins) = (Vec::new(), Vec::new());
     for &broker in Broker::value_variants() {
         let mut snapshot = load(folder, broker)?;
+        let mut all = trades::saved(folder, broker)?;
+        let has_new = all.iter().any(|t| t.symbol == new)
+            || (snapshot.iter().flat_map(|s| &s.holdings)).any(|h| h.symbol == new);
         let shares = snapshot.iter_mut().flat_map(|s| &mut s.holdings);
         let mut shares: Vec<_> = shares.filter(|h| h.symbol == old).collect();
-        let mut all = trades::saved(folder, broker)?;
         let mut trades: Vec<_> = all.iter_mut().filter(|t| t.symbol == old).collect();
         if shares.is_empty() && trades.is_empty() {
             continue;
         }
         let held: Decimal = shares.iter().map(|h| h.quantity).sum();
-        lines.push(format!(
+        let mut line = format!(
             "imported from {}: {} held, {} trade(s)",
             broker.name(),
             held.normalize(),
             trades.len()
-        ));
+        );
+        // The file of the broker is the truth here, and comes anew with each import.
+        if has_new {
+            line += &format!("; added to what is there under {new}");
+        }
+        lines.push(line);
         isins.extend(shares.iter().map(|h| h.isin.clone()));
         isins.extend(trades.iter().map(|t| t.isin.clone()));
         let (any_shares, any_trades) = (!shares.is_empty(), !trades.is_empty());
