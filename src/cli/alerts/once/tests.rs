@@ -3,7 +3,7 @@ use super::*;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use stockwise_types::{Bar, Qty};
 use stockwise_venues::MemoryKeyring;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -122,7 +122,9 @@ async fn webhook(statuses: &[&str]) -> (Courier, UnboundedReceiver<String>) {
     let replies = statuses.iter().map(|status| reply(status, "")).collect();
     let (url, seen) = servers(replies).await;
     let courier = Courier::with(Arc::new(move |target| {
-        super::super::notify::lookup(target, None, Some(url.clone()), &MemoryKeyring::new())
+        // Only the webhook has an address.
+        let url = Some(url.clone()).filter(|_| target == super::super::Target::Webhook);
+        super::super::notify::lookup(target, None, url, &MemoryKeyring::new())
     }));
     (courier, seen)
 }
@@ -241,7 +243,9 @@ async fn an_old_price_is_judged_once_and_told_as_old() {
         &courier,
         NOW,
     )
-    .await;
+    .await
+    .2
+    .unwrap();
     // Checked at night and in the morning: the last price of the day came after the check before.
     let last = NOW + 6 * HOUR;
     let feed = Feed::of("AAPL", "351", last);
@@ -303,7 +307,10 @@ async fn two_starts_at_the_same_time_send_one_message() {
     let specs = [spec("AAPL > 350", &["webhook"])];
     let (courier, mut seen) = webhook(&["200 OK"]).await;
     let below = Feed::of("AAPL", "340", NOW);
-    start(&folder, &below, &specs, &courier, NOW).await;
+    start(&folder, &below, &specs, &courier, NOW)
+        .await
+        .2
+        .unwrap();
     let feed = Feed::of("AAPL", "351", NOW + MINUTE);
     let one = || start(&folder, &feed, &specs, &courier, NOW + MINUTE);
     let (a, b, c) = tokio::join!(one(), one(), one());
@@ -363,7 +370,10 @@ async fn a_dry_run_sends_and_saves_nothing() {
     // It knows what was told, and does not change it.
     let (courier, mut seen) = webhook(&["200 OK"]).await;
     let below = Feed::of("AAPL", "340", NOW);
-    start(&folder, &below, &specs, &courier, NOW).await;
+    start(&folder, &below, &specs, &courier, NOW)
+        .await
+        .2
+        .unwrap();
     let later = || NOW + MINUTE;
     let feed = Feed::of("AAPL", "351", NOW + MINUTE);
     let dry = check(&feed, &specs, &folder.notes(), true, &later).await;
