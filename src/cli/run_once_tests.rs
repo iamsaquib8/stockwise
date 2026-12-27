@@ -1307,9 +1307,16 @@ async fn a_new_symbol_neither_repeats_nor_skips_a_day() {
     let want = traded(&db);
     assert!(want.len() > 5);
 
-    // After a buy, after a sale, and with an evening left out right after it.
-    for (cut, skip) in [(2, 0), (3, 0), (3, 1)] {
-        let db = Db::new(&format!("renamed-{cut}-{skip}"));
+    // After a buy, after a sale, and with an evening left out right after it. The next start is on the same
+    // evening, when the orders are placed, or only on the next one.
+    for (cut, skip, same_evening) in [
+        (2, 0, true),
+        (3, 0, true),
+        (2, 0, false),
+        (3, 0, false),
+        (3, 1, true),
+    ] {
+        let db = Db::new(&format!("renamed-{cut}-{skip}-{same_evening}"));
         let mut once = session(&days, false);
         starts(&mut once, &db, || each(AAPL), &evenings[..cut]).await;
         let waiting = || -> Vec<String> {
@@ -1327,10 +1334,12 @@ async fn a_new_symbol_neither_repeats_nor_skips_a_day() {
         drop(held);
 
         let mut once = session(&new_days, false);
-        let again = evenings[cut - 1] + HOUR_NS;
-        let said = starts(&mut once, &db, || each(NEW), &[again]).await;
-        assert_eq!(count(&said, "nothing to decide"), 1, "{said:#?}");
-        assert_eq!(waiting(), waited, "{said:#?}");
+        if same_evening {
+            let again = evenings[cut - 1] + HOUR_NS;
+            let said = starts(&mut once, &db, || each(NEW), &[again]).await;
+            assert_eq!(count(&said, "nothing to decide"), 1, "{said:#?}");
+            assert_eq!(waiting(), waited, "{said:#?}");
+        }
 
         let said = starts(&mut once, &db, || each(NEW), &evenings[cut + skip..]).await;
         assert_eq!(count(&said, "warning: missed "), skip, "{said:#?}");
@@ -1338,5 +1347,80 @@ async fn a_new_symbol_neither_repeats_nor_skips_a_day() {
         if skip == 0 {
             assert_eq!(traded(&db), want, "cut {cut}: {said:#?}");
         }
+    }
+}
+
+/// One of three shares of a basket gets a new symbol. The basket begins anew, and each evening is still
+/// decided on once for each share.
+#[tokio::test(start_paused = true)]
+async fn a_basket_goes_on_when_one_of_its_shares_has_a_new_symbol() {
+    const NEW: &str = "NEWA";
+    fn basket(first: &str) -> Box<dyn Strategy> {
+        let text = format!(
+            "name='three-shares'\nkind='rebalance'\nevery='week'\n[weights]\n{first}='10%'\nMSFT='10%'\nKO='10%'\n"
+        );
+        from_file(&text, &[first, "MSFT", "KO"])
+    }
+    let days = us_days(24);
+    let opens = || days.iter().map(|b| b.open_ts_ns);
+    let mut bars = with_second(&days);
+    bars.extend(walk("KO", 33, opens(), 13 * HOUR_NS / 2));
+    let mut new_bars = bars.clone();
+    let first = new_bars.iter_mut().filter(|b| b.instrument == inst(AAPL));
+    first.for_each(|b| b.instrument = inst(NEW));
+    let evenings: Vec<_> = (6..22).map(|n| after(&days, n)).collect();
+    let bar_of = |id: &str| -> i64 {
+        // `run-<start>-<strategy>-<number>`: the start says which evening it was.
+        id.split('-').nth(1).unwrap().parse().unwrap()
+    };
+    // The week changes on some of these evenings, and on others it does not.
+    for cut in 1..=6 {
+        let db = Db::new(&format!("basket-renamed-{cut}"));
+        let mut once = session(&bars, true);
+        starts(&mut once, &db, || basket(AAPL), &evenings[..cut]).await;
+        let dir = db.0.join("run-days");
+        let ids = [&inst(AAPL), &inst(NEW)];
+        let held = Renaming::hold(&dir, ids, true).unwrap().unwrap();
+        held.rename(ids).unwrap();
+        db.open().rename(ids[0], ids[1]).unwrap();
+        drop(held);
+
+        let orders = || db.open().orders_after(0).unwrap();
+        let placed = orders().len();
+        let mut once = session(&new_bars, true);
+        let again = evenings[cut - 1] + HOUR_NS;
+        let said = starts(&mut once, &db, || basket(NEW), &[again]).await;
+        assert_eq!(orders().len(), placed, "cut {cut}: {said:#?}");
+        let said = starts(&mut once, &db, || basket(NEW), &evenings[cut..]).await;
+        assert_eq!(count(&said, "warning: missed "), 0, "cut {cut}: {said:#?}");
+
+        let orders = orders();
+        assert!(orders.iter().all(|(_, share, _)| *share != inst(AAPL)));
+        let mut seen = BTreeSet::new();
+        for (id, share, _) in &orders {
+            assert!(
+                seen.insert((share.clone(), bar_of(id))),
+                "twice: {orders:?}"
+            );
+        }
+        for share in [NEW, "MSFT", "KO"] {
+            let held = db
+                .open()
+                .ledger()
+                .position(&inst(share))
+                .map(|p| p.net_qty());
+            assert!(
+                held.is_some_and(|qty| qty > Decimal::ZERO),
+                "{share}: {said:#?}"
+            );
+        }
+        let kept = kept(&db);
+        let opens = |share: &str| kept["shares"][format!("AUTO:{share}")]["decided_ns"].as_i64();
+        assert!(
+            [NEW, "MSFT", "KO"]
+                .iter()
+                .all(|s| opens(s) == Some(days[21].open_ts_ns))
+        );
+        assert_eq!(kept["shares"].as_object().unwrap().len(), 3, "{kept}");
     }
 }

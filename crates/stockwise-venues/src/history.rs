@@ -734,13 +734,24 @@ pub async fn sync(
                 if kind == SegmentKind::Bars1d
                     && !answered
                     && is_another_share(&saved_bars, asked_from, &page.bars)
-                    && let Some(aside) = vault.set_aside_listing(id)?
                 {
+                    // One short answer proves nothing, and years of saved prices depend on it.
+                    let again = fetch_page(feed, id, kind, asked_from, range.1, report).await?;
+                    let first = |bars: &[Bar]| bars.first().map(|b| series_key(kind, b.open_ts_ns));
+                    anyhow::ensure!(
+                        first(&again.bars) == first(&page.bars),
+                        "the price feed answered twice about {id} and not the same: its prices began on {} at first. \
+                         The saved ones were kept; try again later",
+                        session_date(id, page.bars[0].open_ts_ns)
+                    );
+                    let aside = vault.set_aside_listing(id)?;
+                    let place = aside.map_or(String::new(), |aside| {
+                        format!("; they are in {}", aside.display())
+                    });
                     report.warn(&format!(
                         "the price feed has nothing of {id} from before {}, although older prices are saved. So the \
-                         symbol is most likely another share now, and the saved prices are not used any more; they are in {}",
+                         symbol is most likely another share now, and the saved prices are not used any more{place}",
                         session_date(id, page.bars[0].open_ts_ns),
-                        aside.display()
                     ));
                     let anew = Box::pin(sync(feed, vault, id, kind, from, to, report)).await?;
                     return Ok(Synced {

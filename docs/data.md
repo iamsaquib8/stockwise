@@ -70,8 +70,8 @@ adjusted for splits. `backtest`, `signal` and `run` then need nothing else. For 
 [New symbols](paper.md#new-symbols).
 
 An old symbol can go to another company later. StockWise notices this for daily prices when the feed has none of
-the days that are saved, and its first one is more than 60 days after them. Then it says so and moves the saved
-prices to `set-aside/`, so that two companies are not mixed. `order rename` moves them at once.
+the days that are saved, its first one is more than 60 days after them, and a second question gets the same
+answer. Then it says so and moves the saved prices to `set-aside/`, so that two companies are not mixed. `order rename` moves them at once.
 
 ### Damaged files
 

@@ -158,6 +158,20 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
   looks first.
 - **Today's loss** after a split counts from the price of the day before in new shares, so a split is neither a
   loss nor a gain.
+- **Yahoo may name a split late.** Until it does, the account shows a loss or gain that is none, and the daily
+  loss limit can refuse a buy because of it. An order sent before that is not corrected, so on the day of a split
+  check the quantity yourself.
+- **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
+  on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
+- **An order that finds the split is not sent,** and neither is one that was typed before another program, such
+  as `run` or the desk, had corrected the account. Its quantity may be for old shares: check what you hold now
+  and send it again.
+- **The average cost** can be off by a tiny rounding after a split that leaves fractions of a share, such as
+  899.999973 instead of 900. Cash and the number of shares are not touched by that.
+- `order status` lists fills as they were made, in old shares. The dashboard, `watch --portfolio --paper` and
+  `statusbar --paper` only read the account, so they show old shares until another command has corrected it.
+- **`run`** loads its prices again and starts the strategy anew, because its averages were made of old
+  prices. It does so too when a share is split that the rules only look at. Positions and orders carry on.
 
 ## New symbols
 
@@ -181,20 +195,6 @@ stockwise order rename ZOMATO.NS ETERNAL.NS
   company. If the price differs a lot, or the old symbol still has a price, it says so: check that before you
   agree.
 - Your settings file is not changed. If it has the old symbol, you are told where.
-- **Yahoo may name a split late.** Until it does, the account shows a loss or gain that is none, and the daily
-  loss limit can refuse a buy because of it. An order sent before that is not corrected, so on the day of a split
-  check the quantity yourself.
-- **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
-  on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
-- **An order that finds the split is not sent,** and neither is one that was typed before another program, such
-  as `run` or the desk, had corrected the account. Its quantity may be for old shares: check what you hold now
-  and send it again.
-- **The average cost** can be off by a tiny rounding after a split that leaves fractions of a share, such as
-  899.999973 instead of 900. Cash and the number of shares are not touched by that.
-- `order status` lists fills as they were made, in old shares. The dashboard, `watch --portfolio --paper` and
-  `statusbar --paper` only read the account, so they show old shares until another command has corrected it.
-- **`run`** loads its prices again and starts the strategy anew, because its averages were made of old
-  prices. It does so too when a share is split that the rules only look at. Positions and orders carry on.
 
 ## Run
 

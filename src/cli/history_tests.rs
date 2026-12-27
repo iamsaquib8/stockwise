@@ -30,6 +30,8 @@ struct Venue {
     idle: Vec<i64>,
     /// The venue has no day of this range, both ends included.
     without: Option<(i64, i64)>,
+    /// So many answers lack those days, and later ones have them. `None` for all.
+    short_answers: Option<usize>,
     /// Days with an open that is twice the high.
     odd: Vec<i64>,
     /// No day has a volume, as for a fund.
@@ -96,6 +98,10 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
         return ("200 OK", format!("[{}]", rows.join(",")));
     }
     let (p1, p2) = (param("period1"), param("period2"));
+    if venue.short_answers == Some(0) {
+        venue.without = None;
+    }
+    venue.short_answers = venue.short_answers.map(|n| n.saturating_sub(1));
     let days: Vec<i64> = ((p1 / DAY)..=today())
         .filter(|d| (p1..p2).contains(&(d * DAY)))
         .filter(|d| venue.without.is_none_or(|(a, b)| !(a..=b).contains(d)))
@@ -339,6 +345,45 @@ async fn a_symbol_that_is_another_share_now_does_not_continue_the_saved_prices()
         let aside = std::fs::read_dir(v.0.join("set-aside")).map_or(0, Iterator::count);
         assert_eq!(aside, usize::from(tag == "reused"));
     }
+}
+
+#[tokio::test]
+async fn one_short_answer_does_not_cost_the_saved_prices() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("short");
+    let id: InstrumentId = "ACME.NS".parse().unwrap();
+    let day = SegmentKind::Bars1d;
+    sync(&router, &v.1, &id, day, days_ago(400), days_ago(300))
+        .await
+        .unwrap();
+    let saved = || v.1.read_bars(&id, day, i64::MIN, i64::MAX).unwrap();
+    let before = saved();
+    {
+        let mut venue = venue.lock().unwrap();
+        venue.without = Some((0, today() - 51));
+        venue.short_answers = Some(1);
+    }
+    let error = run(&router, &v.1, &id, 400).await.unwrap_err();
+    assert!(error.to_string().contains("not the same"), "{error:#}");
+    assert_eq!(saved(), before);
+    assert!(!v.0.join("set-aside").exists());
+    // Nothing counts as loaded that is not there, so the next try fills it.
+    run(&router, &v.1, &id, 400).await.unwrap();
+    assert_days(&v.1, &id, 400);
+
+    // While the feed is in doubt, a test still runs on what is saved.
+    let v = TempVault::new("short-test");
+    sync(&router, &v.1, &id, day, days_ago(400), days_ago(300))
+        .await
+        .unwrap();
+    {
+        let mut venue = venue.lock().unwrap();
+        venue.without = Some((0, today() - 51));
+        venue.short_answers = Some(1);
+    }
+    let (from, to) = (Some(days_ago(400)), Some(now_ns()));
+    let bars = load_bars(&router, &v.1, &id, day, from, to).await.unwrap();
+    assert_eq!(bars, before);
 }
 
 #[tokio::test]
