@@ -632,6 +632,64 @@ fn settles_late(by: LimitedBy, len_ns: i64) {
     );
 }
 
+/// Strategies on different bar sizes can trade the same share in one account. The bar of the one says nothing
+/// about the volume that limits an order of the other.
+#[test]
+fn a_bar_of_another_size_settles_no_order() {
+    let id = "AAPL";
+    let minutes = |n: i64| n * MINUTE_NS;
+    // Tuesday to Friday of one week, so that a week can begin with a day.
+    let bar = |from_ns: i64, len_ns: i64| Bar {
+        instrument: inst(id),
+        open_ts_ns: from_ns,
+        close_ts_ns: from_ns + len_ns - 1,
+        open: px(dec!(100)),
+        high: px(dec!(100)),
+        low: px(dec!(100)),
+        close: px(dec!(100)),
+        volume: dec!(1000),
+    };
+    let open = open_ns(0);
+    let (quarter, hour) = (bar(open, minutes(15)), bar(open, minutes(60)));
+    let (day, week) = (
+        bar(open, minutes(390)),
+        bar(open, 3 * DAY_NS + minutes(390)),
+    );
+    for (by, own, others) in [
+        (LimitedBy::Part(15), &quarter, [&hour, &day, &week]),
+        (LimitedBy::Part(60), &hour, [&quarter, &day, &week]),
+        (LimitedBy::Day, &day, [&quarter, &hour, &week]),
+        (LimitedBy::Week, &week, [&quarter, &hour, &day]),
+    ] {
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        let (usd, none) = (Currency::USD, BTreeMap::new());
+        paper.deposit(Money::new(dec!(100_000), usd)).unwrap();
+        let before = bar(open_ns(-1), minutes(390));
+        let costs = CostModel {
+            size: OrderSize::from_bars([&before]).map(|s| s.limited(by)),
+            ..CostModel::none()
+        };
+        let order = market("run-1-s-1", id, Buy, 300);
+        paper
+            .submit_for_next_price(&order, px(dec!(100)), usd, &costs, &risk(), &none, open)
+            .unwrap();
+        for other in others {
+            let got = paper.on_volume([other.clone()], false, &risk(), &none, week.close_ts_ns);
+            assert_eq!(got.unwrap(), [], "{by:?} {other:?}");
+        }
+        let got = paper.on_volume([own.clone()], false, &risk(), &none, week.close_ts_ns);
+        let got = got.unwrap();
+        let [
+            ExecutionEvent::Filled(fill),
+            ExecutionEvent::Cancelled { .. },
+        ] = &got[..]
+        else {
+            panic!("{by:?} {got:?}");
+        };
+        assert_eq!(fill.fill_qty.as_decimal(), dec!(100), "{by:?}");
+    }
+}
+
 /// A summer session in Sydney runs from 23:00 to 05:12 UTC, so it has two dates and is still one day.
 #[test]
 fn a_session_through_midnight_utc_is_one_day() {

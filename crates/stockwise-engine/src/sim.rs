@@ -3,7 +3,7 @@
 //! Backtests own one. Paper trading loads one from its database for each operation, so both
 //! accept, refuse, fill and expire orders by the same rules.
 
-use crate::calendar::{is_long, week_start};
+use crate::calendar::{LONGEST_INTRADAY_BAR_NS, is_long, week_start};
 use crate::costs::{CostModel, PriceList, most_payable};
 use crate::dividends::{DividendBook, DividendPayment, pay};
 use crate::error::{EngineError, RiskRejectReason};
@@ -665,15 +665,16 @@ impl SimBroker {
         out: &mut Vec<ExecutionEvent>,
     ) -> bool {
         let instrument = order.order.instrument.clone();
+        let by = order.limited_by().unwrap_or(LimitedBy::Day);
         let minute = match event {
-            MarketEvent::Bar(bar) if is_whole(order.limited_by(), bar) => {
-                return self.meet_whole_bar(order, bar, (now_ns, opened_ns), out);
-            }
-            MarketEvent::Bar(minute) => Some(minute),
+            MarketEvent::Bar(bar) => match says(by, bar) {
+                Says::All => return self.meet_whole_bar(order, bar, (now_ns, opened_ns), out),
+                Says::Nothing => return true,
+                Says::Some => Some(bar),
+            },
             _ => None,
         };
         let first_ts_ns = first_price_ts_ns(event);
-        let by = order.limited_by().unwrap_or(LimitedBy::Day);
         let period = period_of(by, &instrument, first_ts_ns);
         let priced_in = |order: &WaitingOrder| {
             let priced = order.priced()?;
@@ -1905,12 +1906,39 @@ fn period_of(by: LimitedBy, instrument: &InstrumentId, ts_ns: i64) -> i64 {
     }
 }
 
-/// Whether `bar` has all the volume that limits an order, and not only a part of it.
-const fn is_whole(by: Option<LimitedBy>, bar: &Bar) -> bool {
+/// What a bar says about the volume that limits an order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Says {
+    /// All of it, so the bar settles the order.
+    All,
+    /// A part of it.
+    Some,
+    /// Nothing: it is the bar of a strategy on another size. The minutes and the bar of its own size count.
+    Nothing,
+}
+
+/// What `bar` says to an order that is limited `by` the volume of its own period.
+fn says(by: LimitedBy, bar: &Bar) -> Says {
+    let span_ns = bar.close_ts_ns.saturating_sub(bar.open_ts_ns);
+    let (minute, of_session) = (span_ns <= MINUTE_NS, span_ns <= LONGEST_INTRADAY_BAR_NS);
     match by {
-        Some(LimitedBy::Bar) => true,
-        Some(LimitedBy::Week) => is_long(bar),
-        _ => bar.close_ts_ns.saturating_sub(bar.open_ts_ns) > MINUTE_NS,
+        LimitedBy::Bar if minute || !of_session => Says::All,
+        LimitedBy::Day if minute => Says::Some,
+        LimitedBy::Day if !of_session && !is_long(bar) => Says::All,
+        LimitedBy::Week if is_long(bar) => Says::All,
+        LimitedBy::Week if minute || !of_session => Says::Some,
+        LimitedBy::Part(_) if minute => Says::Some,
+        LimitedBy::Part(minutes) => {
+            let hours = Hours::of(&bar.instrument);
+            let span_ns = i64::from(minutes) * MINUTE_NS;
+            let part = hours.and_then(|hours| hours.part(bar.open_ts_ns, span_ns));
+            if part == Some((bar.open_ts_ns, bar.close_ts_ns.saturating_add(1))) {
+                Says::All
+            } else {
+                Says::Nothing
+            }
+        }
+        _ => Says::Nothing,
     }
 }
 
