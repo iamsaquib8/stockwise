@@ -2,13 +2,16 @@
 
 use crate::cli::holdings::trades::Trade;
 use anyhow::Result;
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveTime};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use stockwise_engine::PriceList;
 use stockwise_engine::returns::{Charge, DatedTrade, LeftOut, plain_name};
 use stockwise_types::{InstrumentId, Side};
+
+/// In UTC. A day of trading in India lies around it.
+const NOON_IN_INDIA: NaiveTime = NaiveTime::from_hms_opt(6, 30, 0).unwrap();
 
 #[derive(Default)]
 pub(super) struct Saved {
@@ -46,7 +49,9 @@ impl Saved {
         let charge = match trade.charges {
             Some(known) => Charge::Known(known),
             None => {
-                let delivery = list.for_instrument(&instrument);
+                let noon = trade.date.and_time(NOON_IN_INDIA).and_utc();
+                let noon_ns = noon.timestamp_nanos_opt().unwrap_or(i64::MAX);
+                let delivery = list.for_instrument(&instrument).at(noon_ns);
                 let charges = |value| delivery.charges(trade.side, value).total().round_dp(2);
                 Charge::Estimated(if list == PriceList::Zerodha {
                     // Its file has a line for each part of an order, and it takes the depository charge once
@@ -79,6 +84,47 @@ impl Saved {
         match self.left_out.iter_mut().find(|(_, known)| *known == one) {
             Some((first, _)) => *first = day.min(*first),
             None => self.left_out.push((day, one)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BSE takes less from 1 January 2027 on, and a trade counts with the charge of its own day.
+    #[test]
+    fn estimated_charges_go_by_the_day_of_the_trade() {
+        let paid = |list, day: &str| {
+            let trade = Trade {
+                id: "1".into(),
+                date: day.parse().unwrap(),
+                time: None,
+                side: Side::Buy,
+                isin: "INE000A00001".into(),
+                symbol: "MADEUP.BO".into(),
+                name: "Made up".into(),
+                exchange: "BSE".into(),
+                quantity: dec!(1000),
+                price: dec!(100),
+                value: dec!(100000),
+                currency: "INR".into(),
+                charges: None,
+            };
+            let mut saved = Saved::default();
+            saved.add(&trade, list).unwrap();
+            match saved.trades[0].charge {
+                Charge::Estimated(charge) => charge,
+                ref other => panic!("{other:?}"),
+            }
+        };
+        // Worked out by hand: 0.75 rupees less, and 18% GST on them.
+        for (list, before, after) in [
+            (PriceList::Zerodha, dec!(119.54), dec!(118.66)),
+            (PriceList::Groww, dec!(143.14), dec!(142.26)),
+        ] {
+            assert_eq!(paid(list, "2026-12-31"), before);
+            assert_eq!(paid(list, "2027-01-01"), after);
         }
     }
 }

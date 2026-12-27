@@ -31,8 +31,8 @@ fn aapl() -> InstrumentId {
 /// Open and close of a share on a day.
 fn hours_of(symbol: &str, on: &str) -> (i64, i64) {
     let id: InstrumentId = symbol.parse().unwrap();
-    let (_, open, close) = session(&id, i64::from(day(on).to_epoch_days())).unwrap();
-    (open, close)
+    let hours = hours::session_ns(&id, i64::from(day(on).to_epoch_days())).unwrap();
+    (hours.start, hours.end)
 }
 
 /// A market with every weekday but the holidays.
@@ -66,7 +66,11 @@ impl Feed {
         let days = day("2026-10-01").iter_days().take(120);
         let days = days.filter(|d| self.holidays.iter().all(|h| day(h) != *d));
         let days = days.filter(|d| self.idle.iter().all(|h| day(h) != *d));
-        let days = days.filter_map(|d| session(id, i64::from(d.to_epoch_days())));
+        let days = days.filter(|d| d.weekday().number_from_monday() < 6);
+        let days = days.map(|d| {
+            let (open, close) = hours_of(id.symbol(), &d.to_string());
+            (d, open, close)
+        });
         days.filter(|(_, open, _)| *open <= self.now_ns).collect()
     }
 }
@@ -129,10 +133,10 @@ impl MarketFeed for Feed {
         };
         let mut bars: Vec<Bar> = (100..)
             .zip(self.traded(id))
-            .filter(|(_, (d, _, close))| {
-                *close <= self.now_ns && self.late.is_none_or(|late| day(late) != *d)
-            })
+            .filter(|(_, (d, ..))| self.late.is_none_or(|late| day(late) != *d))
             .map(|(n, (_, open, close))| bar(open, close, n, dec!(1000)))
+            // As Yahoo's feed: in India only once the close is final.
+            .filter(|b| hours::is_final_day(b, self.now_ns))
             .collect();
         for idle in &self.idle {
             let (open, close) = hours_of(id.symbol(), idle);
@@ -160,6 +164,7 @@ impl Drop for Home {
 struct Start<'a> {
     name: &'a str,
     symbols: &'a [&'a str],
+    resolution: &'a str,
     once: bool,
     at: &'a str,
     traded: &'a [&'a str],
@@ -175,6 +180,7 @@ impl Default for Start<'_> {
         Self {
             name: "sma-cross",
             symbols: &["AAPL"],
+            resolution: "1d",
             once: true,
             at: "",
             traded: &[],
@@ -217,7 +223,15 @@ impl Home {
         let spec = spec.with_symbols(&ids);
         let risk = WorkspaceConfig::default().risk;
         let started_ns = at(start.at);
-        let mut settings = Settings::of(started_ns, start.name, None, None, &spec, "1d", risk);
+        let mut settings = Settings::of(
+            started_ns,
+            start.name,
+            None,
+            None,
+            &spec,
+            start.resolution,
+            risk,
+        );
         settings.once = start.once;
         let mut lines = vec![Line::Start(settings)];
         for (days, traded) in [(start.late, false), (start.traded, true)] {
@@ -739,6 +753,89 @@ async fn looking_changes_no_file() {
     // Nobody is kept from the shares either.
     drop(_on);
     assert!(Days::claim(&dir, "sma-cross", &ids).unwrap().is_some());
+}
+
+/// Normal trading in India ends at 15:30, which is 10:00 UTC, and `run` decides at 16:00.
+#[tokio::test]
+async fn an_indian_day_is_over_when_run_can_decide_on_it() {
+    let start = |at, traded, late, seen| Start {
+        symbols: &["INFY.NS"],
+        once: false,
+        at,
+        traded,
+        late,
+        seen: Some(seen),
+        ..Start::default()
+    };
+    let (early, late) = ("2026-12-28T10:15:00Z", "2026-12-28T10:35:00Z");
+    let on = |traded| start("2026-12-22T03:00:00Z", traded, &[], "2026-12-28T10:14:00Z");
+    let home = Home::with_account("india-on");
+    home.start(on(&WEEK));
+    for (now, behind, newest) in [(early, false, "2026-12-24"), (late, true, "2026-12-28")] {
+        let (json, text) = home.see(&Feed::at(now)).await;
+        assert_eq!(json["behind"], behind, "{now}: {text}");
+        let share = &json["strategies"][0]["shares"][0];
+        assert_eq!(share["newest_finished_day"], newest);
+        assert_eq!(share["missed_days"], json!([]), "{now}: {text}");
+    }
+    home.start(on(&[
+        "2026-12-22",
+        "2026-12-23",
+        "2026-12-24",
+        "2026-12-28",
+    ]));
+    let (json, _) = home.see(&Feed::at(late)).await;
+    assert_eq!(json["behind"], false, "{json:#}");
+
+    // Started at 15:45, it is in time for that day.
+    let home = Home::with_account("india-start");
+    let monday: &[&str] = &["2026-12-28"];
+    let started = |traded, late| start(early, traded, late, "2026-12-28T10:30:00Z");
+    home.start(started(&[], &[]));
+    for (now, behind) in [("2026-12-28T10:20:00Z", false), (late, true)] {
+        let (json, text) = home.see(&Feed::at(now)).await;
+        assert_eq!(json["behind"], behind, "{now}: {text}");
+        assert_eq!(json["strategies"][0]["last_decided_day"], Value::Null);
+    }
+    home.start(started(monday, &[]));
+    let (json, _) = home.see(&Feed::at(late)).await;
+    assert_eq!(json["behind"], false, "{json:#}");
+    assert_eq!(json["strategies"][0]["last_decided_day"], "2026-12-28");
+    // And a day that it lets pass is missed.
+    home.start(started(&[], monday));
+    let (json, _) = home.see(&Feed::at("2026-12-29T09:00:00Z")).await;
+    assert_eq!(
+        json["strategies"][0]["missed_days"],
+        json!(monday),
+        "{json:#}"
+    );
+}
+
+/// A minute from just before the start is not one that it let pass. The 30 minutes are for days.
+#[tokio::test]
+async fn a_minute_before_the_start_in_india_makes_no_missed_day() {
+    let home = Home::with_account("india-minutes");
+    let minute = Line::Bar(Seen {
+        symbol: "AUTO:INFY.NS".into(),
+        open_ns: at("2026-12-28T05:19:00Z"),
+        close_ns: at("2026-12-28T05:20:00Z") - 1,
+        traded: false,
+        orders: Vec::new(),
+    });
+    // From 11:00 to 11:10 in India.
+    home.start(Start {
+        symbols: &["INFY.NS"],
+        resolution: "1m",
+        once: false,
+        at: "2026-12-28T05:30:00Z",
+        stopped: Some("2026-12-28T05:40:00Z"),
+        more: vec![minute],
+        ..Start::default()
+    });
+    let (json, text) = home.see(&Feed::at("2026-12-28T06:20:00Z")).await;
+    let s = &json["strategies"][0];
+    assert_eq!(s["missed_days"], json!([]), "{text}");
+    assert_eq!(s["behind"], false, "{text}");
 }
 
 #[test]

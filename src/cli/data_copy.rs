@@ -263,6 +263,10 @@ impl Draft {
             Ok(copied) => self.add("saved_signals", usize::from(copied)),
             Err(why) => self.lacks("your saved signals", &why),
         }
+        match self.database(&places.account.with_file_name("alerts.db"), "alerts.db") {
+            Ok(copied) => self.add("alert_notes", usize::from(copied)),
+            Err(why) => self.lacks("the notes of which alerts were told", &why),
+        }
         if let Some(folder) = &places.holdings {
             let files = self.files(folder, "holdings", "json")?;
             self.add("holdings", files);
@@ -444,6 +448,7 @@ fn human(report: &Report) -> String {
             "run_notes" => ("notes of `run`", "files"),
             "paper_account" => ("paper account", ""),
             "saved_signals" => ("saved signals", ""),
+            "alert_notes" => ("alerts that were told", ""),
             "holdings" => ("imported holdings and trades", "files"),
             "reports" => ("reports", "files"),
             "settings" => ("settings", ""),

@@ -1,5 +1,6 @@
 //! Pure application state, sorting, exact `Decimal` P&L helpers, and key handling for the TUI desk.
 
+use crate::search::SearchLine;
 use crate::totals::{FxRates, Totals, comparable_values};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rust_decimal::Decimal;
@@ -445,6 +446,8 @@ pub enum DeskCommand {
     SelectInstrument(InstrumentId),
     /// Force an immediate refresh of quotes, bars, and order book.
     RefreshNow,
+    /// Ask whether this share exists. The answer goes to [`DeskState::looked_up`].
+    LookUp(InstrumentId),
 }
 
 /// Complete state snapshot rendered by `crate::ui::draw`.
@@ -518,6 +521,14 @@ pub struct DeskState {
     pub fx: FxRates,
     /// Wall-clock time of this frame, from which ages are measured.
     pub now_ns: i64,
+    /// The line to find a share, while it is open. Then every letter goes into it.
+    pub search: Option<SearchLine>,
+    /// What was searched for last, for the next match.
+    pub(crate) last_search: String,
+    /// The share that was asked for with Enter, until another key is pressed.
+    pub(crate) looking_for: Option<InstrumentId>,
+    /// The group with the shares that were looked up.
+    pub(crate) found_group: Option<usize>,
     /// Signal for the runner event loop to exit cleanly.
     pub should_quit: bool,
 }
@@ -560,6 +571,10 @@ impl DeskState {
             order_sizes: BTreeMap::new(),
             fx: FxRates::default(),
             now_ns: 0,
+            search: None,
+            last_search: String::new(),
+            looking_for: None,
+            found_group: None,
             should_quit: false,
         }
     }
@@ -1097,6 +1112,11 @@ impl DeskState {
         if self.order_ticket.is_some() {
             return self.handle_ticket_key(key);
         }
+        // Whoever goes on is not moved to the share when the answer comes.
+        self.looking_for = None;
+        if self.search.is_some() {
+            return self.handle_search_key(key);
+        }
         // What was said about the last key does not belong to this one.
         self.status_line.clear();
 
@@ -1169,6 +1189,10 @@ impl DeskState {
             KeyCode::Char('a') | KeyCode::Char('A') => self.toggle_account(),
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 self.open_order_ticket();
+                None
+            }
+            KeyCode::Char('/') => {
+                self.open_search();
                 None
             }
             KeyCode::Char('!') => {

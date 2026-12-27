@@ -74,6 +74,7 @@ quotes once instead.
 | `[` `]` | Previous or next tab |
 | `Tab` / `Shift+Tab` | Next or previous watch group |
 | `j` `k`, arrows | Move |
+| `/` | [Find a share](#find-a-share) by typing |
 | `Enter` | Chart for the selected symbol |
 | `s` | Change sort order |
 | `o` | Paper order ticket (`Esc` closes it). Needs a live price |
@@ -81,6 +82,18 @@ quotes once instead.
 | `!` | Halt or allow new trades (the kill switch) |
 | `r` | Refresh now |
 | `q`, `Ctrl+C` | Quit |
+
+### Find a share
+
+Press `/` and type a part of a symbol, such as `bank`. The desk goes to the first share that contains it: in the group on
+screen first, then in the others.
+
+- **`Enter`** stays there, **`Esc`** goes back to where you were. `/` and `Enter` without a letter goes to the next match.
+- **While the line is open, every letter goes into it.** `q`, `o`, `!`, `s` and the digits do nothing else then. Only
+  `Ctrl+C` still quits.
+- **A share that is in no list:** type its exact symbol, such as `INFY.NS`, and press `Enter`. If a price source knows it, it
+  gets a price and a chart in the group "Looked up" until you close the desk. Your settings file is not changed. An
+  unknown symbol is told and not added.
 
 ## watch
 
@@ -108,6 +121,17 @@ Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For other n
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
 without a price or a current exchange rate is named and left out of the total. It takes no symbols.
 
+`OF TOTAL` is how much of your money is in each holding: its part of the total in your configured `currency`
+(`pct_of_total` in `--json` and `--csv`).
+
+- A holding that is left out of the total has no percent. The others are then percents of the rest, and the text says so.
+- A share counts once with all that you hold of it, also when you typed one part and imported another. NSE and
+  BSE are two listings with their own prices, so `INFY.NS` and `INFY.BO` are two lines.
+- A short position has no percent and does not change those of the others: they are parts of what you own. The
+  total itself does count what you owe.
+- With `--paper` they are parts of the open positions, without the cash. What your broker's server reports has
+  percents of its own total.
+
 Prices of NSE and BSE shares can come from [your own broker](brokers.md#quotes-from-your-broker), and `--portfolio` and
 `dashboard` can also show [what your broker holds](brokers.md#holdings-at-your-broker), apart from your own holdings.
 Both need a setting.
@@ -115,7 +139,8 @@ Both need a setting.
 ## Alerts
 
 StockWise can tell you about prices, paper orders, risk limits and lost price feeds. It does so only while
-a command runs.
+a command runs. To get price alerts without leaving a window open, let the computer start
+[`alert check`](#check-your-alerts-once) now and then.
 
 ### Triggers you write
 
@@ -136,6 +161,61 @@ stockwise watch COINBASE:BTC-USD --stream --alert "COINBASE:BTC-USD imbalance > 
 
 An alert fires once, and again only after the condition was clearly false. When a feed has no bid
 and ask, or no order book, StockWise says so.
+
+### Check your alerts once
+
+```bash
+stockwise alert check --dry-run     # shows what it would tell
+stockwise alert check
+```
+
+This checks every `[[alerts]]` of your settings once, sends what is new to the targets under its `notify`, and ends.
+StockWise installs nothing: your own cron, launchd or systemd starts it, such as every 5 minutes.
+
+```toml
+[[alerts]]
+when = "INFY.NS > 1700"
+notify = ["slack"]
+```
+
+- **Told once.** What was told is kept in `alerts.db` beside `paper.db`. While the condition stays true, the next checks
+  say nothing. It is told again after a check at which it was clearly false (0.1% back past the level), and a percent
+  change also in the next session.
+- **It sees only the prices at the time of a check.** A price that is past the level for a minute between two checks is
+  missed. `watch --stream` sees it.
+- **`crosses` compares with the check before.** The first check only takes note of the price, and says so.
+- **Old prices.** The last price of a day that came after the check before is judged once, also when the market is closed,
+  and the message says when it was made. The same price is never told twice. For Indian shares such a price
+  need not be the day's close, which can come from the auction that ends at 15:40.
+- **A percent change** counts for prices of regular trading only. The last one of them counts also when the check comes
+  after the close. A price from before the open or after hours does not.
+- **Daily indicators** are judged on finished days only, and on every day since the check before.
+- **`spread` and `imbalance`** need a stream, so they are named and left out.
+- **A message that does not go out** is sent by the next check, with the time when it happened. If a target took a
+  message but its reply got lost, it gets it twice, with the same `id` for a webhook.
+- **Two checks at the same time** send one message.
+- **`watch --stream` keeps no notes**, so it can tell the same thing a second time.
+
+| Exit code | What it means |
+|---|---|
+| 0 | Every alert was checked, and every message went out. Whether something was told is in the output (`result` and `sent` with `--json`) |
+| 1 | A price source did not answer, an alert cannot be judged, or a message did not go out. The output names it. The other alerts were checked and told |
+| 2 | The command was typed wrong |
+
+With cron, on a computer that is set to Indian time. The first two lines are for Indian shares, from 9:15 to a last check
+at 16:00. The other two are for US shares, whose hours move by one hour with summer time there, so the lines cover both:
+
+```text
+*/5 9-15 * * 1-5      /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+0 16 * * 1-5          /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+*/5 19-23 * * 1-5     /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+*/5 0-2 * * 2-6       /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+```
+
+Each start checks all your alerts, whichever market is open. cron starts in no particular folder and may not reach your
+keyring: put the settings into `config.toml` in your [config directory](#configuration) or name them with
+`--config`, and see [what else holds for a start by the computer](paper.md#signal-check-once-a-day). Send yourself a test
+first, with `stockwise alert test slack`.
 
 ### What StockWise tells you by itself
 
@@ -227,6 +307,8 @@ attention. It refreshes every 5 seconds while its tab is visible. `--json` print
   sentence.
 - **Something needs attention when** a price, symbol or exchange rate is missing, one holding is 40%
   or more of the total, a holding moved 3% or more, or it is 20% or more below what you paid.
+- **The percent beside a holding** is its part of the total, by [the same rules as in `watch --portfolio`](#watch).
+  The 40% above is this number.
 - **Paper limits come from the risk checks themselves.** The page only looks at the paper account: it
   changes nothing in it, fills no order, and never adds paper money to your holdings.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
@@ -678,6 +760,7 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
+| `stockwise order trades` | `--strategy <NAME>`, `--symbols <LIST>`, `--from <DAY>`, `--to <DAY>`. Every paper trade and what it earned. See [Paper trades](paper.md#what-each-trade-earned) |
 | `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
 | `stockwise order confirm [ID]` | Shows an order that an AI app prepared and sends it to your [Alpaca practice account](brokers.md#your-alpaca-practice-account) after you type a code. Without an ID it lists the waiting ones |
@@ -799,7 +882,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `alerts.db` (alerts that were told), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.

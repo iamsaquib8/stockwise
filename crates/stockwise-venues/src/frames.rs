@@ -14,10 +14,10 @@ use anyhow::{Result, anyhow};
 use rust_decimal::Decimal;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use stockwise_bus::hours::Hours;
+use stockwise_bus::hours::{Hours, close_final_ns, day_start_ns, session_day};
 use stockwise_engine::LimitedBy;
 use stockwise_engine::calendar::{trading_day, week_start};
-use stockwise_types::{Bar, InstrumentId};
+use stockwise_types::{Bar, InstrumentId, MarketEvent};
 use stockwise_vault::{SegmentKind, Vault, series_key};
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
@@ -298,20 +298,55 @@ impl TimeFrame {
     /// Whether the last bar has ended and nothing of it can still come.
     fn is_over(self, id: &InstrumentId, end: i64, last: &Bar, known: Known) -> bool {
         if self == Self::W1 {
-            let final_day = end / DAY_NS - 1;
-            // Without a bar of Friday it may be a holiday, or late. By noon on Saturday in UTC, all of
-            // Friday's sessions have been over for many hours.
-            let settled = if id.is_crypto_pair() {
-                end + HOUR_NS
-            } else {
-                end + DAY_NS / 2
-            };
-            return trading_day(id, last.open_ts_ns) >= final_day
-                || settled <= known.now.min(known.to);
+            // Without a bar of its last day that may be a holiday, or late, or a day nobody asked for.
+            return trading_day(id, last.open_ts_ns) >= end / DAY_NS - 1
+                || (last_moment(id, end) <= known.to && settled_ns(id, end) <= known.now);
         }
         end - 1 <= known.to
             && end <= known.now
             && (last.open_ts_ns >= end - MINUTE_NS || end + LATE_MINUTE_NS <= known.now)
+    }
+
+    /// From when on a strategy can decide on the finished `bar`: once its close can be the official one. A week
+    /// whose last days had no trading is over later, because nobody could know sooner that its last trading day
+    /// was the last one.
+    #[must_use]
+    pub fn decidable_ns(self, bar: &Bar) -> i64 {
+        let (id, close_ns) = (&bar.instrument, bar.close_ts_ns);
+        match self {
+            Self::D1 => close_final_ns(id, bar.open_ts_ns, close_ns),
+            Self::W1 => {
+                let end = (self.key(id, bar.open_ts_ns) + 7) * DAY_NS;
+                if session_day(id, close_ns) >= end / DAY_NS - 1 {
+                    // By the open of its last day, which a week does not say.
+                    close_final_ns(id, close_ns - HOUR_NS, close_ns)
+                } else {
+                    settled_ns(id, end)
+                }
+            }
+            _ => close_ns,
+        }
+    }
+
+    /// The last moment of the days that `bar` stands for. For a week that is its last day also when there was
+    /// no trading on it: who asks for prices up to here gets the same weeks of another symbol.
+    #[must_use]
+    pub fn last_moment(self, bar: &Bar) -> i64 {
+        if self != Self::W1 {
+            return bar.close_ts_ns;
+        }
+        let end = (self.key(&bar.instrument, bar.open_ts_ns) + 7) * DAY_NS;
+        last_moment(&bar.instrument, end).max(bar.close_ts_ns)
+    }
+
+    /// The latest [`Self::last_moment`] of the bars in `events`.
+    #[must_use]
+    pub fn last_of(self, events: &[MarketEvent]) -> Option<i64> {
+        let last = events.iter().map(|event| match event {
+            MarketEvent::Bar(bar) => self.last_moment(bar),
+            _ => event.ts_ns(),
+        });
+        last.max()
     }
 
     /// One bar out of `group`, which is not empty.
@@ -428,6 +463,21 @@ impl TimeFrame {
         }
         Ok(())
     }
+}
+
+/// When a week that ends before `end`, a midnight in UTC, is over without a bar of its last day. By noon on
+/// Saturday in UTC, all of Friday's sessions have been over for many hours.
+fn settled_ns(id: &InstrumentId, end: i64) -> i64 {
+    if id.is_crypto_pair() {
+        end + HOUR_NS
+    } else {
+        end + DAY_NS / 2
+    }
+}
+
+/// The last moment, at the exchange of `id`, of the last day of a week that ends before `end`.
+fn last_moment(id: &InstrumentId, end: i64) -> i64 {
+    day_start_ns(id, end / DAY_NS - 1) + DAY_NS - 1
 }
 
 /// What the saved bars given to [`TimeFrame::build`] stand for.
@@ -789,6 +839,19 @@ mod tests {
             ..known(LATER)
         };
         assert_eq!(count(&bars[..6], cut), 1);
+        // One that ends on Good Friday has the week before it, once that is known to be over.
+        let friday = |now| Known {
+            to: at("2026-04-04T00:00:00Z") - 1,
+            ..known(now)
+        };
+        assert_eq!(count(&bars[..4], friday(LATER)), 1);
+        assert_eq!(count(&bars[..4], friday("2026-04-04T11:59:00Z")), 0);
+        // One that ends on Thursday has not: nobody asked for Friday.
+        let thursday = Known {
+            to: at("2026-04-03T00:00:00Z") - 1,
+            ..known(LATER)
+        };
+        assert_eq!(count(&bars[..4], thursday), 0);
         // One that begins on Wednesday has the next week only. Whether a first Tuesday follows a holiday is
         // not known without the day the prices were asked from.
         assert_eq!(count(&bars[2..8], known(LATER)), 1);
@@ -850,6 +913,63 @@ mod tests {
         let built = times(TimeFrame::W1, bars, known(LATER));
         assert_eq!(built[0], pair("11-02 03:45", "11-06 09:45"));
         assert_eq!(built[1], pair("11-08 12:45", "11-13 09:45"));
+    }
+
+    /// Whoever asks for the days that a week stands for gets the same week of another symbol, and it can be
+    /// decided on when the builder first gives it.
+    #[test]
+    fn a_week_before_a_holiday_says_until_when_it_goes_and_when_it_is_known() {
+        for (symbol, opens, decidable) in [
+            // Good Friday was on 3 April 2026.
+            (
+                "VOD.L",
+                ["2026-04-01T07:00:00Z", "2026-04-02T07:00:00Z"],
+                "2026-04-04T12:00:00Z",
+            ),
+            (
+                "AAPL",
+                ["2026-04-01T13:30:00Z", "2026-04-02T13:30:00Z"],
+                "2026-04-04T12:00:00Z",
+            ),
+            (
+                "BHP.AX",
+                ["2026-03-31T23:00:00Z", "2026-04-01T23:00:00Z"],
+                "2026-04-04T12:00:00Z",
+            ),
+            // No price of Sunday.
+            (
+                "BTC-USD",
+                ["2026-04-03T00:00:00Z", "2026-04-04T00:00:00Z"],
+                "2026-04-06T01:00:00Z",
+            ),
+        ] {
+            let mut bars = days(symbol, &["2026-03-23T14:00:00Z"]);
+            bars.extend(days(symbol, &opens));
+            let built = TimeFrame::W1.build(bars.clone(), known(LATER)).unwrap();
+            let last = built.last().unwrap();
+            assert_eq!(last.close_ts_ns, bars[2].close_ts_ns, "{symbol}");
+            assert_eq!(TimeFrame::W1.decidable_ns(last), at(decidable), "{symbol}");
+            let to = TimeFrame::W1.last_moment(last);
+            let weeks = |to, now| {
+                let known = Known {
+                    from: None,
+                    to,
+                    now,
+                };
+                TimeFrame::W1.build(bars.clone(), known).unwrap().len()
+            };
+            assert_eq!(weeks(to, at(decidable)), built.len(), "{symbol}");
+            assert_eq!(weeks(to, at(decidable) - 1), built.len() - 1, "{symbol}");
+            assert_eq!(
+                weeks(last.close_ts_ns, at(LATER)),
+                built.len() - 1,
+                "{symbol}"
+            );
+        }
+        // Other sizes end with their close.
+        let day = &days("AAPL", &["2026-04-02T13:30:00Z"])[0];
+        assert_eq!(TimeFrame::D1.last_moment(day), day.close_ts_ns);
+        assert_eq!(TimeFrame::H1.decidable_ns(day), day.close_ts_ns);
     }
 
     #[test]

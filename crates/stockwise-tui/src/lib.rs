@@ -4,12 +4,14 @@ pub mod app;
 mod feeds;
 mod fit;
 pub mod runner;
+mod search;
 mod status;
 pub mod totals;
 pub mod ui;
 
 pub use app::{DeskCommand, DeskState, DeskTab, OrderTicket, SortOrder, WatchGroupState, WatchRow};
 pub use runner::{handle_submit_order, run_desk};
+pub use search::SearchLine;
 pub use totals::{FxRates, Total, Totals};
 pub use ui::draw;
 

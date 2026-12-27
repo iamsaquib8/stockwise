@@ -470,6 +470,9 @@ async fn starts_once_a_day_made_the_same_trades() {
     assert!(list(market, "only_backtest").is_empty(), "{out:#}");
 }
 
+#[path = "new_charge_tests.rs"]
+mod new_charge;
+
 /// Two evenings without a start.
 #[tokio::test(start_paused = true)]
 async fn a_day_that_run_once_missed_is_named_as_late() {
@@ -767,4 +770,34 @@ async fn a_pause_is_the_reason_of_the_trades_it_left_out() {
     for trade in buys {
         assert_eq!(trade["reason"], "the strategy was paused then", "{out:#}");
     }
+}
+
+/// `run` stops on the evening of Thursday, and Friday is a holiday. Nobody can know then that the week is over,
+/// so it is not compared.
+#[tokio::test(start_paused = true)]
+async fn a_week_that_was_not_over_when_run_stopped_is_not_compared() {
+    let mut days = frames::weekly_days(40);
+    let holiday = at("2026-04-03T13:30:00Z");
+    days.retain(|b| b.open_ts_ns != holiday);
+    let weeks = frames::weeks(&days);
+    let short = weeks
+        .iter()
+        .position(|w| w.close_ts_ns < holiday && w.close_ts_ns + 3 * DAY_NS > holiday)
+        .unwrap();
+    let session = frames::by_week(&days);
+    let soon = |n: usize| weeks[n].close_ts_ns + 2 * MINUTE_NS;
+    let count = async |tag: &str, to: i64| {
+        let db = Db::new(&format!("compare-short-week-{tag}"));
+        let past = start(&db, &session, QUICK, soon(1), to).await;
+        let out = compared(&db, vec![past], &weeks);
+        (
+            out["bars"].as_u64().unwrap(),
+            out["bars_traded"].as_u64().unwrap(),
+        )
+    };
+    let whole = u64::try_from(short - 2).unwrap();
+    // The weeks after the start and before the short one, then that one as well.
+    assert_eq!(count("thursday", soon(short)).await, (whole, whole));
+    let saturday = at("2026-04-04T13:00:00Z");
+    assert_eq!(count("saturday", saturday).await, (whole + 1, whole + 1));
 }

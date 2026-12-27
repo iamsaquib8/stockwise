@@ -8,7 +8,7 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::pause::{PAUSED, Pause, Pauses};
 use crate::cli::report::short;
-use crate::cli::run_log::{self, Past};
+use crate::cli::run_log::{self, Past, Seen};
 use crate::cli::{OutputFormat, bhavcopy, csv_escape, history, paper, runtime};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
@@ -519,6 +519,22 @@ impl Chosen {
             // It may still be on, and wait for a bar that has just ended.
             None => (last.last_ns - late_ns(frame)).max(decided.unwrap_or(i64::MIN)),
         }
+    }
+}
+
+impl Chosen {
+    /// Whether `run` could know by `end_ns` that the week of `bar` was over. A week before a holiday has its last
+    /// price long before that.
+    fn could_know(&self, frame: TimeFrame, bar: &Bar, end_ns: i64) -> bool {
+        let key = |id: &InstrumentId, open_ns| (id.canonical(), frame.key(id, open_ns));
+        let own = key(&bar.instrument, bar.open_ts_ns);
+        let seen = |seen: &Seen| {
+            let id = seen.symbol.parse::<InstrumentId>();
+            id.is_ok_and(|id| key(&id, seen.open_ns) == own)
+        };
+        frame != TimeFrame::W1
+            || frame.decidable_ns(bar) <= end_ns
+            || self.starts.iter().any(|past| past.bars.iter().any(seen))
     }
 }
 
@@ -1036,7 +1052,9 @@ pub(super) fn compare(
     let spec = settings.spec()?.with_references(references);
     let start_ns = chosen.start_ns();
     let end_ns = chosen.end_ns(frame);
-    let compared = |b: &&Bar| b.close_ts_ns > start_ns && b.close_ts_ns <= end_ns;
+    let compared = |b: &&Bar| {
+        b.close_ts_ns > start_ns && b.close_ts_ns <= end_ns && chosen.could_know(frame, b, end_ns)
+    };
     let all: Vec<&Bar> = prices
         .iter()
         .flat_map(|p| &p.bars)
@@ -1176,7 +1194,8 @@ impl Test<'_> {
             }
             bars.extend(one.bars);
         }
-        bars.retain(|b| b.close_ts_ns <= self.end_ns);
+        let (frame, end_ns) = (self.frame, self.end_ns);
+        bars.retain(|b| b.close_ts_ns <= end_ns && self.chosen.could_know(frame, b, end_ns));
         // As in a backtest: those that end together keep the order of the symbols.
         bars.sort_by_key(|b| b.close_ts_ns);
         let tested = bars.split_off(bars.partition_point(|b| b.close_ts_ns <= self.start_ns));

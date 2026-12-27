@@ -858,6 +858,13 @@ async fn the_account_and_the_notes_of_run_are_only_read() {
 
 #[tokio::test]
 async fn a_weekly_run_is_on_for_the_days_of_its_weeks() {
+    // Without a bar of the next week that one counts too, and with a bar that came too late it does not.
+    for (missed, last) in [(false, "2026-11-13"), (true, "2026-11-08")] {
+        weekly_days_on(missed, last);
+    }
+}
+
+fn weekly_days_on(missed: bool, last: &str) {
     let folder = std::env::temp_dir().join(format!("sw-month-weeks-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).unwrap();
@@ -877,12 +884,21 @@ async fn a_weekly_run_is_on_for_the_days_of_its_weeks() {
         traded: true,
         orders: Vec::new(),
     }));
-    // It ends now, long after. Without its bar the next week counts, and no other one.
+    if missed {
+        log.add(&Line::Bar(Seen {
+            symbol: id.to_string(),
+            open_ns: ns(day("2026-11-09")),
+            close_ns: ns(day("2026-11-13")) + 1,
+            traded: false,
+            orders: Vec::new(),
+        }));
+    }
+    // It ends now, long after. No later week counts.
     drop(log);
     let facts = read(&account).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
     let on = &facts.runs.runs[0].on[&id];
-    let (first, last) = (day("2026-11-02"), day("2026-11-13"));
+    let (first, last) = (day("2026-11-02"), day(last));
     let want: BTreeSet<_> = first.iter_days().take_while(|d| *d <= last).collect();
     assert_eq!(*on, want);
 }

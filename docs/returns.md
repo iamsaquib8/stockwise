@@ -19,7 +19,8 @@ noticed. Shares in India only, in rupees.
   Charges are taken off.
 - **Charges** come from your broker's file. The files of Groww and Zerodha have none, so StockWise estimates them
   with the [delivery charges of that broker](methodology.md#costs) and says for how many trades. It
-  uses today's price list for old trades too. Zerodha's [price list](https://zerodha.com/charges) has the depository
+  uses today's price list for old trades too. Only the [new charge of BSE](methodology.md#costs) from 1 January
+  2027 goes by the day of the trade. Zerodha's [price list](https://zerodha.com/charges) has the depository
   charge "per scrip" and for any quantity. StockWise counts it once for each share and day on which you sold it,
   however many trades that took.
 - **Trades at two brokers are counted together.** The same share at both is one line, and each trade has the charges of

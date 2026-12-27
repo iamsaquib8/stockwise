@@ -102,7 +102,7 @@ struct Waiting {
 /// The days of a share that its market has finished, as far as its prices say.
 #[derive(Debug, Clone, Default)]
 struct Finished {
-    /// With the end of trading.
+    /// With the time from which `run` can decide on them.
     days: BTreeMap<NaiveDate, i64>,
     /// Why there may be a newer one.
     doubt: Option<String>,
@@ -251,8 +251,8 @@ fn newest_session(id: &InstrumentId, now_ns: i64) -> Option<(NaiveDate, i64)> {
     })
 }
 
-/// Day, open and end of trading on a day counted from 1970-01-01. `None` on a weekend and when the hours are
-/// not known.
+/// Day, open and end of a day counted from 1970-01-01. It ends when `run` can decide on it, in India some time
+/// after normal trading. `None` on a weekend and when the hours are not known.
 fn session(id: &InstrumentId, day: i64) -> Option<(NaiveDate, i64, i64)> {
     let date = NaiveDate::from_epoch_days(i32::try_from(day).ok()?)?;
     if id.is_crypto_pair() {
@@ -262,7 +262,8 @@ fn session(id: &InstrumentId, day: i64) -> Option<(NaiveDate, i64, i64)> {
         return None;
     }
     let session = hours::session_ns(id, day)?;
-    Some((date, session.start, session.end))
+    let end_ns = hours::close_final_ns(id, session.start, session.end);
+    Some((date, session.start, end_ns))
 }
 
 /// The open of the first session after `day`, if no holiday comes in between.
@@ -282,7 +283,10 @@ async fn finished(
     let answer = feed.fetch_history(id, "1d", from_ns, now_ns).await?;
     let mut bars = answer.bars;
     bars.extend(answer.unofficial);
-    let day = |b: &Bar| (local_date(id, b.open_ts_ns), b.close_ts_ns);
+    let day = |b: &Bar| {
+        let end_ns = hours::close_final_ns(id, b.open_ts_ns, b.close_ts_ns);
+        (local_date(id, b.open_ts_ns), end_ns)
+    };
     let listed: BTreeSet<NaiveDate> = bars.iter().map(|b| day(b).0).collect();
     leave_out_idle(id, SegmentKind::Bars1d, &[], &answer.odd, &mut bars);
     let mut days: BTreeMap<NaiveDate, i64> = bars.iter().map(day).collect();
@@ -369,7 +373,13 @@ fn share(
             if bar.traded {
                 decided.insert(day);
             } else {
-                late.insert(day, (bar.close_ns, past.settings.once));
+                // Only the close of a day can still change.
+                let end_ns = if daily(past) {
+                    hours::close_final_ns(id, bar.open_ns, bar.close_ns)
+                } else {
+                    bar.close_ns
+                };
+                late.insert(day, (end_ns, past.settings.once));
             }
         }
     }
