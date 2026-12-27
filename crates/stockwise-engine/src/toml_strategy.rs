@@ -193,6 +193,11 @@ impl TomlStrategySpec {
         self
     }
 
+    /// The symbols that the rules look at with `of`, which need not be traded.
+    pub fn reference_symbols(&self) -> Result<Vec<InstrumentId>, EngineError> {
+        Ok(rules::references(&self.rule_text())?.0)
+    }
+
     /// Let the strategy sell short, if its file says so. Only a backtest knows what that costs and when a
     /// broker would end it, and only with the settings of [`Self::config`]. Everywhere else [`Self::build`]
     /// refuses such a file.
@@ -242,11 +247,6 @@ impl TomlStrategySpec {
             Some(why) => Err(EngineError::InvalidStrategySpec(why)),
             None => Ok(()),
         }
-    }
-
-    /// The symbols that the rules look at with `of`, which need not be traded.
-    pub fn reference_symbols(&self) -> Result<Vec<InstrumentId>, EngineError> {
-        Ok(rules::references(&self.rule_text())?.0)
     }
 
     /// Bars needed of each of [`Self::reference_symbols`] before every condition can hold.
