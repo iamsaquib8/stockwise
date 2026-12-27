@@ -216,6 +216,19 @@ pub(super) fn saved_trades(folder: &Path) -> Result<Vec<(Broker, Vec<trades::Tra
     Ok(all)
 }
 
+/// The imported trades of every broker for the chart of the desk, as they were made.
+pub(super) fn chart_trades(folder: &Path) -> Result<Vec<stockwise_tui::ChartTrade>> {
+    let mut all = Vec::new();
+    for (broker, trades) in saved_trades(folder)? {
+        for trade in trades {
+            all.push(trades::for_chart(&trade).with_context(|| {
+                format!("`{}` is damaged", trades::path(folder, broker).display())
+            })?);
+        }
+    }
+    Ok(all)
+}
+
 /// Every share whose number does not follow from `trades`; `None` without imported holdings of `broker`.
 pub(super) fn differences(
     folder: &Path,
