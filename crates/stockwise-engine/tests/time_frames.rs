@@ -3,12 +3,12 @@
 
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use stockwise_bus::EventEnvelope;
+use stockwise_bus::{EventEnvelope, SimulatedClock};
 use stockwise_engine::benchmark::assess;
 use stockwise_engine::{
-    CostModel, DividendSet, FillModel, FillTiming, ReplayConfig, ReplayResult, Strategy,
-    StrategyContext, TomlStrategySpec, resolve_strategy_spec, run_cpcv, run_replay,
-    run_walk_forward,
+    CostModel, DividendSet, FillModel, FillTiming, OrderTerms, PortfolioLedger, ReplayConfig,
+    ReplayResult, SimBroker, Strategy, StrategyContext, TomlStrategySpec, resolve_strategy_spec,
+    run_cpcv, run_replay, run_walk_forward, step,
 };
 use stockwise_types::{
     Bar, Currency, Dividend, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
@@ -339,4 +339,85 @@ fn a_loss_of_a_whole_week_counts_for_the_daily_limit() {
     let (fills, refused) = run([100, 100, 94, 94]);
     assert_eq!(fills, 1);
     assert!(refused.keys().next().unwrap().contains("max daily loss"));
+}
+
+/// `step` gives a broker one bar after the other, without the opens that a backtest shows it first.
+#[test]
+fn a_dividend_inside_a_week_is_the_same_bar_by_bar() {
+    let events: Vec<_> = (0..5)
+        .map(|n| week("KO", n, dec!(100), dec!(100)))
+        .collect();
+    let cfg = cfg(vec![Dividend {
+        instrument: id("KO"),
+        ex_ns: (MONDAY + 16) * DAY + OPEN,
+        amount: dec!(2),
+    }]);
+    for orders in [
+        vec![(1, Side::Buy, 10)],
+        vec![(0, Side::Buy, 10), (1, Side::Sell, 10)],
+        vec![(2, Side::Buy, 10)],
+        vec![(0, Side::Buy, 10), (2, Side::Sell, 10)],
+    ] {
+        let mut ledger = PortfolioLedger::new();
+        ledger.deposit(cfg.initial_cash).unwrap();
+        let terms = OrderTerms::Fixed {
+            currency: Currency::USD,
+            cost_model: Box::new(cfg.cost_model.clone()),
+        };
+        let broker = SimBroker::new(ledger, cfg.risk_limits, terms, cfg.fill_timing, false);
+        let mut broker = broker
+            .unwrap()
+            .with_dividends(&cfg.dividends.dividends)
+            .with_fill_model(cfg.fill_model, &[]);
+        let (mut strategy, mut seq) = (Script(orders.clone(), 0), 0);
+        let clock = SimulatedClock::new(events[0].ts_ns());
+        for event in &events {
+            clock.advance_to(event.ts_ns()).unwrap();
+            step(&mut strategy, &mut broker, event, &clock, &mut seq).unwrap();
+        }
+        let paid: Decimal = broker.dividend_payments().iter().map(|p| p.cash).sum();
+        let want = script(&events, &cfg, &orders).total_dividends;
+        assert_eq!(paid, want, "{orders:?}");
+    }
+}
+
+/// The share has no price of the first Monday, and the index has.
+#[test]
+fn the_index_covers_the_same_weeks_as_the_share() {
+    let tuesday = {
+        let from = (MONDAY + 1) * DAY + OPEN;
+        bar(
+            "KO",
+            from,
+            from + 3 * DAY + 390 * MINUTE,
+            dec!(100),
+            dec!(100),
+        )
+    };
+    let rest = (1..4).map(|n| week("KO", n, dec!(100), dec!(100)));
+    let events: Vec<_> = std::iter::once(tuesday).chain(rest).collect();
+    let cfg = cfg(Vec::new());
+    let result = script(&events, &cfg, &[]);
+    let index = |weeks: std::ops::Range<i64>| {
+        let bars = weeks.map(|n| week("^GSPC", n, dec!(100) + Decimal::from(n * 10), dec!(200)));
+        let bars = bars.map(|event| match event {
+            MarketEvent::Bar(bar) => bar,
+            _ => unreachable!(),
+        });
+        assess(&result, &events, &cfg, Ok(bars.collect()), 0, 0, Vec::new()).unwrap()
+    };
+    let seen = index(-2..6).index.unwrap();
+    assert_eq!(seen.equity_curve.len(), 4);
+    // From the open of the first week on, at 100.
+    assert!(
+        (seen.total_return_pct - 100.0).abs() < 1e-6,
+        "{}",
+        seen.total_return_pct
+    );
+    // An index without one of the weeks is not compared, and that is said.
+    for short in [1..4, 0..3] {
+        let seen = index(short);
+        assert_eq!(seen.index, None);
+        assert!(seen.index_note.unwrap().contains("do not cover"));
+    }
 }

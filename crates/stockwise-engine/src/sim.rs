@@ -25,7 +25,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use stockwise_bus::hours::Hours;
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
@@ -293,7 +293,7 @@ pub enum OrderTerms {
 
 impl OrderTerms {
     fn of(&self, instrument: &InstrumentId, now_ns: i64) -> (Currency, CostModel) {
-        match self {
+        let (currency, cost_model) = match self {
             Self::Fixed {
                 currency,
                 cost_model,
@@ -310,7 +310,8 @@ impl OrderTerms {
                     list.unwrap_or_default().for_instrument(instrument),
                 )
             }
-        }
+        };
+        (currency, cost_model.at(now_ns))
     }
 }
 
@@ -637,21 +638,35 @@ impl SimBroker {
         let before = out.len();
         waits[n] = self.meet_by_volume(&mut waiting[n], event, times, out);
         self.ahead = Ahead::default();
-        // The others of this share get that much less of the same volume.
-        for filled in &out[before..] {
-            let ExecutionEvent::Filled(fill) = filled else {
+        let others = waiting.iter_mut().enumerate();
+        let others = others.filter(|(other, _)| *other != n && waits[*other]);
+        take_volume(&out[before..], event, others.map(|(_, order)| order));
+    }
+
+    /// [`Self::on_price`] for the orders that only reduce a position. The others do not see the price and go
+    /// on waiting.
+    pub(crate) fn on_price_for_exits(
+        &mut self,
+        price: &NewPrice,
+        now_ns: i64,
+    ) -> Vec<ExecutionEvent> {
+        let (mut out, mut stay) = (Vec::new(), Vec::new());
+        let mut rest = VecDeque::from(std::mem::take(&mut self.waiting));
+        // One at a time: after a fill, the next may no longer be an exit.
+        while let Some(order) = rest.pop_front() {
+            let own = order.order.instrument == *price.event.instrument();
+            if !own || !self.is_exit(&order) {
+                stay.push(order);
                 continue;
-            };
-            let others = waiting.iter_mut().enumerate().filter(|(other, w)| {
-                *other != n && waits[*other] && w.order.instrument == fill.instrument
-            });
-            for (_, other) in others {
-                let of = other.limited_by().map(|by| volume_key(by, event));
-                if let (Some(of), Some(size)) = (of, &mut other.cost_model.size) {
-                    size.take(of, fill.fill_qty.as_decimal());
-                }
             }
+            self.waiting = vec![order];
+            let got = self.on_price(price, now_ns);
+            take_volume(&got, &price.event, stay.iter_mut().chain(&mut rest));
+            out.extend(got);
+            stay.append(&mut self.waiting);
         }
+        self.waiting = stay;
+        out
     }
 
     fn ahead_of(&self, n: usize, waiting: &[WaitingOrder], waits: &[bool]) -> Ahead {
@@ -1267,9 +1282,11 @@ impl SimBroker {
     /// Cash that a buy at `at_ns` may spend. Sales and dividends of the same moment do not count yet:
     /// the orders of one open fill one after the other, so the answer would depend on their order.
     fn free_cash(&self, currency: Currency, at_ns: i64) -> Option<Decimal> {
-        // Fills are in the order they were made. An order that filled at a bar's open can follow one
-        // that filled at an earlier close, so look a day further back than needed.
-        let recent = |ts_ns: i64| ts_ns >= at_ns.saturating_sub(NS_PER_UTC_DAY);
+        // Fills are in the order they were booked. An order that filled at a bar's open can follow one
+        // that filled at an earlier close, so look a day further back than needed. On paper an order whose
+        // prices came days late can follow any other, so there all of them count.
+        let recent =
+            |ts_ns: i64| !self.today.complete || ts_ns >= at_ns.saturating_sub(NS_PER_UTC_DAY);
         let fills = self.ledger.fills.iter().rev();
         let cash = fills
             .take_while(|f| recent(f.ts_ns))
@@ -2027,6 +2044,30 @@ const fn once_reached(order_type: OrderType) -> OrderType {
     }
 }
 
+/// Leave that much less of the volume of `event` to the `others` of the same share as `filled` took.
+fn take_volume<'a>(
+    filled: &[ExecutionEvent],
+    event: &MarketEvent,
+    others: impl Iterator<Item = &'a mut WaitingOrder>,
+) {
+    let fills = || {
+        filled.iter().filter_map(|event| match event {
+            ExecutionEvent::Filled(fill) => Some(fill),
+            _ => None,
+        })
+    };
+    for other in others {
+        let Some(of) = other.limited_by().map(|by| volume_key(by, event)) else {
+            continue;
+        };
+        for fill in fills().filter(|fill| fill.instrument == other.order.instrument) {
+            if let Some(size) = &mut other.cost_model.size {
+                size.take(of, fill.fill_qty.as_decimal());
+            }
+        }
+    }
+}
+
 /// The order as a market order for `qty`, to check a fill at its real price.
 fn as_market(order: &OpenOrder, qty: Qty) -> OrderIntent {
     OrderIntent::Submit {
@@ -2053,9 +2094,15 @@ impl Broker for SimBroker {
             self.current = Some(event.clone());
             return Ok(std::mem::take(&mut self.untold));
         }
+        // As with bars that begin together: what is held over the close before counts first, then the orders
+        // meet the open, and then comes what went ex later in the bar.
         self.pay_dividends(event, now_ns)?;
+        let mut shown = Shown::new(event.clone(), now_ns);
+        self.open(std::slice::from_mut(&mut shown));
         self.pay_dividends_within(event)?;
-        Ok(Self::on_market(self, event, now_ns))
+        self.close(&mut shown);
+        self.current = Some(shown.seen);
+        Ok(shown.executions)
     }
 
     fn submit(

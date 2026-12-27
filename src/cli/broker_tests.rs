@@ -310,6 +310,9 @@ async fn holdings_of_the_broker_are_named_and_apart() {
     assert_eq!(json["error"], Value::Null);
     assert_eq!(json["holdings"][1]["quantity"], "8");
     assert_eq!(json["holdings"][1]["source"], "openalgo");
+    // 2 and 8 shares at one price, of what the broker holds alone.
+    assert_eq!(json["holdings"][0]["pct_of_total"], "20");
+    assert!(text.contains("   80.0% "), "{text}");
 
     let refused = Held {
         shares: Err("no".into()),
@@ -318,17 +321,24 @@ async fn holdings_of_the_broker_are_named_and_apart() {
     assert_eq!(refused.json()["value"], Value::Null);
 }
 
-/// Every file below `folder` that has `text` in its name or its content. One that is gone when it is read
-/// belongs to another test, which runs at the same time.
+/// Every file below `folder` that has `text` in its name or its content.
 fn files_with(folder: &std::path::Path, text: &str) -> Vec<std::path::PathBuf> {
     let (mut open, mut found) = (vec![folder.to_path_buf()], Vec::new());
     while let Some(folder) = open.pop() {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let path = entry.path();
-            let has = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).contains(text);
+            let name = path.to_string_lossy().contains(text);
             if path.is_dir() {
                 open.push(path);
-            } else if path.to_string_lossy().contains(text) || std::fs::read(&path).is_ok_and(has) {
+                continue;
+            }
+            let content = match std::fs::read(&path) {
+                Ok(content) => content,
+                // Other tests use the folder at the same time.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => panic!("{}: {err}", path.display()),
+            };
+            if name || String::from_utf8_lossy(&content).contains(text) {
                 found.push(path);
             }
         }

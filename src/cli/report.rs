@@ -6,11 +6,12 @@ use crate::cli::history::{self, BarQuery, Loaded};
 use crate::cli::quotes::utc_time;
 use crate::cli::{OutputFormat, csv_escape, report_html};
 use anyhow::{Context, Result};
-use chrono::DateTime;
+use chrono::{DateTime, Datelike, NaiveDate};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use stockwise_bus::hours;
 use stockwise_engine::benchmark::{
     Assessment, Benchmark, covers_window, display_money, index_name, market_index, timing_sentence,
     total_return_index,
@@ -227,6 +228,29 @@ impl Run {
         )
     }
 
+    /// The day to ask for so that the same bars are tested. A week that ended before a holiday counts only when
+    /// its last day was asked for too.
+    fn last_day(&self) -> String {
+        let last = self.opens.values().max().zip(self.ids.first());
+        match last.filter(|_| self.frame == TimeFrame::W1) {
+            Some((open_ns, id)) => {
+                let day = self.frame.key(id, *open_ns) + 6;
+                let day = i32::try_from(day).ok().and_then(NaiveDate::from_epoch_days);
+                day.map_or_else(|| self.period().1, |day| day.to_string())
+            }
+            None => self.period().1,
+        }
+    }
+
+    /// The year that the value at the close `ts_ns` belongs to. A week can begin in the year before.
+    pub(super) fn year(&self, ts_ns: i64) -> i32 {
+        let close = self.ids.first().filter(|_| self.frame == TimeFrame::W1);
+        close.map_or_else(
+            || DateTime::from_timestamp_nanos(self.opened(ts_ns)).year(),
+            |id| hours::session_date(id, ts_ns).year(),
+        )
+    }
+
     pub(super) fn symbols(&self) -> Vec<String> {
         self.ids.iter().map(|id| short(&id.to_string())).collect()
     }
@@ -265,7 +289,8 @@ impl Run {
         let name = Path::new(self.args.strategy.trim())
             .file_name()
             .map_or_else(|| self.spec.name.clone(), |n| n.to_string_lossy().into());
-        let (from, to) = self.period();
+        let (from, _) = self.period();
+        let to = self.last_day();
         let mut words = vec!["stockwise".to_string(), "backtest".into(), name];
         words.extend(["--symbols".into(), self.symbols().join(",")]);
         words.extend(["--from".into(), from, "--to".into(), to]);
@@ -400,7 +425,7 @@ pub async fn index_bars(
             _ => None,
         })
     };
-    let last = events.iter().map(MarketEvent::ts_ns).max();
+    let last = frame.last_of(events);
     if let Some(better) = total_return_index(symbol).filter(|_| total_return)
         && let Ok(id) = better.parse()
         && let Ok(Loaded {

@@ -6,9 +6,10 @@ use stockwise_engine::{
     CostModel, CutOrder, DividendSet, FillModel, FillTiming, resolve_strategy_spec, run_cpcv,
     run_replay, run_replay_after, split_warmup,
 };
-use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits, Side};
+use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits, Side, Tick};
 use stockwise_vault::SegmentKind;
-use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed};
+use stockwise_venues::frames::Known;
+use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, VenueError, YahooFeed};
 
 const DAY: i64 = 86_400_000_000_000;
 
@@ -754,4 +755,123 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     save(&path, &output, &run, 6);
     assert_eq!(read(&path), None);
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Weeks around the new year, the last one before a Friday without trading.
+#[test]
+fn a_weekly_report_can_be_repeated_and_counts_a_week_in_the_year_it_closed() {
+    let (output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let at = |time: &str| {
+        let time = DateTime::parse_from_rfc3339(time).unwrap();
+        time.timestamp_nanos_opt().unwrap()
+    };
+    let weeks = [
+        ("2025-12-22T14:30:00Z", "2025-12-26T21:00:00Z"),
+        ("2025-12-29T14:30:00Z", "2026-01-02T21:00:00Z"),
+        ("2026-03-30T13:30:00Z", "2026-04-02T20:00:00Z"),
+    ];
+    let weeks = weeks.map(|(open, close)| (at(close) - 1, at(open)));
+    let years = |run: &Run| weeks.map(|(close, _)| run.year(close));
+    run.opens = weeks.into();
+    run.frame = TimeFrame::D1;
+    assert_eq!(years(&run), [2025, 2025, 2026]);
+    assert!(run.command().contains("--from 2025-12-22 --to 2026-03-30 "));
+    run.frame = TimeFrame::W1;
+    assert_eq!(years(&run), [2025, 2026, 2026]);
+    // Good Friday is asked for too, or the last week would not be over. The report names the last trading day.
+    let command = run.command();
+    assert!(
+        command.contains("--from 2025-12-22 --to 2026-04-03 "),
+        "{command}"
+    );
+    assert_eq!(run.period().1, "2026-04-02");
+    drop(output);
+}
+
+/// Has the days of every symbol that are given to it.
+struct Days(Vec<i64>);
+
+#[async_trait::async_trait]
+impl MarketFeed for Days {
+    fn id(&self) -> &str {
+        "made-up"
+    }
+
+    async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        Err(VenueError::Disconnected(format!("no quote of {id}")))
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        unreachable!("the index is asked for by its days")
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        id: &InstrumentId,
+        _: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let days = self
+            .0
+            .iter()
+            .filter(|open| (from_ns..=to_ns).contains(*open));
+        Ok(days.map(|open| daily(id, *open)).collect())
+    }
+}
+
+fn daily(id: &InstrumentId, open_ts_ns: i64) -> Bar {
+    let price = Price::try_new(dec!(100)).unwrap();
+    Bar {
+        instrument: id.clone(),
+        open_ts_ns,
+        close_ts_ns: open_ts_ns + 13 * DAY / 48 - 1,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: dec!(1),
+    }
+}
+
+/// The last week of the test ends on a Thursday, because Friday was a holiday.
+#[tokio::test]
+async fn the_index_has_the_last_week_also_before_a_holiday() {
+    let first = DateTime::parse_from_rfc3339("2026-03-16T13:30:00Z").unwrap();
+    let first = first.timestamp_nanos_opt().unwrap();
+    let days = (0..18).filter(|n| n % 7 < 5).map(|n| first + n * DAY);
+    let feed = Days(days.collect());
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let own: Vec<Bar> = feed.0.iter().map(|open| daily(&id, *open)).collect();
+    let known = Known::of(TimeFrame::W1, None, None);
+    let weeks = TimeFrame::W1.build(own, known).unwrap();
+    assert_eq!(weeks.len(), 3);
+    let events: Vec<MarketEvent> = weeks.into_iter().map(MarketEvent::Bar).collect();
+    let dir = std::env::temp_dir().join(format!("sw-index-weeks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let vault = Vault::open(&dir).unwrap();
+    let ids = std::slice::from_ref(&id);
+    let index = index_bars(
+        &feed,
+        &vault,
+        ids,
+        TimeFrame::W1,
+        &events,
+        false,
+        &mut Vec::new(),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let index = index.unwrap();
+    let ends = |bars: Vec<&Bar>| bars.iter().map(|b| b.close_ts_ns).collect::<Vec<_>>();
+    let own = events.iter().filter_map(|e| match e {
+        MarketEvent::Bar(bar) => Some(bar),
+        _ => None,
+    });
+    assert_eq!(ends(index.iter().collect()), ends(own.collect()));
 }

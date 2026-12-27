@@ -226,6 +226,42 @@ async fn a_bse_order_says_that_some_groups_cost_more() {
         .unwrap();
     assert_eq!(report.symbol, "BSE:INFY");
     assert!(human(&report).contains("some share groups"));
+    assert!(human(&report).contains("this uses 0.00375%"));
+}
+
+/// Worked out by hand for 100,000 rupees. BSE's rate is another one from 1 January 2027 in India.
+#[tokio::test]
+async fn a_bse_order_pays_the_rate_of_its_day_to_the_paisa() {
+    const NEW_YEAR: i64 = 1_798_741_800 * 1_000_000_000;
+    // STT 100 and SEBI 0.10 on both sides, stamp duty 15 on the buy, 15.34 for the depository on the sale, and
+    // 18% GST on SEBI's and the exchange's 3.75 or 3 rupees.
+    for (now_ns, pct, exchange, buy_fees, sell_fees) in [
+        (
+            NEW_YEAR - 1,
+            "0.00375%",
+            dec!(3.75),
+            dec!(119.54),
+            dec!(119.88),
+        ),
+        (NEW_YEAR, "0.003%", dec!(3), dec!(118.66), dec!(119.00)),
+    ] {
+        let order = async |side| {
+            let input = preview(&[
+                ("exchange", "BSE"),
+                ("quantity", "100"),
+                ("price", "1000"),
+                ("transaction_type", side),
+            ]);
+            let feed = Feed(Some(dec!(1000)));
+            check(&limits(), &input, &feed, now_ns).await.unwrap()
+        };
+        let (buy, sell) = (order("BUY").await, order("SELL").await);
+        assert_eq!(buy.order_value, dec!(100000));
+        assert_eq!(buy.charges.exchange, exchange);
+        assert_eq!((buy.fees, sell.fees), (buy_fees, sell_fees));
+        assert_eq!(buy.cost_to_sell, Some(sell_fees));
+        assert!(human(&buy).contains(&format!("this uses {pct}")));
+    }
 }
 
 #[tokio::test]

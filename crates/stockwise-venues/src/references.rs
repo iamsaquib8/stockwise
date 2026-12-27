@@ -33,6 +33,19 @@ pub struct Needed {
     frame: TimeFrame,
 }
 
+/// A symbol that the rules look at has too short a history for bars of this size.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the rules need {needed} {size} bars of {symbol} from before the test, and its prices give {ready}"
+)]
+pub struct TooFewBars {
+    pub needed: usize,
+    /// Such as "weekly".
+    pub size: &'static str,
+    pub symbol: String,
+    pub ready: usize,
+}
+
 impl Needed {
     /// What the rules of `spec` need for a test over `events`, or `None` without bars to test.
     pub fn new(
@@ -48,7 +61,7 @@ impl Needed {
         let warmup = spec.reference_warmup_bars();
         Some(Self {
             from: opens.min()?,
-            end: events.iter().map(MarketEvent::ts_ns).max()?,
+            end: frame.last_of(events)?,
             lead_ns: frame.lead_ns(lead_bars(warmup)),
             warmup,
             frame,
@@ -63,11 +76,13 @@ impl Needed {
         let (warmup, mut warnings) = (self.warmup, Vec::new());
         let ready = bars.iter().filter(|b| b.close_ts_ns < self.from).count();
         if ready < warmup && self.frame.is_built() {
-            bail!(
-                "the rules need {warmup} {} bars of {} from before the test, and its prices give {ready}",
-                self.frame.adjective(),
-                name(id)
-            );
+            return Err(TooFewBars {
+                needed: warmup,
+                size: self.frame.adjective(),
+                symbol: name(id),
+                ready,
+            }
+            .into());
         }
         if ready < warmup {
             warnings.push(format!(
