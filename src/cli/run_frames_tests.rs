@@ -354,3 +354,22 @@ fn the_newest_week_ends_on_friday_and_that_of_a_coin_on_sunday() {
     let coin = newest(&Session::ALWAYS, "BTC-USD", "2026-06-08T00:00:00Z");
     assert_eq!(coin, week("06-01 00:00", "06-08 00:00"));
 }
+
+/// New York closes at 13:00, and nothing trades in the last three minutes.
+#[tokio::test(start_paused = true)]
+async fn the_last_bar_before_an_early_close_is_decided_on() {
+    let day = swinging(minutes(AAPL, 0, 1), 5, 0);
+    let close = at("2026-06-01T17:00:00Z");
+    let thin: Vec<Bar> = day.into_iter().take(207).collect();
+    let mut session = by_hour(&thin);
+    session.frame = Some(TimeFrame::M5);
+    session.hours = Some((thin[0].open_ts_ns, close));
+    let bars = TimeFrame::M5.build(thin, KNOWN).unwrap();
+    assert_eq!(bars[41].close_ts_ns + 1, close);
+    let db = Db::new("early-close");
+    let end = close + 35 * MINUTE_NS;
+    let said = session.run(&db, quick(), soon(&bars, 37), end).await;
+    let decided = decisions(&said);
+    assert_eq!(decided.len(), 4, "{said:#?}");
+    assert!(decided[3].starts_with("2026-06-01 16:55 UTC"), "{said:#?}");
+}

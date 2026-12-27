@@ -661,10 +661,13 @@ impl Session {
                     .filter_map(|day| Some((self.on_day(day - days)?.0, self.on_day(day)?.1)))
                     .find(|(_, end)| *end <= now_ns)
             }
-            // Half days and holidays have no bars there.
-            _ => frame
-                .newest(id, now_ns)
-                .filter(|(open, _)| self.contains(*open)),
+            // After an early close no bar begins any more, and the last one before it stays the newest.
+            _ => {
+                let newest = frame.newest(id, now_ns);
+                let mut bars =
+                    std::iter::successors(newest, |(open, _)| frame.newest(id, *open)).take(100);
+                bars.find(|(open, _)| self.contains(*open))
+            }
         }
     }
 
