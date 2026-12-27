@@ -2,6 +2,7 @@
 
 mod alerts;
 pub mod bhavcopy;
+mod broker;
 mod compare;
 pub mod complete;
 pub mod config;
@@ -142,6 +143,8 @@ pub struct VenueStatus {
     pub login: Option<LoginState>,
     /// When the saved login expires, if known.
     pub login_expires_at: Option<DateTime<Utc>>,
+    /// Which quotes come from here with the settings in use. Set by [`name_quotes`].
+    pub quotes: Option<&'static str>,
 }
 
 /// Output format selected via global `--json` / `--csv` flags.
@@ -758,9 +761,37 @@ pub fn list_venues(backend: &dyn SecretBackend, now: DateTime<Utc>) -> Vec<Venue
                 backend: backend_name,
                 login: login.map(|l| l.state),
                 login_expires_at: login.and_then(|l| l.expires_at),
+                quotes: None,
             }
         })
         .collect()
+}
+
+/// Say in `statuses` which source `watch`, `statusbar` and `dashboard` take their quotes from.
+fn name_quotes(statuses: &mut [VenueStatus], cfg: &WorkspaceConfig) {
+    let chosen = cfg.broker_quotes;
+    let saved = |s: &VenueStatus| s.id == "openalgo" && s.status == "configured";
+    let ready = chosen && cfg.openalgo_url.is_some() && statuses.iter().any(saved);
+    for status in statuses {
+        status.quotes = match status.id {
+            "openalgo" if ready => Some("NSE and BSE shares"),
+            "openalgo" if chosen => Some(
+                "nothing yet: it is chosen, and `stockwise venue test openalgo` says what is missing",
+            ),
+            "keyless_quotes" if ready => Some("everything else, and when openalgo fails"),
+            "keyless_quotes" => Some("everything"),
+            _ => None,
+        };
+    }
+}
+
+/// [`list_venues`] with the settings in use. Settings that cannot be read do not stop it.
+fn venues_now(config: Option<&Path>) -> Vec<VenueStatus> {
+    let mut statuses = list_venues(&OsKeyring, Utc::now());
+    if let Ok(cfg) = load_config(config) {
+        name_quotes(&mut statuses, &cfg);
+    }
+    statuses
 }
 
 /// Register a single MCP host or list all 14 supported hosts relative to `home`.
@@ -850,8 +881,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Venue {
             action: VenueCommand::Ls,
         }) => {
-            let keyring = OsKeyring;
-            let statuses = list_venues(&keyring, Utc::now());
+            let statuses = venues_now(cli.config.as_deref());
             return emit_venues(format, &statuses);
         }
         Some(Command::Venue {
@@ -860,8 +890,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if let Some(v) = venue {
                 ensure_known_venue(v)?;
             }
-            let keyring = OsKeyring;
-            let statuses: Vec<VenueStatus> = list_venues(&keyring, Utc::now())
+            let statuses: Vec<VenueStatus> = venues_now(cli.config.as_deref())
                 .into_iter()
                 .filter(|s| {
                     venue
@@ -952,7 +981,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             ..
         }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            statusbar::run_statusbar(&effective_symbols, *bar, *pct_only, format).await
+            statusbar::run_statusbar(&cfg, &effective_symbols, *bar, *pct_only, format).await
         }
         Some(Command::Holdings { action }) => holdings::run(action, &cfg, format).await,
         Some(Command::Vault { action }) => runtime::run_vault(action, format).await,
@@ -1302,10 +1331,11 @@ fn csv_escape(field: &str) -> String {
 /// Format venue status rows as RFC 4180 CSV.
 #[must_use]
 pub fn format_venues_csv(statuses: &[VenueStatus]) -> String {
-    let mut out = String::from("id,market,auth_required,status,backend,login,login_expires_at\n");
+    let mut out =
+        String::from("id,market,auth_required,status,backend,login,login_expires_at,quotes\n");
     for s in statuses {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{}\n",
             csv_escape(s.id),
             csv_escape(s.market),
             s.auth_required,
@@ -1315,6 +1345,7 @@ pub fn format_venues_csv(statuses: &[VenueStatus]) -> String {
             s.login_expires_at
                 .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true))
                 .unwrap_or_default(),
+            csv_escape(s.quotes.unwrap_or_default()),
         ));
     }
     out
@@ -1349,6 +1380,18 @@ fn format_venues_human(statuses: &[VenueStatus]) -> String {
             s.backend,
             login.as_deref().unwrap_or(""),
         ]));
+    }
+    for (n, (id, what)) in statuses
+        .iter()
+        .filter_map(|s| Some((s.id, s.quotes?)))
+        .enumerate()
+    {
+        let start = if n == 0 {
+            "\nQuotes in use: "
+        } else {
+            "               "
+        };
+        out.push_str(&format!("{start}{id} for {what}\n"));
     }
     if statuses.iter().any(|s| s.login.is_some()) {
         out.push_str(
@@ -1648,6 +1691,41 @@ mod tests {
     }
 
     #[test]
+    fn venue_status_shows_which_source_gives_the_quotes() {
+        let keyring = MemoryKeyring::new();
+        let shown = |settings: &str| {
+            let mut statuses = list_venues(&keyring, Utc::now());
+            name_quotes(
+                &mut statuses,
+                &WorkspaceConfig::load_from_str(settings).unwrap(),
+            );
+            let text = format_venues_human(&statuses);
+            let at = text.find("\nQuotes in use: ").unwrap();
+            (
+                text[at..].to_string(),
+                serde_json::to_value(&statuses).unwrap(),
+            )
+        };
+        let on = "quotes = \"openalgo\"\n[brokers.openalgo]\nurl = \"http://127.0.0.1:5000\"";
+        let (text, _) = shown("");
+        assert_eq!(text, "\nQuotes in use: keyless_quotes for everything\n");
+        // Chosen, but without a key only the free sources answer.
+        let (text, _) = shown(on);
+        assert!(text.contains("keyless_quotes for everything\n"), "{text}");
+        assert!(text.contains("openalgo for nothing yet"), "{text}");
+        keyring.set("venue:openalgo", r#"{"api_key":"k"}"#).unwrap();
+        let (text, json) = shown(on);
+        assert!(text.contains("openalgo for NSE and BSE shares\n"), "{text}");
+        assert!(text.contains("keyless_quotes for everything else, and when openalgo fails\n"));
+        let of = |id: &str| {
+            let all = json.as_array().unwrap();
+            all.iter().find(|v| v["id"] == id).unwrap()["quotes"].clone()
+        };
+        assert_eq!(of("openalgo"), "NSE and BSE shares");
+        assert!(of("zerodha").is_null());
+    }
+
+    #[test]
     fn venue_ls_reports_all_planned_venues_with_keyring_status() {
         let kr = MemoryKeyring::new();
         kr.set("venue:binance", r#"{"key":"k"}"#).unwrap();
@@ -1683,8 +1761,12 @@ mod tests {
         assert_eq!(keyless.status, "keyless");
 
         let csv = format_venues_csv(&statuses);
-        assert!(csv.starts_with("id,market,auth_required,status,backend,login,login_expires_at\n"));
-        assert!(csv.contains("binance,crypto,true,configured,in-memory keyring,,\n"));
+        assert!(
+            csv.starts_with(
+                "id,market,auth_required,status,backend,login,login_expires_at,quotes\n"
+            )
+        );
+        assert!(csv.contains("binance,crypto,true,configured,in-memory keyring,,,\n"));
         assert!(!format_venues_human(&statuses).contains("real accounts"));
     }
 
@@ -1712,7 +1794,7 @@ mod tests {
             csv.contains("dhan,in,true,configured,in-memory keyring,active,2026-12-"),
             "{csv}"
         );
-        assert!(csv.contains("upstox,in,true,configured,in-memory keyring,unknown,\n"));
+        assert!(csv.contains("upstox,in,true,configured,in-memory keyring,unknown,,\n"));
         let json = serde_json::to_value(&statuses).unwrap();
         let row = |id: &str| {
             let rows = json.as_array().unwrap();
