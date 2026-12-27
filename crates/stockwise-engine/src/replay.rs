@@ -6,6 +6,7 @@ use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
 use crate::session::step;
+use crate::short::{ShortSummary, why_no_short};
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 use crate::stats::{deflated_sharpe, probabilistic_sharpe};
 use crate::strategy::Strategy;
@@ -98,6 +99,20 @@ pub struct ReplayResult {
     /// What the volume of the bars did to the orders.
     #[serde(default)]
     pub volume: VolumeEffects,
+    /// What selling short did. `None` for a strategy that does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<ShortSummary>,
+}
+
+/// Dividends and the cost of borrowed shares in the order they were booked.
+fn all_payments(
+    dividends: &[DividendPayment],
+    short: Option<&ShortSummary>,
+) -> Vec<DividendPayment> {
+    let borrowed = short.into_iter().flat_map(|short| &short.payments);
+    let mut all: Vec<_> = dividends.iter().chain(borrowed).cloned().collect();
+    all.sort_by_key(|payment| payment.fills_before);
+    all
 }
 
 /// Closed trades, worked out from the fills and dividends.
@@ -232,6 +247,13 @@ pub fn run_replay_on(
     )?
     .with_dividends(cfg.dividends.payable())
     .with_fill_model(fill_model, earlier);
+    if let Some(terms) = cfg.cost_model.short {
+        let mut traded = events.iter().map(MarketEvent::instrument);
+        if let Some(refused) = traded.find_map(why_no_short) {
+            return Err(EngineError::InvalidStrategySpec(refused));
+        }
+        broker = broker.with_short_terms(terms);
+    }
 
     let clock = SimulatedClock::new(events.iter().map(MarketEvent::ts_ns).min().unwrap_or(0));
     let mut queue = ReplayQueue::new();
@@ -265,6 +287,7 @@ pub fn run_replay_on(
     let reject_reasons = broker.rejections().clone();
     let volume = broker.volume_effects();
     let dividend_payments = broker.dividend_payments().to_vec();
+    let short = broker.short_summary()?;
     let total_dividends = dividends::total(&dividend_payments)?;
     let fills = broker.ledger.fills;
     let TradeStats {
@@ -273,7 +296,11 @@ pub fn run_replay_on(
         gross_profit,
         gross_loss,
         total_fees,
-    } = trade_stats(&fills, &dividend_payments, currency)?;
+    } = trade_stats(
+        &fills,
+        &all_payments(&dividend_payments, short.as_ref()),
+        currency,
+    )?;
 
     let final_equity = equity_curve
         .last()
@@ -327,6 +354,7 @@ pub fn run_replay_on(
         total_dividends,
         fill_model,
         volume,
+        short,
     })
 }
 

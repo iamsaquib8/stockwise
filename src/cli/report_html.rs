@@ -573,7 +573,8 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
         ),
         (
             "Short selling",
-            if run.config.allow_short { "on" } else { "off" }.into(),
+            report::short_text(output)
+                .map_or("off".into(), |text| format!("on, borrowing cost {text}")),
         ),
         ("Version", format!("StockWise {VERSION}")),
     ];

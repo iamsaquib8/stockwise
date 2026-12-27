@@ -258,9 +258,14 @@ pub(crate) fn summarize(
     let mut note = if !set.counted {
         "Not counted: they were switched off, so holding shares is understated.".to_string()
     } else if !received.is_zero() || !held.is_zero() {
+        let (what, amount) = if received < Decimal::ZERO {
+            ("paid to the lenders of the shares", received.abs())
+        } else {
+            ("received before tax", received)
+        };
         format!(
-            "{} received before tax, {return_pct:.2} points of the return. Buy and hold received {}.",
-            money(received),
+            "{} {what}, {return_pct:.2} points of the return. Buy and hold received {}.",
+            money(amount),
             money(held)
         )
     } else if set.dividends.is_empty() && !set.missing.is_empty() {

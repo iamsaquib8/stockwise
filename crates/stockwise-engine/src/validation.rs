@@ -582,7 +582,7 @@ pub fn run_cpcv_all(
             variant.build_warm(earlier, cfg.initial_cash)?.as_mut(),
             earlier,
             events,
-            cfg,
+            &variant.config(cfg)?,
         )?;
         let all = result.period_returns();
         let needed = warmup + CPCV_GROUPS * MIN_CPCV_GROUP_PERIODS;

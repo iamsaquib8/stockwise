@@ -90,7 +90,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 
 - It does not place real orders.
 - The broker connectors are unverified.
-- Backtests do not sell short.
+- Backtests can [sell short](docs/backtesting.md#selling-short). `run` cannot.
 - The free price feeds can be late, wrong or unavailable. When one fails, `watch` shows the last price it saw with its age, and orders are refused.
 - The full list is under [current limits](docs/backtesting.md#current-limits). Plans are in the [roadmap](ROADMAP.md).
 

@@ -5,7 +5,8 @@ use crate::costs::CostModel;
 use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
 use crate::replay::{ReplayConfig, ReplayResult, period_returns, push_value, return_moments};
-use crate::sim::NO_CASH;
+use crate::short::{MAINTENANCE_PCT, ShortSummary};
+use crate::sim::{NO_CASH, NO_SECURITY};
 use crate::stats::probabilistic_sharpe;
 use crate::volume::VolumeEffects;
 use rust_decimal::prelude::ToPrimitive;
@@ -282,7 +283,10 @@ fn exposure(result: &ReplayResult) -> Exposure {
     let mut cash = result.initial_cash.amount;
     let mut held: BTreeMap<&InstrumentId, Decimal> = BTreeMap::new();
     let mut fills = result.fills.iter().peekable();
-    let mut paid = result.dividend_payments.iter().peekable();
+    let borrowed = result.short.iter().flat_map(|short| &short.payments);
+    let mut paid: Vec<_> = result.dividend_payments.iter().chain(borrowed).collect();
+    paid.sort_by_key(|p| p.ts_ns);
+    let mut paid = paid.into_iter().peekable();
     let (mut points, mut invested, mut used) = (0_usize, 0_usize, 0.0_f64);
     for (ts, equity) in &result.equity_curve {
         while let Some(fill) = fills.next_if(|f| f.ts_ns <= *ts) {
@@ -404,6 +408,11 @@ fn explain(rule: &str) -> (String, Option<&'static str>) {
             "the account did not have the cash; use a smaller size or fewer symbols".into(),
             None,
         )
+    } else if rule == NO_SECURITY {
+        (
+            "the account was not worth enough to owe more shares; use a smaller size or fewer symbols".into(),
+            None,
+        )
     } else if rule == "short selling disabled" {
         (
             "it would have sold more than was held, and short selling is off".into(),
@@ -474,7 +483,12 @@ fn no_trades_reason(
     } else if let Some(first) = warnings.first() {
         first.clone()
     } else {
-        "the strategy's rules gave no buy signal in this period".into()
+        let signal = if result.short.is_some() {
+            "signal to sell short"
+        } else {
+            "buy signal"
+        };
+        format!("the strategy's rules gave no {signal} in this period")
     })
 }
 
@@ -514,15 +528,17 @@ fn decided_after_first_buy(result: &ReplayResult) -> bool {
     let due = |id: &str, ts_ns: i64| due.get(id).copied().unwrap_or(ts_ns);
     let orders = result.fills.iter().map(|f| due(&f.venue_order_id, f.ts_ns));
     let first = orders.clone().min().unwrap_or_default();
+    // A strategy that sells short opens with a sale.
+    let opens = result.fills.first().map_or(Side::Buy, |f| f.side);
     // A basket orders again what is missing of a cut buy.
     let unfinished: BTreeSet<&InstrumentId> = cut
         .iter()
-        .filter(|c| c.side == Side::Buy && c.filled < c.qty)
+        .filter(|c| c.side == opens && c.filled < c.qty)
         .filter(|c| due(&c.venue_order_id, i64::MAX) == first)
         .map(|c| &c.instrument)
         .collect();
     let mut fills = result.fills.iter().zip(orders);
-    fills.any(|(f, at)| at != first && !(f.side == Side::Buy && unfinished.contains(&f.instrument)))
+    fills.any(|(f, at)| at != first && !(f.side == opens && unfinished.contains(&f.instrument)))
 }
 
 /// What [`assess`] says about every test of several symbols. StockWise does not know who was in an index
@@ -609,6 +625,14 @@ pub fn assess(
     let no_trades_reason = no_trades_reason(result, &refused, events, warmup, ready, &warnings);
     // After the reason, which can be the first warning of the strategy.
     warnings.extend(cost_model.assumption().map(String::from));
+    warnings.extend(result.short.iter().flat_map(|s| about_short(s, currency)));
+    if result.short.is_some() && !cfg.dividends.is_total_return() && !is_crypto(cost_model) {
+        warnings.push(
+            "not all dividends are counted. The strategy would have had to pay them, so its result can look \
+             better than it was"
+                .into(),
+        );
+    }
     if is_list {
         warnings.push(CHOSEN_TODAY.into());
     }
@@ -624,6 +648,32 @@ pub fn assess(
         index_note,
         refused,
     })
+}
+
+/// What the reader of a test that sells short has to know.
+fn about_short(short: &ShortSummary, currency: Currency) -> Vec<String> {
+    let mut about = vec![
+        "this strategy sells short and gains when prices fall. Buy and hold gains when they rise, so most of the \
+         difference is the direction of the market. The test takes for granted that the shares could always be \
+         borrowed at the rate in the file, and that nobody asked for them back"
+            .to_string(),
+    ];
+    let mut covers: Vec<_> = short.forced_covers.iter().map(|c| c.ts_ns).collect();
+    covers.dedup();
+    if let Some(first) = short.forced_covers.first() {
+        about.push(format!(
+            "the account could no longer cover its losses {}: it was worth {} {} and owed shares for {}. Below \
+             {MAINTENANCE_PCT}% everything is bought back at the next open",
+            match covers.len() {
+                1 => "once".to_string(),
+                n => format!("{n} times, first"),
+            },
+            display_money(first.equity, currency),
+            currency.code(),
+            display_money(first.owed, currency),
+        ));
+    }
+    about
 }
 
 /// Money rounded for people: the currency's own digits but at most two, with thousands separators.

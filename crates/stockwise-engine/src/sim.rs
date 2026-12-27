@@ -4,7 +4,7 @@
 //! accept, refuse, fill and expire orders by the same rules.
 
 use crate::costs::{CostModel, PriceList, most_payable};
-use crate::dividends::{DividendBook, DividendPayment, pay};
+use crate::dividends::{self, DividendBook, DividendPayment, pay};
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{
     Match, first_price_ts_ns, is_one_shot, match_now, match_waiting, price_quote, tick_price,
@@ -14,6 +14,7 @@ use crate::risk_gate::{
     RiskGate, effective_amend_order_type, expected_price, is_strictly_reducing, only_reduces,
 };
 use crate::session::Broker;
+use crate::short::{FORCED_ID, ForcedCover, MAINTENANCE_PCT, ShortSummary, ShortTerms};
 use crate::sizing::quantity_step;
 use crate::today::{
     BAR_END_SLACK_NS, NS_PER_UTC_DAY, PriceDate, TradingDay, event_day, next_session_day,
@@ -27,7 +28,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
-    OrderType, Price, Qty, RiskLimits, SessionState, Side, TimeInForce,
+    OrderType, Position, Price, Qty, RiskLimits, SessionState, Side, TimeInForce,
 };
 
 /// No stock market stays closed for longer, holidays included.
@@ -224,6 +225,21 @@ struct Ahead {
     same_share: bool,
 }
 
+/// The rules for selling short at work.
+#[derive(Debug, Clone)]
+struct Short {
+    terms: ShortTerms,
+    payments: Vec<DividendPayment>,
+    covers: Vec<ForcedCover>,
+    /// [`session_day`] of the last event of each instrument.
+    days: BTreeMap<InstrumentId, i64>,
+}
+
+fn is_forced(waiting: &WaitingOrder) -> bool {
+    // Not by the client's id, which a strategy chooses.
+    waiting.venue_order_id.starts_with(FORCED_ID)
+}
+
 /// Why a fill may not add to a position.
 enum Blocked {
     NoShorts,
@@ -235,10 +251,24 @@ enum Blocked {
     Halted(RiskRejectReason),
     Limit(RiskRejectReason),
     NoCash,
+    NoSecurity,
+}
+
+impl Blocked {
+    /// The account does not pay for an order of this side.
+    const fn unpaid(side: Side) -> Self {
+        match side {
+            Side::Buy => Self::NoCash,
+            Side::Sell => Self::NoSecurity,
+        }
+    }
 }
 
 /// The rule behind an order that the free cash does not pay for.
 pub(crate) const NO_CASH: &str = "not enough cash";
+
+/// The rule behind a short sale that the account is not worth enough for.
+pub(crate) const NO_SECURITY: &str = "not enough security for a short sale";
 
 /// Currency and costs of an order, looked up by the order's own instrument.
 #[derive(Debug, Clone)]
@@ -320,6 +350,8 @@ pub struct SimBroker {
     volume: Option<Volume>,
     /// The orders placed before the one being filled.
     ahead: Ahead,
+    /// Set for a backtest of a strategy that sells short, see [`crate::ShortTerms`].
+    short: Option<Short>,
     /// What the volume did to paper orders, for the user.
     pub(crate) notes: Vec<String>,
 }
@@ -358,6 +390,7 @@ impl SimBroker {
             untold: Vec::new(),
             volume: None,
             ahead: Ahead::default(),
+            short: None,
             notes: Vec::new(),
         })
     }
@@ -393,6 +426,120 @@ impl SimBroker {
         self
     }
 
+    /// Let a strategy sell short on these terms. A purchase then only ever closes a position, as a sale
+    /// does without them.
+    #[must_use]
+    pub fn with_short_terms(mut self, terms: ShortTerms) -> Self {
+        self.allow_short = true;
+        self.short = Some(Short {
+            terms,
+            payments: Vec::new(),
+            covers: Vec::new(),
+            days: BTreeMap::new(),
+        });
+        self
+    }
+
+    /// What selling short did so far, `None` without [`Self::with_short_terms`].
+    pub fn short_summary(&self) -> Result<Option<ShortSummary>, EngineError> {
+        let Some(short) = &self.short else {
+            return Ok(None);
+        };
+        Ok(Some(ShortSummary {
+            borrow_rate_pct: short.terms.borrow_rate_pct,
+            borrow_cost: -dividends::total(&short.payments)?,
+            forced_covers: short.covers.clone(),
+            payments: short.payments.clone(),
+        }))
+    }
+
+    /// Pay for the shares of `event` that were owed since its last session, at the close before.
+    fn pay_for_borrowing(&mut self, event: &MarketEvent) -> Result<(), EngineError> {
+        let Some(short) = &mut self.short else {
+            return Ok(());
+        };
+        let (instrument, ts_ns) = (event.instrument(), first_price_ts_ns(event));
+        let day = session_day(instrument, ts_ns);
+        let before = short.days.insert(instrument.clone(), day);
+        let nights = day - before.unwrap_or(day);
+        let Some(price) = self.last_prices.get(instrument).filter(|_| nights > 0) else {
+            return Ok(());
+        };
+        let amount = short.terms.cost(price.as_decimal(), nights);
+        let cost = Dividend {
+            instrument: instrument.clone(),
+            ex_ns: ts_ns,
+            amount: amount.ok_or(EngineError::Overflow("cost of borrowed shares"))?,
+        };
+        short.payments.extend(pay(&mut self.ledger, &cost, ts_ns)?);
+        Ok(())
+    }
+
+    /// Buy everything back at the next open when the account is worth too little for the shares it owes.
+    fn cover_when_due(&mut self, now_ns: i64, out: &mut Vec<ExecutionEvent>) {
+        let owes = |p: &&Position| p.net_qty() < Decimal::ZERO;
+        let owed: Vec<_> = self.ledger.positions.values().filter(owes).collect();
+        let (Some(short), Some(first)) = (&mut self.short, owed.first()) else {
+            return;
+        };
+        let currency = first.currency;
+        let worth = self.ledger.equity(currency, &self.last_prices).ok();
+        let (Some(owed_value), Some(equity)) =
+            (self.ledger.owed(currency, &self.last_prices), worth)
+        else {
+            return;
+        };
+        let least = owed_value.checked_mul(MAINTENANCE_PCT / Decimal::ONE_HUNDRED);
+        if least.is_some_and(|least| equity >= least) {
+            return;
+        }
+        let forced: BTreeSet<_> = (self.waiting.iter().filter(|w| is_forced(w)))
+            .map(|w| w.order.instrument.clone())
+            .collect();
+        // Whatever the strategy still wanted: it opens nothing now, and its own purchase would come twice.
+        self.waiting.retain(|w| {
+            let stays = is_forced(w);
+            if !stays {
+                out.push(ExecutionEvent::Cancelled {
+                    client_order_id: w.order.client_order_id.clone(),
+                });
+            }
+            stays
+        });
+        for position in owed.into_iter().filter(|p| !forced.contains(&p.instrument)) {
+            let (instrument, qty) = (position.instrument.clone(), position.net_qty().abs());
+            let (currency, cost_model) = self.terms.of(&instrument, now_ns);
+            self.venue_seq = self.venue_seq.saturating_add(1);
+            short.covers.push(ForcedCover {
+                instrument: instrument.clone(),
+                ts_ns: now_ns,
+                qty,
+                equity,
+                owed: owed_value,
+            });
+            self.waiting.push(WaitingOrder {
+                order: OpenOrder {
+                    client_order_id: format!("{FORCED_ID}-{}", short.covers.len()),
+                    instrument,
+                    side: Side::Buy,
+                    qty: Qty::new(qty),
+                    order_type: OrderType::Market,
+                    tif: TimeInForce::Ioc,
+                    placed_ns: now_ns,
+                    by_volume: None,
+                },
+                venue_order_id: format!("{FORCED_ID}-{}", self.venue_seq),
+                currency,
+                cost_model,
+                eligible_ns: now_ns,
+                first_day: None,
+                limits_checked: false,
+                closes_only: true,
+                charged: None,
+            });
+        }
+    }
+
     /// Dividends booked so far.
     #[must_use]
     pub fn dividend_payments(&self) -> &[DividendPayment] {
@@ -403,6 +550,7 @@ impl SimBroker {
     fn pay_dividends(&mut self, event: &MarketEvent, now_ns: i64) -> Result<(), EngineError> {
         let day = event_day(event, now_ns);
         self.today.start(&mut self.ledger, day);
+        self.pay_for_borrowing(event)?;
         for dividend in self.dividends.take_due(event) {
             let paid = pay(&mut self.ledger, &dividend, first_price_ts_ns(event))?;
             self.dividend_payments.extend(paid);
@@ -891,6 +1039,9 @@ impl SimBroker {
             self.untold.append(&mut shown.executions);
             self.closed.push(shown.event.instrument().clone());
         }
+        let mut untold = std::mem::take(&mut self.untold);
+        self.cover_when_due(event.ts_ns(), &mut untold);
+        self.untold = untold;
     }
 
     /// Place, cancel or amend an order decided on the event last given to [`Self::on_market`].
@@ -1092,10 +1243,10 @@ impl SimBroker {
                 {
                     (price, fill_qty) = (p, qty);
                 }
-                _ => return self.stop_adding(order, &Blocked::NoCash, out),
+                _ => return self.stop_adding(order, &Blocked::unpaid(side), out),
             }
             order.order.qty = payable;
-            blocked = Some(Blocked::NoCash);
+            blocked = Some(Blocked::unpaid(side));
         }
         let cut = blocked.is_none() && fill_qty < qty;
         if cut {
@@ -1232,8 +1383,46 @@ impl SimBroker {
             .try_fold(cash, |cash, p| cash.checked_sub(p.cash))
     }
 
+    /// How much of `qty` more shares may be owed after a sale at `price`: all together may be worth no more than
+    /// the account, slippage and charges paid. What a purchase of the same moment frees does not count
+    /// yet, like the money of a sale.
+    fn sellable_short(
+        &self,
+        waiting: &WaitingOrder,
+        price: Price,
+        qty: Qty,
+        at_ns: i64,
+    ) -> Result<Qty, EngineError> {
+        let overflow = || EngineError::Overflow("short sale");
+        let instrument = &waiting.order.instrument;
+        let equity = self.ledger.equity(waiting.currency, &self.last_prices)?;
+        let owed = self.ledger.owed(waiting.currency, &self.last_prices);
+        let recent = |ts_ns: i64| ts_ns >= at_ns.saturating_sub(NS_PER_UTC_DAY);
+        let fills = self.ledger.fills.iter().rev();
+        let bought = fills
+            .take_while(|f| recent(f.ts_ns))
+            .filter(|f| f.ts_ns >= at_ns && f.side == Side::Buy)
+            .try_fold(Decimal::ZERO, |sum, f| {
+                let price = f.fill_price.as_decimal();
+                sum.checked_add(price.checked_mul(f.fill_qty.as_decimal())?)
+            });
+        let used = owed.zip(bought).and_then(|(a, b)| a.checked_add(b));
+        let room = used.and_then(|used| equity.checked_sub(used));
+        let room = room.ok_or_else(overflow)?;
+        // Each share is owed at the market price, and sold for less than that.
+        let mark = self.last_prices.get(instrument).copied().unwrap_or(price);
+        let mark = mark.max(price).as_decimal();
+        let lost = mark.checked_sub(price.as_decimal());
+        let each = lost.and_then(|lost| mark.checked_add(lost));
+        let each = Price::try_new(each.ok_or_else(overflow)?)?;
+        let fee = |qty| Some(waiting.fee(price, qty, at_ns)?.0);
+        let step = quantity_step(instrument);
+        let fits = most_payable(room.max(Decimal::ZERO), each, step, fee).ok_or_else(overflow)?;
+        Ok(fits.min(qty))
+    }
+
     /// How much of `qty` may trade: all of a sale, and of a buy what closes a short position or what
-    /// the free cash pays for, charges included.
+    /// the free cash pays for, charges included. Of a short sale what the account is worth enough for.
     fn payable_qty(
         &self,
         waiting: &WaitingOrder,
@@ -1243,7 +1432,11 @@ impl SimBroker {
     ) -> Result<Qty, EngineError> {
         let order = &waiting.order;
         let overflow = || EngineError::Overflow("order cost");
-        let closes = (-self.held(&order.instrument)).max(Decimal::ZERO);
+        let held = self.held(&order.instrument);
+        if order.side == Side::Sell && self.short.is_some() && held <= Decimal::ZERO {
+            return self.sellable_short(waiting, price, qty, at_ns);
+        }
+        let closes = (-held).max(Decimal::ZERO);
         if order.side == Side::Sell || qty.as_decimal() <= closes {
             return Ok(qty);
         }
@@ -1340,6 +1533,7 @@ impl SimBroker {
             ),
             Blocked::Limit(reason) => self.refuse(id, reason, out),
             Blocked::NoCash => self.reject(id, NO_CASH, out),
+            Blocked::NoSecurity => self.reject(id, NO_SECURITY, out),
         }
         false
     }
@@ -1396,7 +1590,11 @@ impl SimBroker {
     ) -> Result<(), EngineError> {
         let id = order.client_order_id.clone();
         let (currency, cost_model) = self.terms.of(&order.instrument, now_ns);
-        if self.repeats_unfinished(&order, &cost_model) {
+        // While everything is bought back, the strategy opens nothing and does not buy the same again.
+        let forced = self.short.is_some()
+            && (self.waiting.iter().filter(|w| is_forced(w)))
+                .any(|w| order.side == Side::Sell || w.order.instrument == order.instrument);
+        if forced || self.repeats_unfinished(&order, &cost_model) {
             out.push(ExecutionEvent::Cancelled {
                 client_order_id: id,
             });
@@ -1517,7 +1715,11 @@ impl SimBroker {
                             return Ok(());
                         }
                         if self.payable_qty(&waiting, price, qty, now_ns)? < qty {
-                            self.reject(&id, NO_CASH, out);
+                            let why = match side {
+                                Side::Buy => NO_CASH,
+                                Side::Sell => NO_SECURITY,
+                            };
+                            self.reject(&id, why, out);
                             return Ok(());
                         }
                         waiting.order.order_type = once_triggered(order_type);
@@ -1687,6 +1889,7 @@ impl SimBroker {
     fn closes_only(&self, order: &OpenOrder) -> bool {
         let qty = order.side.sign() * order.qty.as_decimal();
         (order.side == Side::Sell && !self.allow_short)
+            || (order.side == Side::Buy && self.short.is_some())
             || only_reduces(&self.ledger, &order.instrument, qty, Decimal::ZERO)
     }
 
@@ -1933,7 +2136,9 @@ impl Broker for SimBroker {
             return Ok(std::mem::take(&mut self.untold));
         }
         self.pay_dividends(event, now_ns)?;
-        Ok(Self::on_market(self, event, now_ns))
+        let mut executions = Self::on_market(self, event, now_ns);
+        self.cover_when_due(event.ts_ns(), &mut executions);
+        Ok(executions)
     }
 
     fn submit(

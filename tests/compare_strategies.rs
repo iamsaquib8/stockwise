@@ -278,3 +278,40 @@ fn a_comparison_that_cannot_work_is_refused() {
     let missing = refused(&["breakout", "nothing.toml"], &[]);
     assert!(missing.contains("`nothing.toml`"), "{missing}");
 }
+
+/// A strategy that sells short beside one that buys: each keeps its own terms.
+#[test]
+fn a_short_strategy_can_be_compared_and_works_nowhere_else() {
+    let home = Home::new("short");
+    let file = "name = 'down'\nkind = 'breakout'\nlookback = 10\nsize = '20%'\nside = 'short'\n\
+                borrow_rate = '6%'\n";
+    std::fs::write(home.0.join("down.toml"), file).unwrap();
+    let compared = home.json(&["breakout", "down.toml"], &CHECKS);
+    let strategies = compared["strategies"].as_array().unwrap();
+    for (name, together) in ["breakout", "down.toml"].iter().zip(strategies) {
+        let mut alone = home.json(&[name], &CHECKS);
+        alone.as_object_mut().unwrap().remove("cpcv");
+        assert_eq!(&alone, together, "{name}");
+    }
+    let first = |n: usize| &strategies[n]["result"]["fills"][0]["side"];
+    assert_eq!(
+        (first(0).as_str(), first(1).as_str()),
+        (Some("Buy"), Some("Sell"))
+    );
+    assert!(strategies[0]["result"].get("short").is_none());
+
+    let text = home
+        .backtest(&[], &["down.toml"], &["--report", "down.html"])
+        .unwrap();
+    assert!(
+        text.contains("Borrowing") && text.contains("at 6% a year"),
+        "{text}"
+    );
+    let page = std::fs::read_to_string(home.0.join("down.html")).unwrap();
+    assert!(page.contains("on, borrowing cost"));
+
+    let why = home
+        .run(&["run", "./down.toml", "--symbols", "AAPL"])
+        .unwrap_err();
+    assert!(why.contains("backtests only"), "{why}");
+}
