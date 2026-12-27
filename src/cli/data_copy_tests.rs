@@ -416,6 +416,17 @@ fn broken_signals_or_lists_of_prices_are_named_and_the_account_is_copied() {
         assert_eq!(paper.unwrap().unwrap().ledger().fills.len(), 1);
         assert!(!target.join("signals.db").exists() && !target.join("vault/own").exists());
     }
+    // A list of a newer version is not changed, and not read.
+    let list = home.0.join("data/vault/own/catalog.db");
+    fs::remove_file(&list).unwrap();
+    let newer = rusqlite::Connection::open(&list).unwrap();
+    newer
+        .execute_batch("CREATE TABLE later (x); PRAGMA user_version = 99;")
+        .unwrap();
+    drop(newer);
+    let report = copy(&home.0.join("three"), &home.places(), false, NOW).unwrap();
+    let own = &report.left_out[2];
+    assert!(own.contains("own files") && own.contains("newer"), "{own}");
     // A note of `run` that is there and cannot be read stops it.
     #[cfg(unix)]
     {

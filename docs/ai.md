@@ -56,6 +56,16 @@ There are 16 tools, grouped here by what they change.
 
 No tool sends an order to a broker.
 
+A tool that fails answers with `isError`, a `message` and a `code`, the same codes as
+[`--json` errors](commands.md#options-for-every-command), such as `not_found` for a share that
+the price feed does not have. `error` repeats the message for apps that read it there.
+
+A refused order can come in two ways, so an app has to look for both. `place_paper_order` answers with a `Rejected`
+`event` and its reason when the order reached the paper account and a limit blocked it. It answers with an error and
+the code `rejected` when the order could not even be checked, for example because a holding has no price.
+`preview_order` says `allowed: false` with a `reject_reason` instead of the event. `stage_practice_order` always
+gives the error.
+
 `run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
 `AAPL,MSFT,JNJ,JPM`. Several symbols share one account and must trade in one currency. This is also how
 to test a `rebalance` file ([baskets](backtesting.md#baskets)). `size` sets the size of each buy, such as

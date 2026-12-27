@@ -1,8 +1,8 @@
 //! `compare_paper_run`: what `stockwise compare` says, for an AI app. The comparison itself is the one of
 //! the command, which the program hands in, so that both always give the same numbers.
 
-use crate::DISCLAIMER;
 use crate::server::{optional_str, required_str};
+use crate::{DISCLAIMER, ToolError};
 use serde_json::{Map, Value, json};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ pub struct CompareRun {
 }
 
 /// The answer to come: an object as `stockwise compare --json` prints it, or why there is none.
-pub type Compared = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+pub type Compared = Pin<Box<dyn Future<Output = Result<Value, ToolError>> + Send>>;
 
 /// Compares a paper run with its backtest.
 pub type RunComparer = Arc<dyn Fn(CompareRun) -> Compared + Send + Sync>;
@@ -36,8 +36,9 @@ pub type RunComparer = Arc<dyn Fn(CompareRun) -> Compared + Send + Sync>;
 pub(crate) async fn compare(
     comparer: Option<&RunComparer>,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
-    let comparer = comparer.ok_or("this server cannot compare paper runs")?;
+) -> Result<Value, ToolError> {
+    let comparer =
+        comparer.ok_or_else(|| ToolError::new("error", "this server cannot compare paper runs"))?;
     let strategy = required_str(args, "strategy")?;
     // The caller may have no other way to read files, so any other file is not opened, and the answer does
     // not say whether it exists. A strategy file that is gone or damaged can still be compared, because
@@ -49,7 +50,7 @@ pub(crate) async fn compare(
         symbols.map(str::to_string).collect::<Vec<_>>()
     });
     if symbols.as_ref().is_some_and(Vec::is_empty) {
-        return Err("no symbols in `symbols`".into());
+        return Err(ToolError::invalid("no symbols in `symbols`"));
     }
     let asked = CompareRun {
         strategy: strategy.into(),

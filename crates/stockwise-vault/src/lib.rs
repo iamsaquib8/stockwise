@@ -98,6 +98,23 @@ pub enum VaultError {
     #[error("invalid SWV magic bytes: expected {SWV_MAGIC:?}, got {0:?}")]
     InvalidMagic([u8; 4]),
 
+    /// The segment was written by a newer version, so nothing says that it is damaged.
+    #[error(
+        "this price file has format SWV{0}, but this version reads up to SWV1; update stockwise"
+    )]
+    NewerSegment(char),
+
+    /// The catalog was written by a newer version, which may store what this one would miss.
+    #[error(
+        "the index of the saved prices has format {found}, but this version reads up to {supported}; update stockwise"
+    )]
+    NewerCatalog {
+        /// Format found in the file.
+        found: i64,
+        /// Newest format this version knows.
+        supported: i64,
+    },
+
     /// Segment kind discriminant was not a recognized [`SegmentKind`].
     #[error("unknown SWV segment kind: {0}")]
     UnknownSegmentKind(u8),
@@ -281,6 +298,22 @@ impl TryFrom<u8> for SegmentKind {
     }
 }
 
+impl VaultError {
+    /// Whether a newer StockWise wrote the file, so that it is not damaged and must be kept.
+    #[must_use]
+    pub const fn is_newer(&self) -> bool {
+        matches!(self, Self::NewerSegment(_) | Self::NewerCatalog { .. })
+    }
+}
+
+fn check_magic(magic: [u8; 4]) -> Result<(), VaultError> {
+    match magic {
+        SWV_MAGIC => Ok(()),
+        [b'S', b'W', b'V', newer @ b'2'..=b'9'] => Err(VaultError::NewerSegment(newer.into())),
+        other => Err(VaultError::InvalidMagic(other)),
+    }
+}
+
 impl SwvHeader {
     /// Construct a new header stamped with [`SWV_MAGIC`].
     #[must_use]
@@ -303,9 +336,7 @@ impl SwvHeader {
 
     /// Validate header invariants (`magic == SWV_MAGIC`, scales `<= 28`).
     pub fn validate(&self) -> Result<(), VaultError> {
-        if self.magic != SWV_MAGIC {
-            return Err(VaultError::InvalidMagic(self.magic));
-        }
+        check_magic(self.magic)?;
         if self.price_scale > 28 {
             return Err(VaultError::InvalidScale {
                 field: "price_scale",
@@ -376,9 +407,7 @@ impl SwvHeader {
     /// Reserved bytes (`7`, `20..32`) are ignored for forward compatibility.
     pub fn decode(bytes: &[u8; SWV_HEADER_LEN]) -> Result<Self, VaultError> {
         let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        if magic != SWV_MAGIC {
-            return Err(VaultError::InvalidMagic(magic));
-        }
+        check_magic(magic)?;
         let kind = SegmentKind::try_from(bytes[4])?;
         let price_scale = bytes[5];
         if price_scale > 28 {
@@ -444,6 +473,12 @@ mod tests {
         assert_eq!(
             SwvHeader::decode(&bytes),
             Err(VaultError::InvalidMagic(*b"BAD!"))
+        );
+
+        bytes[..4].copy_from_slice(b"SWV2");
+        assert_eq!(
+            SwvHeader::decode(&bytes),
+            Err(VaultError::NewerSegment('2'))
         );
 
         let mut bad_kind = SwvHeader::new(SegmentKind::Bars1d, 2, 0, 42, 7).encode();

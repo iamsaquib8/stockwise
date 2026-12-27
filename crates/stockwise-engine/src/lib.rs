@@ -8,6 +8,7 @@ pub mod costs;
 pub mod dividends;
 pub mod error;
 pub mod exits;
+pub mod file_format;
 pub mod fill;
 pub mod indicators;
 pub mod insights;
@@ -26,6 +27,7 @@ pub mod rules;
 pub mod session;
 pub mod signal;
 pub mod signal_log;
+pub mod signal_score;
 pub mod sim;
 pub mod sizing;
 pub mod stats;
@@ -42,6 +44,7 @@ pub use costs::{Brokerage, Charges, CostEstimate, CostModel, Least, PriceList, S
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
+pub use file_format::{FormatVersion, SETTINGS_FILE_FORMAT, STRATEGY_FILE_FORMAT, newer_format};
 pub use indicators::{
     AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, PriorExtremeState,
     RsiState, SmaState, VwapState,
@@ -58,6 +61,7 @@ pub use rules::{RuleCondition, RulesStrategy, Watched};
 pub use session::{Broker, step, warm_up};
 pub use signal::{Answer, LastDay, MIN_TRADES, ShareSignal, account_for, read_answer, test_share};
 pub use signal_log::{LogEntry, Saved, SignalLog};
+pub use signal_score::{Group, Outcome, Score, ScoredSignal, SharePrices, Turned, Verdict, score};
 pub use sim::{ByVolume, FillTiming, NewPrice, OpenOrder, OrderTerms, SimBroker};
 pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
