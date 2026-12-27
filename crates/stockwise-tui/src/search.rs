@@ -449,6 +449,8 @@ mod tests {
         typed(&mut state, &"X".repeat(100));
         let screen = render_text(&state, 80, 24);
         assert!(screen.contains("not in your list"), "{screen}");
+        // The keys come first, for a narrow window.
+        assert!(render_text(&state, 40, 12).contains("Enter Stay there   Esc Go back"));
         for width in [20, 45] {
             assert!(render_text(&state, width, 5).contains("Find: INFO"));
         }

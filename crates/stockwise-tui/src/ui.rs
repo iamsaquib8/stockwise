@@ -151,7 +151,7 @@ fn draw_search(frame: &mut Frame<'_>, area: Rect, search: &SearchLine, state: &D
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, searching: bool) {
     let text = if searching {
-        " Letters go into the line above   Enter Stay there   Esc Go back"
+        " Enter Stay there   Esc Go back   Every letter goes into the line above"
     } else if area.width >= 136 {
         " 1-4 Tabs  Tab Group  a Account  j/k Move  / Find  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
     } else {
