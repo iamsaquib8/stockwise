@@ -17,10 +17,14 @@ done
 packaging/render.sh "$version" "$out/sums" "$out"
 
 brew tap-new --no-git ci/stockwise
+# Homebrew loads only trusted taps. Installing by the full name, as users do, needs no such step.
+brew trust --tap ci/stockwise
 formula=$(brew --repository ci/stockwise)/Formula/stockwise.rb
 cp "$out/homebrew/stockwise.rb" "$formula"
 brew audit --strict --formula ci/stockwise/stockwise
-# This version is not released yet, so install the local archive.
-sed "s|https://.*/stockwise-$target|file://$archives/stockwise-$target|" "$out/homebrew/stockwise.rb" > "$formula"
+# This version is not released yet, so install the local archive. Its address has no version.
+sed -e "s|https://.*/stockwise-$target|file://$archives/stockwise-$target|" \
+  -e "s|^  license .*|  version \"$version\"\n&|" "$out/homebrew/stockwise.rb" > "$formula"
+grep -q "file://" "$formula"
 brew install --formula ci/stockwise/stockwise
 brew test ci/stockwise/stockwise

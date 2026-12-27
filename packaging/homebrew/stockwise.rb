@@ -4,7 +4,6 @@
 class Stockwise < Formula
   desc "Trading engine with live quotes, backtests, paper trading and MCP server"
   homepage "https://github.com/iamsaquib8/stockwise"
-  version "@VERSION@"
   license "MIT"
 
   on_macos do
