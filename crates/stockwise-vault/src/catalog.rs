@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use stockwise_types::{Dividend, InstrumentId, private_fs};
 
 const SCHEMA_SQL: &str = "
@@ -105,6 +106,26 @@ pub struct SegmentMeta {
     pub updated_at_ns: i64,
 }
 
+/// Longest wait for another program that creates the same catalog.
+const CREATION_WAIT: Duration = Duration::from_secs(5);
+
+/// Try `set_up` again while another program holds the file. SQLite waits for a lock by itself, but not
+/// when it changes a new file to write-ahead logging: then the second of two programs fails at once.
+fn when_free(mut set_up: impl FnMut() -> rusqlite::Result<()>) -> rusqlite::Result<()> {
+    let began = Instant::now();
+    loop {
+        match set_up() {
+            Err(err)
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && began.elapsed() < CREATION_WAIT =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Thread-safe handle to the SQLite WAL vault catalog (`catalog.db`).
 #[derive(Debug)]
 pub struct Catalog {
@@ -143,7 +164,7 @@ impl Catalog {
     }
 
     fn init(mut conn: Connection, vault_root: Option<&Path>) -> Result<Self, VaultError> {
-        conn.execute_batch(SCHEMA_SQL)
+        when_free(|| conn.execute_batch(SCHEMA_SQL))
             .map_err(|err| sqlite_err("initialize catalog schema".to_string(), err))?;
         Self::migrate_segment_scales(&mut conn, vault_root)?;
         Ok(Self {
@@ -1319,6 +1340,27 @@ mod tests {
         assert_eq!((rows[2].price_scale, rows[2].qty_scale), (5, 6));
         assert_eq!((rows[3].price_scale, rows[3].qty_scale), (5, 6));
         drop(cat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn programs_that_create_the_same_catalog_wait_for_each_other() {
+        let name = format!("stockwise-vault-first-open-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        for round in 0..5 {
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("catalog.db");
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        start.wait();
+                        let opened = Catalog::open(&path);
+                        assert!(opened.is_ok(), "round {round}: {opened:?}");
+                    });
+                }
+            });
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
