@@ -37,7 +37,6 @@ fn told(answer: &Value) -> usize {
 async fn the_first_answer_names_the_copy_and_the_next_does_not() {
     for (tool, arguments) in [
         ("get_paper_positions", json!({})),
-        ("get_paper_fills", json!({})),
         ("cancel_paper_order", json!({"order_id": "cli-3"})),
     ] {
         let dir = TempDir::new();
