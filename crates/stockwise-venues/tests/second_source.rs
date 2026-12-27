@@ -22,7 +22,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const D1: SegmentKind = SegmentKind::Bars1d;
 const KEY: &str = "made-up-key-123";
-/// Nothing listens there.
+/// Nothing listens there. On Windows it takes two seconds or more to find that out, so a test that measures time
+/// uses [`refusing`] instead.
 const GONE: &str = "http://127.0.0.1:1";
 
 type Seen = Arc<Mutex<Vec<(Instant, String)>>>;
@@ -37,9 +38,10 @@ async fn server(reply: impl Fn(&str) -> (u16, Value) + Send + 'static) -> (Strin
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut head = vec![0_u8; 8192];
             let read = socket.read(&mut head).await.unwrap_or(0);
+            let at = Instant::now();
             let head = String::from_utf8_lossy(&head[..read]).into_owned();
             let (status, body) = reply(&head);
-            kept.lock().unwrap().push((Instant::now(), head));
+            kept.lock().unwrap().push((at, head));
             let body = body.to_string();
             let answer = format!(
                 "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -49,6 +51,11 @@ async fn server(reply: impl Fn(&str) -> (u16, Value) + Send + 'static) -> (Strin
         }
     });
     (url, seen)
+}
+
+/// A Yahoo that refuses every request at once.
+async fn refusing() -> String {
+    server(|_| (403, json!("no"))).await.0
 }
 
 /// Massive with a close of 200 on every weekday, one dividend 100 days ago, and nothing for `NONE`.
@@ -322,7 +329,7 @@ async fn an_unknown_symbol_and_a_share_from_elsewhere_ask_nobody_else() {
 #[tokio::test]
 async fn a_refusal_of_yahoo_is_a_failure_too() {
     let place = Place::new("refused");
-    let (yahoo, _) = server(|_| (403, json!("no"))).await;
+    let yahoo = refusing().await;
     let (url, _) = server(massive).await;
     let router = router(&yahoo, &place, Some(feed(&url, &place, QUICK)));
     let (bars, instead, _) = load(&router, &place, "KO", Some(days_ago(50)), 0).await;
@@ -433,10 +440,11 @@ async fn no_prices_there_or_only_older_ones_do_not_take_over() {
 async fn a_minute_never_has_more_than_five_requests() {
     let place = Place::new("limit");
     let (url, seen) = server(massive).await;
-    let window = Duration::from_millis(1_500);
+    let yahoo = refusing().await;
+    let window = Duration::from_secs(3);
     // Another command counts for the same key.
     for symbols in [["KO", "PEP"], ["AAPL", "MSFT"]] {
-        let router = router(GONE, &place, Some(feed(&url, &place, window)));
+        let router = router(&yahoo, &place, Some(feed(&url, &place, window)));
         for symbol in symbols {
             let (bars, ..) = load(&router, &place, symbol, Some(days_ago(50)), 0).await;
             assert!(bars.is_ok());
@@ -445,9 +453,9 @@ async fn a_minute_never_has_more_than_five_requests() {
     let times: Vec<Instant> = seen.lock().unwrap().iter().map(|(at, _)| *at).collect();
     assert_eq!(times.len(), 8);
     for six in times.windows(6) {
-        // The server sees a request a little after its place came.
+        // The server sees a request after its place came, on a slow computer much later.
         let apart = six[5] - six[0];
-        assert!(apart > Duration::from_millis(1_300), "{apart:?}");
+        assert!(apart > Duration::from_millis(1_500), "{apart:?}");
     }
 }
 
@@ -533,9 +541,10 @@ async fn a_split_replaces_the_whole_series_and_its_dividends() {
 #[tokio::test]
 async fn the_wait_is_told_only_when_something_is_asked_for() {
     let place = Place::new("wait");
+    let yahoo = refusing().await;
     let (url, _) = server(massive).await;
     let range = (Some(days_ago(90)), Some(days_ago(30)));
-    let quick = router(GONE, &place, Some(feed(&url, &place, QUICK)));
+    let quick = router(&yahoo, &place, Some(feed(&url, &place, QUICK)));
     let notes = Notes::default();
     let ko = id("KO");
     load_with_lead(&quick, &place.1, &ko, D1, range, 0, &notes)
@@ -550,7 +559,7 @@ async fn the_wait_is_told_only_when_something_is_asked_for() {
         std::fs::write(place.0.join("massive/requests.json"), taken).unwrap();
     };
     let busy = router(
-        GONE,
+        &yahoo,
         &place,
         Some(feed(&url, &place, Duration::from_secs(4))),
     );
