@@ -1,7 +1,7 @@
 # Methodology
 
 The rules behind the numbers. StockWise gives no buy or sell recommendation of its own: a signal
-is the output of a strategy you chose. See the [disclaimer](disclaimer.md).
+is the output of a strategy you chose. See the [disclaimer](../DISCLAIMER.md).
 
 ## Signals
 

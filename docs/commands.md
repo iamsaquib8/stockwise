@@ -559,7 +559,8 @@ stockwise run sma-cross --symbols AAPL --resolution 1d
 ```
 
 Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
-[Paper trading](paper.md#run). `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
+[Paper trading](paper.md#run). `--size` is the size of each buy, as for [`backtest`](#backtest).
+`--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
 it [once a day](paper.md#once-a-day). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` is accepted and has no effect.
