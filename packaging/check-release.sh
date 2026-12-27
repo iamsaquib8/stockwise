@@ -5,8 +5,8 @@
 #   gh release download v0.9.0 -R iamsaquib8/stockwise --dir release
 #   packaging/check-release.sh release -R iamsaquib8/stockwise
 #
-# Fails when a file is missing, a checksum is wrong, a signed build record is missing, or a
-# download does not contain the licences of the bundled crates.
+# Fails when a file is missing or has no signed build record, when the checksum of an archive or
+# a package is wrong, or when a download does not contain the licences of the bundled crates.
 set -eu
 cd "${1:?usage: check-release.sh DIR [gh attestation verify options]}"
 shift
@@ -38,7 +38,12 @@ for file in $archives $packages $bundles stockwise.json; do
   fi
   case $file in
     *.mcpb | *.json) ;;
-    *) sha256sum --check --quiet "$file.sha256" || bad "$file: checksum" ;;
+    *)
+      # The checksum file must name this file, not only fit some file.
+      if ! { grep -Eq "^[0-9a-f]{64} [ *]$file\$" "$file.sha256" && sha256sum --check --quiet "$file.sha256"; }; then
+        bad "$file: checksum"
+      fi
+      ;;
   esac
   case $file in
     *.json) ;;
@@ -50,6 +55,10 @@ done
 for archive in $archives; do
   sbom=${archive%.tar.gz}
   sbom=${sbom%.zip}.cdx.json
-  [ -f "$sbom" ] || bad "$sbom: not in the release"
+  if [ ! -f "$sbom" ]; then
+    bad "$sbom: not in the release"
+  elif ! gh attestation verify "$sbom" "$@" > /dev/null; then
+    bad "$sbom: no valid build record"
+  fi
 done
 exit "$failed"

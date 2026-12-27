@@ -387,10 +387,13 @@ class CheckReleaseTest(unittest.TestCase):
             (lambda f: (f / "stockwise.json").unlink(), "stockwise.json: not in the release"),
             (lambda f: (f / f"{linux}.cdx.json").unlink(), f"{linux}.cdx.json: not in the release"),
             (lambda f: (f / "stockwise_amd64.deb").write_text("other"), "stockwise_amd64.deb: checksum"),
+            (lambda f: shutil.copy(f / "stockwise_arm64.deb.sha256", f / "stockwise_amd64.deb.sha256"),
+             "stockwise_amd64.deb: checksum"),
             (no_licence, f"{linux}.mcpb: no licence file"),
         ]:
             self.assertEqual(self.check(spoil), (1, [f"FAILED {message}"]))
-        self.assertEqual(self.check(UNSIGNED=f"{linux}.tar.gz"), (1, [f"FAILED {linux}.tar.gz: no valid build record"]))
+        for name in [f"{linux}.tar.gz", f"{linux}.cdx.json"]:
+            self.assertEqual(self.check(UNSIGNED=name), (1, [f"FAILED {name}: no valid build record"]))
 
 
 if __name__ == "__main__":

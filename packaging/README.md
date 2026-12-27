@@ -36,8 +36,9 @@ packaging/render.sh 0.9.0 sums dist
 
 Every tagged release also uploads the rendered set as the `packaging-manifests`
 workflow artifact, so the manual steps below can start from it. The last job of a release,
-`check the published files`, runs `check-release.sh`: every file is there, matches its checksum, has
-a signed build record and contains the licences of the bundled crates.
+`check the published files`, runs `check-release.sh`: every file is there and has a signed build
+record, archives and packages match their checksums, and every download contains the licences of the
+bundled crates.
 
 A tag with a `-`, such as `v1.0.0-rc.1`, becomes a pre-release. It does not go to Homebrew or the AUR.
 
