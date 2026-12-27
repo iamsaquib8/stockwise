@@ -278,3 +278,44 @@ fn a_comparison_that_cannot_work_is_refused() {
     let missing = refused(&["breakout", "nothing.toml"], &[]);
     assert!(missing.contains("`nothing.toml`"), "{missing}");
 }
+
+#[test]
+fn the_starting_cash_comes_from_the_option_or_the_settings() {
+    let home = Home::new("cash");
+    let began = |options: &[&str]| -> Decimal {
+        let out = home.json(&["dip.toml"], options);
+        let result = &out["result"];
+        let number = |v: &Value| v.as_str().unwrap().parse::<Decimal>().unwrap();
+        let cash = number(&result["initial_cash"]["amount"]);
+        let gain = number(&result["final_equity"]) / cash - Decimal::ONE;
+        let shown = result["total_return_pct"].as_f64().unwrap();
+        let shown = Decimal::try_from(shown).unwrap();
+        assert!((gain * Decimal::ONE_HUNDRED - shown).abs() < Decimal::new(1, 4));
+        cash
+    };
+    let account = || -> Value {
+        let text = home.run(&["--json", "order", "positions"]).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    assert_eq!(began(&[]), Decimal::from(100_000));
+    assert_eq!(began(&["--cash", "500000"]), Decimal::from(500_000));
+
+    let settings = home.0.join("stockwise.toml");
+    std::fs::write(&settings, "[paper]\ncash = { USD = \"20000\" }\n").unwrap();
+    assert_eq!(began(&[]), Decimal::from(20_000));
+    assert_eq!(began(&["--cash", "500000"]), Decimal::from(500_000));
+    let text = home.backtest(&[], &["dip.toml"], &[]).unwrap();
+    assert!(text.contains("20,000"), "{text}");
+
+    // A view shows what a new account would have; the first command that opens it gives it that.
+    let new = account();
+    assert!(new.to_string().contains("20000"), "{new}");
+    std::fs::write(&settings, "[paper]\ncash = { USD = \"30000\" }\n").unwrap();
+    assert_eq!(account(), new, "an account that has begun changed");
+
+    for wrong in ["0", "-5", "lots"] {
+        let option = format!("--cash={wrong}");
+        let err = home.backtest(&[], &["dip.toml"], &[&option]).unwrap_err();
+        assert!(err.contains("--cash"), "{err}");
+    }
+}

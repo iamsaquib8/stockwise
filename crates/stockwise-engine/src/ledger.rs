@@ -126,7 +126,7 @@ impl PortfolioLedger {
         Ok(realized_delta)
     }
 
-    fn cash_delta(
+    pub(crate) fn cash_delta(
         fill: &Fill,
         currency: Currency,
         multiplier: Decimal,

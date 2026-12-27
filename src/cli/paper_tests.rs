@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use stockwise_types::{Bar, MarketEvent};
+use stockwise_types::{Bar, MarketEvent, StartingCash};
 use stockwise_venues::waiting::{Quotes, fetch_marks, strategy_order_id};
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
@@ -137,7 +137,7 @@ fn limits() -> RiskLimits {
 fn account() -> PaperBackplane {
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     paper
-        .deposit(Money::new(DEFAULT_PAPER_CASH, Currency::USD))
+        .deposit(Money::new(StartingCash::DEFAULT, Currency::USD))
         .unwrap();
     paper
 }
@@ -426,7 +426,9 @@ async fn a_holding_without_a_current_price_stops_a_buy_that_adds_risk() {
 fn with_a_gone_holding() -> PaperBackplane {
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     let inr = Currency::INR;
-    paper.deposit(Money::new(DEFAULT_PAPER_CASH, inr)).unwrap();
+    paper
+        .deposit(Money::new(StartingCash::DEFAULT, inr))
+        .unwrap();
     let ids = ["INFY.NS", "TATAMOTORS.NS"].map(|s| s.parse::<InstrumentId>().unwrap());
     let marks = ids.iter().map(|id| (id.clone(), px(dec!(1000)))).collect();
     for id in &ids {
@@ -507,7 +509,9 @@ async fn a_price_of_the_users_own_is_checked_and_never_counts_as_a_market_price(
 
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     let inr = Currency::INR;
-    paper.deposit(Money::new(DEFAULT_PAPER_CASH, inr)).unwrap();
+    paper
+        .deposit(Money::new(StartingCash::DEFAULT, inr))
+        .unwrap();
     let short = OrderIntent::Submit {
         client_order_id: "short".into(),
         instrument: id.clone(),
@@ -587,6 +591,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         vault_dir: dir.join("vault"),
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
+        starting_cash: Default::default(),
         charges: stockwise_engine::PriceList::default(),
         risk_limits: RiskLimits {
             max_order_notional: dec!(100000),
@@ -618,6 +623,17 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         assert!(err.to_string().contains("weight"), "{err}");
         assert!(crate::cli::error::json_error(&err).contains("\"rejected\""));
     }
+    // With more cash it is less of the account.
+    let mut chosen = StartingCash::default();
+    chosen
+        .choose(Money::new(dec!(500000), Currency::INR))
+        .unwrap();
+    let larger = McpContext {
+        starting_cash: chosen,
+        ..ctx.clone()
+    };
+    let fine = preview(&larger, &order(Side::Buy, dec!(40), None)).await;
+    assert_eq!(fine.unwrap().estimated_notional.as_deref(), Some("52000"));
     let fine = preview(&ctx, &order(Side::Buy, dec!(10), None))
         .await
         .unwrap();
@@ -641,6 +657,18 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
     paper
         .execute_order(&buy, price, inr, &free, &limits)
         .unwrap();
+    // The account began with 100,000, so the amount does nothing now, and the order says so.
+    let one = order(Side::Buy, dec!(1), None);
+    let (_, notes) = stockwise_mcp::preview_order(&larger, &one).await.unwrap();
+    assert!(
+        notes.iter().any(|n| n.contains("[paper] cash")),
+        "{notes:?}"
+    );
+    let (_, notes) = stockwise_mcp::preview_order(&ctx, &one).await.unwrap();
+    assert!(
+        !notes.iter().any(|n| n.contains("[paper] cash")),
+        "{notes:?}"
+    );
     ctx.risk_limits.kill_switch_armed = true;
     assert!(
         preview(&ctx, &order(Side::Buy, dec!(1), None))
@@ -927,7 +955,10 @@ async fn an_order_for_a_closed_market_says_that_it_waits() {
         "{notes:?}"
     );
     // The dollar account pays for it only when it fills.
-    assert_eq!(paper.cash_balances().unwrap()[0].amount, DEFAULT_PAPER_CASH);
+    assert_eq!(
+        paper.cash_balances().unwrap()[0].amount,
+        StartingCash::DEFAULT
+    );
 }
 
 /// 10 AAPL bought three days ago, and what the command `order` does before it sends an order in AAPL.

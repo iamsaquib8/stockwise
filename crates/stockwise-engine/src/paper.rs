@@ -1,5 +1,6 @@
 //! SQLite WAL-backed `PaperBackplane` persisting cash balances, orders, and fills.
 
+use crate::benchmark::display_money;
 use crate::costs::CostModel;
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, match_price, price_quote};
@@ -23,7 +24,7 @@ use std::time::Duration;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
-    Position, Price, Qty, RiskLimits, Side, SplitRatio, private_fs,
+    Position, Price, Qty, RiskLimits, Side, SplitRatio, StartingCash, private_fs,
 };
 
 const PRAGMAS_SQL: &str = "
@@ -1095,6 +1096,8 @@ pub struct PaperBackplane {
     format_change: Option<String>,
     /// See [`Self::take_size_notes`].
     size_notes: Vec<String>,
+    /// See [`Self::set_starting_cash`].
+    starting_cash: StartingCash,
 }
 
 /// What changes when a database file is written: its change counter, size and time.
@@ -1245,6 +1248,7 @@ impl PaperBackplane {
             known_split: None,
             format_change,
             size_notes: Vec::new(),
+            starting_cash: StartingCash::default(),
         };
         backplane.reload_ledger()?;
         Ok(backplane)
@@ -1283,6 +1287,7 @@ impl PaperBackplane {
             known_split: None,
             format_change: None,
             size_notes: Vec::new(),
+            starting_cash: StartingCash::default(),
         })
     }
 
@@ -1317,6 +1322,7 @@ impl PaperBackplane {
             known_split: None,
             format_change: None,
             size_notes: Vec::new(),
+            starting_cash: StartingCash::default(),
         };
         look.reload_ledger()?;
         Ok(Some(look))
@@ -1537,6 +1543,57 @@ impl PaperBackplane {
         tx.commit()?;
         self.take(loaded);
         Ok(seeded)
+    }
+
+    /// What each currency begins with when it is first used, instead of [`StartingCash::DEFAULT`].
+    pub fn set_starting_cash(&mut self, cash: StartingCash) {
+        self.starting_cash = cash;
+    }
+
+    /// Give the account its first cash in `currency`. Cash that is there already, however much, stays as it
+    /// is. Returns `true` when the currency is new.
+    pub fn begin_currency(&mut self, currency: Currency) -> Result<bool, EngineError> {
+        self.ensure_currency_cash(self.starting_cash.of(currency))
+    }
+
+    /// What `currency` began with: its cash now, without every trade. `None` when it is new.
+    pub fn began_with(&self, currency: Currency) -> Result<Option<Money>, EngineError> {
+        let Some(now) = self.ledger.cash.get(&currency) else {
+            return Ok(None);
+        };
+        // As they were booked: a split rounds the shares, and changes no cash.
+        let mut stmt = self.conn.prepare(
+            "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns
+             FROM fills WHERE fee_currency = ?1",
+        )?;
+        let fills = stmt.query_map(params![encode_currency(currency)], |row| {
+            Ok(row_to_fill(row))
+        })?;
+        let mut amount = now.amount;
+        for fill in fills {
+            let traded = PortfolioLedger::cash_delta(&fill??, currency, Decimal::ONE)?;
+            amount = amount
+                .checked_sub(traded)
+                .ok_or(EngineError::Overflow("cash at the start"))?;
+        }
+        let amount = amount.round_dp(currency.minor_scale()).normalize();
+        Ok(Some(Money::new(amount, currency)))
+    }
+
+    /// Why the amount chosen for `currency` does nothing, when the account began it with another one.
+    pub fn starting_cash_note(&self, currency: Currency) -> Result<Option<String>, EngineError> {
+        let Some(chosen) = self.starting_cash.chosen(currency) else {
+            return Ok(None);
+        };
+        let began = self.began_with(currency)?;
+        Ok(began.filter(|began| began.amount != chosen.amount).map(|began| {
+            format!(
+                "`[paper] cash` for {currency} has no effect on this paper account: it began with {}, not {}. \
+                 A new amount needs a new account",
+                display_money(began.amount, currency),
+                display_money(chosen.amount, currency),
+            )
+        }))
     }
 
     /// Place, cancel or amend an order for a caller that has just fetched `reference_price`.
@@ -3582,5 +3639,61 @@ mod tests {
         assert_eq!(kinds(), [Kind::OrderBlocked, Kind::DailyLoss]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_chosen_cash_counts_only_for_a_currency_that_is_new() {
+        let (usd, inr) = (Currency::USD, Currency::INR);
+        let mut chosen = StartingCash::default();
+        chosen.choose(Money::new(dec!(500000), inr)).unwrap();
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        assert!(paper.begin_currency(usd).unwrap());
+        paper.set_starting_cash(chosen.clone());
+        assert_eq!(paper.began_with(inr).unwrap(), None);
+        assert_eq!(paper.starting_cash_note(inr).unwrap(), None);
+        assert!(paper.begin_currency(inr).unwrap());
+        let cash = |paper: &PaperBackplane, c| paper.ledger().cash_balance(c).amount;
+        assert_eq!(
+            (cash(&paper, usd), cash(&paper, inr)),
+            (dec!(100000), dec!(500000))
+        );
+
+        // Trades change the cash, not what the account began with.
+        for (n, side) in [Side::Buy, Side::Buy, Side::Sell].into_iter().enumerate() {
+            let intent = OrderIntent::Submit {
+                client_order_id: format!("o{n}"),
+                instrument: "RELIANCE.NS".parse().unwrap(),
+                side,
+                qty: Qty::new(dec!(7)),
+                order_type: OrderType::Market,
+                tif: TimeInForce::Day,
+            };
+            let price = Price::try_new(dec!(1301.35)).unwrap();
+            let costs = CostModel::for_instrument(&"RELIANCE.NS".parse().unwrap());
+            paper
+                .execute_order(&intent, price, inr, &costs, &test_risk())
+                .unwrap();
+        }
+        assert_eq!(paper.positions().unwrap().len(), 1);
+        let now = cash(&paper, inr);
+        assert_ne!(now, dec!(500000));
+        assert_eq!(
+            paper.began_with(inr).unwrap(),
+            Some(Money::new(dec!(500000), inr))
+        );
+        assert_eq!(paper.starting_cash_note(inr).unwrap(), None);
+
+        // Another amount changes nothing, and the account says so.
+        let mut other = StartingCash::default();
+        other.choose(Money::new(dec!(900000), inr)).unwrap();
+        paper.set_starting_cash(other);
+        assert!(!paper.begin_currency(inr).unwrap());
+        assert_eq!(cash(&paper, inr), now);
+        let note = paper.starting_cash_note(inr).unwrap().unwrap();
+        assert!(
+            note.contains("5,00,000") && note.contains("9,00,000"),
+            "{note}"
+        );
+        assert_eq!(paper.starting_cash_note(usd).unwrap(), None);
     }
 }
