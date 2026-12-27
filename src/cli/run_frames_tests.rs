@@ -527,3 +527,33 @@ async fn a_week_with_one_day_settles_an_order_as_in_the_backtest() {
         assert_eq!(got, want, "{tag} {said:#?}");
     }
 }
+
+/// Friday's price comes ten minutes late, and `run` starts in between. As with days, a bar that had ended
+/// before the start places no order. After a week without its Friday nobody can have decided yet.
+#[tokio::test(start_paused = true)]
+async fn a_start_on_friday_evening_trades_no_week_that_had_ended() {
+    let days = weekly_days(60);
+    let full = weeks(&days);
+    let want = backtest(quick(), &full);
+    let bought = full.iter().position(|w| w.open_ts_ns == want[0].0).unwrap();
+    let friday = full[bought].open_ts_ns - 3 * DAY_NS;
+    let monday = full[bought].open_ts_ns + HOUR_NS;
+    let evening = full[bought - 1].close_ts_ns + 5 * MINUTE_NS;
+
+    let mut session = by_week(&days);
+    session.late = Some((friday, 10 * MINUTE_NS));
+    let db = Db::new("friday-evening");
+    let said = session.run(&db, quick(), evening, monday).await;
+    let late = "BUY 3 at market, not sent, the bar was already over when it came";
+    assert!(said.iter().any(|s| s.contains(late)), "{said:#?}");
+    assert!(db.fills().is_empty());
+
+    let mut session = by_week(&days);
+    session.bars.retain(|b| b.open_ts_ns != friday);
+    session.daily = session.bars.clone();
+    let short = weeks(&session.bars);
+    let want = backtest(quick(), &short);
+    let db = Db::new("no-friday");
+    let said = session.run(&db, quick(), evening, monday).await;
+    assert_eq!(trades(&db.fills(), &short), want[..1], "{said:#?}");
+}

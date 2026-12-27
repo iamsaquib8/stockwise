@@ -1493,14 +1493,19 @@ fn is_newer(frame: TimeFrame, id: &InstrumentId, open_ns: i64, last_ns: i64) -> 
     }
 }
 
-/// When it was over what `bar` holds. A week whose last days had no trading is over with the week: nobody
-/// could decide on it sooner.
+/// When it was over what `bar` holds: at its close. Only a week whose last days had no trading is over with
+/// the week, because nobody could know sooner that its last trading day was the last one.
 fn over_ns(frame: TimeFrame, bar: &Bar) -> i64 {
+    let (id, close_ns) = (&bar.instrument, bar.close_ts_ns);
     if frame != TimeFrame::W1 {
-        return bar.close_ts_ns;
+        return close_ns;
     }
-    let week = frame.key(&bar.instrument, bar.open_ts_ns);
-    bar.close_ts_ns.max((week + 7) * DAY_NS)
+    let next_week = frame.key(id, bar.open_ts_ns) + 7;
+    if session_day(id, close_ns) + 1 >= next_week {
+        close_ns
+    } else {
+        next_week * DAY_NS
+    }
 }
 
 /// Whether a quote is from the regular session. Others fill no order.

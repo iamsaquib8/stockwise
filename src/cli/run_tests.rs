@@ -618,7 +618,11 @@ impl Session1 {
         let history: Vec<_> = self
             .bars
             .iter()
-            .filter(|b| b.close_ts_ns < from_ns)
+            .filter(|b| {
+                let late = self.late.filter(|(open_ns, _)| *open_ns == b.open_ts_ns);
+                let late = late.filter(|_| self.frame.is_some());
+                b.close_ts_ns + late.map_or(0, |(_, by)| by) < from_ns
+            })
             .map(|b| as_of(b, self.split.as_ref(), if self.stale { 0 } else { from_ns }))
             .collect();
         let history = self.built(history, from_ns);
