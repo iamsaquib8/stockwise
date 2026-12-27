@@ -146,6 +146,9 @@ save the text. A rule can also [sell short](backtesting.md#selling-short), in a 
 the rule did on that share. Name the rule and the shares, or a group of your settings file, at most 50 shares in one
 answer. The order is that of the command and never the best record first.
 
+With a group, the app learns which shares you listed in it, and a name that is no group tells it the names of your groups.
+StockWise does not tell it which of these shares you really own.
+
 **The answers are saved in your signal log**, once for each rule, share and day, as the command does. No tool changes or
 deletes a saved signal. The app can leave the saving out with `save`, for example when it only tries something. An app
 that is connected [for reading only](#reading-only) never saves one.
