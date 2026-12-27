@@ -540,6 +540,9 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 For `openalgo`, `login` and `test` need the server's address in the settings file, and `test` reads
 more than the balances. See [OpenAlgo](brokers.md#openalgo).
 
+`massive` is not a broker but a [second source for daily US
+prices](data.md#a-second-source-for-daily-us-prices), with your own key.
+
 ## mcp
 
 ```bash

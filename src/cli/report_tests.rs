@@ -76,6 +76,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         missing_days: Vec::new(),
         bars: events.len(),
         unofficial_closes: Vec::new(),
+        instead: Vec::new(),
         cpcv: run_cpcv(&spec, &[], &events, &config).ok(),
         result,
         walk_forward: None,
@@ -562,16 +563,30 @@ fn each_source_of_a_basket_is_named_once() {
         .1
         .args
         .query;
-    assert_eq!(source_name(&query, &ids(&["AAPL", "NVDA"])), "yahoo");
+    assert_eq!(source_name(&query, &ids(&["AAPL", "NVDA"]), &[]), "yahoo");
     assert_eq!(
-        source_name(&query, &ids(&["BTC-USD", "BINANCE:ETHUSDT", "ETH-USD"])),
+        source_name(
+            &query,
+            &ids(&["BTC-USD", "BINANCE:ETHUSDT", "ETH-USD"]),
+            &[]
+        ),
         "coinbase,binance"
     );
     query.source = Some(crate::cli::bhavcopy::Source::Nse);
-    assert_eq!(source_name(&query, &ids(&["INFY.NS"])), "nse");
+    assert_eq!(source_name(&query, &ids(&["INFY.NS"]), &[]), "nse");
     query.source = None;
+    let instead = [Instead {
+        symbol: "AUTO:NVDA".into(),
+        source: "massive".into(),
+        instead_of: "yahoo".into(),
+        reason: String::new(),
+        last_day: String::new(),
+        starts: None,
+    }];
+    let both = ids(&["AAPL", "NVDA"]);
+    assert_eq!(source_name(&query, &both, &instead), "yahoo,massive");
     query.own = true;
-    assert_eq!(source_name(&query, &ids(&["AAPL"])), "own");
+    assert_eq!(source_name(&query, &ids(&["AAPL"]), &[]), "own");
 }
 
 #[test]

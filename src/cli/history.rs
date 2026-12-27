@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use stockwise_types::{Bar, InstrumentId};
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault};
 use stockwise_venues::history::{self, Note, Reporter, start_of};
-use stockwise_venues::{KeylessRouter, MarketFeed, OddBar, VenueError};
+use stockwise_venues::{Instead, KeylessRouter, MarketFeed, OddBar, VenueError};
 
 pub use history::Synced;
 pub(crate) use history::{DAY_NS, day_of, missing, now_ns, warmup_lead_ns};
@@ -225,10 +225,21 @@ pub(crate) fn say_odd(id: &InstrumentId, odd: &[OddBar]) {
 /// Words the notes on stderr.
 pub(super) struct Terminal;
 
-/// [`Terminal`] that keeps a last bar without an official close for the caller to report.
+/// Bars for a test, and what a report has to say about them.
+pub(super) struct Loaded {
+    pub bars: Vec<Bar>,
+    /// The last of `bars`, when its official close is not published yet.
+    pub unofficial: Option<Bar>,
+    /// Set when all of `bars` are from another source than usual.
+    pub instead: Option<Instead>,
+}
+
+/// [`Terminal`] that keeps a last bar without an official close, and another source than usual, for the
+/// caller to report.
 #[derive(Default)]
 struct ForReport {
     unofficial: Mutex<Option<Bar>>,
+    instead: Mutex<Option<Instead>>,
     place: Option<Place>,
 }
 
@@ -237,6 +248,9 @@ impl Reporter for ForReport {
         match (note, &self.place) {
             (Note::Unofficial { bar }, _) => {
                 *self.unofficial.lock().unwrap_or_else(|e| e.into_inner()) = Some(bar.clone());
+            }
+            (Note::Instead { instead, .. }, _) => {
+                *self.instead.lock().unwrap_or_else(|e| e.into_inner()) = Some(instead.clone());
             }
             (
                 Note::Downloading {
@@ -292,6 +306,15 @@ impl Reporter for Terminal {
             }
             Note::Unofficial { bar } => eprintln!("note: {}", history::unofficial_text(bar)),
             Note::Odd { id, odd } => say_odd(id, odd),
+            Note::Instead { instead, .. } => eprintln!("note: {}", instead.text()),
+            Note::NotInstead { id, why } => {
+                clear_progress();
+                eprintln!("note: {}", history::not_instead_text(id, why));
+            }
+            Note::Waiting { id, wait } => {
+                clear_progress();
+                eprintln!("note: {}", history::waiting_text(id, wait));
+            }
         }
     }
 
@@ -329,7 +352,8 @@ pub async fn load_from(
     to: Option<i64>,
     lead_ns: i64,
 ) -> Result<(Vec<Bar>, Option<Bar>)> {
-    load_next(None, source, feed, vault, id, kind, from, to, lead_ns).await
+    let loaded = load_next(None, source, feed, vault, id, kind, from, to, lead_ns).await?;
+    Ok((loaded.bars, loaded.unofficial))
 }
 
 /// [`load_from`] for one of several symbols, whose `place` [`Loading::next`] has shown.
@@ -344,13 +368,17 @@ pub(super) async fn load_next(
     from: Option<i64>,
     to: Option<i64>,
     lead_ns: i64,
-) -> Result<(Vec<Bar>, Option<Bar>)> {
+) -> Result<Loaded> {
     bhavcopy::refuse_raw(id)?;
     if let Some(source) = source {
         // The files have notes and a progress line of their own.
         drop(place);
         let bars = bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?;
-        return Ok((bars, None));
+        return Ok(Loaded {
+            bars,
+            unofficial: None,
+            instead: None,
+        });
     }
     let report = ForReport {
         place,
@@ -358,8 +386,12 @@ pub(super) async fn load_next(
     };
     let range = (from, to);
     let bars = history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await?;
-    let unofficial = report.unofficial.into_inner();
-    Ok((bars, unofficial.unwrap_or_else(|e| e.into_inner())))
+    let (unofficial, instead) = (report.unofficial.into_inner(), report.instead.into_inner());
+    Ok(Loaded {
+        bars,
+        unofficial: unofficial.unwrap_or_else(|e| e.into_inner()),
+        instead: instead.unwrap_or_else(|e| e.into_inner()),
+    })
 }
 
 /// Bars for a backtest: the saved ones, topped up first.

@@ -16,7 +16,7 @@ use stockwise_engine::{CostModel, DividendSet, lead_bars};
 use stockwise_types::{Bar, InstrumentId, MarketEvent, exchange_suffix};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{Note, Reporter, load_with_lead, saved_dividends, warmup_lead_ns};
-use stockwise_venues::{MarketFeed, VenueError, route_venue, sources, venue_label};
+use stockwise_venues::{Instead, MarketFeed, VenueError, route_venue, sources, venue_label};
 
 const KIND: SegmentKind = SegmentKind::Bars1d;
 /// When the newest price of a market is older than this many days, none of its shares has an answer.
@@ -35,6 +35,8 @@ pub(super) struct Loaded {
     pub bars: Vec<Bar>,
     /// The last of `bars`, when its official close is not published yet.
     pub unofficial: Option<Bar>,
+    /// Set when `bars` are from another source than usual.
+    pub instead: Option<Instead>,
     /// Those of the tested days. Coins have none.
     pub dividends: DividendSet,
 }
@@ -61,6 +63,20 @@ struct Noted {
     /// Why the prices could not be updated, in plain words.
     stale: Option<String>,
     unofficial: Option<Bar>,
+    /// The source that took over.
+    instead: Option<Instead>,
+    /// Why no other source could.
+    not_instead: Option<String>,
+}
+
+impl Noted {
+    /// `why` the prices could not be had, and why another source did not help either.
+    fn reason(&self, why: String) -> String {
+        match &self.not_instead {
+            Some(other) => format!("{why}; no other source took over: {other}"),
+            None => why,
+        }
+    }
 }
 
 impl ForSignal {
@@ -124,6 +140,8 @@ impl Reporter for ForSignal {
         match note {
             Note::Stale { id, error, .. } => noted.stale = Some(plain_error(id, error)),
             Note::Unofficial { bar } => noted.unofficial = Some(bar.clone()),
+            Note::Instead { instead, .. } => noted.instead = Some(instead.clone()),
+            Note::NotInstead { why, .. } => noted.not_instead = Some(why.into()),
             other => {
                 if self.counted {
                     clear_progress();
@@ -182,15 +200,14 @@ async fn load_share(
     bhavcopy::refuse_raw(id).map_err(|e| e.to_string())?;
     let lead_ns = warmup_lead_ns(lead_bars(warmup), KIND);
     let range = (Some(from_ns), Some(now_ns));
-    let mut bars = load_with_lead(feed, vault, id, KIND, range, lead_ns, &report)
-        .await
-        .map_err(|e| match plain_error(id, &e) {
-            why if matches!(venue_error(&e), Some(VenueError::NotFound(_))) => why,
-            why => format!("prices could not be loaded: {why}"),
-        })?;
+    let loaded = load_with_lead(feed, vault, id, KIND, range, lead_ns, &report).await;
     let noted = report.into_noted();
-    if let Some(error) = noted.stale {
-        return Err(format!("prices could not be updated: {error}"));
+    let mut bars = loaded.map_err(|e| match plain_error(id, &e) {
+        why if matches!(venue_error(&e), Some(VenueError::NotFound(_))) => why,
+        why => noted.reason(format!("prices could not be loaded: {why}")),
+    })?;
+    if let Some(error) = &noted.stale {
+        return Err(noted.reason(format!("prices could not be updated: {error}")));
     }
     // A long list takes minutes, and a session that ends meanwhile would be there for some shares only.
     bars.retain(|bar| is_finished(bar, now_ns));
@@ -207,11 +224,16 @@ async fn load_share(
     id.quote_currency()?;
     let mut dividends = DividendSet::new(!is_crypto(&CostModel::for_instrument(&id)));
     if dividends.counted {
+        let vault = match feed.backup() {
+            Some(backup) => backup.vault_of(vault, noted.instead.is_some()),
+            None => vault,
+        };
         let (known, complete) = saved_dividends(vault, &id, KIND, tested)
             .map_err(|e| format!("its dividends could not be read: {}", plain_error(&id, &e)))?;
         dividends.add(&id, known, complete);
     }
     Ok(Loaded {
+        instead: noted.instead,
         unofficial: noted.unofficial.filter(|bar| bars.last() == Some(bar)),
         id,
         bars,

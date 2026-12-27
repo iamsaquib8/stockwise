@@ -66,7 +66,7 @@ pub struct VenueDescriptor {
 }
 
 /// Planned open retail venues reported by `stockwise venue ls`.
-/// Includes 10 authenticated exchange/broker venues plus `keyless_quotes`.
+/// The exchanges and brokers, `keyless_quotes`, and a second source of prices.
 pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "binance",
@@ -121,6 +121,11 @@ pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "openalgo",
         market: "in",
+        auth_required: true,
+    },
+    VenueDescriptor {
+        id: "massive",
+        market: "us",
         auth_required: true,
     },
 ];
@@ -1668,6 +1673,7 @@ mod tests {
                 "dhan",
                 "fyers",
                 "openalgo",
+                "massive",
             ]
         );
         let binance = statuses.iter().find(|v| v.id == "binance").unwrap();

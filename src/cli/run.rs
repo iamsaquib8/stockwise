@@ -352,9 +352,9 @@ async fn load_bars(
     let mut loading = history::Loading::new("prices", ids.len() + looked_at.len());
     let mut load = async |id: &InstrumentId| -> Result<Vec<Bar>> {
         let place = loading.next(id);
-        let (mut bars, unofficial) =
-            history::load_next(place, None, feed, &vault, id, kind, None, None, 0).await?;
-        if let Some(bar) = drop_unsettled(&mut bars, unofficial, clock.now_ns()) {
+        let loaded = history::load_next(place, None, feed, &vault, id, kind, None, None, 0).await?;
+        let mut bars = loaded.bars;
+        if let Some(bar) = drop_unsettled(&mut bars, loaded.unofficial, clock.now_ns()) {
             eprintln!("note: {}", unofficial_text(&bar));
         }
         Ok(bars)

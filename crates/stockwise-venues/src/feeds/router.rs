@@ -1,9 +1,11 @@
 //! Automatic keyless feed router across Binance, Coinbase, and Yahoo Finance.
 
+use crate::backup::Backup;
 use crate::feeds::listing::{self, Listing};
-use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed};
+use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed, massive};
 use crate::traits::{History, MarketFeed, OddBar, VenueError};
 use async_trait::async_trait;
+use std::sync::Arc;
 use stockwise_types::{
     Bar, Dividend, InstrumentId, OrderBookL2, Position, Price, Qty, Side, Tick, exchange_suffix,
 };
@@ -40,6 +42,7 @@ pub fn venue_label(venue: &str) -> &str {
         "binance" => "Binance",
         "coinbase" => "Coinbase",
         "yahoo" => "Yahoo Finance",
+        massive::ID => "Massive",
         other => other,
     }
 }
@@ -122,6 +125,7 @@ pub struct KeylessRouter {
     binance: BinanceFeed,
     coinbase: CoinbaseFeed,
     yahoo: YahooFeed,
+    backup: Option<Arc<Backup>>,
 }
 
 impl KeylessRouter {
@@ -131,7 +135,16 @@ impl KeylessRouter {
             binance: BinanceFeed::new()?,
             coinbase: CoinbaseFeed::new()?,
             yahoo: YahooFeed::new()?,
+            backup: None,
         })
+    }
+
+    /// Let `backup` give a series of daily prices when Yahoo fails. Only for commands that read: they
+    /// have to say so.
+    #[must_use]
+    pub fn with_backup(mut self, backup: Backup) -> Self {
+        self.backup = Some(Arc::new(backup));
+        self
     }
 
     /// Construct a router from explicitly configured feeds (useful for offline tests).
@@ -145,6 +158,7 @@ impl KeylessRouter {
             binance,
             coinbase,
             yahoo,
+            backup: None,
         }
     }
 
@@ -215,6 +229,10 @@ impl MarketFeed for KeylessRouter {
         self.select(instrument)?
             .fetch_bars_between(instrument, resolution, from_ns, to_ns)
             .await
+    }
+
+    fn backup(&self) -> Option<&Backup> {
+        self.backup.as_deref()
     }
 
     fn has_dividends(&self, instrument: &InstrumentId) -> bool {

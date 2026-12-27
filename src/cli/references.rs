@@ -26,13 +26,15 @@ pub(super) async fn load(
     };
     let (from, end) = (Some(needed.from), Some(needed.end));
     for id in &looked_at {
-        let loaded = history::load_from(None, feed, vault, id, kind, from, end, needed.lead_ns)
+        let lead_ns = needed.lead_ns;
+        let loaded = history::load_next(None, None, feed, vault, id, kind, from, end, lead_ns)
             .await
             .with_context(|| no_prices_text(id));
-        let (bars, late) = symbols::suggest(id, loaded).await?;
-        warnings.extend(needed.check(id, &bars)?);
-        unofficial.extend(late);
-        all.extend(bars);
+        let loaded = symbols::suggest(id, loaded).await?;
+        warnings.extend(needed.check(id, &loaded.bars)?);
+        warnings.extend(loaded.instead.map(|instead| instead.text()));
+        unofficial.extend(loaded.unofficial);
+        all.extend(loaded.bars);
     }
     Ok((spec.with_references(all), unofficial, warnings))
 }

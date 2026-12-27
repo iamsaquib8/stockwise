@@ -1,5 +1,6 @@
 //! Venue error types, reconnection policy, and core `MarketFeed` / `ExecutionVenue` traits.
 
+use crate::backup::Backup;
 use crate::http::{map_reqwest_error, now_ts_ns, read_checked_body};
 use crate::secrets::SecretError;
 use async_trait::async_trait;
@@ -290,6 +291,11 @@ pub trait MarketFeed: Send + Sync {
     fn has_dividends(&self, instrument: &InstrumentId) -> bool {
         let _ = instrument;
         false
+    }
+
+    /// The source that gives a whole series of daily prices when this one fails, if the caller wants one.
+    fn backup(&self) -> Option<&Backup> {
+        None
     }
 
     /// [`Self::fetch_bars_between`] plus the dividends whose ex-date is in the range. Their amounts

@@ -18,7 +18,10 @@ use stockwise_types::{
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::Note;
-use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
+use stockwise_venues::{
+    Backup, BinanceFeed, CoinbaseFeed, History, KeylessRouter, MarketFeed, MassiveFeed, OddBar,
+    VenueError, YahooFeed,
+};
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const WARMUP: usize = 10;
@@ -853,6 +856,7 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
             id: base.id.clone(),
             signal: Ok(signal),
             unofficial: false,
+            instead: None,
             opened_since: None,
         }
     };
@@ -1259,6 +1263,8 @@ async fn json_has_the_documented_keys() {
         "enough_trades",
         "timing_confidence",
         "warnings",
+        "source",
+        "source_note",
     ];
     let (held, failed) = (&json["shares"][0], &json["shares"][1]);
     assert_eq!(keys(held), share_keys);
@@ -1271,6 +1277,7 @@ async fn json_has_the_documented_keys() {
         ("close", "113"),
         ("currency", "INR"),
         ("index", "AUTO:^NSEI"),
+        ("source", "yahoo"),
     ] {
         assert_eq!(held[key], want, "{key}");
     }
@@ -1298,7 +1305,7 @@ async fn json_has_the_documented_keys() {
             .starts_with("AUTO:INFY.NS,hold,,2026-03-03,2026-03-05,113,INR,true,false,true,true,"),
         "{csv}"
     );
-    let (before, after) = (",".repeat(8), ",".repeat(9));
+    let (before, after) = (",".repeat(8), ",".repeat(11));
     assert_eq!(
         lines[2],
         format!("AUTO:SBIN.NS,no_answer,no price for 5 Mar 2026{before}false{after}")
@@ -1437,6 +1444,7 @@ async fn orders_that_the_volume_cut_are_told_everywhere() {
         signal: Ok(sales),
         id,
         unofficial: false,
+        instead: None,
         opened_since: None,
     };
     let json = output::json(&[row], &rule(RULE), 0);
@@ -1644,4 +1652,102 @@ async fn the_open_can_go_by_while_the_prices_load() {
     )
     .await;
     assert_eq!(rows[0].opened_since, Some(true));
+}
+
+/// Massive with a price for every weekday of the last two years, and no dividends.
+async fn massive_server(now_ns: i64) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let oldest = stockwise_venues::feeds::massive::oldest_ns(now_ns);
+    let days = series(
+        &"AAPL".parse().unwrap(),
+        &day_of(oldest),
+        &day_of(now_ns),
+        &[],
+    );
+    // 21:00 or 22:00 in New York on the evening before.
+    let stamp = |bar: &Bar| (bar.open_ts_ns.div_euclid(DAY_NS) * DAY_NS + 2 * HOUR_NS) / 1_000_000;
+    let rows: Vec<Value> = days
+        .iter()
+        .map(|bar| json!({ "t": stamp(bar), "o": 50, "h": 50, "l": 50, "c": 50, "v": 1000 }))
+        .collect();
+    let bars = json!({ "status": "OK", "adjusted": true, "results": rows }).to_string();
+    let none = json!({ "status": "OK", "results": [] }).to_string();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut head = [0_u8; 4096];
+            let read = socket.read(&mut head).await.unwrap_or(0);
+            let paid = String::from_utf8_lossy(&head[..read]).contains("dividends");
+            let body = if paid { &none } else { &bars };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    url
+}
+
+/// What `load` says about AAPL since `from` when Yahoo cannot be reached and Massive has another price
+/// for every weekday.
+async fn from_massive(tag: &str, from_ns: i64) -> (Result<Loaded, String>, i64) {
+    let now_ns = crate::cli::history::now_ns();
+    let dir = TempVault::new(tag);
+    let url = massive_server(now_ns).await;
+    let key = serde_json::from_value(json!({ "api_key": "made-up" })).unwrap();
+    let window = std::time::Duration::from_millis(1);
+    let feed = MassiveFeed::with_base_url(&url, key, &dir.0, window).unwrap();
+    // Nothing listens there.
+    let gone = "http://127.0.0.1:1";
+    let router = KeylessRouter::from_feeds(
+        BinanceFeed::with_base_url(gone).unwrap(),
+        CoinbaseFeed::with_base_url(gone).unwrap(),
+        YahooFeed::with_base_url(gone).unwrap(),
+    )
+    .with_backup(Backup::with_feed(&dir.0, Some(feed)));
+    let ids = ["AAPL".parse().unwrap()];
+    let mut prices = load(&router, &dir.1, &ids, WARMUP, from_ns, now_ns).await;
+    (prices.shares.remove(0).1, now_ns)
+}
+
+#[tokio::test]
+async fn a_signal_uses_the_second_source_and_names_it() {
+    let year = crate::cli::history::now_ns() - 365 * DAY_NS;
+    let (loaded, _) = from_massive("massive", year).await;
+    let loaded = loaded.unwrap();
+    let instead = loaded.instead.unwrap();
+    assert_eq!(instead.source, "massive");
+    assert_eq!(instead.reason, "Yahoo Finance could not be reached");
+    assert_eq!(instead.last_day, last_day(&loaded.bars));
+    assert!(loaded.dividends.is_total_return());
+
+    // How a row with it is shown.
+    let vault = TempVault::new("massive-row");
+    let bars = [
+        ending("INFY.NS", "2026-03-05", &rising(1)),
+        ending("^NSEI", "2026-03-05", &[]),
+    ];
+    let mut rows = rows(&Feed::new(NOW, &bars), &vault, RULE, &["INFY.NS"]).await;
+    let json = output::json(&rows, &rule(RULE), 0);
+    assert_eq!(json["shares"][0]["source"], "yahoo");
+    assert!(json["shares"][0]["source_note"].is_null());
+    rows[0].instead = Some(instead.clone());
+    let card = output::human(&rows, &rule(RULE), midnight(FROM));
+    let words = card.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains(&instead.text()), "{card}");
+    let json = output::json(&rows, &rule(RULE), 0);
+    assert_eq!(json["shares"][0]["source"], "massive");
+    assert_eq!(json["shares"][0]["source_note"], instead.text());
+}
+
+#[tokio::test]
+async fn a_signal_over_more_than_two_years_says_what_to_ask_for() {
+    let long = crate::cli::history::now_ns() - 1_826 * DAY_NS;
+    let (loaded, now_ns) = from_massive("massive-long", long).await;
+    let Err(why) = loaded else { panic!("answered") };
+    let oldest = day_of(stockwise_venues::feeds::massive::oldest_ns(now_ns));
+    assert!(why.starts_with("prices could not be loaded: Yahoo Finance could not be reached; no"));
+    assert!(why.contains(&format!("`--from {oldest}`")), "{why}");
 }

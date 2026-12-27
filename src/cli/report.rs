@@ -21,7 +21,9 @@ use stockwise_engine::{
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
 use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::{MarketFeed, history::unofficial_text, quote_currency_known, route_venue};
+use stockwise_venues::{
+    Instead, MarketFeed, history::unofficial_text, quote_currency_known, route_venue,
+};
 
 /// Widest line of the text output, for a default terminal window.
 const WIDTH: usize = 80;
@@ -79,6 +81,9 @@ pub struct BacktestOutput {
     /// Where the prices are from: the feeds, the exchange whose daily files were asked for, or
     /// `own` for the user's own file. From [`source_name`].
     pub source: String,
+    /// Symbols whose prices are all from another source, because the usual one failed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instead: Vec<Instead>,
     /// The newest bar tested, from [`last_bar`].
     pub last_bar: String,
     /// Days left out because the exchange's files are not there.
@@ -99,13 +104,16 @@ pub struct BacktestOutput {
     pub assessment: Assessment,
 }
 
-/// Name for machines of where the prices of `ids` are from.
-pub fn source_name(query: &BarQuery, ids: &[InstrumentId]) -> String {
+/// Name for machines of where the prices of `ids` are from. Those in `instead` have another source than
+/// usual.
+pub fn source_name(query: &BarQuery, ids: &[InstrumentId], instead: &[Instead]) -> String {
     if let Some(name) = query.source_name() {
         return name.into();
     }
     let mut names: Vec<&str> = Vec::new();
-    for venue in ids.iter().map(route_venue) {
+    for id in ids {
+        let other = instead.iter().find(|i| i.symbol == id.to_string());
+        let venue = other.map_or_else(|| route_venue(id), |i| i.source.as_str());
         if !names.contains(&venue) {
             names.push(venue);
         }
@@ -117,7 +125,7 @@ pub fn source_name(query: &BarQuery, ids: &[InstrumentId]) -> String {
 pub(super) fn prices_text(report: &BacktestOutput, run: &Run) -> String {
     format!(
         "{}, last bar {}",
-        report_html::source(run),
+        report_html::source(report, run),
         report.last_bar.replace('T', " ").replace('Z', " UTC")
     )
 }
@@ -807,6 +815,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     out.push_str(&row("Prices", &prices_text(report, run)));
     for missing in &report.missing_days {
         out.push_str(&row("Missing", &missing.text()));
+    }
+    for one in &report.instead {
+        out.push_str(&row("Other source", &one.text()));
     }
     for bar in &report.unofficial_closes {
         out.push_str(&row("Last close", &unofficial_text(bar)));
