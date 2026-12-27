@@ -2,6 +2,7 @@
 
 mod bars_csv;
 pub mod catalog;
+mod copy;
 pub mod crc32;
 mod damage;
 mod names;
@@ -12,6 +13,7 @@ pub mod vault;
 
 pub use bars_csv::{BadRow, CsvBars, ReadBars, read_bars_csv};
 pub use catalog::{Catalog, SegmentMeta};
+pub use copy::{CopiedPrices, copy_segments};
 pub use crc32::{Crc32, crc32};
 pub use damage::{Damaged, SetAside};
 pub use own::OwnPrices;
