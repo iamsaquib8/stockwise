@@ -1,5 +1,6 @@
 //! Pure-`Decimal` trading cost models, statutory charge presets, and slippage.
 
+use crate::short::ShortTerms;
 use crate::volume::OrderSize;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
@@ -176,6 +177,9 @@ pub struct CostModel {
     /// judged; a backtest has [`crate::FillModel`] for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<OrderSize>,
+    /// Set for a backtest of a strategy that sells short, see [`crate::TomlStrategySpec::config`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<ShortTerms>,
     /// The exchange charge from a day on. [`Self::at`] settles it when an order is placed, so the charges
     /// saved with an order never have it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,6 +354,7 @@ impl CostModel {
             dp_small_sale: None,
             slippage_bps: Decimal::ZERO,
             size: None,
+            short: None,
             exchange_change: None,
         }
     }
@@ -374,6 +379,7 @@ impl CostModel {
             dp_small_sale: None,
             slippage_bps: dec!(5),
             size: None,
+            short: None,
             exchange_change: None,
         }
     }

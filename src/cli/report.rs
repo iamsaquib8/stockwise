@@ -280,6 +280,7 @@ impl Run {
         }
         .map(|spec| TomlStrategySpec {
             references: self.spec.references.clone(),
+            may_sell_short: self.spec.may_sell_short,
             ..spec.with_symbols(&self.ids)
         })
     }
@@ -384,7 +385,7 @@ fn spec_toml(spec: &TomlStrategySpec) -> String {
     }
     for setting in spec.params_label().split(' ') {
         if let Some((key, value)) = setting.split_once('=') {
-            let value = if key == "trailing_stop_pct" {
+            let value = if ["trailing_stop_pct", "side", "borrow_rate"].contains(&key) {
                 text(value)
             } else {
                 value.to_string()
@@ -807,6 +808,23 @@ pub(super) fn volume_notes(output: &BacktestOutput, run: &Run) -> Vec<String> {
     out
 }
 
+/// What the borrowed shares of a strategy that sells short cost.
+pub(super) fn short_text(output: &BacktestOutput) -> Option<String> {
+    let short = output.result.short.as_ref()?;
+    let currency = output.result.initial_cash.currency;
+    let mut text = format!(
+        "{} {} at {}% a year",
+        display_money(short.borrow_cost, currency),
+        currency.code(),
+        short.borrow_rate_pct.normalize()
+    );
+    match short.forced_covers.len() {
+        0 => {}
+        n => text.push_str(&format!("; {n} position(s) had to be closed")),
+    }
+    Some(text)
+}
+
 /// Closed trades and what is still held.
 pub(super) fn trades_text(output: &BacktestOutput) -> String {
     let r = &output.result;
@@ -901,6 +919,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     out.push_str(&row("Slippage", &slippage_text(report, run)));
     for (n, note) in volume_notes(report, run).iter().enumerate() {
         out.push_str(&row(if n == 0 { "Volume" } else { "" }, note));
+    }
+    if let Some(text) = short_text(report) {
+        out.push_str(&row("Borrowing", &text));
     }
     if let Some(dividends) = &a.dividends {
         out.push_str(&row("Dividends", &dividends.note));

@@ -274,6 +274,20 @@ impl PortfolioLedger {
         Ok(total)
     }
 
+    /// What all shares sold short in `currency` are worth at `marks`. `None` when one has no price.
+    pub(crate) fn owed(
+        &self,
+        currency: Currency,
+        marks: &BTreeMap<InstrumentId, Price>,
+    ) -> Option<Decimal> {
+        let short = |p: &&Position| p.currency == currency && p.net_qty() < Decimal::ZERO;
+        let mut short = self.positions.values().filter(short);
+        short.try_fold(Decimal::ZERO, |sum, position| {
+            let mark = marks.get(&position.instrument)?.as_decimal();
+            sum.checked_add(position.net_qty().abs().checked_mul(mark)?)
+        })
+    }
+
     /// Begin a new day: today's result starts from zero.
     ///
     /// `price_of` gives the last price before the day began, and whether it is sure to be what
