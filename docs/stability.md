@@ -31,7 +31,9 @@ say when.
 ## Experimental: may change or be removed in any release
 
 - **Broker connectors.** They have not been checked against real accounts.
-- **`run --live`.** It stops before trading, with an error.
+- **`run --live`.** It is refused.
+- **Practice orders.** `order confirm`, `[practice_orders]` and the three MCP tools for an Alpaca practice
+  account.
 - **WASM strategies.** They do not load.
 - **Rust crates** (`stockwise-*`). The supported interface is the `stockwise`
   program. The crate APIs carry no promise, so pin an exact version.
