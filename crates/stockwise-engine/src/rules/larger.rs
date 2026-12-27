@@ -5,8 +5,8 @@
 //! has to be known about holidays, no later day can change a decision, and `run` decides as a backtest does.
 
 use super::{Indicator, Running, Sample};
-use crate::calendar::{BarSize, DAY_NS, trading_day, week_start};
-use stockwise_bus::hours::{Hours, session_day};
+use crate::calendar::{BarSize, trading_day, week_start};
+use stockwise_bus::hours::{Hours, day_start_ns, session_day};
 use stockwise_types::InstrumentId;
 
 /// The trading day of a bar of size `base`, counted from 1970-01-01.
@@ -44,8 +44,9 @@ impl Now {
 /// Where a larger bar begins and ends in the calendar, whether or not there was trading on all of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Place {
-    /// The first day, and the first one after it. A coin trades until that one begins in UTC.
-    Days { from: i64, to: i64, coin: bool },
+    /// The first day, the first one after it, and when that one begins. Until then there can be more trading,
+    /// although a share in New Zealand has opened on its next day.
+    Days { from: i64, to: i64, to_ns: i64 },
     /// Times within a session.
     Times { from_ns: i64, to_ns: i64 },
 }
@@ -71,7 +72,7 @@ impl Place {
         Some(Self::Days {
             from,
             to: from + days,
-            coin: id.is_crypto_pair(),
+            to_ns: day_start_ns(id, from + days),
         })
     }
 
@@ -85,9 +86,7 @@ impl Place {
     /// Whether the bar at `now` begins after this.
     fn is_over(self, now: Now) -> bool {
         match self {
-            Self::Days { to, coin, .. } => {
-                now.day >= to && (!coin || now.end_ns >= to.saturating_mul(DAY_NS))
-            }
+            Self::Days { to, to_ns, .. } => now.day >= to && now.end_ns >= to_ns,
             Self::Times { to_ns, .. } => now.open_ns >= to_ns,
         }
     }
@@ -177,6 +176,7 @@ impl Larger {
         {
             self.close();
         }
+        // A daily bar of a file can last until the same time of the next day.
         let over = |f: &Finished| f.place.is_over(now) && f.end_ns <= now.end_ns;
         let count = self.finished.partition_point(over);
         self.finished[..count].last()?.value

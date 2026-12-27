@@ -19,7 +19,7 @@ enum Values {
     /// When each bar ended, and the value then.
     Each(Running, Vec<(i64, Option<f64>)>),
     /// Of larger bars.
-    Larger(Box<Larger>),
+    Larger(Larger),
 }
 
 /// The values of all indicators that belong to another symbol.
@@ -36,9 +36,7 @@ impl Outside {
             indicator.of.as_ref()?;
             Some(Series {
                 values: match indicator.on {
-                    Some(size) => {
-                        Values::Larger(Box::new(Larger::new(indicator, size, rules.base())))
-                    }
+                    Some(size) => Values::Larger(Larger::new(indicator, size, rules.base())),
                     None => Values::Each(Running::new(indicator), Vec::new()),
                 },
                 indicator: indicator.clone(),

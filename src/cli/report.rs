@@ -312,6 +312,7 @@ impl Run {
         .map(|spec| TomlStrategySpec {
             references: self.spec.references.clone(),
             may_sell_short: self.spec.may_sell_short,
+            bars: self.spec.bars,
             ..spec.with_symbols(&self.ids)
         })
     }

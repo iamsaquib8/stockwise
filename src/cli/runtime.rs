@@ -457,6 +457,7 @@ fn load_strategies(
     args: &report::BacktestArgs,
     ids: &[InstrumentId],
     risk: &RiskLimits,
+    frame: TimeFrame,
 ) -> Result<Vec<TomlStrategySpec>> {
     let mut specs: Vec<TomlStrategySpec> = Vec::new();
     // Read a strategy file once, so every part of the report describes the same settings.
@@ -468,7 +469,10 @@ fn load_strategies(
                 .with_size(size)
                 .with_context(|| format!("cannot use `--size {size}`"))?;
         }
-        spec = spec.with_symbols(ids).for_backtest();
+        spec = spec
+            .with_symbols(ids)
+            .on_bars(frame.bar_size())
+            .for_backtest();
         spec.check_symbols()
             .and_then(|()| spec.check_limits(risk))
             .and_then(|()| spec.reference_symbols())
@@ -541,7 +545,7 @@ async fn backtest(
     if frame == TimeFrame::M1 {
         eprintln!("warning: annualised ratios (Sharpe, Sortino) assume daily bars, not 1m");
     }
-    let mut specs = load_strategies(args, &ids, &cfg.risk)?;
+    let mut specs = load_strategies(args, &ids, &cfg.risk, frame)?;
     // Earlier bars get the indicators ready, so that the first day asked for can already trade. Several
     // strategies start on the day that suits the slowest of them.
     let warmups = specs.iter().map(TomlStrategySpec::warmup_bars);

@@ -8,7 +8,7 @@ use stockwise_types::{Bar, InstrumentId, MarketEvent};
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
 const HOUR_NS: i64 = 60 * MINUTE_NS;
-pub(crate) const DAY_NS: i64 = 24 * HOUR_NS;
+const DAY_NS: i64 = 24 * HOUR_NS;
 
 /// A bar that spans more than this is at least a day.
 pub(crate) const LONGEST_INTRADAY_BAR_NS: i64 = 2 * HOUR_NS;

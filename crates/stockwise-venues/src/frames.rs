@@ -16,7 +16,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use stockwise_bus::hours::{Hours, close_final_ns, day_start_ns, session_day};
 use stockwise_engine::LimitedBy;
-use stockwise_engine::calendar::{trading_day, week_start};
+use stockwise_engine::calendar::{BarSize, trading_day, week_start};
 use stockwise_types::{Bar, InstrumentId, MarketEvent};
 use stockwise_vault::{SegmentKind, Vault, series_key};
 
@@ -101,6 +101,12 @@ impl TimeFrame {
             Self::D1 => "1d",
             Self::W1 => "1w",
         }
+    }
+
+    /// The same size, as the rules of a strategy know it.
+    #[must_use]
+    pub fn bar_size(self) -> BarSize {
+        BarSize::parse(self.name()).unwrap_or(BarSize::DAY)
     }
 
     /// The name in a sentence, before "bars".
@@ -619,6 +625,87 @@ mod tests {
             from: None,
             to: i64::MAX,
             now: at(now),
+        }
+    }
+
+    /// A rule on daily bars sees the weeks that a test on weekly bars has, holidays and all.
+    #[test]
+    fn weeks_in_a_daily_rule_are_those_of_a_weekly_test() {
+        use stockwise_engine::{
+            CostModel, DividendSet, FillModel, FillTiming, ReplayConfig, run_replay,
+        };
+        use stockwise_types::{Currency, Money, RiskLimits};
+        for symbol in ["AAPL", "RELIANCE.NS", "BTC-USD", "BHP.AX"] {
+            let hour = if symbol == "BHP.AX" { 23 } else { 5 };
+            let first = at("2026-01-04T00:00:00Z") + hour * HOUR_NS;
+            // Every fourth or seventh day is a holiday, so weeks begin and end on each weekday.
+            let traded = |n: &i64| {
+                let open = first + n * DAY_NS;
+                let id: InstrumentId = symbol.parse().unwrap();
+                let weekday = (trading_day(&id, open) + 3).rem_euclid(7);
+                n % 4 != 1 && n % 7 != 3 && (weekday < 5 || id.is_crypto_pair())
+            };
+            let days: Vec<Bar> = (0..150)
+                .filter(traded)
+                .map(|n| bar(symbol, first + n * DAY_NS, 6 * HOUR_NS, (n * 37) % 101))
+                .collect();
+            let weeks = TimeFrame::W1
+                .build(days.clone(), known("2027-01-01T00:00:00Z"))
+                .unwrap();
+            assert!(weeks.len() > 18, "{symbol}: {}", weeks.len());
+            // The weekly bars as another symbol: each ends with its last day, and counts there from then on.
+            for (value, part) in [
+                ("open", (|b: &Bar| b.open) as fn(&Bar) -> Price),
+                ("high", |b| b.high),
+                ("low", |b| b.low),
+                ("close", |b| b.close),
+            ] {
+                // A share that always closes at the value of the newest week before that of the day.
+                let id: InstrumentId = symbol.parse().unwrap();
+                let week = |b: &Bar| week_start(&id, trading_day(&id, b.open_ts_ns));
+                let answers = days.iter().filter_map(|day| {
+                    let known = weeks.iter().rev().find(|w| week(w) < week(day))?;
+                    let price = part(known);
+                    Some(Bar {
+                        instrument: "ANSWER".parse().unwrap(),
+                        open: price,
+                        high: price,
+                        low: price,
+                        close: price,
+                        ..day.clone()
+                    })
+                });
+                let answers: Vec<_> = answers.collect();
+                let text = format!(
+                    "name = 'r'\nkind = 'rules'\norder_qty = '1'\nentry = ['{value} on 1w > 0']\n\
+                     exit = [{{ any_of = ['{value} on 1w > close of ANSWER', '{value} on 1w < close of ANSWER'] }}]"
+                );
+                let spec = stockwise_engine::TomlStrategySpec::from_toml(&text).unwrap();
+                let mut strategy = spec.with_references(answers.clone()).build().unwrap();
+                let cfg = ReplayConfig {
+                    initial_cash: Money::new(dec!(100_000), Currency::USD),
+                    cost_model: CostModel::none(),
+                    risk_limits: RiskLimits {
+                        max_order_notional: dec!(100_000),
+                        max_position_weight_pct: dec!(100),
+                        max_daily_loss: dec!(100_000),
+                        kill_switch_armed: false,
+                    },
+                    allow_short: false,
+                    fill_timing: FillTiming::SameClose,
+                    fill_model: FillModel::Fixed,
+                    dividends: DividendSet::default(),
+                };
+                let events: Vec<_> = days.iter().cloned().map(MarketEvent::Bar).collect();
+                let result = run_replay(strategy.as_mut(), &events, &cfg).unwrap();
+                // Bought once and never sold. The rule leaves the first week out, which can be a part.
+                assert_eq!(
+                    result.fills.len(),
+                    1,
+                    "{symbol} {value}: {:?}",
+                    result.fills
+                );
+            }
         }
     }
 

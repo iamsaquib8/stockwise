@@ -301,8 +301,11 @@ impl TomlStrategySpec {
         Ok(own)
     }
 
-    /// Fail when the strategy sells short and one of its symbols cannot be.
+    /// Fail when the strategy sells short and one of its symbols cannot be, and when its rules look at bars
+    /// that are not larger than those of [`Self::on_bars`].
     pub fn check_symbols(&self) -> Result<(), EngineError> {
+        rules::check_sizes(&self.rule_text())?;
+        rules::check_sizes(&self.rank_text())?;
         if self.short_terms()?.is_none() {
             return Ok(());
         }

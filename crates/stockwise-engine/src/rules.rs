@@ -1083,6 +1083,14 @@ impl Rules {
     }
 }
 
+/// Fail when the rules look at bars that are not larger than their own.
+pub(crate) fn check_sizes(text: &RuleText) -> Result<(), EngineError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    Rules::parse(text)?.check_sizes()
+}
+
 /// Bars needed before every condition can hold. A cross adds one bar to the longest indicator, even
 /// when it does not use that one.
 pub(crate) fn warmup_bars(text: &RuleText) -> Result<usize, EngineError> {
@@ -1193,7 +1201,7 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
 /// An indicator of the traded symbol, on its bars or on larger ones.
 enum Own {
     Each(Running),
-    Larger(Box<Larger>),
+    Larger(Larger),
 }
 
 /// Indicators and the last side of every cross, for one instrument.
@@ -1214,7 +1222,7 @@ impl RuleState {
             base: larger.then(|| rules.base()),
             running: (rules.indicators.iter())
                 .map(|indicator| match indicator.on {
-                    Some(size) => Own::Larger(Box::new(Larger::new(indicator, size, rules.base()))),
+                    Some(size) => Own::Larger(Larger::new(indicator, size, rules.base())),
                     None => Own::Each(Running::new(indicator)),
                 })
                 .collect(),
@@ -1848,6 +1856,8 @@ mod tests {
         );
         let alert = Watched::new("close of ^NSEI > 1").unwrap_err().to_string();
         assert!(alert.contains("another symbol"), "{alert}");
+        let alert = Watched::new("close on 1w > 1").unwrap_err().to_string();
+        assert!(alert.contains("larger bars"), "{alert}");
     }
 
     #[test]
