@@ -31,7 +31,7 @@ pub(in crate::cli) fn notes_path() -> PathBuf {
 #[derive(Debug)]
 enum Found {
     Fired(Box<Event>),
-    /// Told before, and not clearly false since.
+    /// Found before, and not clearly false since.
     StillTrue,
     NotReached,
     /// The first price of a `crosses`.
@@ -346,12 +346,18 @@ async fn send(
 /// The words for a person about `row`.
 fn words(row: &Row) -> String {
     let seen = row.seen.map_or_else(String::new, |(price, ts_ns)| {
-        let price = price.normalize();
+        // Yahoo gives the prices of bars with digits that nobody traded at.
+        let price = if price >= Decimal::ONE {
+            price.round_dp(4)
+        } else {
+            price
+        }
+        .normalize();
         format!("{price} at {} UTC", utc(ts_ns).format("%Y-%m-%d %H:%M"))
     });
     match &row.found {
         Found::Fired(event) => event.message.clone(),
-        Found::StillTrue => format!("told before, and not clearly false since ({seen})"),
+        Found::StillTrue => format!("found before, and not clearly false since ({seen})"),
         Found::NotReached if matches!(row.alert.rule, Rule::Crosses(_)) => {
             format!("not crossed since the last check ({seen})")
         }
