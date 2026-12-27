@@ -18,7 +18,7 @@ use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{
     Note, Reporter, load_with_lead, range_of, saved_dividends, warmup_lead_ns,
 };
-use stockwise_venues::{MarketFeed, VenueError, route_venue};
+use stockwise_venues::{MarketFeed, VenueError, route_venue, sources, venue_label};
 
 const KIND: SegmentKind = SegmentKind::Bars1d;
 /// When the newest price of a market is older than this many days, none of its shares has an answer.
@@ -86,45 +86,20 @@ impl ForSignal {
 /// Why the prices of `id` could not be downloaded, in a few words. The raw reply of a price source says
 /// nothing to the user.
 pub(super) fn plain_error(id: &InstrumentId, error: &anyhow::Error) -> String {
-    let source = match route_venue(id) {
-        "binance" => "Binance",
-        "coinbase" => "Coinbase",
-        _ => "Yahoo Finance",
-    };
     let Some(error) = venue_error(error) else {
         // A sentence of StockWise itself.
         return format!("{error:#}").replace("AUTO:", "");
     };
-    match error {
-        VenueError::NotFound(_) => format!(
-            "{source} does not know this symbol{}",
-            symbols::not_found_hint(id, error)
-        ),
-        VenueError::Http(raw) => match http_status(raw) {
-            Some(status) => format!("{source} answered with an error (HTTP {status})"),
-            None => format!("the request to {source} failed"),
-        },
-        VenueError::Parse(_) => format!("the answer of {source} could not be read"),
-        VenueError::Timeout(_) => format!("{source} did not answer in time"),
-        VenueError::Disconnected(_) => format!("{source} could not be reached"),
-        VenueError::RateLimited { .. } => {
-            format!("{source} got too many requests; try again later")
-        }
-        VenueError::Rejected { .. } => format!("{source} refused the request"),
-        // Written by StockWise, such as for an unknown exchange prefix.
-        other => other.to_string().replace("AUTO:", ""),
+    let why = sources::plain(venue_label(route_venue(id)), error);
+    if matches!(error, VenueError::NotFound(_)) {
+        return format!("{why}{}", symbols::not_found_hint(id, error));
     }
+    why
 }
 
 /// What a price source answered, if that is why something failed.
 fn venue_error(error: &anyhow::Error) -> Option<&VenueError> {
     error.chain().find_map(|e| e.downcast_ref())
-}
-
-/// The status in `yahoo: HTTP 502 <reply>`.
-fn http_status(raw: &str) -> Option<u16> {
-    let (_, rest) = raw.split_once(": HTTP ")?;
-    rest.split_whitespace().next()?.parse().ok()
 }
 
 /// Whether the session of `bar` is over and its close can be used. Coins have no closing auction.

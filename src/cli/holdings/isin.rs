@@ -79,8 +79,16 @@ fn same_name(one: &str, other: &str) -> bool {
     2 * found.count() > few.len()
 }
 
+/// A share in a broker's file.
+pub(super) struct Share<'a> {
+    pub isin: &'a str,
+    pub name: &'a str,
+    /// Its symbol without an exchange, if the file has one. It then counts instead of the name.
+    pub symbol: Option<&'a str>,
+}
+
 /// The one listing that is certain: on NSE, or else on BSE.
-fn pick(name: &str, listings: &[IndianListing]) -> Result<String, String> {
+fn pick(share: &Share<'_>, listings: &[IndianListing]) -> Result<String, String> {
     let on = |suffix| -> Vec<(&str, &IndianListing)> {
         listings
             .iter()
@@ -101,7 +109,11 @@ fn pick(name: &str, listings: &[IndianListing]) -> Result<String, String> {
             return Err(format!("Yahoo has several listings: {}", all.join(", ")));
         }
     };
-    if found.names.iter().any(|theirs| same_name(name, theirs)) {
+    let fits = match share.symbol {
+        Some(symbol) => found.ticker.rsplit_once('.').map(|(stem, _)| stem) == Some(symbol),
+        None => found.names.iter().any(|name| same_name(share.name, name)),
+    };
+    if fits {
         return Ok(found.ticker.clone());
     }
     let theirs = found.names.first().map_or("nothing", String::as_str);
@@ -132,12 +144,12 @@ async fn ask(feed: &YahooFeed, isin: &str) -> Result<Vec<IndianListing>, VenueEr
     Ok(listings)
 }
 
-/// The symbols of `shares` (ISIN and name). What the user `chose` counts before anything else, then
+/// The symbols of `shares`. What the user `chose` counts before anything else, then
 /// what is remembered in `path`.
 pub(super) async fn resolve(
     feed: &YahooFeed,
     path: &Path,
-    shares: &[(&str, &str)],
+    shares: &[Share<'_>],
     chosen: &[(String, String)],
 ) -> Result<Symbols> {
     let mut known: BTreeMap<String, String> = read_json(path)?.unwrap_or_default();
@@ -145,12 +157,13 @@ pub(super) async fn resolve(
     let mut answered = Vec::new();
     let mut symbols = Symbols::new();
     let mut failed = None;
-    for &(isin, name) in shares {
+    for share in shares {
+        let isin = share.isin;
         let symbol = match known.get(isin) {
             Some(symbol) => Ok(symbol.clone()),
             None => match ask(feed, isin).await {
                 Ok(listings) => {
-                    let symbol = pick(name, &listings);
+                    let symbol = pick(share, &listings);
                     answered.extend(symbol.clone().ok().map(|symbol| (isin, symbol)));
                     symbol
                 }
@@ -204,7 +217,12 @@ mod tests {
         let nse = listing("ABC.NS", &["ABC PAINTS LTD"]);
         let bse = listing("ABC.BO", &["ABC PAINTS LTD"]);
         let name = "ABC PAINTS LIMITED";
-        let ok = |found: &[IndianListing]| pick(name, found).unwrap();
+        let share = |name, symbol| Share {
+            isin: "INE000A00005",
+            name,
+            symbol,
+        };
+        let ok = |found: &[IndianListing]| pick(&share(name, None), found).unwrap();
         assert_eq!(ok(std::slice::from_ref(&nse)), "ABC.NS");
         assert_eq!(ok(&[bse.clone(), nse.clone()]), "ABC.NS");
         assert_eq!(ok(std::slice::from_ref(&bse)), "ABC.BO");
@@ -218,9 +236,14 @@ mod tests {
             (vec![listing("XYZ.NS", &["XYZ STEEL LTD"])], "XYZ STEEL LTD"),
             (vec![listing("XYZ.NS", &[])], "XYZ.NS"),
         ] {
-            let err = pick(name, &found).unwrap_err();
+            let err = pick(&share(name, None), &found).unwrap_err();
             assert!(err.contains(why), "{err}");
         }
+        // A symbol from the file has to be the same one. A name that only looks like it does not count.
+        let state_bank = [listing("SBIN.NS", &["STATE BANK OF INDIA"])];
+        let by_symbol = |symbol| pick(&share(symbol, Some(symbol)), &state_bank);
+        assert_eq!(by_symbol("SBIN").unwrap(), "SBIN.NS");
+        assert!(by_symbol("STATE").unwrap_err().contains("SBIN.NS"));
     }
 
     #[test]
