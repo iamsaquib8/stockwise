@@ -25,14 +25,16 @@ impl Drop for Folder {
 fn a_pause_lasts_until_it_is_ended_and_is_remembered() {
     let folder = Folder::new("lasts");
     let pauses = folder.pauses();
-    assert_eq!(pauses.why("a"), None);
+    let why = |name: &str| folder.pauses().look(name).0;
+    assert_eq!(why("a"), None);
     assert!(!pauses.resume("a", 5).unwrap());
     assert_eq!(pauses.pause("a", 10).unwrap(), (10, false));
     assert_eq!(pauses.pause(" a ", 11).unwrap(), (10, true));
-    assert_eq!(folder.pauses().why("a").as_deref(), Some(PAUSED));
-    assert_eq!(pauses.why("a-2"), None);
+    assert_eq!(why("a").as_deref(), Some(PAUSED));
+    assert_eq!(why("a-2"), None);
     assert!(pauses.resume("a", 20).unwrap());
-    assert_eq!(pauses.why("a"), None);
+    assert_eq!(why("a"), None);
+    assert_eq!(pauses.look("a").1, Some(10));
     pauses.pause("a", 30).unwrap();
     // The clock was set back.
     pauses.resume("a", 25).unwrap();
@@ -55,7 +57,7 @@ fn a_file_that_cannot_be_read_is_no_permission_to_buy_and_is_not_overwritten() {
     let pauses = folder.pauses();
     for text in ["", "{", r#"{"format": 2, "strategies": {}}"#] {
         std::fs::write(&pauses.0, text).unwrap();
-        let why = pauses.why("a").unwrap();
+        let why = pauses.look("a").0.unwrap();
         assert!(why.contains("paused"), "{why}");
         assert!(pauses.pause("a", 1).is_err());
         assert!(pauses.resume("a", 1).is_err());

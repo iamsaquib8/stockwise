@@ -753,7 +753,7 @@ fn many_missed_days_are_shortened_in_the_text() {
 async fn a_paused_strategy_is_named_and_can_be_up_to_date() {
     let home = Home::with_account("paused");
     home.evenings("sma-cross", &["AAPL"], &WEEK);
-    home.evenings("breakout", &["AAPL"], &WEEK);
+    home.evenings("breakout", &["AAPL"], &WEEK[..2]);
     let pauses = Pauses::beside(&home.account());
     pauses
         .pause("breakout", at("2026-12-21T09:30:00Z"))

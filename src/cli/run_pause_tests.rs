@@ -292,7 +292,8 @@ async fn run_once_keeps_to_the_pause_and_still_sells() {
         let db = Db::new(&format!("pause-once-{bought}"));
         let mut said = Vec::new();
         for day in 5..=sell {
-            if day == if bought { buy } else { 5 } {
+            // The purchase of the day before fills in the start of that evening.
+            if day == if bought { buy + 1 } else { 5 } {
                 db.pauses().pause("sma", 1).unwrap();
             }
             let evening = after(&days, day) + HOUR_NS;
@@ -305,5 +306,79 @@ async fn run_once_keeps_to_the_pause_and_still_sells() {
         let expected = if bought { &want[..2] } else { &[] };
         assert_eq!(trades(&db.fills(), &days), expected, "{said:#?}");
         assert_eq!(count(&said, PAUSED_BUY), usize::from(!bought), "{said:#?}");
+    }
+}
+
+/// The file is damaged, or the pause was saved and the order not cancelled, while a purchase waits.
+#[tokio::test(start_paused = true)]
+async fn a_purchase_that_waits_does_not_fill_after_a_start_that_may_not_buy() {
+    let (days, buy, sell) = bought_and_sold();
+    for (n, damaged) in [(0, true), (1, false)] {
+        for once in [false, true] {
+            let db = Db::new(&format!("pause-start-{n}-{once}"));
+            let mut session = Session1::daily(&days);
+            session.once = once;
+            let evening = after(&days, buy - 1) + HOUR_NS;
+            let from = if once { evening } else { after(&days, 5) };
+            session.run(&db, sma(), from, evening + 2 * HOUR_NS).await;
+            assert_eq!(db.open().open_orders().unwrap().len(), 1);
+            if damaged {
+                std::fs::write(db.0.join("paused.json"), "{\"form").unwrap();
+            } else {
+                db.pauses().pause("sma", 1).unwrap();
+            }
+            // The next start comes when the market has opened: the first thing it does is to fill what waits.
+            let late = days[buy].open_ts_ns + 2 * HOUR_NS;
+            let said = session.run(&db, sma(), late, after(&days, sell - 1)).await;
+            assert_eq!(db.fills(), [], "{n} {once}: {said:#?}");
+            assert_eq!(
+                count(&said, "note: BUY 3 AAPL was cancelled"),
+                1,
+                "{said:#?}"
+            );
+        }
+    }
+}
+
+/// Paused and let go on overnight, while no price came: `run` sees no pause, and its orders are gone.
+#[tokio::test(start_paused = true)]
+async fn a_basket_buys_again_after_a_pause_that_run_did_not_see() {
+    let (days, bars) = (us_days(25), two_shares());
+    for once in [false, true] {
+        let mut session = Session1::daily(&bars);
+        session.basket = true;
+        session.once = once;
+        let db = Db::new(&format!("pause-unseen-{once}"));
+        let from = after(&days, 9);
+        let decided = after(&days, 10) + 2 * HOUR_NS;
+        let cancel = || {
+            let mut paper = db.open();
+            let waiting = paper.open_orders().unwrap();
+            assert_eq!(waiting.len(), 2);
+            db.pauses().pause("basket", 1).unwrap();
+            for order in waiting {
+                paper.cancel_order(&order.client_order_id).unwrap();
+            }
+            db.pauses().resume("basket", 2).unwrap();
+        };
+        let said = if once {
+            let evening = after(&days, 10) + HOUR_NS;
+            session.run(&db, basket(), evening, decided).await;
+            cancel();
+            let mut said = Vec::new();
+            for day in 11..=14 {
+                let evening = after(&days, day) + HOUR_NS;
+                said.extend(session.run(&db, basket(), evening, evening + HOUR_NS).await);
+            }
+            said
+        } else {
+            let pausing = async {
+                let wait = (decided - from).unsigned_abs();
+                tokio::time::sleep(Duration::from_nanos(wait)).await;
+                cancel();
+            };
+            tokio::join!(session.run(&db, basket(), from, after(&days, 14)), pausing).0
+        };
+        assert_eq!(db.fills().len(), 2, "{once}: {said:#?}");
     }
 }

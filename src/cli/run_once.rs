@@ -428,7 +428,8 @@ impl Runner<'_> {
                     };
                     for event in self.broker.paper.outcome(id)? {
                         let filled = matches!(event, ExecutionEvent::Filled(_));
-                        if !filled {
+                        // A pause says itself what it ended.
+                        if !filled && self.broker.paused.is_none() {
                             notes.push(format!(
                                 "warning: an order for {instrument} ended without filling whole. It gets a tenth of what is traded \
                                  in a day at most. A late start also judges the risk limits with the prices of now, and a `run` that \
@@ -712,6 +713,22 @@ impl Runner<'_> {
                 orders.insert(id, order.instrument);
             }
         }
+        // One that ended after the strategy placed it, and that it has not heard of: the next start tells it.
+        for (instrument, events) in &self.broker.untold {
+            for event in events {
+                let id = event.client_order_id();
+                let mut earlier = before.into_iter().flat_map(BTreeMap::keys);
+                let stored = earlier
+                    .rfind(|stored| waiting::strategy_order_id(stored) == Some(id))
+                    .filter(|_| matches!(event, ExecutionEvent::Cancelled { .. }));
+                let placed = format!("{own}{id}");
+                if self.broker.paper.knows_order(&placed)? {
+                    orders.insert(placed, instrument.clone());
+                } else if let Some(stored) = stored {
+                    orders.insert(stored.clone(), instrument.clone());
+                }
+            }
+        }
         let newest_ns = opens.values().max().copied().unwrap_or(0);
         let last = last_order(&self.broker.paper, self.strategy.name(), newest_ns)?;
         let last_fill = self.broker.paper.ledger().fills.last();
@@ -807,6 +824,9 @@ impl Runner<'_> {
             ));
         }
         self.list_missed();
+        // The last look, for a pause that came while the orders were placed.
+        self.broker.read_pause()?;
+        self.report_executions();
         if round.missing.is_empty() {
             return Ok(());
         }

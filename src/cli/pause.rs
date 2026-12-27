@@ -100,11 +100,19 @@ impl Pauses {
         Ok(own.unwrap_or_default())
     }
 
-    /// Why `strategy` may not buy now. When the file cannot be read, nobody knows whether it may, so it may not.
-    pub(super) fn why(&self, strategy: &str) -> Option<String> {
+    /// Why `strategy` may not buy now, and when its newest pause began, also one that is over. When the file cannot be
+    /// read, nobody knows whether it may, so it may not.
+    pub(super) fn look(&self, strategy: &str) -> (Option<String>, Option<i64>) {
         match self.read() {
-            Ok(saved) => saved.now(strategy).map(|_| PAUSED.to_string()),
-            Err(why) => Some(format!("{why:#}")),
+            Ok(saved) => {
+                let own = saved.strategies.get(strategy.trim());
+                let last = own.and_then(|own| own.last());
+                (
+                    saved.now(strategy).map(|_| PAUSED.to_string()),
+                    last.map(|pause| pause.from_ns),
+                )
+            }
+            Err(why) => (Some(format!("{why:#}")), None),
         }
     }
 

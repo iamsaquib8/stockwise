@@ -770,8 +770,9 @@ struct RunBroker {
     /// The name of the strategy, and where its pauses are.
     name: String,
     pauses: Pauses,
-    /// Why the strategy may not buy, as last read.
+    /// Why the strategy may not buy, as last read, and when its newest pause began.
     paused: Option<String>,
+    last_pause_ns: Option<i64>,
     prices: BTreeMap<InstrumentId, Price>,
     /// Newest quote per instrument.
     quotes: BTreeMap<InstrumentId, Tick>,
@@ -862,6 +863,7 @@ impl RunBroker {
             name: name.trim().into(),
             pauses,
             paused: None,
+            last_pause_ns: None,
             prices: BTreeMap::new(),
             quotes: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -922,10 +924,10 @@ impl RunBroker {
         self.risk_notes.extend(self.risk.refresh());
     }
 
-    /// Read again whether the strategy is paused. When a pause has begun, its waiting purchases end, and it hears of
-    /// those that the command already ended.
+    /// Read again whether the strategy is paused. While it may not buy, its waiting purchases end, whoever placed
+    /// them. After a new pause, also one that is over already, it hears of those that the command ended.
     fn read_pause(&mut self) -> Result<(), EngineError> {
-        let now = self.pauses.why(&self.name);
+        let (now, last_ns) = self.pauses.look(&self.name);
         if now != self.paused {
             self.risk_notes.push(match &now {
                 Some(why) if why == PAUSED => format!(
@@ -934,16 +936,17 @@ impl RunBroker {
                     pause::meaning(self.basket)
                 ),
                 Some(why) => format!("warning: nothing is bought: {why}"),
-                None => format!("note: `{}` is not paused any more", self.name),
+                None => format!("note: `{}` can buy again", self.name),
             });
-            if now.as_deref() == Some(PAUSED) {
-                self.hear_cancelled()?;
-            }
             self.paused = now;
         }
-        if self.paused.as_deref() != Some(PAUSED) {
-            return Ok(());
+        if last_ns.is_some() && last_ns != self.last_pause_ns {
+            self.hear_cancelled()?;
+            self.last_pause_ns = last_ns;
         }
+        let Some(why) = self.paused.clone() else {
+            return Ok(());
+        };
         let open = self.paper.open_orders()?;
         let waiting = pause::waiting_buys(&self.name, open, self.paper.ledger());
         for order in waiting {
@@ -952,7 +955,7 @@ impl RunBroker {
             self.record(&about, vec![ended]);
             let text = pause::order_text(&order);
             self.risk_notes
-                .push(format!("note: {text} was cancelled, because {PAUSED}"));
+                .push(format!("note: {text} was cancelled, because {why}"));
         }
         Ok(())
     }
@@ -1814,6 +1817,8 @@ impl Runner<'_> {
     async fn catch_up(&mut self) -> Result<()> {
         let now_ns = self.clock.now_ns();
         let mut notes = Vec::new();
+        // Before a price that came meanwhile fills a purchase.
+        self.broker.read_pause()?;
         let about = ordered(&self.broker.paper)?;
         let RunBroker {
             paper,
