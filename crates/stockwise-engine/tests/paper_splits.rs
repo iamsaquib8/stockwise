@@ -5,8 +5,10 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use stockwise_engine::{
-    BookedSplit, CostModel, PaperBackplane, PriceList, QuoteDate, SplitOutcome, StartPrice,
+    BookedSplit, CostModel, EngineError, PaperBackplane, PriceList, QuoteDate, SplitOutcome,
+    StartPrice,
 };
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
@@ -939,4 +941,345 @@ fn without_an_answer_a_price_is_compared_with_the_last_one_known() {
     assert!(!doubted(&mut paper, dec!(201)) && doubted(&mut paper, dec!(131)));
     paper.note_split_check(&id, MONDAY + 2).unwrap();
     assert!(paper.unknown_holdings().is_empty());
+}
+
+/// A share that has a new symbol: nothing but the name changes, and a split of that day still counts once.
+#[test]
+fn a_renamed_share_keeps_its_cost_its_orders_and_its_splits() {
+    let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
+    let account = Account::new("renamed");
+    let mut paper = account.open();
+    fund(&mut paper, old);
+    buy(&mut paper, old, "a", dec!(10), dec!(1000), FRIDAY);
+    let limit = ("wait", Side::Buy, dec!(2), Some(dec!(900)));
+    place(&mut paper, old, limit, dec!(1000), FRIDAY + 1);
+    let before = holding(&paper, old);
+    drop(paper);
+
+    // An older program opens the file as before: no table or column is new. Of an order only the symbol
+    // changes, so what is saved with it stays, such as how much of the volume it may take.
+    let shape = || {
+        let db = Connection::open(account.path()).unwrap();
+        let mut found = db.prepare("SELECT sql FROM sqlite_master").unwrap();
+        let sql = found.query_map([], |r| r.get::<_, Option<String>>(0));
+        let sql: Vec<_> = sql.unwrap().map(Result::unwrap).collect();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        (version, sql)
+    };
+    let size = "UPDATE orders SET cost_model = json_set(cost_model, '$.later', 7) WHERE client_order_id = 'wait'";
+    let db = Connection::open(account.path()).unwrap();
+    assert_eq!(db.execute(size, []).unwrap(), 1);
+    drop(db);
+    // As text, unlike `content`, so that the names can be read.
+    let rows = || {
+        let db = Connection::open(account.path()).unwrap();
+        let mut all = String::new();
+        for table in [
+            "cash",
+            "orders",
+            "fills",
+            "last_prices",
+            "day_start",
+            "listings",
+            "splits",
+        ] {
+            let mut rows = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns = rows.column_count();
+            let mut rows = rows.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let cell = |n| row.get::<_, rusqlite::types::Value>(n).unwrap();
+                let cells: Vec<_> = (0..columns).map(cell).collect();
+                all.push_str(&format!("{table} {cells:?}\n"));
+            }
+        }
+        all
+    };
+    let mut paper = account.open();
+    let (shape_before, content_before) = (shape(), rows());
+    let held = paper.rename(&inst(old), &inst(new)).unwrap();
+    assert_eq!(held, dec!(10));
+    assert_eq!(shape(), shape_before);
+    let (was, is) = (inst(old).canonical(), inst(new).canonical());
+    let sorted = |text: &str| {
+        let mut lines: Vec<String> = text.lines().map(Into::into).collect();
+        lines.sort();
+        lines
+    };
+    let want = content_before.replace(was.symbol(), is.symbol());
+    assert!(want != content_before && want.contains("later"));
+    assert_eq!(sorted(&rows()), sorted(&want));
+
+    paper = account.open();
+    assert_eq!(holding(&paper, new), before);
+    assert!(paper.ledger().position(&inst(old)).is_none());
+    // The feed names a split of that day under the new symbol only, so it is looked for at once.
+    assert_eq!(paper.split_checks(MONDAY + 1).unwrap().len(), 1);
+    booked(paper.book_split(&split(new, 5, 1), MONDAY + 1).unwrap());
+    let after = holding(&paper, new);
+    assert_eq!(after, (dec!(50), dec!(200), before.2));
+    // It was 2 at 900.
+    let order = &paper.open_orders().unwrap()[0];
+    let limit = OrderType::Limit {
+        price: px(dec!(180)),
+    };
+    assert_eq!(order.instrument, inst(new));
+    assert_eq!((order.qty, order.order_type), (Qty::new(dec!(10)), limit));
+
+    // A second new symbol takes the split along, and it is not booked again.
+    let third = "NSE:THIRD";
+    paper.rename(&inst(new), &inst(third)).unwrap();
+    assert_eq!(holding(&paper, third), after);
+    let again = paper.book_split(&split(third, 5, 1), MONDAY + 3).unwrap();
+    assert!(matches!(again, SplitOutcome::Nothing), "{again:?}");
+}
+
+/// Somebody can name a symbol by mistake that they also hold. No order of the trades in time shows that.
+#[test]
+fn a_symbol_that_is_held_ordered_or_traded_itself_is_not_joined() {
+    let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
+    let sell = |paper: &mut PaperBackplane, symbol: &str, qty, at_ns| {
+        place(
+            paper,
+            symbol,
+            ("sale", Side::Sell, qty, None),
+            dec!(210),
+            at_ns,
+        );
+        assert_eq!(quote(paper, symbol, dec!(210), at_ns), 1);
+    };
+    for case in ["held", "ordered", "sold again"] {
+        let account = Account::new(&format!("own-{}", case.replace(' ', "-")));
+        let mut paper = account.open();
+        fund(&mut paper, old);
+        buy(&mut paper, old, "a", dec!(10), dec!(100), FRIDAY);
+        if case == "ordered" {
+            let limit = ("b", Side::Buy, dec!(5), Some(dec!(90)));
+            place(&mut paper, new, limit, dec!(200), FRIDAY + 1);
+        } else {
+            buy(&mut paper, new, "b", dec!(5), dec!(200), FRIDAY + 1);
+        }
+        if case == "sold again" {
+            sell(&mut paper, new, dec!(5), FRIDAY + 2);
+        }
+        let content = account.content();
+        let check = paper.check_rename(&inst(old), &inst(new)).unwrap_err();
+        assert!(check.to_string().contains("Nothing was changed"), "{check}");
+        assert!(paper.rename(&inst(old), &inst(new)).is_err(), "{case}");
+        assert_eq!(account.content(), content, "{case}");
+        assert_eq!(holding(&paper, old).0, dec!(10), "{case}");
+    }
+}
+
+/// The new symbol was only ordered, and its split is booked without any fill to correct. That must not undo or
+/// prevent the split of the shares that come under it.
+#[test]
+fn a_split_of_an_order_that_was_cancelled_does_not_touch_the_holding() {
+    let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
+    for old_is_split in [true, false] {
+        let account = Account::new(&format!("cancelled-{old_is_split}"));
+        let mut paper = account.open();
+        fund(&mut paper, old);
+        buy(&mut paper, old, "a", dec!(10), dec!(100), FRIDAY);
+        let limit = ("b", Side::Buy, dec!(5), Some(dec!(90)));
+        place(&mut paper, new, limit, dec!(100), FRIDAY + 1);
+        booked(paper.book_split(&split(new, 2, 1), MONDAY + 1).unwrap());
+        paper.cancel_order("b").unwrap();
+        if old_is_split {
+            booked(paper.book_split(&split(old, 2, 1), MONDAY + 1).unwrap());
+        }
+        let before = holding(&paper, old);
+        paper.rename(&inst(old), &inst(new)).unwrap();
+        paper = account.open();
+        assert_eq!(holding(&paper, new), before);
+        // Found now for the first time, or not again.
+        paper.book_split(&split(new, 2, 1), MONDAY + 2).unwrap();
+        let (qty, cost, _) = holding(&paper, new);
+        assert_eq!((qty, cost), (dec!(20), dec!(50)), "{old_is_split}");
+    }
+}
+
+#[test]
+fn closed_trades_of_both_symbols_and_their_split_add_up_to_the_same() {
+    let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
+    let sell = |paper: &mut PaperBackplane, symbol: &str, id: &str, (qty, price), at_ns| {
+        place(paper, symbol, (id, Side::Sell, qty, None), price, at_ns);
+        assert_eq!(quote(paper, symbol, price, at_ns), 1);
+    };
+    let (ten, fifty) = ((dec!(10), dec!(110)), (dec!(50), dec!(22)));
+    // The new symbol was held over the split, or the old one was, when the new one was only ordered.
+    for new_was_held in [true, false] {
+        let account = Account::new(&format!("closed-{new_was_held}"));
+        let mut paper = account.open();
+        fund(&mut paper, old);
+        buy(&mut paper, old, "b0", dec!(10), dec!(100), FRIDAY);
+        if new_was_held {
+            sell(&mut paper, old, "s0", ten, FRIDAY + 1);
+            buy(&mut paper, new, "b1", dec!(10), dec!(100), FRIDAY + 2);
+            booked(paper.book_split(&split(new, 5, 1), MONDAY + 1).unwrap());
+        } else {
+            let limit = ("w", Side::Buy, dec!(5), Some(dec!(90)));
+            place(&mut paper, new, limit, dec!(100), FRIDAY + 1);
+            for symbol in [old, new] {
+                booked(paper.book_split(&split(symbol, 5, 1), MONDAY + 1).unwrap());
+            }
+            paper.cancel_order("w").unwrap();
+            sell(&mut paper, old, "s0", fifty, MONDAY + 2);
+            buy(&mut paper, new, "b1", dec!(50), dec!(20), MONDAY + 3);
+        }
+        sell(&mut paper, new, "s1", fifty, MONDAY + 4);
+        let sums = |paper: &PaperBackplane| {
+            let positions = paper.ledger().positions.values();
+            let gained: Decimal = positions.map(|p| p.realized_pnl).sum();
+            let held: Decimal = paper.ledger().positions.values().map(|p| p.net_qty()).sum();
+            let cash = paper.ledger().cash_balance(currency(old)).amount;
+            (gained, held, cash)
+        };
+        let before = sums(&paper);
+        assert_eq!(before, (dec!(200), dec!(0), dec!(100200)));
+        paper.rename(&inst(old), &inst(new)).unwrap();
+        paper = account.open();
+        assert_eq!(sums(&paper), before, "{new_was_held}");
+        assert!(paper.ledger().position(&inst(old)).is_none());
+    }
+}
+
+/// The price at which the day began decides about the loss of today. The row that has it stays.
+#[test]
+fn the_start_of_the_day_is_that_of_the_shares_that_were_held() {
+    let (old, new) = (inst("NSE:OLDNAME"), inst("NSE:NEWNAME"));
+    // Price and whether it is sure, for the old and the new symbol, and the price that has to stay.
+    for (n, (of_old, of_new, want)) in [
+        ((Some("150"), 1), (None, 1), Some("150")),
+        ((None, 1), (Some("70"), 1), Some("70")),
+        ((Some("150"), 0), (Some("70"), 1), Some("70")),
+        ((Some("150"), 1), (Some("70"), 1), Some("150")),
+        ((None, 0), (None, 1), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let account = Account::new(&format!("day-start-{n}"));
+        drop(account.open());
+        let db = Connection::open(account.path()).unwrap();
+        for (id, (price, known)) in [(&old, of_old), (&new, of_new)] {
+            db.execute(
+                "INSERT INTO day_start (day, instrument, price, known) VALUES (20808, ?1, ?2, ?3)",
+                rusqlite::params![id.canonical().to_string(), price, known],
+            )
+            .unwrap();
+        }
+        account.open().rename(&old, &new).unwrap();
+        let rows: Vec<(String, Option<String>)> = db
+            .prepare("SELECT instrument, price FROM day_start")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let want = (new.canonical().to_string(), want.map(Into::into));
+        assert_eq!(rows, [want], "{n}");
+    }
+}
+
+#[test]
+fn two_shares_do_not_become_one() {
+    let account = Account::new("not-one");
+    let mut paper = account.open();
+    fund(&mut paper, "NSE:OLDNAME");
+    fund(&mut paper, "AAPL");
+    buy(&mut paper, "NSE:NEWNAME", "a", dec!(1), dec!(100), FRIDAY);
+    let next = FRIDAY + 1;
+    buy(&mut paper, "NSE:OLDNAME", "b", dec!(1), dec!(100), next);
+    buy(&mut paper, "AAPL", "c", dec!(1), dec!(100), next + 1);
+    let content = account.content();
+    for (old, new) in [
+        ("NSE:OLDNAME", "NSE:NEWNAME"),
+        ("NSE:OLDNAME", "AAPL"),
+        ("NSE:OLDNAME", "OLDNAME.NS"),
+        ("NSE:OLDNAME", "BTC-USD"),
+    ] {
+        let (old, new) = (inst(old), inst(new));
+        assert!(paper.check_rename(&old, &new).is_err(), "{old} {new}");
+        assert!(paper.rename(&old, &new).is_err(), "{old} {new}");
+    }
+    assert_eq!(account.content(), content);
+}
+
+#[test]
+fn an_old_symbol_that_another_company_has_now_is_a_holding_of_its_own() {
+    let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
+    let account = Account::new("reused");
+    let mut paper = account.open();
+    fund(&mut paper, old);
+    buy(&mut paper, old, "a", dec!(10), dec!(1000), FRIDAY);
+    paper.rename(&inst(old), &inst(new)).unwrap();
+    buy(&mut paper, old, "b", dec!(3), dec!(40), MONDAY + 1);
+    paper = account.open();
+    let of = |symbol| {
+        let (qty, cost, _) = holding(&paper, symbol);
+        (qty, cost)
+    };
+    assert_eq!(of(new), (dec!(10), dec!(1000)));
+    assert_eq!(of(old), (dec!(3), dec!(40)));
+}
+
+#[test]
+fn programs_that_rename_and_trade_at_once_lose_nothing() {
+    let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
+    let account = Account::new("at-once");
+    let mut paper = account.open();
+    fund(&mut paper, old);
+    buy(&mut paper, old, "a", dec!(10), dec!(100), FRIDAY);
+    drop(paper);
+    let path = account.path();
+    let rename = || {
+        let mut paper = PaperBackplane::open(&path).unwrap();
+        paper.rename(&inst(old), &inst(new)).is_ok()
+    };
+    // Like the desk or a `run` on another share. It still knows the holding by the old symbol, so its next
+    // order can be refused for want of a price. With the next price it knows the new one, and goes on.
+    let refused = AtomicUsize::new(0);
+    let trade = || {
+        let mut paper = PaperBackplane::open(&path).unwrap();
+        let other = "NSE:OTHER";
+        for n in 0..10 {
+            let order = OrderIntent::Submit {
+                client_order_id: format!("o{n}"),
+                instrument: inst(other),
+                side: Side::Buy,
+                qty: Qty::new(dec!(1)),
+                order_type: OrderType::Market,
+                tif: TimeInForce::Gtc,
+            };
+            let (free, at_ns) = (CostModel::none(), FRIDAY + n);
+            loop {
+                let (price, marks) = (px(dec!(100)), marks(&paper));
+                let ccy = currency(other);
+                let sent =
+                    paper.submit_for_next_price(&order, price, ccy, &free, &risk(), &marks, at_ns);
+                match sent {
+                    Ok(_) => break,
+                    Err(EngineError::UnpricedHolding { instrument, .. }) => {
+                        assert_eq!(instrument, inst(new));
+                        assert_eq!(refused.fetch_add(1, Ordering::Relaxed), 0, "only once");
+                        quote(&mut paper, other, dec!(100), at_ns);
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            assert_eq!(quote(&mut paper, other, dec!(100), at_ns), 1);
+        }
+    };
+    std::thread::scope(|threads| {
+        let both = [threads.spawn(rename), threads.spawn(rename)];
+        threads.spawn(trade);
+        let done = both.map(|one| one.join().unwrap());
+        assert_eq!(done.iter().filter(|ok| **ok).count(), 1, "one of the two");
+    });
+    let paper = account.open();
+    assert_eq!(holding(&paper, new), (dec!(10), dec!(100), dec!(98000)));
+    assert_eq!(holding(&paper, "NSE:OTHER").0, dec!(10));
+    assert!(paper.ledger().position(&inst(old)).is_none());
 }

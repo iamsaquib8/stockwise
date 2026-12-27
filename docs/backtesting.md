@@ -322,6 +322,8 @@ these tries. `stockwise tested` [shows the list](commands.md#tested).
 - **Some prices are not kept outside their own folder.** The list has a test with them without its results. It still counts as a try,
   but not for how much the results of the tries differ.
 - **Tests by an AI app count too**, when it uses the same data folder.
+- **A new symbol starts anew.** After [`order rename`](paper.md#new-symbols), tests under the old symbol stay in the
+  list and do not count for the new one.
 - **It does not know everything.** Tests made on another computer or with another program are missing. So are the
   nearby settings that `--cpcv` tried, which its own figures count.
 - **The figure is left out** when the strategy did not trade, or when all other tests have one-minute bars and this

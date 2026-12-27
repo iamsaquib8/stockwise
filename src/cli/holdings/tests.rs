@@ -410,6 +410,26 @@ async fn holdings_saved_while_an_import_waited_are_not_overwritten() {
     assert_eq!(kept.as_ref(), Some(&other.new));
 }
 
+/// The first import of a broker waits for the answer, and in another terminal one of its shares is renamed.
+#[tokio::test]
+async fn an_import_does_not_bring_back_a_symbol_that_was_renamed_meanwhile() {
+    let (feed, _) = yahoo().await;
+    let folder = Folder::new("renamed-meanwhile");
+    let waiting = import(&feed, &folder, &file("21-10-2026", ROWS))
+        .await
+        .unwrap();
+    let held = &waiting.new.holdings[0];
+    let chosen = [(held.isin.clone(), "NEWNAME.NS".to_string())];
+    isin::add(&folder.saved().join(SYMBOLS), &chosen, Vec::new()).unwrap();
+    let err = save(&folder.saved(), &waiting).unwrap_err().to_string();
+    assert!(err.contains("was renamed to NEWNAME.NS"), "{err}");
+    assert!(load(&folder.saved(), Broker::Groww).unwrap().is_none());
+    let again = import(&feed, &folder, &file("21-10-2026", ROWS))
+        .await
+        .unwrap();
+    save(&folder.saved(), &again).unwrap();
+}
+
 #[tokio::test]
 async fn a_symbol_another_import_saved_meanwhile_is_kept() {
     let folder = Folder::new("symbols");
