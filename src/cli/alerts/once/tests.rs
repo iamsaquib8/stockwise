@@ -302,6 +302,38 @@ async fn a_change_is_told_once_a_session_however_long_the_pause_was() {
 }
 
 #[tokio::test]
+async fn a_change_counts_for_the_last_price_of_regular_trading_and_not_for_one_after_hours() {
+    let folder = Folder::new("hours");
+    let specs = [spec("AAPL +5%", &["webhook"])];
+    let (courier, mut seen) = webhook(&["200 OK"]).await;
+    // New York closes at 21:00 UTC. The check comes in the evening.
+    let close = NOW + 5 * HOUR + 56 * MINUTE;
+    let evening = close + 2 * HOUR;
+    let mut feed = Feed::of("AAPL", "106", evening);
+    for (session, want) in [
+        (SessionState::PostMarket, "waiting"),
+        (SessionState::PreMarket, "waiting"),
+        (SessionState::Regular, "fired"),
+    ] {
+        let (tick, _) = feed.quotes.values_mut().next().unwrap();
+        tick.session = session;
+        if session == SessionState::Regular {
+            tick.ts_ns = close;
+        }
+        let (found, _, end) = start(&folder, &feed, &specs, &courier, evening).await;
+        end.unwrap();
+        assert_eq!(found, [want], "{session:?}");
+    }
+    let told = arrived(&mut seen);
+    assert_eq!(told.len(), 1);
+    let text = told[0]["message"].as_str().unwrap();
+    assert!(
+        text.contains("21:00 UTC, the last price there is"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn two_starts_at_the_same_time_send_one_message() {
     let folder = Folder::new("both");
     let specs = [spec("AAPL > 350", &["webhook"])];

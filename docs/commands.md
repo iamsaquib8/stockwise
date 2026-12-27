@@ -163,6 +163,8 @@ notify = ["slack"]
 - **Old prices.** The last price of a day that came after the check before is judged once, also when the market is closed,
   and the message says when it was made. The same price is never told twice. For Indian shares such a price
   need not be the day's close, which can come from the auction that ends at 15:40.
+- **A percent change** counts for prices of regular trading only. The last one of them counts also when the check comes
+  after the close. A price from before the open or after hours does not.
 - **Daily indicators** are judged on finished days only, and on every day since the check before.
 - **`spread` and `imbalance`** need a stream, so they are named and left out.
 - **A message that does not go out** is sent by the next check, with the time when it happened. If a target took a
