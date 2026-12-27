@@ -99,16 +99,16 @@ fn open_gate(dir: &Path, lock: fn(&File) -> std::io::Result<()>) -> Result<File>
         .with_context(|| format!("cannot lock {}", path.display()))
 }
 
-/// Say that a `run` on minute bars is on for `ids`, until the answer is dropped. It decides on no days and keeps
-/// nobody away but a rename.
-pub(super) fn on_minutes(dir: &Path, strategy: &str, ids: &[InstrumentId]) -> Result<Vec<File>> {
+/// Say that a `run` which notes no days is on for `ids`, until the answer is dropped. It keeps nobody away but a
+/// rename.
+pub(super) fn be_on(dir: &Path, strategy: &str, ids: &[InstrumentId]) -> Result<Vec<File>> {
     private_fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let _starting = open_gate(dir, File::lock_shared)?;
     let name = file_name(strategy.trim());
     let locks = ids.iter().map(|id| {
         // No name of a strategy has a dot of its own, see [`file_name`].
         let share = file_name(&key(id).to_lowercase());
-        let path = dir.join(format!("{name}.minutes.{share}.lock"));
+        let path = dir.join(format!("{name}.on.{share}.lock"));
         open_lock(&path)
             .and_then(|file| file.lock_shared().map(|()| file))
             .with_context(|| format!("cannot lock {}", path.display()))

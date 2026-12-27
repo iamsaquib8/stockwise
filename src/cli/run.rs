@@ -169,7 +169,7 @@ pub(super) async fn paper(
         bail_invalid!("all symbols of a basket must trade in the same currency");
     }
     let label = once::label(&spec, &ids);
-    let _minutes = once::hold_minutes(strategy.name(), &ids, kind);
+    let _shares = once::hold_shares(strategy.name(), &ids, kind);
     let once::Claim::Days(days) = once::claim(once, strategy.name(), &ids, kind).await? else {
         eprintln!(
             "nothing to do: `run` is on for `{}` and decides itself, or another `run --once` is at work",

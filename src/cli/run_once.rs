@@ -105,7 +105,7 @@ pub(super) async fn claim(
 }
 
 /// Keep a rename away from the shares of a `run` on other than daily bars, for which [`claim`] takes nothing.
-pub(super) fn hold_minutes(
+pub(super) fn hold_shares(
     strategy: &str,
     ids: &[InstrumentId],
     kind: SegmentKind,
@@ -114,7 +114,7 @@ pub(super) fn hold_minutes(
         return Vec::new();
     }
     let dir = dir_beside(&paper::db_path());
-    run_days::on_minutes(&dir, strategy, ids).unwrap_or_else(|e| {
+    run_days::be_on(&dir, strategy, ids).unwrap_or_else(|e| {
         eprintln!(
             "warning: do not use `order rename` while this `run` is on, it would not notice: {e:#}"
         );

@@ -518,7 +518,7 @@ async fn a_run_that_starts_while_the_question_waits_stops_the_rename() {
         // By its lock, on minute bars, before the question and after it.
         let mut on = Vec::new();
         let start = || {
-            on = run_days::on_minutes(&days, "sma-cross", &[id(share)]).unwrap();
+            on = run_days::be_on(&days, "sma-cross", &[id(share)]).unwrap();
             true
         };
         let refused = world.rename_after(&feed, symbols, start).await;
@@ -562,7 +562,7 @@ fn no_run_starts_while_a_share_is_renamed() {
             threads.spawn(move || {
                 let share = [id("OLD.NS")];
                 if minutes {
-                    drop(run_days::on_minutes(days, "unseen", &share).unwrap());
+                    drop(run_days::be_on(days, "unseen", &share).unwrap());
                 } else {
                     drop(run_days::Days::claim(days, "unseen", &share).unwrap());
                 }
