@@ -213,6 +213,7 @@ mod tests {
         ("vault import", "json, csv"),
         ("vault ls", "json, csv"),
         ("vault verify", "json, csv"),
+        ("vault check", "json, csv"),
         ("vault export", "json, csv (selects the file format)"),
         ("backtest", "json, csv"),
         ("signal check", "json, csv"),

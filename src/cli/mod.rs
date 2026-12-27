@@ -42,6 +42,7 @@ mod stable_tests;
 pub mod statusbar;
 mod symbol_file;
 pub mod symbols;
+mod vault_check;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -450,7 +451,7 @@ pub enum Command {
         #[arg(long, requires = "report")]
         force: bool,
         /// Use an exchange's official daily files (Indian shares), adjusted for splits
-        /// and bonuses on NSE. Default: the keyless feed for the symbol.
+        /// and bonuses. Default: the keyless feed for the symbol.
         #[arg(long, value_enum)]
         source: Option<bhavcopy::Source>,
         /// Test on the prices you loaded with `vault import`. Downloaded ones are not used.
@@ -650,6 +651,13 @@ pub enum VaultCommand {
         #[arg(long)]
         own: bool,
     },
+    /// Look for missing days and odd jumps in the saved daily prices.
+    ///
+    /// `vault verify` tells whether the files are damaged. This tells whether what is in them is
+    /// complete: days on which others of the same market traded, jumps like those of a split, days
+    /// without volume, and prices that end early. It downloads nothing and changes nothing.
+    #[command(after_help = "Example: stockwise vault check INFY.NS")]
+    Check(vault_check::CheckArgs),
     /// Write saved history to a CSV or JSON file.
     #[command(after_help = "Example: stockwise vault export AAPL --out aapl.csv")]
     Export {

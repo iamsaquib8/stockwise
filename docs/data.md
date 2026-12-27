@@ -79,6 +79,30 @@ command that needs the month tries again.
 [Your own prices](#your-own-prices) are never repaired with downloaded ones, because those are not the
 same data. A backtest that needs a damaged month of them stops. Load your file again with `--replace`.
 
+### Missing days and odd jumps
+
+`vault verify` tells whether the files are damaged. `vault check` tells whether what is in them is complete:
+
+```bash
+stockwise vault check INFY.NS
+stockwise vault check --file my-list.txt --csv
+```
+
+It needs no connection and changes nothing. Without a symbol it checks everything that is saved, and with `--own`
+the prices from your own files. For each symbol you see the first and last day, the number of days, and:
+
+- **Days without a price** on which another saved symbol of the same market traded. StockWise has no
+  calendar of holidays, so with nothing to compare with it only counts the weekdays without a price. Two
+  shares that miss the same day hide it from each other, so it says how many were compared. NSE and BSE
+  count as one market, and so do the US exchanges, each with its indices. Coins trade every day. Your own prices are
+  compared with downloaded ones too.
+- **Jumps** from one close to the next: a fall of more than 15%, or a rise that would undo one, that was
+  there at the open already. That is how a split looks that nobody corrected. It can also be a real move.
+- **Days without volume**, but not for an index.
+- **Prices that end earlier** than those of the others.
+
+None of this has to be an error. The text says what you can do about it.
+
 ### The last day before its official close
 
 Yahoo can list a finished US session for 10 hours or more without its close. Until the close is
@@ -174,6 +198,13 @@ stockwise backtest sma-cross --symbols RELIANCE.NS --source nse
   You get a warning when the prices do not fit a ratio, or when NSE lists a split without its date.
 - Rights issues, demergers and capital reductions are not adjusted; you get a warning. For
   dividends see [current limits](backtesting.md#current-limits).
-- BSE (`--source bse`, from January 2024) is not adjusted at all.
+- BSE prices (`--source bse`, from January 2024) use the same ratios. The two exchanges can write a symbol
+  differently, so shares are matched by ISIN, the international number that both files have. NSE's lists are
+  downloaded with the BSE files, and NSE's prices for some of the days.
+- A share that is only on BSE is in none of NSE's lists. Its prices stay as traded and you get a warning, also
+  when it gets a new ISIN, as after a split.
 - `^NSEI`, `^NSEBANK`, `^CNXIT` and `^INDIAVIX` come from NSE's index file.
-- A renamed share starts at its new symbol.
+- A renamed share keeps its earlier prices: `NEW.NS` includes the days on which it was `OLD.NS`. The output
+  says so. This works by ISIN, so not for files without one, the oldest.
+- When another company has the old symbol now, its prices are never joined with those of the first one. You get
+  only the company that had the symbol at the end of the days you ask for, and a warning.
