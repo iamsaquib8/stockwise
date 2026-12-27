@@ -528,6 +528,32 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
 | `--walkforward`, `--monte-carlo <N>`, `--cpcv` | [Checks for luck](backtesting.md#checking-for-luck) |
 
+## tested
+
+```bash
+stockwise tested --symbols AAPL
+```
+
+Lists the backtests you have made, newest first: the settings, period, costs, return, holding, Sharpe ratio and
+number of trades of each, and the command to run it again. It has no prices and no single trades.
+
+| Option | Meaning |
+|---|---|
+| `--symbols` | Only tests on these symbols |
+| `--strategy <NAME>` | Only tests of the strategy with this name, whatever its settings were |
+| `--all` | Every test. Without it the text shows the newest 20. `--json` and `--csv` always have all |
+
+Each finished `backtest` adds a line, and so does each one an AI app makes with `run_backtest`. A comparison adds one for each
+strategy. A new backtest [counts them](backtesting.md#what-you-tested-before).
+
+- **The file is `tested.jsonl`** beside `paper.db`; `stockwise folder` shows where. On Linux and macOS only you can
+  read it. Delete it to forget the tests.
+- **To save none**, put `test_log = false` at the top of your settings file. Then nothing is counted either. An AI app has
+  to be started again to see the change.
+- **A rule from a chat has no command**, because it has no file. Its settings are in the list.
+- **The command names a strategy file, not its contents.** If you changed the file since, the list still shows
+  the settings of the test, and the command tests the new ones.
+
 ## signal
 
 ```bash
@@ -920,7 +946,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `alerts.db` (alerts that were told), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
@@ -953,6 +979,7 @@ default_mode = "paper"        # "live" is refused
 # alert_webhook = "https://..."
 # quotes = "openalgo"         # ask your own OpenAlgo server first for NSE and BSE prices
 # notify = ["desktop"]        # paper orders, risk limits, price feeds, `run --once`, `signal check --tell-changes`
+# test_log = false            # do not save your backtests, and do not count earlier ones
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]

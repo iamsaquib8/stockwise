@@ -49,6 +49,7 @@ mod stable_tests;
 pub mod statusbar;
 mod symbol_file;
 pub mod symbols;
+mod tested;
 mod vault_check;
 
 use anyhow::{Context, Result};
@@ -488,6 +489,11 @@ pub enum Command {
         #[arg(long, conflicts_with = "source")]
         own_prices: bool,
     },
+    /// Show the backtests you have made, newest first, with the command to run each one again.
+    ///
+    /// Each new backtest counts them, because the best of many tries looks good by luck.
+    #[command(after_help = "Example: stockwise tested --symbols AAPL")]
+    Tested(tested::TestedArgs),
     /// See what your rule says about each share today.
     #[command(after_help = "Example: stockwise signal check sma-cross --symbols AAPL,INFY.NS")]
     Signal {
@@ -1217,6 +1223,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 }
             }
         }
+        Some(Command::Tested(args)) => tested::run(args, cfg.test_log, format),
         Some(Command::Signal { action }) => {
             signals::execute(&cfg, action, own_webhook, format).await
         }

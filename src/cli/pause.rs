@@ -266,7 +266,7 @@ pub(super) fn run(
     println!(
         "Leave `run` on, or keep starting `run --once`: without it nothing is sold either.\n\
          `stockwise resume {}` lets it go on.",
-        crate::cli::report::shell_quote(typed)
+        stockwise_engine::shell_quote(typed)
     );
     Ok(())
 }

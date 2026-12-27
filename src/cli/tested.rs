@@ -1,0 +1,348 @@
+//! `stockwise tested`: the finished backtests of this computer. The log itself is [`TestLog`].
+
+use crate::cli::report::{BacktestOutput, Run, short};
+use crate::cli::signals::{csv_line, wrapped};
+use crate::cli::{OutputFormat, paper, symbols};
+use anyhow::{Context, Result};
+use chrono::{DateTime, SecondsFormat};
+use clap::Args;
+use serde_json::{Value, json};
+use stockwise_engine::{
+    FillModel, FillTiming, ONLY_THIS_LOG, SavedTests, TestEntry, TestLog, TestResults, TestedAs,
+    TestedBefore, TomlStrategySpec, different, price_limit, share, tested_before,
+};
+use stockwise_types::StartingCash;
+use stockwise_venues::backup::NOT_KEPT;
+
+/// How many tests the text shows without `--all`.
+const SHOWN: usize = 20;
+
+/// Which tests to show.
+#[derive(Debug, Clone, Args)]
+pub struct TestedArgs {
+    /// Only tests on these symbols, comma separated. A test on several symbols counts for each.
+    #[arg(long, value_delimiter = ',')]
+    symbols: Vec<String>,
+    /// Only tests of the strategy with this name, whatever its settings were.
+    #[arg(long)]
+    strategy: Option<String>,
+    /// Show every test, not only the newest 20. `--json` and `--csv` always have all.
+    #[arg(long)]
+    all: bool,
+}
+
+/// The log of this computer.
+pub(super) fn log() -> TestLog {
+    TestLog::beside(&paper::db_path())
+}
+
+/// Note the finished tests `outputs` of `specs` in `log`, and count the earlier ones. The first `cold`
+/// periods are left out of the Sharpe ratios. Where `kept` is false, the line has no results. A backtest
+/// must not fail because of this, so a problem is a warning.
+pub(super) fn note(
+    log: &TestLog,
+    specs: &[TomlStrategySpec],
+    outputs: &[BacktestOutput],
+    kept: &[bool],
+    run: &Run,
+    (cold, yearly): (usize, f64),
+    now: i64,
+) -> Option<TestedBefore> {
+    let tests: Vec<TestEntry> = specs
+        .iter()
+        .zip(outputs)
+        .zip(run.args.strategies())
+        .zip(kept)
+        .map(|(((spec, output), typed), kept)| {
+            let tested = TestedAs {
+                at: now,
+                by: "cli",
+                symbols: &run.ids,
+                period: run.period(),
+                resolution: run.frame.name(),
+                source: &output.source,
+                command: Some(run.command_for(typed.trim().into())),
+            };
+            let (result, assessment) = (&output.result, &output.assessment);
+            let entry = TestEntry::new(spec, result, assessment, &run.config, tested);
+            if *kept {
+                entry
+            } else {
+                entry.without_results()
+            }
+        })
+        .collect();
+    let returns: Vec<Vec<f64>> = outputs
+        .iter()
+        .map(|o| {
+            o.result
+                .period_returns()
+                .get(cold..)
+                .unwrap_or_default()
+                .to_vec()
+        })
+        .collect();
+    let counted = log
+        .read()
+        .map(|saved| tested_before(&saved.entries, &tests, &returns, yearly));
+    let added = counted.and_then(|before| log.add(&tests).map(|()| before));
+    if added.is_ok() && kept.contains(&false) {
+        eprintln!("note: `stockwise tested` lists this backtest without its results, {NOT_KEPT}");
+    }
+    added
+        .map_err(|err| {
+            let path = log.path().display();
+            eprintln!("warning: later backtests will not count this one: {path}: {err}");
+        })
+        .ok()
+}
+
+/// Execute `stockwise tested`.
+pub(super) fn run(args: &TestedArgs, is_on: bool, format: OutputFormat) -> Result<()> {
+    let choose = symbols::chooser(format);
+    let ids = args
+        .symbols
+        .iter()
+        .map(|typed| Ok(share(&symbols::settle_offline(typed, choose)?.0)));
+    let ids: Vec<String> = ids.collect::<Result<_>>()?;
+    let log = log();
+    let saved = log
+        .read()
+        .with_context(|| format!("failed to read {}", log.path().display()))?;
+    if saved.unreadable > 0 {
+        eprintln!(
+            "warning: {} line(s) in {} are damaged or from a newer StockWise and left out",
+            saved.unreadable,
+            log.path().display()
+        );
+    }
+    let name = args.strategy.as_deref().map(str::trim);
+    let wanted = |e: &&TestEntry| {
+        (ids.is_empty() || e.symbols.iter().any(|s| ids.contains(s)))
+            && name.is_none_or(|name| e.strategy.trim() == name)
+    };
+    let mut shown: Vec<&TestEntry> = saved.entries.iter().filter(wanted).collect();
+    shown.reverse();
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&json(&shown))?),
+        OutputFormat::Csv => print!("{}", csv(&shown)),
+        OutputFormat::Human => print!("{}", human(&saved, &shown, args.all, is_on)),
+    }
+    Ok(())
+}
+
+fn human(saved: &SavedTests, shown: &[&TestEntry], all: bool, is_on: bool) -> String {
+    let mut out = String::new();
+    if !is_on {
+        out.push_str(
+            "New backtests are not saved: `test_log = false` is in your settings file.\n\n",
+        );
+    }
+    if shown.is_empty() {
+        out.push_str(if saved.entries.is_empty() {
+            "No backtest is saved yet. This makes and saves the first one:\n\n  \
+             stockwise backtest sma-cross --symbols AAPL\n"
+        } else {
+            "No saved backtest fits.\n"
+        });
+        return out;
+    }
+    let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    out.push_str(&wrapped(
+        "",
+        &format!(
+            "{}, {}. The more you try, the better the best one looks by luck. {ONLY_THIS_LOG}",
+            count(shown.len(), "backtest"),
+            count(different(shown), "different setting"),
+        ),
+    ));
+    let most = if all { shown.len() } else { SHOWN };
+    for test in shown.iter().take(most) {
+        out.push('\n');
+        out.push_str(&block(test));
+    }
+    if let Some(left @ 1..) = shown.len().checked_sub(most) {
+        out.push_str(&format!("\nNot shown: {left} older. `--all` shows them.\n"));
+    }
+    out
+}
+
+fn block(test: &TestEntry) -> String {
+    let made = DateTime::from_timestamp(test.tested_at, 0).unwrap_or_default();
+    let by = if test.by == "mcp" {
+        ", by an AI app"
+    } else {
+        ""
+    };
+    let symbols = short(&test.symbols.join(", ")).replace(" AUTO:", " ");
+    let mut out = wrapped(
+        "",
+        &format!(
+            "{} UTC  {} on {symbols}{by}",
+            made.format("%-d %b %Y %H:%M"),
+            test.strategy
+        ),
+    );
+    out.push_str(&wrapped("  Result   : ", &result_text(test.results)));
+    out.push_str(&wrapped(
+        "  Period   : ",
+        &format!("{} to {}, {} bars", test.from, test.to, test.resolution),
+    ));
+    // The first word is the kind of strategy, which the name mostly says.
+    let settings = test.settings.split_once(' ');
+    let settings = settings.map_or(test.settings.as_str(), |(_, rest)| rest);
+    out.push_str(&wrapped(
+        "  Settings : ",
+        &format!("{settings}; size {}", test.size),
+    ));
+    out.push_str(&wrapped("  Costs    : ", &costs(test)));
+    // On one line, so that it can be copied.
+    out.push_str(&match &test.command {
+        Some(command) => format!("  Again    : {}\n", one_line(command)),
+        None => wrapped("  Again    : ", "no command, because the rule was only in a chat with an AI app. Save it as a file to test it here"),
+    });
+    out
+}
+
+fn result_text(results: Option<TestResults>) -> String {
+    let Some(results) = results else {
+        return format!("not saved, {NOT_KEPT}. It counts as a try");
+    };
+    let hold = results.hold_pct;
+    let hold = hold.map_or(String::new(), |pct| format!(", buy and hold {pct:.2}%"));
+    let sharpe = results.sharpe;
+    let sharpe = sharpe.map_or(String::new(), |ratio| format!(", Sharpe {ratio:.2}"));
+    format!(
+        "return {:.2}%{hold}{sharpe}, {} trades closed",
+        results.return_pct, results.trades
+    )
+}
+
+fn costs(test: &TestEntry) -> String {
+    let mut text = format!("{} charges, ", test.charges);
+    text.push_str(&match test.fill_model {
+        FillModel::Fixed => "fixed slippage".to_string(),
+        FillModel::SquareRoot { max_volume_pct, .. } => format!(
+            "square-root slippage, at most {}% of a bar's volume",
+            max_volume_pct.normalize()
+        ),
+    });
+    if price_limits(test) == Some(false) {
+        text.push_str(", fills on days locked at a price limit too");
+    }
+    if test.fill_timing == FillTiming::SameClose {
+        text.push_str(", fills at the close of the signal");
+    }
+    if !test.dividends {
+        text.push_str(", without dividends");
+    }
+    let start = stockwise_engine::benchmark::display_money;
+    let cash = test.initial_cash.parse().ok();
+    if let Some(cash) = cash.filter(|cash| *cash != StartingCash::DEFAULT) {
+        let currency = &test.currency;
+        let cash = currency.parse().map(|code| start(cash, code));
+        let cash = cash.unwrap_or_else(|_| test.initial_cash.clone());
+        text.push_str(&format!("; started with {cash} {currency}"));
+    }
+    text
+}
+
+/// Whether orders did not fill while a share was locked at its price limit. `None` when that means nothing: only
+/// shares in India have such limits, and fixed slippage never looks at them.
+fn price_limits(test: &TestEntry) -> Option<bool> {
+    let FillModel::SquareRoot { price_limits, .. } = test.fill_model else {
+        return None;
+    };
+    let mut ids = test.symbols.iter().filter_map(|s| s.parse().ok());
+    ids.any(|id| price_limit::has_limits(&id))
+        .then_some(price_limits)
+}
+
+/// A strategy file can have any name, and a line break in it would look like another command.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// The keys of a test in JSON, which are the columns in CSV.
+const KEYS: [&str; 24] = [
+    "tested_at",
+    "by",
+    "strategy",
+    "settings",
+    "settings_hash",
+    "size",
+    "symbols",
+    "from",
+    "to",
+    "resolution",
+    "source",
+    "charges",
+    "fill",
+    "slippage_model",
+    "max_volume_pct",
+    "price_limits",
+    "dividends_counted",
+    "currency",
+    "initial_cash",
+    "total_return_pct",
+    "buy_hold_return_pct",
+    "sharpe",
+    "trades",
+    "command",
+];
+
+fn values(test: &TestEntry) -> [Value; 24] {
+    let made = DateTime::from_timestamp(test.tested_at, 0).unwrap_or_default();
+    [
+        json!(made.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        json!(test.by),
+        json!(test.strategy),
+        json!(test.settings),
+        json!(test.settings_hash),
+        json!(test.size),
+        json!(test.symbols),
+        json!(test.from),
+        json!(test.to),
+        json!(test.resolution),
+        json!(test.source),
+        json!(test.charges),
+        json!(test.fill_timing),
+        json!(test.fill_model.name()),
+        match test.fill_model {
+            FillModel::Fixed => Value::Null,
+            FillModel::SquareRoot { max_volume_pct, .. } => json!(max_volume_pct.to_string()),
+        },
+        json!(price_limits(test)),
+        json!(test.dividends),
+        json!(test.currency),
+        json!(test.initial_cash),
+        json!(test.results.map(|r| r.return_pct)),
+        json!(test.results.and_then(|r| r.hold_pct)),
+        json!(test.results.and_then(|r| r.sharpe)),
+        json!(test.results.map(|r| r.trades)),
+        json!(test.command),
+    ]
+}
+
+fn json(shown: &[&TestEntry]) -> Value {
+    let tests = shown.iter().map(|test| {
+        let fields = KEYS.map(String::from).into_iter().zip(values(test));
+        fields.collect()
+    });
+    json!({
+        "tests": tests.collect::<Vec<Value>>(),
+        "different_settings": different(shown),
+        "note": ONLY_THIS_LOG,
+    })
+}
+
+fn csv(shown: &[&TestEntry]) -> String {
+    let lines = shown.iter().map(|test| csv_line(&values(test)));
+    format!("{}\n{}", KEYS.join(","), lines.collect::<String>())
+}
+
+#[cfg(test)]
+#[path = "tested_tests.rs"]
+mod tests;

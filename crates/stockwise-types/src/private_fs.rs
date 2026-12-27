@@ -41,6 +41,14 @@ pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
     io::Write::write_all(&mut file, contents)
 }
 
+/// Add `contents` to the end of `path`, creating it owner-only if needed. The whole text goes in at once,
+/// so that two programs that add to the same file do not mix their lines.
+pub fn append(path: &Path, contents: &[u8]) -> io::Result<()> {
+    tighten(path);
+    let mut file = owner_only_options().append(true).create(true).open(path)?;
+    io::Write::write_all(&mut file, contents)
+}
+
 /// Make the SQLite database at `path` owner-only before it is opened, creating
 /// it empty if needed. SQLite gives new `-wal`, `-shm` and `-journal` files the
 /// mode of the database file, so only leftovers need tightening.

@@ -78,6 +78,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | See how your rule's signals turned out | `stockwise signal score` | [Commands](docs/commands.md#how-saved-signals-turned-out) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
 | Compare several strategies | `stockwise backtest sma-cross breakout` | [Compare](docs/backtesting.md#compare-several-strategies) |
+| See what you have tested | `stockwise tested` | [What you tested before](docs/backtesting.md#what-you-tested-before) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
 | Place a paper order | `stockwise order buy`, `stockwise order sell` | [Paper trading](docs/paper.md) |
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
