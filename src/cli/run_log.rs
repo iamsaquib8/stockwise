@@ -342,13 +342,16 @@ impl Past {
         }
         // Those that this run names, also by a rule that only looks at the share.
         let mut names = self.settings.ids().unwrap_or_default();
-        let text = self.settings.file.clone().unwrap_or_default();
+        let text = self.settings.file.as_deref();
+        let mut spec = text.and_then(|text| toml::from_str::<TomlStrategySpec>(text).ok());
         for rename in &later {
-            if names.contains(&rename.old) || text.contains(rename.old.symbol()) {
+            let after = (spec.clone()).map(|spec| spec.renamed(&rename.old, &rename.new));
+            if names.contains(&rename.old) || after != spec {
                 names.push(rename.new.clone());
                 let pair = (rename.old.clone(), rename.new.clone());
                 self.settings.renamed.push(pair);
             }
+            spec = after;
         }
         let bars = self.bars.iter_mut().flat_map(|bar| {
             let asked = bar.orders.iter_mut().map(|o| &mut o.symbol);
