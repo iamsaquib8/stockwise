@@ -47,7 +47,7 @@ pub use exits::TrailingStopStrategy;
 pub use file_format::{FormatVersion, SETTINGS_FILE_FORMAT, STRATEGY_FILE_FORMAT, newer_format};
 pub use indicators::{
     AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, PriorExtremeState,
-    RsiState, SmaState, VwapState,
+    RsiState, SmaState, StochasticState, StochasticValue, VwapState,
 };
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
