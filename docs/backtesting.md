@@ -89,6 +89,8 @@ conditions, or group them with `any_of`.
 | `macd`, `macd_signal`, `macd_hist`, each `(fast, slow, signal)` | All three numbers are required |
 | `bb_upper(n[, k])`, `bb_lower(n[, k])` | Bollinger bands, `k` is 2 by default |
 | `return(n)` | Change of the close over `n` bars (0.10 is 10%) |
+| `stoch_k(n, k)`, `stoch_d(n, k, d)` | Stochastic oscillator, including the current bar: raw = 100 * (close - LL) / (HH - LL) over the last `n` bars, `stoch_k` is the `k`-bar simple average of raw, `stoch_d` is the `d`-bar simple average of `stoch_k`. Unknown when HH equals LL |
+| any of these, then `[m]` | The value `m` finished bars ago (`m` is 0 to 1000; `[0]` is the current bar). `highest(5)[1]` is what `highest(5)` was one bar ago. With another symbol, write `[m]` before `of`: `close[1] of ^NSEI` |
 | any of these, then `of SYMBOL` | The same for [another symbol](#rules-that-look-at-another-symbol) |
 
 Conditions are judged on finished bars. While an indicator warms up, its condition is false. Exits

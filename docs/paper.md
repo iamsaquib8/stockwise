@@ -91,6 +91,33 @@ backtest](methodology.md#large-orders), from the volumes of the last 20 days wit
 - Orders that already waited before you updated StockWise fill as they did before. Nothing that was filled
   changes.
 
+## What each trade earned
+
+```bash
+stockwise order trades
+stockwise order trades --strategy sma-cross --from 2027-01-04
+stockwise --csv order trades > trades.csv
+```
+
+One row for each paper trade ever made on the account, from the first buy to the sale after which nothing was held:
+who traded, both days, quantity, average prices, the charges of both sides, and the result after them in money and in
+percent of what the shares cost.
+
+- **A position that you still hold** is a row marked `still open`, without a result. If you sold a part of it, that part
+  has a row of its own with its result. What was bought first is sold first, as in the account.
+- **The results are those of the account.** Those of a share that you hold add up to `realized` in `order positions`.
+- **After a split** the quantities and prices are in the shares of today. The money stays the same.
+- **A short sale** begins with the sale, so `FIRST` is the day you sold and `AVG IN` the price you got.
+- **Who** is the name of the strategy, or `you` for `order`, the desk and an AI app. `shared` marks a trade in which more
+  than one had a part: the account has one position for everybody, so nobody knows whose shares were sold. With
+  `--strategy` such a trade is listed, but it is in no total.
+- **`--from` and `--to`** go by the last day of a trade, because that is when it earned something, and by the first
+  day of one that is still open. Days are those at the exchange.
+- **Each currency has its own total.** They are never added together.
+- **Dividends are not in it**, because the paper account does not book them.
+- **It only reads.** It asks for no price, fills no waiting order and changes nothing, also while `run` is on. An account
+  of an older version is shown without converting it.
+
 ## A test in its own folder
 
 To try a strategy with a clean account, and keep your own account and settings as they are, give the test
@@ -119,7 +146,7 @@ stockwise folder copy ~/stockwise-copy
 This saves a copy in a new folder, also while `run` or the desk is open. A test over some months is worth one
 now and then.
 
-- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals,
+- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals, which alerts were told,
   imported holdings and trades, reports, your settings, and prices from your own files.
 - **Not in it** are prices that StockWise can download again. Recorded prices and old minute bars are no longer
   available anywhere. The output names them if you have any, and `--recorded` adds them. Strategy files that you wrote and a

@@ -92,6 +92,8 @@ pub struct Changes {
     pub detail: String,
     /// One group in the base currency, or one for each currency when a rate is missing.
     pub groups: Vec<Group>,
+    /// What [`Bar::pct_of_total`] is of. Empty when no holding has one.
+    pub percents: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -106,7 +108,31 @@ pub struct Bar {
     pub symbol: String,
     /// Signed and exact, in the group's currency; `None` when it is not in the total.
     pub amount: Option<Decimal>,
+    /// How much of all holdings it is, see [`parts_of_whole`].
+    #[serde(serialize_with = "two_places")]
+    pub pct_of_total: Option<Decimal>,
     pub why: String,
+}
+
+fn two_places<S: serde::Serializer>(pct: &Option<Decimal>, to: S) -> Result<S::Ok, S::Error> {
+    pct.map(|pct| round(pct, 2)).serialize(to)
+}
+
+/// How much of the whole each of `values` is, in percent. They are in one currency.
+///
+/// One that is not known has no part, and the others are parts of the rest. Nor has a short position, because
+/// what is owed is no part of what is owned: the whole is what the others are worth.
+#[must_use]
+pub fn parts_of_whole(values: &[Option<Decimal>]) -> Vec<Option<Decimal>> {
+    let owned = |value: &Option<Decimal>| value.filter(|v| *v > Decimal::ZERO);
+    let whole = values
+        .iter()
+        .filter_map(owned)
+        .try_fold(Decimal::ZERO, |sum, value| sum.checked_add(value));
+    values
+        .iter()
+        .map(|value| percent(owned(value)?, whole?))
+        .collect()
 }
 
 /// A holding with a price, in its own currency.
@@ -116,6 +142,7 @@ struct Counted<'a> {
     currency: Currency,
     value: Decimal,
     change: Option<Decimal>,
+    pct_of_total: Option<Decimal>,
 }
 
 /// What changed in `holdings`. Currencies are added only when `rates` has every rate needed.
@@ -145,6 +172,12 @@ pub fn changes(
         rates.iter().find(|r| r.from == from).map(|r| r.rate)
     };
     let together = currencies.iter().all(|c| rate(*c).is_some());
+    let in_base = |c: &Counted<'_>| c.value.checked_mul(rate(c.currency)?);
+    let values: Vec<Option<Decimal>> = counted.iter().map(in_base).collect();
+    for (c, pct) in counted.iter_mut().zip(parts_of_whole(&values)) {
+        c.pct_of_total = pct;
+    }
+    let percents = percents(&counted, &left_out);
 
     let mut groups = Vec::new();
     if together {
@@ -199,6 +232,7 @@ pub fn changes(
     let missing = left_out.iter().map(|(fact, why)| Bar {
         symbol: fact.symbol.clone(),
         amount: None,
+        pct_of_total: None,
         why: format!("{} left out of every total: {why}.", are(fact)),
     });
     match groups.last_mut() {
@@ -213,7 +247,27 @@ pub fn changes(
         headline,
         detail,
         groups,
+        percents,
     }
+}
+
+/// What the percents are of, and which holdings have none.
+fn percents(counted: &[Counted<'_>], left_out: &[(&HoldingFact, String)]) -> String {
+    if counted.iter().all(|c| c.pct_of_total.is_none()) {
+        return String::new();
+    }
+    let none = || counted.iter().filter(|c| c.pct_of_total.is_none());
+    let short = |c: &&Counted<'_>| c.value <= Decimal::ZERO;
+    let mut without: Vec<&str> = left_out.iter().map(|(f, _)| f.symbol.as_str()).collect();
+    without.extend(none().filter(|c| !short(c)).map(|c| c.fact.symbol.as_str()));
+    let mut out = String::from("The percents are parts of all your holdings");
+    if !without.is_empty() {
+        out += &format!(" without {}", without.join(" and "));
+    }
+    if none().any(|c| short(&c)) {
+        out += ". A short position is no part of them";
+    }
+    out + "."
 }
 
 fn count(fact: &HoldingFact) -> Result<Counted<'_>, String> {
@@ -238,6 +292,7 @@ fn count(fact: &HoldingFact) -> Result<Counted<'_>, String> {
         currency,
         value,
         change,
+        pct_of_total: None,
     })
 }
 
@@ -283,6 +338,7 @@ fn group<'a>(
         sum.bars.push(Bar {
             symbol: c.fact.symbol.clone(),
             amount,
+            pct_of_total: c.pct_of_total,
             why: why(c, amount.filter(|_| c.currency != currency), currency, rate),
         });
     }
@@ -785,30 +841,28 @@ fn concentrated(
         values.push((value, fact, counted.price.age_secs));
     }
     values.sort_by_key(|(value, ..)| Reverse(*value));
-    let total: Decimal = values.iter().map(|(value, ..)| *value).sum();
-    let [(value, fact, age_secs), (next, runner_up, _), ..] = values.as_slice() else {
+    let shares: Vec<Option<Decimal>> = values.iter().map(|(value, ..)| Some(*value)).collect();
+    let shares = parts_of_whole(&shares);
+    let [(value, fact, age_secs), (_, runner_up, _), ..] = values.as_slice() else {
         return None;
     };
-    let share = |value: Decimal| percent(value, total);
-    if share(*value)? < CONCENTRATED_PCT {
+    let share = shares[0]?;
+    if share < CONCENTRATED_PCT {
         return None;
     }
     let all: Vec<String> = values
         .iter()
-        .filter_map(|(v, f, _)| Some(format!("{} {:.1}%", f.symbol, round(share(*v)?, 1))))
+        .zip(&shares)
+        .filter_map(|((_, f, _), share)| Some(format!("{} {}", f.symbol, share_text((*share)?, 1))))
         .collect();
     let insight = Insight {
         id: format!("large {}", fact.symbol),
         kind: Kind::Look,
-        fact: format!(
-            "{} is {}% of your holdings.",
-            fact.symbol,
-            round(share(*value)?, 0)
-        ),
+        fact: format!("{} is {}% of your holdings.", fact.symbol, round(share, 0)),
         compare: format!(
             "The next largest, {}, is {}%.",
             runner_up.symbol,
-            round(share(*next)?, 0)
+            round(shares[1]?, 0)
         ),
         age: old(*age_secs),
         detail: format!(
