@@ -426,7 +426,10 @@ fn broken_signals_or_lists_of_prices_are_named_and_the_account_is_copied() {
     drop(newer);
     let report = copy(&home.0.join("three"), &home.places(), false, NOW).unwrap();
     let own = &report.left_out[2];
-    assert!(own.contains("own files") && own.contains("newer"), "{own}");
+    assert!(
+        own.contains("own files") && own.contains("format 99"),
+        "{own}"
+    );
     // A note of `run` that is there and cannot be read stops it.
     #[cfg(unix)]
     {
