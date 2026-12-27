@@ -74,6 +74,7 @@ quotes once instead.
 | `[` `]` | Previous or next tab |
 | `Tab` / `Shift+Tab` | Next or previous watch group |
 | `j` `k`, arrows | Move |
+| `/` | [Find a share](#find-a-share) by typing |
 | `Enter` | Chart for the selected symbol |
 | `s` | Change sort order |
 | `o` | Paper order ticket (`Esc` closes it). Needs a live price |
@@ -81,6 +82,18 @@ quotes once instead.
 | `!` | Halt or allow new trades (the kill switch) |
 | `r` | Refresh now |
 | `q`, `Ctrl+C` | Quit |
+
+### Find a share
+
+Press `/` and type a part of a symbol, such as `bank`. The desk goes to the first share that contains it: in the group on
+screen first, then in the others.
+
+- **`Enter`** stays there, **`Esc`** goes back to where you were. `/` and `Enter` without a letter goes to the next match.
+- **While the line is open, every letter goes into it.** `q`, `o`, `!`, `s` and the digits do nothing else then. Only
+  `Ctrl+C` still quits.
+- **A share that is in no list:** type its exact symbol, such as `INFY.NS`, and press `Enter`. If a price source knows it, it
+  gets a price and a chart in the group "Looked up" until you close the desk. Your settings file is not changed. An
+  unknown symbol is told and not added.
 
 ## watch
 
