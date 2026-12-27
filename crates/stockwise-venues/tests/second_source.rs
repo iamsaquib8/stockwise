@@ -542,20 +542,25 @@ async fn the_wait_is_told_only_when_something_is_asked_for() {
         .await
         .unwrap();
 
-    // Five requests just now, so another one has to wait for two seconds.
-    let now = chrono::Utc::now().timestamp_millis();
-    let taken = json!([now, now, now, now, now]).to_string();
-    std::fs::write(place.0.join("massive/requests.json"), taken).unwrap();
+    // Five requests just now, so another one has to wait. Written before each load, because a slow computer can
+    // need seconds for one.
+    let five_just_now = || {
+        let now = chrono::Utc::now().timestamp_millis();
+        let taken = json!([now, now, now, now, now]).to_string();
+        std::fs::write(place.0.join("massive/requests.json"), taken).unwrap();
+    };
     let busy = router(
         GONE,
         &place,
-        Some(feed(&url, &place, Duration::from_secs(2))),
+        Some(feed(&url, &place, Duration::from_secs(4))),
     );
+    five_just_now();
     load_with_lead(&busy, &place.1, &ko, D1, range, 0, &notes)
         .await
         .unwrap();
     assert!(notes.said.lock().unwrap().is_empty(), "everything is saved");
     let pep = id("PEP");
+    five_just_now();
     load_with_lead(&busy, &place.1, &pep, D1, range, 0, &notes)
         .await
         .unwrap();
