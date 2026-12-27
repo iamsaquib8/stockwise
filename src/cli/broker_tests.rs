@@ -327,8 +327,15 @@ fn files_with(folder: &std::path::Path, text: &str) -> Vec<std::path::PathBuf> {
             let name = path.to_string_lossy().contains(text);
             if path.is_dir() {
                 open.push(path);
-            } else if name || String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains(text)
-            {
+                continue;
+            }
+            let content = match std::fs::read(&path) {
+                Ok(content) => content,
+                // Other tests use the folder at the same time.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => panic!("{}: {err}", path.display()),
+            };
+            if name || String::from_utf8_lossy(&content).contains(text) {
                 found.push(path);
             }
         }

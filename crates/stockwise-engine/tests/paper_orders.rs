@@ -950,6 +950,89 @@ fn a_waiting_exit_from_format_3_never_goes_short() {
     assert_eq!(held(&paper), dec!(7));
 }
 
+/// The prices of one share came days late, so its old fill was booked between a sale and a buy of the same open.
+/// The buy may still not spend what that sale brought.
+#[test]
+fn an_old_fill_booked_late_does_not_hide_a_sale_of_the_same_open() {
+    let db = TempDb::new("late-fill");
+    let mut paper = db.open();
+    let cash = Money::new(dec!(11_000), Currency::USD);
+    paper.deposit(cash).unwrap();
+    let free = CostModel::none();
+    let marks: BTreeMap<_, _> = ["MSFT", "INTC", "AAPL"]
+        .map(|symbol| (inst(symbol), px(dec!(100))))
+        .into();
+    let place = |paper: &mut PaperBackplane, id: &str, symbol: &str, side, qty, day: i64| {
+        let intent = order(symbol, id, side, qty, OrderType::Market, Gtc);
+        let (at, usd) = (px(dec!(100)), Currency::USD);
+        paper
+            .submit_for_next_price(&intent, at, usd, &free, &risk(), &marks, day * DAY_NS)
+            .unwrap();
+    };
+    let show = |paper: &mut PaperBackplane, symbol: &str, day: i64| {
+        let bar = bar(symbol, day, [dec!(100); 4]);
+        let ended_ns = bar.ts_ns();
+        paper.on_market(&bar, &risk(), &marks, ended_ns).unwrap()
+    };
+    let first = 20_000;
+    place(&mut paper, "held", "MSFT", Buy, dec!(100), first);
+    assert_eq!(show(&mut paper, "MSFT", first).len(), 1);
+    // 1,000 are left. The sale brings 10,000 at the open of day 4.
+    place(&mut paper, "old", "INTC", Buy, dec!(5), first + 1);
+    place(&mut paper, "sale", "MSFT", Sell, dec!(100), first + 4);
+    place(&mut paper, "buy", "AAPL", Buy, dec!(4), first + 4);
+    show(&mut paper, "MSFT", first + 4);
+    show(&mut paper, "INTC", first + 1);
+    place(&mut paper, "large", "AAPL", Buy, dec!(50), first + 4);
+    let bought: Decimal = show(&mut paper, "AAPL", first + 4)
+        .iter()
+        .filter_map(|event| match event {
+            ExecutionEvent::Filled(fill) => Some(fill.fill_qty.as_decimal()),
+            _ => None,
+        })
+        .sum();
+    // 500 are free: 5 shares.
+    assert_eq!(bought, dec!(5));
+}
+
+/// An order that filled in many parts leaves more fills than orders.
+#[test]
+fn orders_after_one_with_many_fills_get_numbers_of_their_own() {
+    let db = TempDb::new("numbers");
+    let mut paper = db.open();
+    funded(&mut paper);
+    let buy = order(
+        "ALPACA:AAPL",
+        "first",
+        Buy,
+        dec!(20),
+        OrderType::Market,
+        Ioc,
+    );
+    send(&mut paper, &buy, dec!(100));
+    drop(paper);
+    let raw = Connection::open(db.path()).unwrap();
+    for _ in 0..9 {
+        raw.execute_batch(
+            "INSERT INTO fills SELECT (SELECT MAX(id) + 1 FROM fills), client_order_id, venue_order_id, instrument, side,
+             fill_price, '1', fee_amount, fee_currency, ts_ns, booked_ns FROM fills WHERE id = 1",
+        )
+        .unwrap();
+    }
+    let number_of = |id: &str| -> String {
+        let sql = "SELECT venue_order_id FROM orders WHERE client_order_id = ?1";
+        raw.query_row(sql, [id], |r| r.get(0)).unwrap()
+    };
+    let mut seen = vec![number_of("first")];
+    for id in ["second", "third", "fourth"] {
+        let waits = order("ALPACA:AAPL", id, Buy, dec!(1), limit(dec!(50)), Gtc);
+        // Each from a program of its own, as `order` is.
+        send(&mut db.open(), &waits, dec!(100));
+        seen.push(number_of(id));
+    }
+    assert_eq!(seen, ["paper-1", "paper-2", "paper-3", "paper-4"]);
+}
+
 #[test]
 fn a_day_order_lasts_for_a_session_that_runs_through_midnight_utc() {
     const HOUR_NS: i64 = DAY_NS / 24;

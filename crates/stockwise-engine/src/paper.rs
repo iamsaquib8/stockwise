@@ -687,9 +687,16 @@ fn load_ledger_from_conn(
         }
     }
 
-    let max_id: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM fills", [], |r| r.get(0))?;
-    let order_count: i64 = conn.query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?;
-    let fill_seq = max_id.max(order_count).max(0) as u64;
+    // The highest number that any order has. Counting orders or fills gives one number twice, because an order can
+    // fill in several parts.
+    let last_number: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(CAST(SUBSTR(venue_order_id, 7) AS INTEGER)), 0)
+         FROM (SELECT venue_order_id FROM orders UNION ALL SELECT venue_order_id FROM fills)
+         WHERE venue_order_id LIKE 'paper-%'",
+        [],
+        |r| r.get(0),
+    )?;
+    let fill_seq = last_number.max(0) as u64;
 
     let fills = load_fills(conn)?;
 

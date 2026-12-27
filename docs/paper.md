@@ -284,6 +284,8 @@ and holidays.
   the prices of all.
 - **For a long list** use [`--file`](commands.md#symbols-from-a-file), with the full path of the file when the
   computer starts it. A changed list is a changed setting for a basket, so it rebalances at once.
+  A sale that is still waiting then is finished first, with its old quantity. That share gets to its new weight at
+  the next rebalance.
 - **When a `run` is on for only some of the symbols**, it fails and decides nothing. Start it without those.
 - It works with daily bars and with shares. Coins trade without a break, so leave `run` on for them.
 
@@ -458,8 +460,9 @@ kill_switch_armed = false         # true stops new risk
 
 The values above are the defaults. A refused order says why, and `order` exits with code 1.
 
-- Limits are checked when an order is placed. The kill switch and the daily loss are checked again
-  when it fills.
+- Limits are checked when an order is placed, the weight at the last price. The kill switch and the daily loss are
+  checked again when it fills. The weight is not, so a position can end a little above its limit: refusing a buy
+  because the price moved a little would make the limit a matter of luck.
 - Every name of a share is one position: `INFY.NS` and `NSE:INFY`, or `AAPL` and `NASDAQ:AAPL`. The
   same company on another exchange, such as `INFY.BO`, is a different one.
 - Coins count per venue: `BTC-USD`, `COINBASE:BTC-USD` and `BINANCE:BTCUSDT` are three positions, each
