@@ -123,7 +123,7 @@ async fn webhook(statuses: &[&str]) -> (Courier, UnboundedReceiver<String>) {
     let (url, seen) = servers(replies).await;
     let courier = Courier::with(Arc::new(move |target| {
         // Only the webhook has an address.
-        let url = Some(url.clone()).filter(|_| target == super::super::Target::Webhook);
+        let url = (target == super::super::Target::Webhook).then(|| url.clone());
         super::super::notify::lookup(target, None, url, &MemoryKeyring::new())
     }));
     (courier, seen)
