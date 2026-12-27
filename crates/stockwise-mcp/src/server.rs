@@ -1597,11 +1597,14 @@ fn tool_list_strategies() -> Value {
                 "lookback": "usize (breakout, > 0)",
                 "order_qty": "string, a fixed quantity such as \"10\"",
                 "size": "string, share of account equity per buy, such as \"20%\"",
-                "risk_per_trade": "string, share of equity lost if the first stop is hit, such as \"1%\"; needs trailing_stop_pct or atr_stop_mult",
+                "risk_per_trade": "string, share of equity lost if the first stop is hit, such as \"1%\"; needs trailing_stop_pct, stop_loss_pct or atr_stop_mult",
                 "trailing_stop_pct": "string, sell this many percent below the highest close since entry",
                 "atr_stop_mult": "f64, sell this many ATRs below the highest close since entry",
                 "atr_period": "usize (atr_stop_mult, default 14)",
+                "stop_loss_pct, take_profit_pct": "strings such as \"8\" and \"20\", sell when a close is this many percent below or above the average price paid; at the next open, so not a limit order (not for rebalance)",
                 "exit_after_bars": "usize, sell after the shares were held for this many bars (> 0, not for rebalance)",
+                "wait_after_exit": "usize, ignore buy signals of this many bars after a sale, the bar of the sale included (> 0, not for rebalance)",
+                "max_positions": "usize, hold at most this many symbols at once (> 0, not for rebalance). When more give a signal on one bar, the highest rank_by comes first, such as rank_by = \"return(126)\", else the order of the symbols",
                 "side": "\"long\" (default), or \"short\" to sell borrowed shares first and buy them back later. In backtests only, not for rebalance, not for Indian shares. Signals and stops are turned around; for rules, entry says when to sell short and exit when to buy back",
                 "borrow_rate": "string, what borrowing the shares costs in a year, such as \"3%\" (required with side = \"short\"; ask the user for the rate of their broker)",
                 "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
@@ -2195,7 +2198,7 @@ fn test_strategy(
         let returns = result.period_returns();
         monte_carlo_bootstrap(returns.get(1..).unwrap_or_default(), iters, 42)
     });
-    let warnings = strategy.warnings();
+    let warnings = [strategy.warnings(), strategy.left_out()].concat();
     drop(strategy);
     let (warmup, ready) = (spec.warmup_bars(), period_count(earlier));
     let assessment = assess(&result, events, cfg, index, warmup, ready, warnings)
