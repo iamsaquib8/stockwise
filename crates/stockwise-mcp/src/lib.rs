@@ -12,6 +12,7 @@ mod resources;
 pub mod runs;
 pub mod server;
 mod sessions;
+pub mod staged;
 mod strategy_file;
 mod streams;
 

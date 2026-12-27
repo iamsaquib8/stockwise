@@ -7,11 +7,12 @@ use crate::cli::report::short;
 use crate::cli::{OutputFormat, csv_escape};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate};
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use stockwise_engine::benchmark::{Benchmark, index_name, timing_sentence};
-use stockwise_engine::{Answer, MIN_TRADES, ShareSignal, StrategyKind, TomlStrategySpec};
+use stockwise_engine::{Answer, MIN_TRADES, Saved, ShareSignal, StrategyKind, TomlStrategySpec};
 use stockwise_types::{Bar, Side};
 
 /// Widest line. The fixed sentences are up to this long.
@@ -51,7 +52,7 @@ pub(super) fn human(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Stri
 
 /// `start`, then `text` wrapped under its own first word. Line breaks and other control characters
 /// in `text`, such as in the name of a strategy, count as spaces.
-fn wrapped(start: &str, text: &str) -> String {
+pub(super) fn wrapped(start: &str, text: &str) -> String {
     let indent = start.chars().count();
     let mut out = start.to_string();
     let mut used = indent;
@@ -86,7 +87,7 @@ fn day(signal: &ShareSignal, open_ns: i64) -> NaiveDate {
     local_date(&signal.instrument, open_ns)
 }
 
-fn last_day(signal: &ShareSignal) -> NaiveDate {
+pub(super) fn last_day(signal: &ShareSignal) -> NaiveDate {
     day(signal, signal.last_bar.open_ts_ns)
 }
 
@@ -108,8 +109,11 @@ pub(super) fn part(pct: f64) -> String {
 
 /// The last close without the digits that a feed's binary numbers add.
 pub(super) fn close(bar: &Bar) -> String {
-    let close = bar.close.as_decimal();
-    close.round_dp(6).normalize().to_string()
+    price(bar.close.as_decimal())
+}
+
+pub(super) fn price(price: Decimal) -> String {
+    price.round_dp(6).normalize().to_string()
 }
 
 /// Whether the order of an ENTER or EXIT has waited over a day or more on which too little traded.
@@ -203,7 +207,56 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     if let Some(note) = &signal.assessment.index_note {
         out.push_str(&line("No index", note));
     }
+    if let Some(saved) = &row.saved {
+        out.push_str(&line("Saved", &log_text(saved, &last)));
+    }
     out.push_str(NOT_ADVICE);
+    out
+}
+
+/// What became of an answer for the day `last` in the signal log.
+fn log_text(saved: &Result<Saved, &'static str>, last: &str) -> String {
+    match saved {
+        Ok(Saved::New) => "in your signal log".into(),
+        Ok(Saved::Same) => "in your signal log, by an earlier check".into(),
+        Ok(Saved::Differs { first }) => format!(
+            "an earlier check of {last} said {}, and your signal log keeps that",
+            first.word()
+        ),
+        Err(why) => format!("no, {why}"),
+    }
+}
+
+/// [`log_text`] for a list.
+fn log_lines(answered: &[(&Row, &ShareSignal)]) -> String {
+    let count = |wanted: &dyn Fn(&Saved) -> bool| {
+        let saved = answered.iter().filter_map(|(row, _)| row.saved.as_ref());
+        saved.flatten().filter(|saved| wanted(saved)).count()
+    };
+    let (all, new) = (count(&|_| true), count(&|saved| *saved == Saved::New));
+    let mut out = String::new();
+    if all > 0 {
+        let answers = if all == 1 { "answer" } else { "answers" };
+        let earlier = match all - new {
+            0 => String::new(),
+            n => format!(", {n} of them by an earlier check"),
+        };
+        let text = format!("{all} {answers} in your signal log{earlier}.");
+        out.push_str(&wrapped("  Saved: ", &text));
+    }
+    for (row, signal) in answered {
+        if let Some(Ok(saved @ Saved::Differs { .. })) = &row.saved {
+            let text = log_text(&Ok(saved.clone()), &day_text(last_day(signal)));
+            out.push_str(&wrapped("  ", &format!("{}: {text}", name(row))));
+        }
+    }
+    let whys = answered.iter().filter_map(|(row, _)| row.saved.as_ref());
+    let whys: BTreeSet<&str> = whys
+        .filter_map(|saved| saved.as_ref().err().copied())
+        .collect();
+    for why in whys {
+        out.push_str(&wrapped("  Not saved: ", why));
+    }
     out
 }
 
@@ -405,6 +458,7 @@ fn table(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> String {
     }
     out.push('\n');
     out.push_str(&notes(&answered));
+    out.push_str(&log_lines(&answered));
     out.push_str(
         "  These shares are on your list today. Shares that failed and left the market are missing,\n  \
          so the records look better than they were.\n",
@@ -484,17 +538,17 @@ pub(super) fn json(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Value
 
 /// The keys of a share in JSON, which are the columns in CSV. Without an answer only the first three
 /// have a value, the share is not counted, and there are no warnings.
-fn fields(row: &Row) -> [(&'static str, Value); 20] {
+fn fields(row: &Row) -> [(&'static str, Value); 23] {
     let tested = row.tested();
     let signal = tested.ok();
     let of = |value: &dyn Fn(&ShareSignal) -> Value| signal.map_or(Value::Null, value);
-    let word = signal.map_or("no_answer", |signal| match signal.answer {
-        Answer::Enter => "enter",
-        Answer::Hold => "hold",
-        Answer::Exit => "exit",
-        Answer::Out => "out",
-        Answer::NoAnswer(_) => "no_answer",
+    let word = signal.map_or("no_answer", |signal| signal.answer.key());
+    let kept = row.saved.as_ref().and_then(|saved| saved.as_ref().ok());
+    let in_log = kept.map(|saved| match saved {
+        Saved::Differs { first } => first.key(),
+        Saved::New | Saved::Same => word,
     });
+    let not_saved = row.saved.as_ref().and_then(|saved| saved.as_ref().err());
     // Why the rule never traded can be one of the warnings already.
     let warnings: Vec<String> = signal.map_or_else(Vec::new, |signal| {
         let why = signal.assessment.no_trades_reason.iter().cloned();
@@ -545,6 +599,15 @@ fn fields(row: &Row) -> [(&'static str, Value); 20] {
             of(&|s| json!(s.assessment.timing_confidence)),
         ),
         ("warnings", json!(warnings)),
+        (
+            "saved",
+            json!(kept.map(|saved| match saved {
+                Saved::New => "new",
+                Saved::Same | Saved::Differs { .. } => "earlier",
+            })),
+        ),
+        ("saved_signal", json!(in_log)),
+        ("not_saved", json!(not_saved)),
     ]
 }
 
@@ -555,19 +618,23 @@ pub(super) fn csv(rows: &[Row]) -> String {
         if n == 0 {
             out.push_str(&format!("{}\n", keys.join(",")));
         }
-        let cells = values.iter().map(|value| match value {
-            Value::Null => String::new(),
-            Value::String(text) => csv_escape(text),
-            Value::Array(texts) => {
-                let texts: Vec<&str> = texts.iter().filter_map(Value::as_str).collect();
-                csv_escape(&texts.join("; "))
-            }
-            Value::Number(number) if number.is_f64() => {
-                format!("{:.4}", number.as_f64().unwrap_or_default())
-            }
-            other => other.to_string(),
-        });
-        out.push_str(&format!("{}\n", cells.collect::<Vec<_>>().join(",")));
+        out.push_str(&csv_line(&values));
     }
     out
+}
+
+pub(super) fn csv_line(values: &[Value]) -> String {
+    let cells = values.iter().map(|value| match value {
+        Value::Null => String::new(),
+        Value::String(text) => csv_escape(text),
+        Value::Array(texts) => {
+            let texts: Vec<&str> = texts.iter().filter_map(Value::as_str).collect();
+            csv_escape(&texts.join("; "))
+        }
+        Value::Number(number) if number.is_f64() => {
+            format!("{:.4}", number.as_f64().unwrap_or_default())
+        }
+        other => other.to_string(),
+    });
+    format!("{}\n", cells.collect::<Vec<_>>().join(","))
 }

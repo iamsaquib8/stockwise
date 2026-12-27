@@ -51,12 +51,12 @@ fn the_ai_server_has_no_code_that_reads_a_brokers_holdings_or_quotes() {
     }
     // The program starts the server with the free sources and gives it nothing of the broker.
     let runtime = std::fs::read_to_string(root.join("src/cli/runtime.rs")).unwrap();
-    let start = runtime.find("pub async fn run_mcp(").unwrap();
-    let end = start + runtime[start..].find("\n}\n").unwrap();
-    assert!(
-        !runtime[start..end].contains("broker"),
-        "run_mcp uses the broker"
-    );
+    for name in ["pub async fn run_mcp(", "pub(super) fn mcp_context("] {
+        let start = runtime.find(name).unwrap();
+        let end = start + runtime[start..].find("\n}\n").unwrap();
+        let body = &runtime[start..end];
+        assert!(!body.contains("broker"), "{name} uses the broker");
+    }
     let mut program = Vec::new();
     sources(&root.join("src"), &mut program);
     for (path, text) in &program {
@@ -84,8 +84,10 @@ fn no_tool_and_no_resource_asks_the_broker() {
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
     let settings = home.join("stockwise.toml");
-    let text =
-        format!("quotes = \"openalgo\"\n[brokers.openalgo]\nurl = \"{url}\"\nholdings = true\n");
+    let text = format!(
+        "quotes = \"openalgo\"\n[brokers.openalgo]\nurl = \"{url}\"\nholdings = true\n\
+         [practice_orders]\nalpaca = true\n"
+    );
     std::fs::write(&settings, text).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
     let mut server = offline(&mut command)
@@ -130,6 +132,8 @@ fn no_tool_and_no_resource_asks_the_broker() {
     let mut said = String::new();
     let tools = ask("tools/list", json!({}))["result"]["tools"].clone();
     let tools = tools.as_array().unwrap();
+    // Those that prepare a practice order are there too. They only write a file, and a person sends it.
+    assert!(tools.iter().any(|t| t["name"] == "stage_practice_order"));
     assert!(tools.len() > 10);
     for tool in tools {
         // It looks into the keyring of the system, which a test must not do. It only says which connectors

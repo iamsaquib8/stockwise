@@ -60,6 +60,26 @@ impl Answer {
             Self::NoAnswer(_) => "NO ANSWER",
         }
     }
+
+    /// The word for programs, in JSON and in the signal log.
+    #[must_use]
+    pub const fn key(&self) -> &'static str {
+        match self {
+            Self::Enter => "enter",
+            Self::Hold => "hold",
+            Self::Exit => "exit",
+            Self::Out => "out",
+            Self::NoAnswer(_) => "no_answer",
+        }
+    }
+
+    /// The signal with this [`Self::key`]. NO ANSWER is none.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        [Self::Enter, Self::Hold, Self::Exit, Self::Out]
+            .into_iter()
+            .find(|answer| answer.key() == key)
+    }
 }
 
 /// Passes everything on to `inner` and remembers what it ordered on the newest event.
@@ -586,6 +606,10 @@ mod tests {
         let words =
             [Answer::Enter, Answer::Hold, Answer::Exit, Answer::Out].map(|answer| answer.word());
         assert_eq!(words, ["ENTER", "HOLD", "EXIT", "OUT"]);
+        for answer in [Answer::Enter, Answer::Hold, Answer::Exit, Answer::Out] {
+            assert_eq!(Answer::from_key(answer.key()), Some(answer));
+        }
+        assert_eq!(Answer::from_key("no_answer"), None);
     }
 
     #[test]
@@ -642,6 +666,66 @@ mod tests {
             })
             .collect();
         daily(&closes)
+    }
+
+    /// The whole test of `signal check`, for each day of a history and for each kind of rule.
+    #[test]
+    fn every_signal_is_what_the_full_test_did_next() {
+        let closes: Vec<_> = (0..260)
+            .map(|n| {
+                let n = f64::from(n);
+                let close = 100.0 + 0.05 * n + 9.0 * (n / 7.0).sin() + 4.0 * (n / 2.3).cos();
+                Decimal::from_f64(close).unwrap().round_dp(2)
+            })
+            .collect();
+        let bars = daily(&closes);
+        let from_ns = bars[30].open_ts_ns;
+        for (body, stops) in [
+            ("kind = 'sma_cross'\nfast = 3\nslow = 8", false),
+            (
+                "kind = 'sma_cross'\nfast = 3\nslow = 8\ntrailing_stop_pct = '3'",
+                true,
+            ),
+            ("kind = 'rsi_reversion'\nperiod = 5", false),
+            (
+                "kind = 'breakout'\nlookback = 6\natr_stop_mult = 1.5\natr_period = 5",
+                true,
+            ),
+            (
+                "kind = 'rules'\nentry = ['close > sma(10)']\nexit = ['close < sma(5)']\n\
+                 exit_after_bars = 4",
+                true,
+            ),
+        ] {
+            let spec = spec(body);
+            let full = share(&spec, bars.clone(), from_ns).unwrap().result.fills;
+            let mut counts = [0; 4];
+            for n in 36..bars.len() {
+                let signal = share(&spec, bars[..n].to_vec(), from_ns).unwrap();
+                let next = full.iter().filter(|f| f.ts_ns == bars[n].open_ts_ns);
+                let next: Vec<Side> = next.map(|f| f.side).collect();
+                let earlier = full.iter().filter(|f| f.ts_ns < bars[n].open_ts_ns);
+                let held: Decimal = earlier
+                    .map(|f| f.side.sign() * f.fill_qty.as_decimal())
+                    .sum();
+                let (want, count) = match (held > Decimal::ZERO, next.as_slice()) {
+                    (false, [Side::Buy]) => (Answer::Enter, 0),
+                    (true, []) => (Answer::Hold, 1),
+                    (true, [Side::Sell]) => (Answer::Exit, 2),
+                    (false, []) => (Answer::Out, 3),
+                    other => panic!("{body}: day {n}: {other:?}"),
+                };
+                assert_eq!(signal.answer, want, "{body}: day {n}");
+                counts[count] += 1;
+            }
+            assert!(counts.iter().all(|n| *n > 2), "{body}: {counts:?}");
+            // The stops decided something, or this would test the plain rule again.
+            let plain = body.split("\ntrailing").next().unwrap();
+            let plain = plain.split("\natr").next().unwrap();
+            let plain = plain.split("\nexit_after").next().unwrap();
+            let plain = share(&self::spec(plain), bars.clone(), from_ns).unwrap();
+            assert_eq!(plain.result.fills != full, stops, "{body}");
+        }
     }
 
     #[test]
