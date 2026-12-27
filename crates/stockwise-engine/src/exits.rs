@@ -181,8 +181,14 @@ impl TrailingStopStrategy {
             Direction::Long => close - paid,
             Direction::Short => paid - close,
         };
-        let lost = self.stop_loss_pct.and_then(away).is_some_and(|d| -gain >= d);
-        let won = self.take_profit_pct.and_then(away).is_some_and(|d| gain >= d);
+        let lost = self
+            .stop_loss_pct
+            .and_then(away)
+            .is_some_and(|d| -gain >= d);
+        let won = self
+            .take_profit_pct
+            .and_then(away)
+            .is_some_and(|d| gain >= d);
         lost || won
     }
 
@@ -265,6 +271,10 @@ impl Strategy for TrailingStopStrategy {
             tif: TimeInForce::Ioc,
         });
         intents
+    }
+
+    fn on_bars_end(&mut self, now_ns: i64, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
+        self.inner.on_bars_end(now_ns, ctx)
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
@@ -785,7 +795,14 @@ mod tests {
         use Side::{Buy, Sell};
         let on = |exits: &str, prices: &[Decimal]| above_100(exits, prices, FillTiming::NextOpen);
         // Bought at 101 on bar 2, so the stop is 90.9, whatever the highest close was.
-        let falls = [dec!(101), dec!(101), dec!(140), dec!(90.91), dec!(90.9), dec!(90)];
+        let falls = [
+            dec!(101),
+            dec!(101),
+            dec!(140),
+            dec!(90.91),
+            dec!(90.9),
+            dec!(90),
+        ];
         assert_eq!(on("stop_loss_pct = '10'", &falls), [(2, Buy), (6, Sell)]);
         assert_eq!(on("stop_loss_pct = '10'", &falls[..5]), [(2, Buy)]);
         // The target is 111.1. The sale is at the next open, here far below it.

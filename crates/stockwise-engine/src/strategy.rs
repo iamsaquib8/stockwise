@@ -101,6 +101,12 @@ pub trait Strategy: Send {
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent>;
 
+    /// Called once all bars that end together, at `now_ns`, were seen. Here a strategy can choose between its
+    /// symbols, which [`Self::on_event`] shows one after the other. A wrapper has to pass it on.
+    fn on_bars_end(&mut self, _now_ns: i64, _ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+
     /// React to a sequenced execution event (ack, fill, cancel, reject).
     fn on_execution(&mut self, _env: &EventEnvelope<ExecutionEvent>, _ctx: &StrategyContext<'_>) {}
 

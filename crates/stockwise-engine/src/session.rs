@@ -89,6 +89,28 @@ pub fn step(
     Ok(executions)
 }
 
+/// Tell the strategy that all bars that end at `now_ns` were seen, after the last [`step`] of them, and place
+/// the orders it chooses then. `clock` and `seq` are those of [`step`].
+pub fn end_bars(
+    strategy: &mut dyn Strategy,
+    broker: &mut dyn Broker,
+    now_ns: i64,
+    clock: &dyn Clock,
+    seq: &mut u64,
+) -> Result<Vec<ExecutionEvent>, EngineError> {
+    let ctx = StrategyContext::new(clock, broker.ledger(), broker.last_prices());
+    let mut executions = Vec::new();
+    for intent in &strategy.on_bars_end(now_ns, &ctx) {
+        executions.extend(broker.submit(intent, now_ns)?);
+    }
+    for exec in &executions {
+        let current = MonotonicSeq(*seq);
+        *seq = seq.saturating_add(1);
+        tell(strategy, broker, clock, current, now_ns, exec);
+    }
+    Ok(executions)
+}
+
 /// Knows prices and trades nothing.
 #[derive(Default)]
 struct NoOrders {

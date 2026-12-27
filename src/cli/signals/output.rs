@@ -21,6 +21,9 @@ const WIDTH: usize = 90;
 const INDENT: usize = 15;
 const UNOFFICIAL: &str = "not official yet, using Yahoo's last price";
 const OPENED: &str = "the market has opened since, so the price the rule would get is gone";
+/// For a rule with a limit on its shares.
+const ALONE: &str = "each share is looked at alone, so `max_positions` is not counted: your rule may have no \
+                     room for it";
 const NO_ANSWER: &str = "NO ANSWER";
 const NOT_USED: &str = "Your [risk] limits and the size in the file are not used here.";
 const NOT_ADVICE: &str = "  Output of a rule you chose. Not advice.\n";
@@ -192,6 +195,9 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     }
     for warning in warnings(signal) {
         out.push_str(&line("Note", &warning));
+    }
+    if spec.max_positions.is_some() {
+        out.push_str(&line("Note", ALONE));
     }
     out.push_str(&record(signal, &last));
     out.push_str(&line("Trades", &trades(signal)));
@@ -463,6 +469,9 @@ fn table(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> String {
     }
     if answered.is_empty() {
         return out;
+    }
+    if spec.max_positions.is_some() {
+        out.push_str(&wrapped("  Note: ", ALONE));
     }
     out.push('\n');
     out.push_str(&notes(&answered));

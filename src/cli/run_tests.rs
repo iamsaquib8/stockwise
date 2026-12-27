@@ -500,6 +500,7 @@ struct Session1 {
     ended: std::sync::Mutex<BTreeMap<InstrumentId, i64>>,
     sleep: Option<(i64, i64)>,
     basket: bool,
+    picks: bool,
     /// Bars of symbols that the rules only look at.
     references: Vec<Bar>,
     /// Bars of a share that is only held.
@@ -550,6 +551,7 @@ impl Session1 {
             ended: std::sync::Mutex::default(),
             sleep: None,
             basket: false,
+            picks: false,
             references: Vec::new(),
             only_held: Vec::new(),
             closes: false,
@@ -699,6 +701,7 @@ impl Session1 {
             once,
             charges: self.charges,
             basket: self.basket,
+            picks: self.picks,
             references: known.into_iter().collect(),
         };
         let mut said = Vec::new();

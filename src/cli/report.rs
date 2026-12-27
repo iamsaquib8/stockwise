@@ -368,7 +368,16 @@ fn spec_toml(spec: &TomlStrategySpec) -> String {
             out.push_str(&format!("{key} = {}\n", text(value)));
         }
     }
-    for setting in spec.params_label().split(' ') {
+    let mut plain = spec.clone();
+    // A rank can have spaces in it.
+    let (max, rank) = (plain.max_positions.take(), plain.rank_by.take());
+    if let Some(max) = max {
+        out.push_str(&format!("max_positions = {max}\n"));
+    }
+    if let Some(rank) = rank {
+        out.push_str(&format!("rank_by = {}\n", text(&rank)));
+    }
+    for setting in plain.params_label().split(' ') {
         if let Some((key, value)) = setting.split_once('=') {
             let quoted = [
                 "trailing_stop_pct",

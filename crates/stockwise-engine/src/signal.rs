@@ -120,6 +120,13 @@ impl Strategy for LastDay {
         intents
     }
 
+    fn on_bars_end(&mut self, now_ns: i64, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
+        let intents = self.inner.on_bars_end(now_ns, ctx);
+        let ids = intents.iter().map(|i| i.client_order_id().to_string());
+        self.ordered.extend(ids);
+        intents
+    }
+
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
         if let ExecutionEvent::Rejected {
             client_order_id,

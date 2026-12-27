@@ -5,7 +5,8 @@ use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
 use crate::rebalance::{self, Every, RebalanceStrategy, Weights};
 use crate::replay::ReplayConfig;
-use crate::rules::{self, RuleCondition, RuleText, RulesStrategy};
+use crate::room::RoomStrategy;
+use crate::rules::{self, RuleCondition, RuleText, RulesStrategy, Screen};
 use crate::session::warm_up;
 use crate::short::{Direction, ShortTerms, why_no_short};
 use crate::sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy, parse_pct};
@@ -98,6 +99,9 @@ pub struct TomlStrategySpec {
     pub exit_after_bars: Option<usize>,
     /// Open no new position for the signals of this many bars after an exit. The bar of the exit counts.
     pub wait_after_exit: Option<usize>,
+    /// Hold at most this many symbols at once. When more of them give a signal on one bar, `rank_by` decides,
+    /// or their order in the list.
+    pub max_positions: Option<usize>,
     /// Rebalance in every new period (for `rebalance`).
     pub every: Option<Every>,
     /// Rebalance when a holding is more than this many points off its target, such as `"5%"`
@@ -109,7 +113,7 @@ pub struct TomlStrategySpec {
     pub hold_if: Option<Vec<RuleCondition>>,
     /// Hold only this many symbols, the ones with the highest `rank_by` (for `rebalance`).
     pub top: Option<usize>,
-    /// Value to rank symbols by, such as `"return(126)"` (for `rebalance`).
+    /// Value to rank symbols by, such as `"return(126)"` (for `rebalance` and `max_positions`).
     pub rank_by: Option<String>,
     /// Leave out orders below this share of the account (for `rebalance`, default `"0.5%"`).
     pub min_trade: Option<String>,
@@ -158,6 +162,7 @@ impl TomlStrategySpec {
             take_profit_pct: None,
             exit_after_bars: None,
             wait_after_exit: None,
+            max_positions: None,
             every: None,
             drift: None,
             weights: None,
@@ -260,14 +265,17 @@ impl TomlStrategySpec {
 
     /// The symbols that the rules look at with `of`, which need not be traded.
     pub fn reference_symbols(&self) -> Result<Vec<InstrumentId>, EngineError> {
-        Ok(rules::references(&self.rule_text())?.0)
+        let (mut symbols, _) = rules::references(&self.rule_text())?;
+        symbols.extend(rules::references(&self.rank_text())?.0);
+        Ok(InstrumentId::one_per_listing(symbols))
     }
 
     /// Bars needed of each of [`Self::reference_symbols`] before every condition can hold.
     #[must_use]
     pub fn reference_warmup_bars(&self) -> usize {
         // Rules that do not parse never run.
-        rules::references(&self.rule_text()).map_or(0, |(_, bars)| bars)
+        let bars = |text| rules::references(&text).map_or(0, |(_, bars)| bars);
+        bars(self.rule_text()).max(bars(self.rank_text()))
     }
 
     /// Give the rules the finished bars of [`Self::reference_symbols`], of all times: a bar counts for
@@ -452,13 +460,29 @@ impl TomlStrategySpec {
             exit: list(&self.exit),
             filter: list(&self.filter),
             hold_if: list(&self.hold_if),
-            rank_by: self.rank_by.clone(),
+            rank_by: self
+                .rank_by
+                .clone()
+                .filter(|_| self.max_positions.is_none()),
+        }
+    }
+
+    /// What ranks the symbols for `max_positions`.
+    fn rank_text(&self) -> RuleText {
+        RuleText {
+            rank_by: self
+                .rank_by
+                .clone()
+                .filter(|_| self.max_positions.is_some()),
+            ..RuleText::default()
         }
     }
 
     /// Validated percentages of the stop and the target that count from the price paid.
     fn fixed_exits(&self) -> Result<(Option<Decimal>, Option<Decimal>), EngineError> {
-        let invalid = |message| Err(EngineError::InvalidStrategySpec(message));
+        fn invalid<T>(message: String) -> Result<T, EngineError> {
+            Err(EngineError::InvalidStrategySpec(message))
+        }
         let read = |name: &str, raw: &Option<String>| {
             let Some(raw) = raw else { return Ok(None) };
             match Decimal::from_str(raw.trim()) {
@@ -548,6 +572,12 @@ impl TomlStrategySpec {
             StrategyKind::Rebalance => self.rebalance_label(),
         };
         label.push_str(&self.stops_label());
+        if let Some(max) = self.max_positions {
+            label.push_str(&format!(" max_positions={max}"));
+            if let Some(rank) = &self.rank_by {
+                label.push_str(&format!(" rank_by={}", rank.trim()));
+            }
+        }
         label
     }
 
@@ -588,6 +618,10 @@ impl TomlStrategySpec {
     #[must_use]
     pub fn signal_settings(&self) -> (String, String) {
         let mut spec = self.clone();
+        // A signal looks at each share alone.
+        if spec.max_positions.take().is_some() {
+            spec.rank_by = None;
+        }
         // "5" and "5.0" are the same stop.
         let stops = [
             &mut spec.trailing_stop_pct,
@@ -648,7 +682,13 @@ impl TomlStrategySpec {
             && self.atr_stop_mult.is_some()
             && self.trailing_stop_pct.is_none()
             && self.stop_loss_pct.is_none();
-        signal.max(if needs_atr { self.atr_period() } else { 0 })
+        let rank = match self.rank_text() {
+            none if none == RuleText::default() => 0,
+            text => rules::warmup_bars(&text).unwrap_or(0),
+        };
+        signal
+            .max(if needs_atr { self.atr_period() } else { 0 })
+            .max(rank)
     }
 
     /// This spec (first) plus the valid parameter sets around it: each window at 0.5x, 1x and
@@ -747,6 +787,7 @@ impl TomlStrategySpec {
         for (name, bars) in [
             ("exit_after_bars", self.exit_after_bars),
             ("wait_after_exit", self.wait_after_exit),
+            ("max_positions", self.max_positions),
         ] {
             if bars == Some(0) {
                 return Err(EngineError::InvalidStrategySpec(format!(
@@ -839,9 +880,26 @@ impl TomlStrategySpec {
         } else {
             strategy
         };
-        Ok(match size_rule {
-            Some(rule) => Box::new(SizedStrategy::new(stopped, rule).with_direction(direction)),
+        let chosen: Box<dyn Strategy> = match self.max_positions {
+            Some(max) => {
+                let text = self.rank_text();
+                let ranks = match self.rank_by {
+                    Some(_) => Some(Screen::new(&text, self.known_references()?)?),
+                    None => None,
+                };
+                Box::new(RoomStrategy::new(
+                    stopped,
+                    max,
+                    direction,
+                    ranks,
+                    &self.symbols,
+                ))
+            }
             None => stopped,
+        };
+        Ok(match size_rule {
+            Some(rule) => Box::new(SizedStrategy::new(chosen, rule).with_direction(direction)),
+            None => chosen,
         })
     }
 }
@@ -1216,7 +1274,10 @@ mod tests {
             ("take_profit_pct = '-2'".into(), "more than 0"),
             ("take_profit_pct = '100000'".into(), "below 100000"),
             ("take_profit_pct = '8%'".into(), "invalid exact decimal"),
-            (format!("{short}take_profit_pct = '100'"), "below 100 with side"),
+            (
+                format!("{short}take_profit_pct = '100'"),
+                "below 100 with side",
+            ),
             ("wait_after_exit = 0".into(), "1 or more"),
             ("exit_after_bars = 0".into(), "1 or more"),
         ] {

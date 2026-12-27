@@ -524,7 +524,11 @@ async fn a_restart_keeps_the_stop_and_the_wait_after_a_sale() {
         }
         let fills = db.fills();
         let sides: Vec<_> = fills.iter().map(|f| f.side).collect();
-        assert_eq!(sides, [Side::Buy, Side::Sell, Side::Buy, Side::Sell], "{tag}");
+        assert_eq!(
+            sides,
+            [Side::Buy, Side::Sell, Side::Buy, Side::Sell],
+            "{tag}"
+        );
         for (fill, day) in fills.iter().zip(want) {
             let late = fill.ts_ns - day;
             assert!((0..DAY_NS).contains(&late), "{tag}: {fill:?}");
@@ -534,6 +538,51 @@ async fn a_restart_keeps_the_stop_and_the_wait_after_a_sale() {
         assert_eq!(market["in_both"], 4, "{tag}: {out:#}");
         assert!(list(market, "only_run").is_empty(), "{tag}: {out:#}");
         assert!(list(market, "only_backtest").is_empty(), "{tag}: {out:#}");
+    }
+}
+
+/// Three shares and room for one. The best of a day can come minutes after the others, and `run` waits for it.
+#[tokio::test(start_paused = true)]
+async fn a_rule_with_room_for_one_share_chooses_as_its_backtest() {
+    const ONE: &str = "name = \"one\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > open\"]\n\
+                       exit = [\"close < open\"]\nmax_positions = 1\nrank_by = \"return(1)\"\n";
+    let days = us_days(25);
+    let opens: Vec<_> = days.iter().map(|b| b.open_ts_ns).collect();
+    let mut bars = days.clone();
+    for (symbol, seed) in [("MSFT", 21), ("NVDA", 5)] {
+        bars.extend(walk(symbol, seed, opens.iter().copied(), 13 * HOUR_NS / 2));
+    }
+    let slow = [None, Some((AAPL, 7)), Some(("NVDA", 25))];
+    for (n, slow) in slow.into_iter().enumerate() {
+        for once in [false, true] {
+            let db = Db::new(&format!("compare-room-{n}-{once}"));
+            let mut session = Session1::daily(&bars);
+            session.picks = true;
+            session.slow = slow.map(|(symbol, by)| (inst(symbol), by * MINUTE_NS));
+            let starts = if once {
+                let every: Vec<_> = (4..24).map(|n| after(&days, n)).collect();
+                evenings(&db, &mut session, ONE, &every).await
+            } else {
+                let mid = start(&db, &session, ONE, after(&days, 4), after(&days, 14)).await;
+                let rest = start(&db, &session, ONE, after(&days, 14), after(&days, 24)).await;
+                vec![mid, rest]
+            };
+            let fills = db.fills();
+            let shares: BTreeSet<_> = fills.iter().map(|f| f.instrument.clone()).collect();
+            assert!(fills.len() > 6 && shares.len() > 1, "{fills:#?}");
+            let sides: Vec<_> = fills.iter().map(|f| f.side).collect();
+            assert!(sides.windows(2).all(|two| two[0] != two[1]), "{sides:?}");
+            let out = compared(&db, starts, &bars);
+            let market = &out["markets"][0];
+            assert!(
+                list(market, "only_run").is_empty(),
+                "{slow:?} {once}: {out:#}"
+            );
+            assert!(
+                list(market, "only_backtest").is_empty(),
+                "{slow:?} {once}: {out:#}"
+            );
+        }
     }
 }
 

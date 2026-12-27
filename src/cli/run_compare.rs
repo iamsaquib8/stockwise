@@ -603,6 +603,42 @@ struct Noted<'a> {
     asked: Vec<Decision>,
     /// Orders that ended without filling whole, with the reason of a refusal.
     ended: BTreeMap<String, Option<String>>,
+    /// The newest bar of each symbol.
+    bars: BTreeMap<InstrumentId, Bar>,
+}
+
+impl Noted<'_> {
+    /// Note `intents`, each with the bar that it was decided on.
+    fn note(&mut self, intents: &mut [OrderIntent], on: impl Fn(&InstrumentId) -> Option<Bar>) {
+        for intent in intents {
+            let OrderIntent::Submit {
+                client_order_id,
+                instrument,
+                side,
+                qty,
+                ..
+            } = intent
+            else {
+                continue;
+            };
+            let Some(bar) = on(instrument) else {
+                continue;
+            };
+            if *side == Side::Buy {
+                let (splits, old) = (self.fixed_before, qty.as_decimal());
+                let new = in_new_shares(splits, instrument, bar.close_ts_ns, old);
+                *qty = Qty::new(new.round_dp(8));
+            }
+            self.asked.push(Decision {
+                id: client_order_id.clone(),
+                instrument: instrument.clone(),
+                side: *side,
+                on: bar.instrument.clone(),
+                open_ns: bar.open_ts_ns,
+                close_ns: bar.close_ts_ns,
+            });
+        }
+    }
 }
 
 impl Strategy for Noted<'_> {
@@ -617,36 +653,18 @@ impl Strategy for Noted<'_> {
     ) -> Vec<OrderIntent> {
         let mut intents = self.strategy.on_event(env, ctx);
         if let MarketEvent::Bar(bar) = &env.payload {
-            for intent in &mut intents {
-                if let OrderIntent::Submit {
-                    instrument,
-                    side: Side::Buy,
-                    qty,
-                    ..
-                } = intent
-                {
-                    let (splits, old) = (self.fixed_before, qty.as_decimal());
-                    let new = in_new_shares(splits, instrument, bar.close_ts_ns, old);
-                    *qty = Qty::new(new.round_dp(8));
-                }
-            }
-            self.asked.extend(intents.iter().filter_map(|i| match i {
-                OrderIntent::Submit {
-                    client_order_id,
-                    instrument,
-                    side,
-                    ..
-                } => Some(Decision {
-                    id: client_order_id.clone(),
-                    instrument: instrument.clone(),
-                    side: *side,
-                    on: bar.instrument.clone(),
-                    open_ns: bar.open_ts_ns,
-                    close_ns: bar.close_ts_ns,
-                }),
-                _ => None,
-            }));
+            self.bars.insert(bar.instrument.clone(), bar.clone());
+            self.note(&mut intents, |_| Some(bar.clone()));
         }
+        intents
+    }
+
+    fn on_bars_end(&mut self, now_ns: i64, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
+        let mut intents = self.strategy.on_bars_end(now_ns, ctx);
+        // Each symbol was chosen for the signal on its own bar.
+        let bars = std::mem::take(&mut self.bars);
+        self.note(&mut intents, |id| bars.get(id).cloned());
+        self.bars = bars;
         intents
     }
 
@@ -793,6 +811,8 @@ fn worth_before(account: &Account, currency: Currency, ts_ns: i64) -> Result<Dec
 struct Pair<'a> {
     frame: TimeFrame,
     basket: bool,
+    /// It holds only so many shares, see `max_positions`.
+    picks: bool,
     starts: &'a [Past],
     account: &'a Account,
     tested: &'a [Bar],
@@ -938,6 +958,9 @@ impl Pair<'_> {
                 Some(format!("{who} already held {}", held.normalize()))
             }
             Side::Sell if held <= Decimal::ZERO => Some(format!("{who} held none to sell")),
+            Side::Buy if self.picks => Some(format!(
+                "{who} had no room for it (max_positions), or its price of that day came later"
+            )),
             _ => None,
         }
     }
@@ -1225,6 +1248,7 @@ impl Test<'_> {
             },
             asked: Vec::new(),
             ended: BTreeMap::new(),
+            bars: BTreeMap::new(),
         };
         let terms = OrderTerms::Dated {
             fallback: currency,
@@ -1241,6 +1265,7 @@ impl Test<'_> {
         let side = Pair {
             frame: self.frame,
             basket: self.spec.kind == StrategyKind::Rebalance,
+            picks: self.spec.max_positions.is_some(),
             starts: &self.chosen.starts,
             account: self.account,
             tested: &tested,

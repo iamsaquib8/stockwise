@@ -1290,6 +1290,7 @@ async fn json_has_the_documented_keys() {
         "saved",
         "saved_signal",
         "not_saved",
+        "waits_days",
     ];
     let (held, failed) = (&json["shares"][0], &json["shares"][1]);
     assert_eq!(keys(held), share_keys);

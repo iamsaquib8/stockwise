@@ -48,6 +48,7 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `take_profit_pct` | all but baskets | Sell when a close is this far or more above the price you paid, such as `"20"` |
 | `exit_after_bars` | all but baskets | Sell after the shares were held for this many bars, such as `10` |
 | `wait_after_exit` | all but baskets | After a sale, ignore the buy signals of this many bars, such as `5` |
+| `max_positions`, `rank_by` | all but baskets | Hold [at most so many shares](#how-many-shares-at-once) at once, such as `8` |
 | `side`, `borrow_rate` | all but baskets | `side = "short"` [sells short](#selling-short), at this cost for a year |
 
 With both stops, the tighter one wins. `exit_after_bars` counts the finished bars of that symbol, from the
@@ -62,6 +63,24 @@ the entry conditions still hold then, the next bar buys again. Use a cross or `w
   after how many sales a buy was left out, and `signal check` how many days are left.
 
 Unknown keys are an error. Ready files are in `examples/strategies/`.
+
+### How many shares at once
+
+A rule that watches a long list buys on its own for each share, until the cash is gone. `max_positions` sets a limit:
+
+```toml
+max_positions = 8
+rank_by = "return(126)"       # optional: who comes first
+```
+
+- Nothing is bought while so many shares are held or ordered.
+- **When more shares give a signal on one day than there is room for, the highest `rank_by` comes first.** It takes
+  what a [basket](#baskets) takes. Without it, the order of your list decides, and the report says so.
+- A sale makes room from the next bar on, as its money does. Sales are never held back.
+- The report says how many signals found no room.
+- `run` waits for the closing prices of all shares before it decides on any of them, for up to an hour. Then it goes
+  on without the late ones. All shares must trade in one currency.
+- [`signal check`](commands.md#signal) looks at each share alone and does not count this limit.
 
 ### Size
 

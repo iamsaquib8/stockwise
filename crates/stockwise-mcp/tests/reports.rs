@@ -118,6 +118,7 @@ async fn every_listed_strategy_example_is_accepted() {
         "stop_loss_pct",
         "take_profit_pct",
         "wait_after_exit",
+        "max_positions",
         "of SYMBOL",
         "--symbols",
     ] {

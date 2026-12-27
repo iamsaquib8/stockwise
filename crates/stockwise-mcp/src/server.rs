@@ -1425,6 +1425,7 @@ fn tool_list_strategies() -> Value {
                 "stop_loss_pct, take_profit_pct": "strings such as \"8\" and \"20\", sell when a close is this many percent below or above the average price paid; at the next open, so not a limit order (not for rebalance)",
                 "exit_after_bars": "usize, sell after the shares were held for this many bars (> 0, not for rebalance)",
                 "wait_after_exit": "usize, ignore buy signals of this many bars after a sale, the bar of the sale included (> 0, not for rebalance)",
+                "max_positions": "usize, hold at most this many symbols at once (> 0, not for rebalance). When more give a signal on one bar, the highest rank_by comes first, such as rank_by = \"return(126)\", else the order of the symbols",
                 "side": "\"long\" (default), or \"short\" to sell borrowed shares first and buy them back later. In backtests only, not for rebalance, not for Indian shares. Signals and stops are turned around; for rules, entry says when to sell short and exit when to buy back",
                 "borrow_rate": "string, what borrowing the shares costs in a year, such as \"3%\" (required with side = \"short\"; ask the user for the rate of their broker)",
                 "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
