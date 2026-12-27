@@ -76,7 +76,7 @@ Each answer is [saved when it is made](commands.md#saved-signals) and is never c
   same way. They need no check of their own, because they are about the share and not about the rule. Each
   share weighs as much as it has ENTER signals. So a share that always rises does not make a rule look good.
 - **The verdict** compares ENTER with ordinary days, both against the index. The difference has to be more than what
-  buying and selling costs, with the charges and the account of `signal check`. The table itself is before costs.
+  buying and selling costs, with the charges of `signal check`, for 100,000 or 100 times the price if that is more. The table itself is before costs.
 - **It can still be luck.** 30 signals are not many. Signals of the same weeks overlap and share the same news, so the count
   proves less than it seems to. That is also why they have to come from at least 10 different days.
 - **It is not the result of your rule.** The rule sells when its own exit says so, and not after 20 days. For that result

@@ -335,6 +335,11 @@ fn a_verdict_is_a_sentence() {
              that buying and selling costs. This can still be luck.",
         ),
         (
+            better(0.404, 0.401),
+            "Against the index, ENTER did 0.404 points better than ordinary days of the same shares, more \
+             than the 0.401 points that buying and selling costs. This can still be luck.",
+        ),
+        (
             not(0.2, 0.4),
             "Against the index, ENTER did 0.2 points better than ordinary days of the same shares. Buying and selling costs \
              0.4 points, so it was not worth trading.",

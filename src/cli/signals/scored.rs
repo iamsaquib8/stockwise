@@ -253,14 +253,14 @@ fn block(rule: &RuleScore) -> String {
     out
 }
 
-/// `points` and `cost` with as many decimals as show which is larger.
+/// `points` and `cost` with as many decimals as show which is larger, up to 6.
 fn rounded(points: f64, cost: f64) -> (String, String) {
     let with = |decimals: usize| {
         let text = |value: f64| format!("{value:.decimals$}");
         (text(points.abs()), text(cost))
     };
-    let (short, long) = (with(1), with(2));
-    if short.0 == short.1 { long } else { short }
+    let differ = (1..6).map(with).find(|(points, cost)| points != cost);
+    differ.unwrap_or_else(|| with(6))
 }
 
 /// The verdict on `finished` ENTER signals.

@@ -55,7 +55,10 @@ pub(super) struct Rules<'a>(Vec<(&'a str, String, &'a str)>);
 impl<'a> Rules<'a> {
     pub(super) fn of(saved: &'a [LogEntry]) -> Self {
         let mut rules: Vec<(&str, &str, String, &str)> = Vec::new();
-        for entry in saved.iter().rev() {
+        // Not by the trading day: markets differ in it, and a number must not change later.
+        let mut by_time: Vec<&LogEntry> = saved.iter().rev().collect();
+        by_time.sort_by_key(|entry| entry.made_at_ns);
+        for entry in by_time {
             if rules.iter().any(|(hash, ..)| *hash == entry.settings_hash) {
                 continue;
             }

@@ -430,6 +430,18 @@ fn a_list_is_narrowed_by_share_and_rule() {
 }
 
 #[test]
+fn a_rule_keeps_its_number_when_an_older_day_is_saved_later() {
+    let first = entry("INFY.NS", "2026-03-06", Answer::Enter);
+    let mut second = entry("AAPL", "2026-03-05", Answer::Enter);
+    second.made_at_ns = first.made_at_ns + 1;
+    second.settings = "sma_cross fast=2 slow=4".into();
+    second.settings_hash = "other".into();
+    let text = list::human(&[first, second], &list_of(&[]).unwrap());
+    assert!(text.contains("\n  quick: fast=2 slow=3\n"), "{text}");
+    assert!(text.contains("\n  quick #2: fast=2 slow=4\n"), "{text}");
+}
+
+#[test]
 fn an_empty_log_names_the_command_to_start_with() {
     let text = list::human(&[], &list_of(&[]).unwrap());
     assert_eq!(

@@ -8,6 +8,7 @@ use crate::costs::CostModel;
 use crate::signal::Answer;
 use crate::signal_log::LogEntry;
 use crate::today::utc_day_index;
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
@@ -149,7 +150,7 @@ pub fn score(
                 for (entry, turned) in enters {
                     let cost = share.round_trip_pct(turned.from_ns, entry.currency);
                     compared.push(Compared {
-                        day: utc_day_index(turned.from_ns),
+                        day: began(entry),
                         points: difference(turned.against_index, average.against_index),
                         cost,
                         ordinary: average.clone(),
@@ -185,9 +186,14 @@ fn distinct<'a>(entries: &[&'a LogEntry]) -> Vec<&'a LogEntry> {
     let mut seen = BTreeSet::new();
     let signals = entries.iter().copied().filter(|entry| {
         matches!(entry.answer, Answer::Enter | Answer::Exit)
-            && seen.insert((entry.answer.key(), entry.since.unwrap_or(entry.day)))
+            && seen.insert((entry.answer.key(), began(entry)))
     });
     signals.collect()
+}
+
+/// The day the rule gave the signal, which is before the day it was saved for while an order waits.
+fn began(entry: &LogEntry) -> NaiveDate {
+    entry.since.unwrap_or(entry.day)
 }
 
 fn finished<'a>(
@@ -206,8 +212,8 @@ fn finished<'a>(
 
 /// A finished ENTER beside the ordinary days of its share.
 struct Compared {
-    /// The day it began.
-    day: i64,
+    /// The day the rule gave it. Not that of the first open, which comes later for a suspended share.
+    day: NaiveDate,
     /// Points ahead of the ordinary days, both against the index.
     points: Option<f64>,
     /// Of buying and selling, in percent.
@@ -237,7 +243,7 @@ fn weighted(shares: &[Group], compared: &[Compared]) -> Option<Group> {
 }
 
 /// The day, the points and the cost of those that can be compared.
-fn usable(compared: &[Compared]) -> impl Iterator<Item = (i64, f64, f64)> {
+fn usable(compared: &[Compared]) -> impl Iterator<Item = (NaiveDate, f64, f64)> {
     let numbers = |signal: &Compared| Some((signal.day, signal.points?, signal.cost?));
     compared.iter().filter_map(numbers)
 }
@@ -246,8 +252,8 @@ fn verdict(enter: Option<&Group>, compared: &[Compared]) -> Verdict {
     if enter.is_some_and(|group| group.count >= MIN_SIGNALS && group.with_index == 0) {
         return Verdict::NoIndex;
     }
-    let usable: Vec<(i64, f64, f64)> = usable(compared).collect();
-    let days: BTreeSet<i64> = usable.iter().map(|(day, ..)| *day).collect();
+    let usable: Vec<(NaiveDate, f64, f64)> = usable(compared).collect();
+    let days: BTreeSet<NaiveDate> = usable.iter().map(|(day, ..)| *day).collect();
     let averages = (
         mean(usable.iter().map(|(_, points, _)| *points)),
         mean(usable.iter().map(|(_, _, cost)| *cost)),
@@ -353,6 +359,8 @@ impl SharePrices {
         let paid = paid.fold(Decimal::ZERO, |sum, paid| sum.saturating_add(paid.amount));
         let return_pct = change_pct(start, end, paid)?;
         let of_index = self.index_from(from).and_then(|index| {
+            // One that is not updated yet would be compared over fewer days than the share.
+            index.last().filter(|bar| day(bar) >= day(end))?;
             let first = index.iter().find(|bar| day(bar) >= from)?;
             let last = index.iter().rfind(|bar| day(bar) <= day(end))?;
             change_pct(first, last, Decimal::ZERO)
@@ -368,7 +376,8 @@ impl SharePrices {
     /// The finished 20 days from each day since the first of `entries`, but not from one on which an ENTER
     /// among them began.
     fn ordinary_days(&self, entries: &[&LogEntry]) -> Vec<Turned> {
-        let enters = entries.iter().filter(|entry| entry.answer == Answer::Enter);
+        let signals = distinct(entries).into_iter();
+        let enters = signals.filter(|entry| entry.answer == Answer::Enter);
         let began: BTreeSet<usize> = enters.map(|e| self.first_after(e.made_at_ns)).collect();
         let first = entries.iter().map(|entry| entry.made_at_ns).min();
         let first = first.map_or(self.bars.len(), |ns| self.first_after(ns));
@@ -379,7 +388,8 @@ impl SharePrices {
     }
 
     /// Fees and slippage of buying at the open of the bar at `open_ns` and selling at the same price, in
-    /// percent, with the account of `signal check`.
+    /// percent, for 100,000, or 100 times that price if it is more. `signal check` takes the highest price of
+    /// its five years, which the log does not have. Only charges with a fixed part can differ.
     fn round_trip_pct(&self, open_ns: i64, currency: Currency) -> Option<f64> {
         let price = self.bars[self.first_after(open_ns - 1)].open;
         let account = price
@@ -788,6 +798,60 @@ mod tests {
             days: 1,
         };
         assert_eq!(score.verdict, want);
+    }
+
+    /// Forty shares with an ENTER for day `day(n)` that all trade again from day `opens(n)` on.
+    fn after_a_pause(day: fn(i64) -> i64, opens: fn(i64) -> i64) -> Score {
+        let names: Vec<String> = (0..40).map(|n| format!("S{n}")).collect();
+        let of_share = |(n, name): (i64, &String)| {
+            let signal = entry(name, day(n), Answer::Enter);
+            let mut bars = flat(name, 120, dec!(100));
+            bars.retain(|bar| {
+                let at = bar.open_ts_ns / DAY_NS;
+                at <= day(n) || at >= opens(n)
+            });
+            (signal, prices(bars, Some(flat("^GSPC", 120, dec!(1)))))
+        };
+        let (entries, shares): (Vec<_>, Vec<_>) = (0..).zip(&names).map(of_share).unzip();
+        of(&entries, shares)
+    }
+
+    #[test]
+    fn the_days_of_the_signals_count_and_not_those_of_the_first_trade() {
+        // All of one day, but traded again on 20 different days.
+        let one_day = after_a_pause(|_| 5, |n| 10 + n % 20);
+        let few = Verdict::TooFew {
+            signals: 40,
+            days: 1,
+        };
+        assert_eq!(one_day.verdict, few);
+        // Of ten days, and all traded again on the same one.
+        let ten_days = after_a_pause(|n| 5 + n % 10, |_| 30);
+        assert!(matches!(ten_days.verdict, Verdict::NotWorthTrading { .. }));
+    }
+
+    #[test]
+    fn a_signal_saved_on_two_days_takes_one_day_from_the_ordinary_ones() {
+        let ordinary = |entries: &[LogEntry]| {
+            let bars = prices(flat("AAPL", 60, dec!(100)), None);
+            of(entries, vec![bars]).ordinary.unwrap().count
+        };
+        let first = entry("AAPL", 5, Answer::Enter);
+        let mut again = entry("AAPL", 6, Answer::Enter);
+        again.since = first.since;
+        let once = ordinary(std::slice::from_ref(&first));
+        assert_eq!(ordinary(&[first, again]), once);
+    }
+
+    #[test]
+    fn an_index_that_ends_too_early_is_not_compared() {
+        // The share did not trade on day 25 and is sold on day 28. The index is known up to day 26.
+        let mut bars = flat("AAPL", 40, dec!(100));
+        bars.retain(|bar| !(25..28).contains(&(bar.open_ts_ns / DAY_NS)));
+        let ending = |last| one(prices(bars.clone(), Some(flat("^GSPC", last, dec!(1)))));
+        assert_eq!(done(&ending(26)).return_pct, 0.0);
+        assert_eq!(done(&ending(26)).against_index, None);
+        assert_eq!(done(&ending(28)).against_index, Some(0.0));
     }
 
     #[test]

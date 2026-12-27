@@ -494,7 +494,8 @@ newest first. It downloads nothing.
   its source and whether it was official, the rule's name and settings with their fingerprint, and the version of
   StockWise.
 - **What is not saved:** NO ANSWER, because it is no signal, and a check with `--from`, because another period can change the answer. Days on which you made no check are not filled in later.
-- When the log cannot be written, the answers are still shown, with a warning on stderr.
+- When the log cannot be written, the answers are still shown, with a warning on stderr. That day is then missing in your
+  record, unless you check again before the next trading day ends. In JSON, `saved` is `null` and `not_saved` says why.
 
 To have a record of every trading day, let your computer make the check. With cron, on weekdays after the close in
 India on a computer that is set to Indian time:
@@ -503,7 +504,10 @@ India on a computer that is set to Indian time:
 30 16 * * 1-5  stockwise signal check /home/you/my-sma.toml --symbols INFY.NS,TCS.NS
 ```
 
-The log is the file `signals.db` beside `paper.db`; `stockwise folder` shows where. Only you can read it.
+cron sends what the command prints to your mailbox on that computer, if it has one. Look there for `not saved`.
+
+The log is the file `signals.db` beside `paper.db`; `stockwise folder` shows where. On Linux and macOS only you can read
+it. On Windows it has the permissions of its folder.
 
 `--json` has `signals` and `not_shown`, the number of HOLD and OUT that were left out. Each signal has `day`, `symbol`,
 `signal`, `since`, `close`, `currency`, `official_close`, `source`, `made_at` (UTC), `strategy`, `settings`,

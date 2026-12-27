@@ -65,9 +65,12 @@ stockwise signal check ./my-rule.toml --group india --json
   would get is gone.
 - Never turn an answer into advice, such as "buy", "sell" or "you should", and
   never rank shares by their record. It is the output of a rule the user chose.
-- Every answer is saved in the user's signal log, once for each rule, share and
-  day. `stockwise signal list --all --json` shows the saved ones. Use `--no-log`
-  when you only try something out. There is no command to change or delete one:
+- An answer is saved in the user's signal log, once for each rule, share and day,
+  but not `no_answer` and not a check with `--from` or `--no-log`. Writing can
+  fail too: say that an answer is saved only when `saved` is `new` or `earlier`,
+  and otherwise tell the user what `not_saved` says.
+  `stockwise signal list --all --json` shows the saved ones. Use `--no-log` when
+  you only try something out. There is no command to change or delete one:
   never edit or remove `signals.db` yourself.
 - `stockwise signal score --json` compares the saved signals after 20 trading days
   with ordinary days of the same shares. With `verdict` `too_few` or `no_index`,
