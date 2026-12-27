@@ -423,3 +423,42 @@ async fn overlapping_tradebooks_add_each_trade_of_an_order_once() {
     let both = super::super::saved_trades(&folder.0).unwrap();
     assert_eq!((both.len(), both[0].0), (1, Broker::Zerodha));
 }
+
+/// `stockwise holdings trades a.csv --yes & stockwise holdings trades b.csv --yes`: every import that says it
+/// saved something did.
+#[tokio::test]
+async fn of_imports_that_save_at_the_same_moment_none_is_lost() {
+    let folder = Folder::new("trades-at-once");
+    let now = on("2026-12-26").and_time(NaiveTime::MIN).and_utc();
+    let now = now.timestamp_nanos_opt().unwrap();
+    let feed = charts().await;
+    let mut waiting = Vec::new();
+    for number in 0..8 {
+        let file = folder.file(&format!(
+            "Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status\n\
+             X LIMITED,X,INE000A00013,BUY,1,10,NSE,{number},05-01-2026 10:00 AM,Executed\n"
+        ));
+        let found = look(&feed, &folder.0, Broker::Groww, &file, now).await;
+        waiting.push(found.unwrap());
+    }
+    let at_once = std::sync::Barrier::new(waiting.len());
+    let done: Vec<bool> = std::thread::scope(|scope| {
+        let imports: Vec<_> = waiting
+            .iter()
+            .map(|found| {
+                scope.spawn(|| {
+                    at_once.wait();
+                    save_agreed(&folder.0, Broker::Groww, found).is_ok()
+                })
+            })
+            .collect();
+        imports.into_iter().map(|i| i.join().unwrap()).collect()
+    });
+    // They all began with an empty folder, so only the first may write.
+    assert_eq!(done.iter().filter(|saved| **saved).count(), 1);
+    let first = done.iter().position(|saved| *saved).unwrap();
+    assert_eq!(
+        saved(&folder.0, Broker::Groww).unwrap(),
+        waiting[first].merged.all
+    );
+}

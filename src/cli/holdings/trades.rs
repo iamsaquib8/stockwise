@@ -3,7 +3,7 @@
 
 use super::groww::{self, TradesFile};
 use super::{
-    Broker, FORMAT, SYMBOLS, Snapshot, agreed, day, folder, load, outcome, read_json, table,
+    Broker, FORMAT, SYMBOLS, Snapshot, agreed, alone, day, folder, load, outcome, read_json, table,
     write_json, zerodha,
 };
 use crate::cli::error::bail_invalid;
@@ -423,7 +423,8 @@ fn preview(found: &Found, broker: Broker) -> String {
     out += "\n\n";
     let Some(differences) = &found.differences else {
         out += "To check these trades against your shares, import your holdings too: \
-                stockwise holdings import <FILE>";
+                stockwise holdings import <FILE> --broker ";
+        out += broker.id();
         return out;
     };
     if differences.is_empty() {
@@ -477,14 +478,16 @@ fn csv(trades: &[Trade]) -> String {
 
 /// Save what the user agreed to, unless another import saved something since the preview.
 fn save_agreed(folder: &Path, broker: Broker, found: &Found) -> Result<()> {
-    if saved(folder, broker)? != found.old {
-        bail_invalid!(
-            "your saved {} trades changed while this import was waiting, so nothing was saved; \
-             run the command again",
-            broker.name()
-        );
-    }
-    save(folder, broker, &found.merged.all)
+    alone(folder, || {
+        if saved(folder, broker)? != found.old {
+            bail_invalid!(
+                "your saved {} trades changed while this import was waiting, so nothing was saved; \
+                 run the command again",
+                broker.name()
+            );
+        }
+        save(folder, broker, &found.merged.all)
+    })
 }
 
 /// Execute `stockwise holdings trades`.
