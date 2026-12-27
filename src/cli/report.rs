@@ -294,13 +294,36 @@ impl Run {
     /// The strategy as a file another person can save. The user's own text, comments included,
     /// when there is one; its path stays private.
     pub(super) fn strategy_text(&self) -> String {
-        std::fs::read_to_string(self.args.strategy.trim())
-            .ok()
+        let own = std::fs::read_to_string(self.args.strategy.trim()).ok();
+        let own = own.and_then(|text| {
+            let file: TomlStrategySpec = toml::from_str(&text).ok()?;
+            let limit = file.max_drawdown_pct.clone();
             // A file edited since the run would describe a different strategy.
-            .filter(|text| {
-                toml::from_str(text).is_ok_and(|s| self.sized(s).as_ref() == Some(&self.spec))
-            })
-            .unwrap_or_else(|| spec_toml(&self.spec))
+            (self.sized(file).as_ref() == Some(&self.spec)).then(|| self.with_limit(text, limit))
+        });
+        own.unwrap_or_else(|| spec_toml(&self.spec))
+    }
+
+    /// `text` with the limit of this run, when a stricter one than its `limit` came from the settings.
+    fn with_limit(&self, text: String, limit: Option<String>) -> String {
+        let Some(used) = self
+            .spec
+            .max_drawdown_pct
+            .as_ref()
+            .filter(|_| limit != self.spec.max_drawdown_pct)
+        else {
+            return text;
+        };
+        let rest = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("max_drawdown_pct"));
+        let rest: Vec<&str> = rest.collect();
+        // At the top, because a table can follow.
+        format!(
+            "max_drawdown_pct = {:?} # from the settings\n{}\n",
+            used.trim(),
+            rest.join("\n")
+        )
     }
 
     /// `spec` with the `--size` and symbols of this run, which are part of the command and not of
@@ -913,7 +936,7 @@ pub(super) fn loss_limit_text(limit: &LossLimitEffect) -> String {
     let without = &limit.without_limit;
     match (&limit.reached_on, &limit.best_day, limit.lost_pct) {
         (Some(on), Some(best), Some(lost)) => format!(
-            "reached on {on}: {lost}% below the best day, {best}, with `max_drawdown_pct` at {pct}. Nothing was bought \
+            "reached on {on}: {lost}% below the best day, {best}, with `max_drawdown_pct` at {pct}. No position was opened \
              after that. Without the limit the return is {:.2}% and the largest drawdown {:.2}%. {}",
             without.total_return_pct, without.max_drawdown_pct, limit.note
         ),

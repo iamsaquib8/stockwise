@@ -1,7 +1,9 @@
 //! `stockwise signal` for the AI server: the same code as the commands, and what they print with `--json`.
 
 use super::log::{keep, leave_out, log_path};
-use super::{CheckArgs, Request, check, list, output, request, saved, scored, wanted};
+use super::{
+    CheckArgs, Request, check_with_holidays, list, output, request, saved, scored, wanted,
+};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::history::now_ns;
@@ -9,6 +11,7 @@ use crate::cli::{paper, symbols};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::path::Path;
+use stockwise_bus::holidays::ExtraDays;
 use stockwise_engine::PriceList;
 use stockwise_mcp::AskSignals;
 use stockwise_vault::Vault;
@@ -47,7 +50,16 @@ pub(in crate::cli) async fn answer(cfg: &WorkspaceConfig, asked: AskSignals) -> 
             let feed = KeylessRouter::new()?;
             let log = save.map(|()| log_path());
             let log = log.as_deref().map_err(|why| *why);
-            Ok(checked(&feed, &vault, cfg.charges, &request, log, began_ns, &now_ns).await)
+            Ok(checked(
+                &feed,
+                &vault,
+                (cfg.charges, &cfg.holidays),
+                &request,
+                log,
+                began_ns,
+                &now_ns,
+            )
+            .await)
         }
         AskSignals::Saved {
             symbols,
@@ -72,7 +84,7 @@ pub(in crate::cli) async fn answer(cfg: &WorkspaceConfig, asked: AskSignals) -> 
 pub(super) async fn checked(
     feed: &dyn MarketFeed,
     vault: &Vault,
-    charges: PriceList,
+    (charges, holidays): (PriceList, &ExtraDays),
     request: &Request,
     log: Result<&Path, &'static str>,
     began_ns: i64,
@@ -82,7 +94,9 @@ pub(super) async fn checked(
         spec, ids, from_ns, ..
     } = request;
     let rule = (spec, charges);
-    let mut rows = check(feed, vault, rule, ids, *from_ns, began_ns, clock).await;
+    let from_ns = *from_ns;
+    let rows = check_with_holidays(feed, vault, rule, holidays, ids, from_ns, began_ns, clock);
+    let mut rows = rows.await;
     let warning = match log {
         Ok(path) => keep(&mut rows, spec, path, clock()),
         Err(why) => {
@@ -90,7 +104,7 @@ pub(super) async fn checked(
             None
         }
     };
-    let mut answer = output::json(&rows, spec, *from_ns);
+    let mut answer = output::json(&rows, spec, from_ns);
     answer["warning"] = json!(warning);
     answer["limits_note"] = output::NOT_USED.into();
     answer

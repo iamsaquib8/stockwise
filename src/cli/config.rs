@@ -1,6 +1,7 @@
 //! Declarative `stockwise.toml` configuration loader and strict safety guards.
 
 use super::account;
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use stockwise_bus::holidays::{ExtraDay, ExtraDays, HolidayScope, SpecialSession};
 use stockwise_engine::{
     FormatVersion, PriceList, SETTINGS_FILE_FORMAT, newer_format, parse_max_drawdown,
 };
@@ -172,6 +174,14 @@ pub enum ConfigError {
     /// `[accounts.NAME]` with a name that no account can have.
     #[error("invalid [accounts]: {0}")]
     InvalidAccount(String),
+    /// Invalid `[[holidays]]` entry in `stockwise.toml`.
+    #[error("invalid holidays[{index}]: {why}")]
+    InvalidHoliday {
+        /// Zero-based index of the offending `[[holidays]]` table.
+        index: usize,
+        /// Plain-language reason.
+        why: String,
+    },
 
     /// Risk limit validation failure from `stockwise-types`.
     #[error("invalid risk configuration: {0}")]
@@ -306,6 +316,8 @@ pub struct WorkspaceConfig {
     pub ai_apps: AiApps,
     /// Whether finished backtests are noted in the log that later ones count.
     pub test_log: bool,
+    /// User-added exchange holidays and special sessions declared via `[[holidays]]`.
+    pub holidays: ExtraDays,
 }
 
 /// `[ai_apps]`: what an AI app may read beside the paper account.
@@ -371,6 +383,7 @@ impl Default for WorkspaceConfig {
             ai_apps: AiApps::default(),
             test_log: true,
             max_drawdown_pct: None,
+            holidays: ExtraDays::default(),
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -548,6 +561,7 @@ impl WorkspaceConfig {
         };
         risk.validate()?;
         let starting_cash = cash_from(raw.paper.unwrap_or_default().cash, "paper.cash")?;
+        let holidays = parse_holidays(raw.holidays)?;
 
         let mut accounts = BTreeMap::new();
         for (name, own) in raw.accounts {
@@ -592,6 +606,7 @@ impl WorkspaceConfig {
             ai_apps: raw.ai_apps,
             test_log: raw.test_log.unwrap_or(defaults.test_log),
             max_drawdown_pct,
+            holidays,
         })
     }
 
@@ -727,6 +742,101 @@ fn parse_exact_decimal(field: &str, input: &ExactDecimalInput) -> Result<Decimal
     }
 }
 
+fn parse_holiday_time(field: &str, raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let ok_fmt = bytes.len() == 5
+        && bytes[2] == b':'
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit();
+    if !ok_fmt {
+        return Err(format!("`{field}` must be HH:MM (24-hour), got {raw:?}"));
+    }
+    let hour: u16 = trimmed[0..2].parse().unwrap_or(99);
+    let minute: u16 = trimmed[3..5].parse().unwrap_or(99);
+    if hour >= 24 || minute >= 60 {
+        return Err(format!("`{field}` is not a valid clock time: {raw:?}"));
+    }
+    Ok(hour * 60 + minute)
+}
+
+fn parse_holidays(raw: Vec<RawHoliday>) -> Result<ExtraDays, ConfigError> {
+    let mut entries = Vec::with_capacity(raw.len());
+    for (index, item) in raw.into_iter().enumerate() {
+        let invalid = |why: String| ConfigError::InvalidHoliday { index, why };
+        let scope = item.market.parse::<HolidayScope>().map_err(|()| {
+            invalid(format!(
+                "unknown market {:?}; expected NSE, BSE, NYSE, NASDAQ, INDIA, or US",
+                item.market
+            ))
+        })?;
+        let date_str = item.date.trim();
+        let date = if date_str.len() == 10 {
+            NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()
+        } else {
+            None
+        }
+        .ok_or_else(|| invalid(format!("`date` must be YYYY-MM-DD, got {:?}", item.date)))?;
+
+        let name = match item.name {
+            None => {
+                if item.session {
+                    "Special session".to_string()
+                } else {
+                    "User holiday".to_string()
+                }
+            }
+            Some(raw_name) => {
+                let trimmed = raw_name.trim();
+                if trimmed.is_empty() {
+                    return Err(invalid("`name` cannot be blank".into()));
+                }
+                trimmed.to_string()
+            }
+        };
+
+        let session = if item.session {
+            let (open_minute, close_minute) = match (item.open.as_deref(), item.close.as_deref()) {
+                (None, None) => (None, None),
+                (Some(open_raw), Some(close_raw)) => {
+                    let open_m = parse_holiday_time("open", open_raw).map_err(invalid)?;
+                    let close_m = parse_holiday_time("close", close_raw).map_err(invalid)?;
+                    if open_m >= close_m {
+                        return Err(invalid("`open` must be earlier than `close`".into()));
+                    }
+                    (Some(open_m), Some(close_m))
+                }
+                _ => {
+                    return Err(invalid(
+                        "set both `open` and `close` when giving session hours, or neither".into(),
+                    ));
+                }
+            };
+            Some(SpecialSession {
+                name: name.clone(),
+                open_minute,
+                close_minute,
+            })
+        } else if item.open.is_some() || item.close.is_some() {
+            return Err(invalid(
+                "`open` and `close` are only used when `session = true`".into(),
+            ));
+        } else {
+            None
+        };
+
+        entries.push(ExtraDay {
+            scope,
+            date,
+            name,
+            session,
+        });
+    }
+    Ok(ExtraDays::new(entries))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkspaceConfig {
@@ -758,6 +868,20 @@ struct RawWorkspaceConfig {
     #[serde(default)]
     ai_apps: AiApps,
     test_log: Option<bool>,
+    #[serde(default)]
+    holidays: Vec<RawHoliday>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHoliday {
+    market: String,
+    date: String,
+    name: Option<String>,
+    #[serde(default)]
+    session: bool,
+    open: Option<String>,
+    close: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1421,6 +1545,88 @@ max_daily_loss = "500.00"
                 .to_string();
             assert!(err.contains(why), "{text}: {err}");
         }
+    }
+
+    #[test]
+    fn config_parses_user_holidays_and_special_sessions_without_format_bump() {
+        let raw = r#"
+format_version = 1
+
+[[holidays]]
+market = "nse"
+date = "2027-02-12"
+name = "Local closure"
+
+[[holidays]]
+market = "India"
+date = "2027-10-29"
+name = "Muhurat Trading"
+session = true
+open = "18:00"
+close = "19:00"
+
+[[holidays]]
+market = "US"
+date = "2027-08-12"
+
+[[holidays]]
+market = "BSE"
+date = "2027-03-07"
+session = true
+"#;
+        let cfg = WorkspaceConfig::load_from_str(raw).unwrap();
+        let entries = cfg.holidays.entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].scope, HolidayScope::Nse);
+        assert_eq!(
+            entries[0].date,
+            NaiveDate::from_ymd_opt(2027, 2, 12).unwrap()
+        );
+        assert_eq!(entries[0].name, "Local closure");
+        assert!(entries[0].session.is_none());
+
+        assert_eq!(entries[1].scope, HolidayScope::India);
+        let session = entries[1].session.as_ref().unwrap();
+        // 18:00 = 18 * 60 = 1080; 19:00 = 19 * 60 = 1140.
+        assert_eq!(session.open_minute, Some(1080));
+        assert_eq!(session.close_minute, Some(1140));
+
+        assert_eq!(entries[2].scope, HolidayScope::Us);
+        assert_eq!(entries[2].name, "User holiday");
+        assert!(entries[2].session.is_none());
+
+        assert_eq!(entries[3].scope, HolidayScope::Bse);
+        assert_eq!(entries[3].name, "Special session");
+        assert_eq!(entries[3].session.as_ref().unwrap().open_minute, None);
+    }
+
+    #[test]
+    fn config_rejects_invalid_holiday_entries() {
+        for bad in [
+            "[[holidays]]\nmarket = \"LSE\"\ndate = \"2027-01-01\"",
+            "[[holidays]]\nmarket = \"NSE\"\ndate = \"2027-1-5\"",
+            "[[holidays]]\nmarket = \"NSE\"\ndate = \"2027-02-30\"",
+            "[[holidays]]\nmarket = \"NSE\"\ndate = \"2027-01-05\"\nname = \"   \"",
+            "[[holidays]]\nmarket = \"NSE\"\ndate = \"2027-01-05\"\nopen = \"09:15\"\nclose = \"15:30\"",
+            "[[holidays]]\nmarket = \"NSE\"\ndate = \"2027-01-05\"\nsession = true\nopen = \"09:15\"",
+            "[[holidays]]\nmarket = \"NSE\"\ndate = \"2027-01-05\"\nsession = true\nclose = \"15:30\"",
+            "[[holidays]]\nmarket = \"NSE\"\ndate = \"2027-01-05\"\nsession = true\nopen = \"9:15\"\nclose = \"15:30\"",
+            "[[holidays]]\nmarket = \"NSE\"\ndate = \"2027-01-05\"\nsession = true\nopen = \"24:00\"\nclose = \"25:00\"",
+            "[[holidays]]\nmarket = \"NSE\"\ndate = \"2027-01-05\"\nsession = true\nopen = \"15:30\"\nclose = \"09:15\"",
+        ] {
+            assert!(
+                matches!(
+                    WorkspaceConfig::load_from_str(bad),
+                    Err(ConfigError::InvalidHoliday { index: 0, .. })
+                ),
+                "expected InvalidHoliday for:\n{bad}"
+            );
+        }
+        let unknown_key = "[[holidays]]\nmarket = \"NSE\"\ndate = \"2027-01-05\"\nextra = true";
+        assert!(matches!(
+            WorkspaceConfig::load_from_str(unknown_key),
+            Err(ConfigError::Toml(_))
+        ));
     }
 
     #[test]

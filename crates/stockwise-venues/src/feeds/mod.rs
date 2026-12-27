@@ -24,4 +24,4 @@ pub use router::{
     venue_label,
 };
 pub use stream::QuoteStream;
-pub use yahoo::YahooFeed;
+pub use yahoo::{SearchMatch, YahooFeed};

@@ -1043,10 +1043,11 @@ pub(super) fn desk_state(
     state.risk_limits = Some(cfg.risk);
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
+    state.holidays = cfg.holidays.clone();
     Ok(state)
 }
 
-/// Launch the 19-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
+/// Launch the 20-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
 ///
 /// `config` is the `--config` file, which is read again for each order. `real` is the settings file in use, if
 /// this server may show the user's real shares when that says so.

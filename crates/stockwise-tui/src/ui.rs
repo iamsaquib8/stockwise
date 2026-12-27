@@ -217,6 +217,12 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let inner = area.width.saturating_sub(2);
     let mut lines = vec![fit::line(first, inner)];
     lines.extend(total_lines(state, inner));
+    for note in crate::status::holiday_lines(state) {
+        lines.push(Line::from(Span::styled(
+            truncate(&format!(" {note}"), usize::from(inner)),
+            muted,
+        )));
+    }
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -243,7 +249,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         .map(|row| {
             WATCH_COLUMNS
                 .iter()
-                .map(|col| watch_cell(row, col.name, state.now_ns))
+                .map(|col| watch_cell(row, col.name, state.now_ns, &state.holidays))
                 .collect()
         })
         .collect();
@@ -264,7 +270,10 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     };
     let detail = state.selected_watch_row().map_or_else(String::new, |row| {
         let max = usize::from(area.width).saturating_sub(6);
-        format!(" {} ", truncate(&row.state_detail(state.now_ns), max))
+        format!(
+            " {} ",
+            truncate(&row.state_detail_with(state.now_ns, &state.holidays), max)
+        )
     });
 
     let table = Table::new(table_rows, widths)
@@ -472,7 +481,12 @@ const WATCH_COLUMNS: [Col; 12] = [
 ];
 
 /// What `row` says in the column called `name`.
-fn watch_cell(row: &WatchRow, name: &str, now_ns: i64) -> Value {
+fn watch_cell(
+    row: &WatchRow,
+    name: &str,
+    now_ns: i64,
+    holidays: &stockwise_bus::holidays::ExtraDays,
+) -> Value {
     let muted = Style::default().fg(TEXT_MUTED);
     let dash = || words("—", muted);
     let price = |price: Option<Price>, style| {
@@ -482,7 +496,7 @@ fn watch_cell(row: &WatchRow, name: &str, now_ns: i64) -> Value {
         "SYMBOL" => words(row.instrument.symbol(), Style::default().fg(Color::White)),
         "LAST" => price(row.last, Style::default()),
         "STATE" => {
-            let label = row.state_label(now_ns);
+            let label = row.state_label_with(now_ns, holidays);
             let color = match label.chars().next() {
                 Some('✕') => DOWN,
                 Some('!' | '↯') => WARN,

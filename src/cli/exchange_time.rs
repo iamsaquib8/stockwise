@@ -2,23 +2,17 @@
 
 use chrono::{DateTime, NaiveDate};
 use stockwise_bus::TzRule;
-use stockwise_types::{Currency, InstrumentId, exchange_suffix};
+use stockwise_bus::holidays::{exchange_date, exchange_tz};
+use stockwise_types::{Currency, InstrumentId};
 
 /// Where the clocks change. Everywhere else the UTC time of the open stays the same.
 pub(super) fn time_zone(id: &InstrumentId) -> TzRule {
-    let suffix = exchange_suffix(id.venue()).or_else(|| Some(id.symbol().rsplit_once('.')?.1));
-    match suffix {
-        _ if id.is_us_listing() => TzRule::UsEastern,
-        Some("TO" | "V") => TzRule::UsEastern,
-        Some(
-            "L" | "DE" | "F" | "PA" | "AS" | "BR" | "MI" | "MC" | "SW" | "ST" | "CO" | "HE" | "OL"
-            | "VI",
-        ) => TzRule::Eu(0),
-        Some("AX") => TzRule::AuEastern,
-        // Johannesburg and Singapore never change their clocks.
+    match exchange_tz(id) {
         // New Zealand opens at 22:00 or 21:00 UTC the day before.
-        Some("NZ") => TzRule::FixedMinutes(720),
-        _ => TzRule::UTC,
+        TzRule::FixedMinutes(720) => TzRule::FixedMinutes(720),
+        // Johannesburg and Singapore never change their clocks.
+        TzRule::FixedMinutes(_) => TzRule::UTC,
+        dst => dst,
     }
 }
 
@@ -32,18 +26,13 @@ pub(super) fn hours_known(id: &InstrumentId) -> bool {
 /// The date at the instrument's exchange, for "today" and "on Friday". Asian exchanges need their
 /// own offset here: after midnight there, UTC is still on the day before.
 pub(super) fn local_date(id: &InstrumentId, ts_ns: i64) -> NaiveDate {
-    let suffix = exchange_suffix(id.venue()).or_else(|| Some(id.symbol().rsplit_once('.')?.1));
-    let zone = match suffix {
-        _ if id.is_us_listing() => TzRule::UsEastern,
-        // By currency, because an index such as `^NSEI` names no exchange.
-        _ if id.quote_currency().ok() == Some(Currency::INR) => TzRule::FixedMinutes(330),
-        Some("HK" | "SI" | "SS" | "SZ" | "TW") => TzRule::FixedMinutes(480),
-        Some("T" | "KS" | "KQ") => TzRule::FixedMinutes(540),
-        Some("JO" | "TA") => TzRule::FixedMinutes(120),
-        _ => time_zone(id),
-    };
-    zone.local_at(DateTime::from_timestamp_nanos(ts_ns))
-        .date_naive()
+    // By currency, because an index such as `^NSEI` or pair such as `BTC-INR` names no exchange.
+    if id.quote_currency().ok() == Some(Currency::INR) {
+        return TzRule::IST
+            .local_at(DateTime::from_timestamp_nanos(ts_ns))
+            .date_naive();
+    }
+    exchange_date(id, ts_ns)
 }
 
 /// When the date at the instrument's exchange is later than at `ts_ns`, to the hour.

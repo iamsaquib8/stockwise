@@ -280,7 +280,11 @@ impl Days {
 pub(super) fn is_order_of(dir: &Path, strategy: &str, id: &str) -> bool {
     let stop = format!("{strategy}-stop");
     let both = BTreeSet::from([strategy.to_string(), stop.clone()]);
-    let Some(name) = waiting::strategy_of(id, &both).filter(|name| both.contains(*name)) else {
+    // The whole name: `each-stop-stop-1` is an order of neither.
+    let name = waiting::strategy_order_id(id).and_then(|id| Some(id.rsplit_once('-')?.0));
+    let known =
+        waiting::strategy_of(id, &both).filter(|_| name.is_some_and(|name| both.contains(name)));
+    let Some(name) = known else {
         return false;
     };
     if !name.ends_with("-stop") {
@@ -398,6 +402,21 @@ impl Renaming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without any notes and files.
+    #[test]
+    fn an_order_of_a_third_strategy_belongs_to_neither() {
+        let dir = Path::new("nowhere/run-days");
+        for (id, each, stop) in [
+            ("run-1-each-1", true, false),
+            ("run-1-each-stop-1", true, true),
+            ("run-1-each-stop-stop-1", false, true),
+            ("run-1-each-stop-stop-stop-1", false, false),
+        ] {
+            assert_eq!(is_order_of(dir, "each", id), each, "{id}");
+            assert_eq!(is_order_of(dir, "each-stop", id), stop, "{id}");
+        }
+    }
 
     #[test]
     fn names_of_strategies_do_not_meet_in_one_file() {

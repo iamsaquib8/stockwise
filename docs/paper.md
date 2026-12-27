@@ -704,7 +704,9 @@ the paper account.
 
 For this, `run` keeps one small file per start in the folder `run-history` beside `paper.db`: its settings with the
 text of the strategy file, the bars it saw, and its orders. Runs from before this command have none and cannot be
-compared. You can delete the folder when `run` is off; only `compare` uses it.
+compared. You can delete the folder when `run` is off. Then `compare` has nothing to compare, and if you have two
+strategies such as `each` and `each-stop`, their earlier orders can no longer be told apart for `max_drawdown_pct` and
+`run --once`.
 
 ## Risk limits
 

@@ -300,8 +300,9 @@ are set, the smaller number counts. `max_daily_loss` looks at one day only, so a
 it.
 
 - **Open positions count at their price**, not only closed trades.
-- **Sales go on**, also stops and other exits. Purchases that were decided on at that close are cancelled.
-- **A basket does not rebalance any more** and keeps its shares.
+- **Sales go on**, also stops and other exits. Purchases that were decided on at that close are cancelled. With
+  `--fill close` they have filled at it already, so the limit counts from the next close on.
+- **A basket does not rebalance any more** and keeps its shares. A sale that already waits still fills.
 - **A strategy that [sells short](#selling-short)** opens no more short positions and still buys back.
 - **It stays stopped** for the rest of the test. `run` does the same until you [let it go
   on](paper.md#stop-after-a-long-loss).
@@ -310,8 +311,8 @@ The report names the day, and shows the return without the limit beside it. Look
 past was not chosen for the future, so do not pick the number that fits best. After a fall, a stopped
 strategy also misses a recovery.
 
-It measures the whole money of the test, not only the part that is invested: a strategy that buys for 10% of the
-account cannot lose 15% of it.
+It measures the whole money of the test, not only the part that is invested. A strategy that has only 10% of the
+account in shares reaches it much later than one that has all of it there.
 
 `signal check` does not use the limit and says so: it answers what the rule says today. `--cpcv` compares the parameter
 sets without it, because one that stops early trades in no later period.

@@ -582,6 +582,8 @@ pub struct DeskState {
     pub order_sizes: BTreeMap<InstrumentId, Result<OrderSize, String>>,
     /// Exchange rates for the converted total.
     pub fx: FxRates,
+    /// User-added holidays and special sessions from `stockwise.toml`.
+    pub holidays: stockwise_bus::holidays::ExtraDays,
     /// Wall-clock time of this frame, from which ages are measured.
     pub now_ns: i64,
     /// The line to find a share, while it is open. Then every letter goes into it.
@@ -640,6 +642,7 @@ impl DeskState {
             order_ticket: None,
             order_sizes: BTreeMap::new(),
             fx: FxRates::default(),
+            holidays: stockwise_bus::holidays::ExtraDays::default(),
             now_ns: 0,
             search: None,
             last_search: String::new(),

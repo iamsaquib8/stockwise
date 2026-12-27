@@ -2582,6 +2582,7 @@ async fn a_basket_does_not_trade_on_a_close_in_another_unit() {
         bars.push(bar);
     }
     let text = "name = \"basket\"\nkind = \"rebalance\"\ndrift = \"1%\"\n\
+                max_drawdown_pct = \"5\"\n\
                 [weights]\n\"CSPX.L\" = \"15%\"\nMSFT = \"15%\"\n";
     let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
     let strategy = spec.with_symbols(&[inst("CSPX.L"), inst("MSFT")]);
@@ -2601,6 +2602,12 @@ async fn a_basket_does_not_trade_on_a_close_in_another_unit() {
     assert!(fills.iter().all(|f| f.side == Side::Buy));
     let told = said.iter().filter(|s| s.contains("now quotes it in EUR"));
     assert_eq!(told.count(), 1, "{said:#?}");
+    // The number would be a loss of 13% of the account, which is over the limit.
+    assert_eq!(db.pauses().of("basket").unwrap(), [], "{said:#?}");
+    let unchecked = said
+        .iter()
+        .filter(|s| s.contains("holds CSPX.L and there is no price"));
+    assert_eq!(unchecked.count(), 1, "{said:#?}");
 }
 
 #[test]

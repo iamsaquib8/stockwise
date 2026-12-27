@@ -14,7 +14,8 @@ fn chars(s: &str) -> usize {
     s.chars().count()
 }
 
-/// Cut `s` to `max` cells ending in `…`. A cut that would fall inside a number drops all of it.
+/// Cut `s` to `max` cells ending in `…`. A cut that would fall inside or right after a number
+/// drops all of it so the ellipsis never looks like part of the number.
 pub(crate) fn truncate(s: &str, max: usize) -> String {
     if chars(s) <= max {
         return s.to_string();
@@ -24,7 +25,7 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
     }
     let numeric = |c: char| c.is_ascii_digit() || ".,:+-".contains(c);
     let mut out: String = s.chars().take(max - 1).collect();
-    if s.chars().nth(max - 1).is_some_and(numeric) {
+    if s.chars().nth(max - 1).is_some_and(numeric) || out.ends_with(|c: char| c.is_ascii_digit()) {
         out.truncate(out.trim_end_matches(numeric).len());
     }
     out.push('…');
@@ -121,4 +122,15 @@ pub(crate) fn line(mut parts: Vec<(u8, Vec<Span<'static>>)>, width: u16) -> Line
         spans.push(Span::raw(if spans.is_empty() { "…" } else { " …" }));
     }
     Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn truncate_never_ends_immediately_after_a_digit() {
+        assert_eq!(truncate("NYSE 1 Jan 2027", 7), "NYSE …");
+        assert_eq!(truncate("price 123456 old", 10), "price …");
+    }
 }

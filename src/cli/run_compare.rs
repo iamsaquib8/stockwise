@@ -506,6 +506,14 @@ pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<C
                 .into(),
         );
     }
+    if fitting
+        .iter()
+        .any(|p| p.settings.max_drawdown_pct != settings.max_drawdown_pct)
+    {
+        notes.push(
+            "`max_drawdown_pct` changed between starts of `run`. The backtest uses the one of the last start.".into(),
+        );
+    }
     let paid = settings.charges;
     if fitting.iter().any(|p| p.settings.charges != paid) {
         notes.push(

@@ -87,12 +87,12 @@ any program on your machine can call it.
 
 ## Tools
 
-There are 19 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 17.
+There are 20 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 18.
 Three more read [your real shares](#your-real-shares), only if you allow it.
 
 | What it does | Tools |
 |---|---|
-| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `check_strategy`, `get_paper_fills`, `preview_order` |
+| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `find_symbol`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `check_strategy`, `get_paper_fills`, `preview_order` |
 | Changes saved price history | `vault_pull`, `run_backtest`, `compare_paper_run`, `get_saved_signals` with `score` |
 | Changes saved price history and the signal log | `check_signals` |
 | Changes the paper account | `get_paper_positions` (corrects splits and fills waiting orders first), `cancel_paper_order` |
@@ -103,6 +103,12 @@ No tool sends an order to a broker.
 A tool that fails answers with `isError`, a `message` and a `code`, the same codes as
 [`--json` errors](commands.md#options-for-every-command), such as `not_found` for a share that
 the price feed does not have. `error` repeats the message for apps that read it there.
+
+`find_symbol` sends a company name to Yahoo Finance's search and returns up to 5 candidates with
+symbol, company name, exchange and currency (left blank with a note when not known). It never picks
+a match by itself; pass the exact `symbol` to other tools. When another tool fails because a symbol
+is not known or is ambiguous, its error names up to 3 matching symbols like the terminal command
+does.
 
 A refused order can come in two ways, so an app has to look for both. `place_paper_order` answers with a `Rejected`
 `event` and its reason when the order reached the paper account and a limit blocked it. It answers with an error and

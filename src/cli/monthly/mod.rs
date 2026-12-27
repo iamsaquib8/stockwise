@@ -6,6 +6,7 @@ mod text;
 mod watch;
 
 use super::account::{self, Account};
+use super::config::WorkspaceConfig;
 use super::error::{CliError, bail_invalid};
 use super::returns::show::{self, long_day};
 use super::{OutputFormat, history, holdings, returns};
@@ -14,6 +15,7 @@ use chrono::{Datelike, Months, NaiveDate};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use stockwise_engine::PriceList;
 use stockwise_engine::benchmark::display_money;
 use stockwise_engine::returns::Returns;
 use stockwise_engine::verdict::Verdict;
@@ -223,8 +225,9 @@ async fn real_part(
     month: NaiveDate,
     end: Option<NaiveDate>,
     now_ns: i64,
+    settings_charges: Option<PriceList>,
 ) -> Result<(Part, bool)> {
-    let report = match returns::report(feed, folder, end, now_ns).await {
+    let report = match returns::report(feed, folder, end, now_ns, settings_charges).await {
         Ok(report) => report,
         Err(error) if error.downcast_ref::<CliError>().is_some() => {
             let part = Part::empty(Kind::Real, REAL.into(), format!("{error}."));
@@ -302,6 +305,7 @@ pub(super) async fn build(
     papers: &[Paper<'_>],
     month: NaiveDate,
     now_ns: i64,
+    settings_charges: Option<PriceList>,
 ) -> Result<Report> {
     let next = month.checked_add_months(Months::new(1));
     let last = next.and_then(|d| d.pred_opt()).context("no such month")?;
@@ -309,7 +313,7 @@ pub(super) async fn build(
     let end = Some(last).filter(|last| *last < watch::day_of(now_ns));
     let mut down = None;
     let mut parts = Vec::new();
-    let real = real_part(feed, holdings, month, end, now_ns).await;
+    let real = real_part(feed, holdings, month, end, now_ns, settings_charges).await;
     let real = real.map(|(part, outage)| (vec![part], outage));
     let mut outage = add(&mut parts, real, (Kind::Real, REAL), &mut down)?;
     let none = |said: String| Part::empty(Kind::Paper, PAPER.into(), said);
@@ -408,7 +412,12 @@ fn save(report: &Report, folder: &Path, only: Option<&str>) -> Result<Saved> {
 }
 
 /// `stockwise report`.
-pub(super) async fn run(typed: Option<&str>, open: bool, format: OutputFormat) -> Result<()> {
+pub(super) async fn run(
+    typed: Option<&str>,
+    open: bool,
+    cfg: &WorkspaceConfig,
+    format: OutputFormat,
+) -> Result<()> {
     if format == OutputFormat::Csv {
         bail_invalid!("`report` has no CSV output; use `--json`");
     }
@@ -420,7 +429,9 @@ pub(super) async fn run(typed: Option<&str>, open: bool, format: OutputFormat) -
     let named = accounts.iter().map(|a| several.then_some(a));
     let papers: Vec<Paper<'_>> = named.zip(&facts).collect();
     let feed = KeylessRouter::new().context("failed to initialize the price feed")?;
-    let report = build(&feed, &holdings::folder()?, &papers, month, now_ns).await?;
+    let charges = returns::named_price_list(cfg.charges);
+    let folder = holdings::folder()?;
+    let report = build(&feed, &folder, &papers, month, now_ns, charges).await?;
     if format == OutputFormat::Json {
         println!("{}", serde_json::to_string_pretty(&json(&report))?);
         return Ok(());

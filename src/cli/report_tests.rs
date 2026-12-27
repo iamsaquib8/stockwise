@@ -809,6 +809,41 @@ fn a_test_with_prices_of_massive_is_listed_without_results() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// The page says what was tested, also when the settings had a stricter limit than the file.
+#[test]
+fn the_text_of_the_strategy_has_the_limit_that_was_used() {
+    let (_, mut run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let path = std::env::temp_dir().join(format!("sw-limit-{}.toml", std::process::id()));
+    run.args.strategy = path.display().to_string();
+    let rules = "# mine\nname = 'x'\nkind = 'rules'\norder_qty = '1'\nentry = ['close > 1']\nexit = ['close < 1']\n";
+    for (own, settings, same) in [
+        ("", None, true),
+        ("", Some("5"), false),
+        ("15", Some("5"), false),
+        ("15", None, true),
+    ] {
+        let line = if own.is_empty() {
+            String::new()
+        } else {
+            format!("max_drawdown_pct = '{own}'\n")
+        };
+        let text = format!("{rules}{line}");
+        std::fs::write(&path, &text).unwrap();
+        let file: TomlStrategySpec = toml::from_str(&text).unwrap();
+        let limit = settings.map(|pct| pct.parse().unwrap());
+        run.spec = file
+            .with_max_drawdown(limit)
+            .unwrap()
+            .with_symbols(&run.ids);
+        let said = run.strategy_text();
+        assert_eq!(said == text, same, "{said}");
+        assert!(said.contains("# mine"), "{said}");
+        let back: TomlStrategySpec = toml::from_str(&said).unwrap();
+        assert_eq!(back.max_drawdown_pct, run.spec.max_drawdown_pct, "{said}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// Weeks around the new year, the last one before a Friday without trading.
 #[test]
 fn a_weekly_report_can_be_repeated_and_counts_a_week_in_the_year_it_closed() {

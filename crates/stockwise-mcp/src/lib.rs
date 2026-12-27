@@ -20,6 +20,7 @@ pub mod staged;
 mod strategy_file;
 mod strategy_text;
 mod streams;
+mod symbols;
 mod tested;
 mod tool_error;
 

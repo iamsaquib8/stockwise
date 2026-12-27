@@ -114,6 +114,7 @@ async fn made(tag: &str, trades: &[Value], paper: PaperFacts, of: &str) -> Repor
         &[(None, &Ok(paper))],
         day(of),
         ns(day(NOW)),
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -433,6 +434,7 @@ async fn a_month_is_over_when_its_last_day_has_ended_in_new_york_too() {
             &[(None, &facts)],
             day("2026-11-01"),
             now,
+            None,
         )
         .await;
         over.push(report.unwrap().over);
@@ -472,6 +474,7 @@ async fn early_in_a_month_there_is_no_result_of_the_month_before_in_its_place() 
         &[(None, &Ok(paper))],
         day("2026-12-01"),
         now,
+        None,
     )
     .await
     .unwrap();
@@ -524,6 +527,7 @@ async fn with_nothing_to_report_it_says_how_to_begin() {
         &[(None, &facts)],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     let shown = text::text(&report.unwrap());
@@ -544,6 +548,7 @@ async fn with_nothing_to_report_it_says_how_to_begin() {
         &[(None, &broken)],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     assert!(text::text(&report.unwrap()).contains("the account is damaged"));
@@ -644,9 +649,16 @@ async fn an_outage_is_known_to_the_report() {
     };
     let facts = Ok(PaperFacts::default());
     let now = ns(day(NOW));
-    let report = build(&feed, &holdings, &[(None, &facts)], day("2026-11-01"), now)
-        .await
-        .unwrap();
+    let report = build(
+        &feed,
+        &holdings,
+        &[(None, &facts)],
+        day("2026-11-01"),
+        now,
+        None,
+    )
+    .await
+    .unwrap();
     let locked = Err(anyhow::anyhow!("locked"));
     let second = build(
         &Feed::default(),
@@ -654,6 +666,7 @@ async fn an_outage_is_known_to_the_report() {
         &[(None, &locked)],
         day("2026-11-01"),
         now,
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -686,6 +699,7 @@ async fn half(tag: &str, slow: &'static str) -> Report {
         &[(None, &Ok(paper))],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -726,7 +740,15 @@ async fn without_any_prices_there_is_an_error_and_no_page() {
     let holdings = folder("all-down", &real());
     let nothing = holdings.join("none");
     for from in [&holdings, &nothing] {
-        let report = build(&feed, from, &[(None, &Ok(facts()))], day("2026-11-01"), now).await;
+        let report = build(
+            &feed,
+            from,
+            &[(None, &Ok(facts()))],
+            day("2026-11-01"),
+            now,
+            None,
+        )
+        .await;
         let err = format!("{:#}", report.err().unwrap());
         assert!(err.contains("no connection"), "{err}");
     }
@@ -780,6 +802,7 @@ async fn a_split_does_not_look_like_a_sale_of_somebody_elses_shares() {
         &[(None, &Ok(paper))],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -958,6 +981,7 @@ async fn a_pause_is_named_beside_the_numbers() {
         &[(None, &Ok(paper))],
         day("2026-11-01"),
         now,
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -989,6 +1013,7 @@ async fn a_list_of_pauses_that_cannot_be_read_is_a_note_and_no_error() {
         &[(None, &Ok(paper))],
         day("2026-11-01"),
         now,
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -1020,9 +1045,16 @@ async fn one_share_in_two_accounts_counts_in_both() {
     let nothing = std::env::temp_dir().join("stockwise-monthly-no-holdings");
     let show = async |papers: &[Paper<'_>]| {
         let now = ns(day(NOW));
-        build(&Feed::default(), &nothing, papers, day("2026-11-01"), now)
-            .await
-            .unwrap()
+        build(
+            &Feed::default(),
+            &nothing,
+            papers,
+            day("2026-11-01"),
+            now,
+            None,
+        )
+        .await
+        .unwrap()
     };
     let (own, other) = (
         Ok(one("rsi", vec![trade("rsi-1", dec!(2))])),

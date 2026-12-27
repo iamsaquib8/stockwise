@@ -337,7 +337,8 @@ pub fn run_replay_on(
     if let (Some(watching), Some(&(at_ns, value))) = (&mut watch, equity_curve.last())
         && let Some(stopped) = watching.see(value, at_ns)
     {
-        broker.stop_buying(watching.limit);
+        let ended = broker.stop_buying(watching.limit);
+        tell_all(strategy, &broker, &clock, &mut seq, (at_ns, &ended));
         stopped_buying = Some(stopped);
     }
 

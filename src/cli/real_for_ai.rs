@@ -17,6 +17,7 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
+use stockwise_engine::PriceList;
 use stockwise_mcp::{AskReal, ToolError};
 use stockwise_types::{InstrumentId, Side};
 use stockwise_venues::{MarketFeed, YahooFeed};
@@ -78,7 +79,15 @@ pub(super) async fn answer(cfg: &WorkspaceConfig, asked: AskReal) -> Result<Valu
         }
         AskReal::Returns { to } => {
             let feed = YahooFeed::new().map_err(|e| quiet(&e.into()))?;
-            earned(&feed, &folder, to.as_deref(), super::history::now_ns()).await
+            let charges = returns::named_price_list(cfg.charges);
+            earned(
+                &feed,
+                &folder,
+                to.as_deref(),
+                super::history::now_ns(),
+                charges,
+            )
+            .await
         }
     }
 }
@@ -220,6 +229,7 @@ async fn earned(
     folder: &Path,
     to: Option<&str>,
     now_ns: i64,
+    charges: Option<PriceList>,
 ) -> Result<Value, ToolError> {
     let to = to
         .map(str::parse::<NaiveDate>)
@@ -241,7 +251,7 @@ async fn earned(
             "`to` is before the first imported trade",
         ));
     }
-    let report = returns::report(feed, folder, to, now_ns).await;
+    let report = returns::report(feed, folder, to, now_ns, charges).await;
     let mut answer = returns::show::json(&report.map_err(|e| quiet(&e))?);
     for note in answer["notes"].as_array_mut().into_iter().flatten() {
         *note = without_broker(note.as_str().unwrap_or_default()).into();

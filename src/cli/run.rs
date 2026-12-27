@@ -2561,7 +2561,10 @@ impl Runner<'_> {
         let mut prices = self.broker.prices.clone();
         // Only the closes of this moment: an older one can be of a share before its split.
         for (id, close) in std::mem::take(&mut self.closes) {
-            set_price(&mut prices, id, close);
+            // One in another unit than the share is booked in would value it wrong. Then it has no price here.
+            if self.broker.check_currency(&id)? {
+                set_price(&mut prices, id, close);
+            }
         }
         let dir = run_days::dir_beside(self.settings.best_days.path());
         let known = RefCell::new(std::mem::take(&mut self.own_orders));

@@ -3,8 +3,8 @@
 
 use super::groww::{self, TradesFile};
 use super::{
-    Broker, FORMAT, SYMBOLS, Snapshot, agreed, alone, day, folder, load, outcome, read_json, table,
-    write_json, zerodha,
+    Broker, FORMAT, SYMBOLS, Snapshot, agreed, alone, day, folder, load, outcome, own, read_json,
+    table, write_json, zerodha,
 };
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, csv_escape};
@@ -377,9 +377,16 @@ async fn look(
     now_ns: i64,
 ) -> Result<Found> {
     let tables = table::read(file)?;
+    let mut known = None;
     let read = match broker {
         Broker::Groww => groww::trades(&tables),
         Broker::Zerodha => zerodha::trades(&tables),
+        Broker::Csv => {
+            let map = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+            let read = own::trades(&tables, &map);
+            known = Some(map);
+            read
+        }
     };
     let read = match read {
         Ok(read) => read,
@@ -393,7 +400,10 @@ async fn look(
         );
     }
     let saved = saved(folder, broker)?;
-    let known = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    let known = match known {
+        Some(known) => known,
+        None => read_json(&folder.join(SYMBOLS))?.unwrap_or_default(),
+    };
     let merged = match merge(&saved, read.trades.clone(), &known) {
         Ok(merged) => merged,
         Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
@@ -457,7 +467,25 @@ fn preview(found: &Found, broker: Broker) -> String {
     for (segment, count) in &found.file.other_segments {
         out += &format!("\nLeft out, not shares: {count} in the segment {segment}");
     }
-    if trades.iter().any(|t| t.charges.is_none()) {
+    let missing_charges = trades.iter().filter(|t| t.charges.is_none()).count();
+    if broker == Broker::Csv {
+        if missing_charges == trades.len() && missing_charges > 0 {
+            out += "\nCharges: not in this file, so they are not known. `stockwise holdings returns` \
+                    estimates them only if `charges` is set in your settings.";
+        } else if missing_charges > 0 {
+            out += &format!(
+                "\nCharges: not known for {missing_charges} of {} trades. `stockwise holdings returns` \
+                 estimates those only if `charges` is set in your settings.",
+                trades.len()
+            );
+        } else if !trades.is_empty()
+            && let Some(sum) = trades
+                .iter()
+                .try_fold(Decimal::ZERO, |sum, t| sum.checked_add(t.charges?))
+        {
+            out += &format!("\nCharges: {:.2} INR from this file.", sum.round_dp(2));
+        }
+    } else if missing_charges > 0 {
         out += &format!(
             "\nCharges: not in this file, so they are not known. They are not counted as zero: \
              `stockwise holdings returns` estimates them with {}'s price list.",
@@ -575,6 +603,18 @@ pub(super) async fn run(
         }
         OutputFormat::Csv => {
             println!("{}", csv(&found.file.trades));
+            let missing_charges = found
+                .file
+                .trades
+                .iter()
+                .filter(|t| t.charges.is_none())
+                .count();
+            if broker == Broker::Csv && missing_charges > 0 {
+                eprintln!(
+                    "note: charges are not known for {missing_charges} of {} trades",
+                    found.file.trades.len()
+                );
+            }
             for (segment, count) in &found.file.other_segments {
                 eprintln!("note: left out, not shares: {count} in the segment {segment}");
             }

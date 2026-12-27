@@ -191,6 +191,9 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     if row.unofficial {
         out.push_str(&line("Close", UNOFFICIAL));
     }
+    if let Some(holiday) = &row.holiday {
+        out.push_str(&line("Note", &format!("market closed today for {holiday}")));
+    }
     if open_is_gone(row, signal) {
         out.push_str(&line("Note", OPENED));
     }
@@ -521,6 +524,18 @@ fn notes(answered: &[(&Row, &ShareSignal)]) -> String {
         wrapped("  ", &format!("{}: {text}", names.join(", ")))
     };
     let mut out = named(&|row, _| row.unofficial, &format!("close {UNOFFICIAL}"));
+    let mut by_holiday: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for (row, _) in answered {
+        if let Some(holiday) = row.holiday.as_deref() {
+            by_holiday.entry(holiday).or_default().push(name(row));
+        }
+    }
+    for (holiday, names) in by_holiday {
+        out.push_str(&wrapped(
+            "  ",
+            &format!("{}: market closed today for {holiday}", names.join(", ")),
+        ));
+    }
     out.push_str(&named(&open_is_gone, OPENED));
     for instead in answered.iter().filter_map(|(row, _)| row.instead.as_ref()) {
         out.push_str(&wrapped("  ", &instead.text()));

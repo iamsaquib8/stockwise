@@ -271,11 +271,12 @@ impl Draft {
         let (mut accounts, mut paused, mut best) = (0, 0, 0);
         for (account, to) in places.accounts() {
             accounts += usize::from(self.database(account, to.join("paper.db"))?);
-            let pauses = Pauses::beside(account);
-            paused += usize::from(self.file(pauses.path(), &to.join("paused.json"))?);
-            // Without it, a strategy could lose as much again in the copy as its limit says.
+            // Without it, a strategy could lose as much again in the copy as its limit says. Before the pauses: after a
+            // `resume` that only they know of, the best day begins anew, and not the other way round.
             let best_days = BestDays::beside(account);
             best += usize::from(self.file(best_days.path(), &to.join("best-days.json"))?);
+            let pauses = Pauses::beside(account);
+            paused += usize::from(self.file(pauses.path(), &to.join("paused.json"))?);
         }
         self.add("paper_account", accounts);
         self.add("paused_strategies", paused);

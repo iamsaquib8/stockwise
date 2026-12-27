@@ -385,13 +385,16 @@ When a source does not answer, the last good price stays, marked with its age: `
 
 ```bash
 stockwise holdings import holdings.xlsx --broker groww
+stockwise holdings import holdings.csv --broker csv
 stockwise holdings trades orders.xlsx --broker groww
 stockwise holdings trades tradebook.csv --broker zerodha
+stockwise holdings trades trades.csv --broker csv
 stockwise holdings returns
 ```
 
 `import` reads your real shares from the file your broker lets you download, so that you do not have to type
-them. It knows the files of Groww and Zerodha. There is no login, no key and no order.
+them. It knows the files of Groww and Zerodha, and a [CSV format of its own](#any-broker-csv) for any other
+broker. There is no login, no key and no order.
 
 1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks. In Zerodha's Console, open
    Portfolio, Holdings, and [download the XLSX file](https://support.zerodha.com/category/console/portfolio/articles/holding-report).
@@ -402,7 +405,7 @@ them. It knows the files of Groww and Zerodha. There is no login, no key and no 
 
 | Option | Meaning |
 |---|---|
-| `--broker <NAME>` | Broker the file is from: `groww` or `zerodha` |
+| `--broker <NAME>` | Broker the file is from: `groww`, `zerodha` or `csv` |
 | `--match <ISIN=SYMBOL>` | Symbol of a share that was left out. Repeatable |
 | `--yes` | Save without asking |
 
@@ -478,6 +481,58 @@ It shows a summary and asks before it saves. `--broker` and `--yes` work as for 
 - Cancelled, rejected and failed orders are left out and counted. Futures, options, currencies and mutual funds are
   not read. Zerodha's lines of other segments than shares (`EQ`) are counted by segment.
 - Saved as traded, not adjusted for splits, in `groww-trades.json` or `zerodha-trades.json` in the same folder.
+
+### Any broker (CSV)
+
+If your broker is not Groww or Zerodha, save your shares or trades in a CSV file with these fixed column
+names and pass `--broker csv` (an `.xlsx` file with one non-empty sheet also works).
+
+- **Holdings:** `quantity`, `average_price`, and `isin` or `symbol` (both may be present).
+- **Trades:** `date`, `side`, `quantity`, `price`, and `isin` or `symbol` (both may be present), with
+  `charges`, `exchange` and `id` as options.
+
+Made-up holdings example (`holdings.csv`):
+
+```csv
+isin,symbol,quantity,average_price
+INE021A01026,ASIANPAINT.NS,10,"2,410.50"
+,TCS.BO,4,3500.75
+```
+
+Made-up trades example (`trades.csv`):
+
+```csv
+date,side,quantity,price,symbol,isin,charges,exchange,id
+2026-03-16,buy,10,"1,234.50",ASIANPAINT,INE021A01026,12.75,NSE,ORD-1
+2026-03-17,sell,3,1300.00,ASIANPAINT.BO,,0.00,BSE,ORD-2
+2026-03-18,buy,2,200.20,TCS.NS,,,NSE,
+```
+
+- **Strict layout.** The first non-empty row must be the header (spaces are trimmed and letter case does not
+  matter). Empty rows, a UTF-8 byte order mark and Windows line ends are accepted. Missing, doubled or unknown
+  columns (including personal columns such as `name` or `client_code`), extra values on a row and unreadable
+  rows are refused with the line number, without repeating personal values, and nothing is saved.
+- **Dates and numbers.** Dates use `YYYY-MM-DD` only (for example `2026-03-16`); other or ambiguous forms such
+  as `03/04/2026` are refused. Numbers use plain decimals or valid quoted grouping such as `"1,234.50"` or
+  `"2,41,004.00"`; currency symbols, scientific notation and ambiguous forms such as `1,23` are refused.
+- **Symbols and ISINs.** NSE and BSE symbols end in `.NS` or `.BO`, or start with `NSE:` or `BSE:` (for
+  trades, `exchange` may give `NSE` or `BSE` instead, and must match if both are present). For holdings, a
+  symbol without an exchange needs an `isin` so Yahoo can check it. If a row has only `isin` and no `symbol`,
+  `holdings import` uses `symbols.json` or asks you to verify with `--match ISIN=SYMBOL`, and
+  `holdings trades` uses symbols already saved in `symbols.json`. When a share has no ISIN, use the same
+  symbol (including `.NS` or `.BO`) in both the holdings and trades files; otherwise trades on BSE and holdings
+  on NSE stay two shares.
+- **Charges.** Charges in the file are used as written (`0` means zero). Blank or omitted charges are marked
+  not known. `holdings returns` estimates missing charges only if `charges = "groww"` or `charges = "zerodha"`
+  is set in `config.toml`, and says so.
+- **Equal rows without an `id`.** Rows without an `id` are told apart by counting equal rows within the file
+  (using the ISIN if present, else the symbol with its exchange, and date, side, exchange, quantity and price,
+  without charges). Two equal rows in one file count as two trades, and loading the same file again adds nothing
+  twice, even if the rows are reordered, charges are filled in later, or the symbol for an ISIN changed (the
+  newer row replaces the saved one). If two equal trades without an `id` arrive in separate files, give each an
+  `id` so StockWise can tell them apart. The same explicit `id` appearing twice in one file is refused.
+- **Where it is saved.** In `csv.json` and `csv-trades.json` in the same `holdings/` folder, counted by
+  `holdings returns` alone or next to Groww and Zerodha.
 
 ### What your shares earned
 
@@ -615,7 +670,12 @@ Name the shares in one of three ways, at most 100 in one check:
 - Baskets (`rebalance`) are refused: they compare shares with each other. So are rules that look at
   [another symbol](backtesting.md#rules-that-look-at-another-symbol), for now.
 - When the market has opened since the signal, ENTER and EXIT say so: the price your rule would get is gone. On a
-  market holiday StockWise can say this too early.
+  known holiday (NSE and BSE 2026–2027, NYSE 2027, and days added under `[[holidays]]` in `stockwise.toml`), `signal check`
+  names the holiday and does not say the market has opened; on listed weekend or holiday sessions such as Budget Sunday
+  and Muhurat Trading it treats the day as open. Plain US symbols such as `AAPL` use the NYSE holiday list because NYSE
+  and Nasdaq close on the same days as a rule, and a regular price of today (finished or not, from Yahoo or Massive)
+  always wins over the list. For unverified exchanges and years (including NYSE 2026 and explicit `NASDAQ:` symbols),
+  and after the last year in the list (where a notice is printed once per market), today's behaviour stays.
 - An order can wait for days when too little is traded. ENTER and EXIT then keep the day on which your rule gave the
   signal, and say that the order is still waiting.
 - The first check of a share downloads its history. After that a check is much faster.
@@ -1037,6 +1097,22 @@ alpaca = true                 # AI apps may prepare orders for your Alpaca pract
 [ai_apps]                     # off unless you add it; counts only in the config.toml of your settings folder
 real_holdings = false         # true: your AI app, and the company behind it, see your real holdings, your dated
                               # trades and what your shares earned, also with --read-only
+
+# [[holidays]]                # optional extra holidays or special sessions (no format bump)
+# market = "NSE"              # NSE, BSE, NYSE, NASDAQ, INDIA, or US
+# date = "2027-01-15"         # YYYY-MM-DD, local date at the exchange
+# name = "Local holiday"      # optional
+# session = false             # set true for a special trading session on a weekend or holiday
+# open = "09:15"              # optional HH:MM (with close) when session = true
+# close = "15:30"             # optional HH:MM (with open) when session = true
 ```
+
+Built-in holiday lists cover NSE and BSE (2026–2027, including the 2026 Budget Sunday and Muhurat
+sessions and the 2027 Muhurat day) and NYSE (2027 only). Plain US symbols such as `AAPL` use the
+NYSE list because NYSE and Nasdaq close on the same days as a rule. NYSE 2026 and explicit
+`NASDAQ:` symbols (2026–2027) are left out because their official calendar pages could not be
+opened directly; early closes are excluded. A regular price always wins over the list. After a
+market's last listed year, StockWise behaves as before and notes once per market that the list has
+ended.
 
 Write money and quantities as strings or whole numbers, not decimals such as `1.5`.

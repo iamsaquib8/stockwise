@@ -13,9 +13,13 @@ use super::holdings::{self, Broker};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate};
 use saved::Saved;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use stockwise_engine::returns::{DatedTrade, LeftOut, Returns, ShareHistory, measure, plain_name};
+use stockwise_engine::PriceList;
+use stockwise_engine::returns::{
+    DatedTrade, LeftOut, Returns, ShareHistory, measure, measure_period, plain_name,
+    sold_out_before,
+};
 use stockwise_types::InstrumentId;
 use stockwise_venues::{MarketFeed, VenueError, YahooFeed};
 
@@ -31,10 +35,22 @@ pub(super) const FUND_NAME: &str = "Nippon India ETF Nifty 50 BeES";
 /// The result and what it was made from.
 pub(super) struct Report {
     pub(super) returns: Returns,
+    /// Counted CSV trades whose missing charges were estimated from [`Self::settings_list`].
+    pub(super) csv_estimated: usize,
+    /// The price list named in settings, when it was used for CSV trades.
+    pub(super) settings_list: Option<PriceList>,
     /// What to know about the prices.
     pub(super) price_notes: Vec<String>,
     /// Whether some prices are missing that may be there the next time.
     pub(super) outage: bool,
+}
+
+/// The price list named in settings, or `None` when none was chosen.
+pub(super) const fn named_price_list(list: PriceList) -> Option<PriceList> {
+    match list {
+        PriceList::Usual => None,
+        PriceList::Zerodha | PriceList::Groww => Some(list),
+    }
 }
 
 /// The day in India.
@@ -53,6 +69,8 @@ pub(super) struct Prices {
     pub(super) notes: Vec<(String, String)>,
     /// Shares without prices.
     pub(super) left_out: Vec<LeftOut>,
+    /// Shares for which the source has no prices (as opposed to a transient outage).
+    missing: BTreeSet<String>,
     /// The first failure that can be over the next time. A share that is gone is none.
     pub(super) outage: Option<VenueError>,
 }
@@ -87,6 +105,9 @@ pub(super) async fn load_all(
                 out.splits.insert(share, Ok(loaded.splits));
             }
             Err(error) => {
+                if matches!(error, VenueError::NotFound(_) | VenueError::Unsupported(_)) {
+                    out.missing.insert(share.clone());
+                }
                 out.splits.insert(share.clone(), Err(error.to_string()));
                 trades.retain(|t| t.instrument != id);
                 out.left_out.push(LeftOut {
@@ -129,32 +150,63 @@ pub(super) async fn load_index(
 }
 
 /// Measure the trades saved in `folder` up to the end of `to`, or of the last day with a price.
+/// `settings_charges` is used only for broker-neutral CSV trades that have no charges in the file.
 pub(super) async fn report(
     feed: &dyn MarketFeed,
     folder: &Path,
     to: Option<NaiveDate>,
     now_ns: i64,
+    settings_charges: Option<PriceList>,
 ) -> Result<Report> {
+    report_period(feed, folder, None, to, now_ns, settings_charges).await
+}
+
+/// Measure the trades saved in `folder` from `from` (when given) up to the end of `to`, or of the last day with a
+/// price.
+pub(super) async fn report_period(
+    feed: &dyn MarketFeed,
+    folder: &Path,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    now_ns: i64,
+    settings_charges: Option<PriceList>,
+) -> Result<Report> {
+    let settings_charges = settings_charges.and_then(named_price_list);
     let imported = holdings::saved_trades(folder)?;
     if imported.is_empty() {
         bail_invalid!(
-            "no trades are saved. Import your broker's file with dated trades first: `stockwise holdings trades FILE --broker groww` (or `zerodha`)"
+            "no trades are saved. Import your broker's file with dated trades first: `stockwise holdings trades FILE --broker groww` (or `zerodha`, `csv`)"
         );
     }
     let mut saved = Saved::default();
+    let mut csv_est_trades = Vec::new();
     for (broker, trades) in &imported {
+        saved.next_broker();
+        let list = broker.price_list().or(settings_charges);
         for trade in trades {
-            saved.add(trade, broker.price_list()).with_context(|| {
+            let estimated = saved.add(trade, list).with_context(|| {
                 let (name, folder) = (broker.name(), folder.display());
                 format!("the saved trades of {name} in {folder} are damaged")
             })?;
+            if *broker == Broker::Csv
+                && estimated
+                && let Ok(id) = trade.symbol.parse::<InstrumentId>()
+            {
+                csv_est_trades.push((id, trade.date));
+            }
         }
     }
     let today = today(now_ns);
     if let Some(to) = to.filter(|to| *to > today) {
         bail_invalid!("{to} is in the future");
     }
+    if let Some(from) = from.filter(|from| *from > today) {
+        bail_invalid!("{from} is in the future");
+    }
     let until = to.unwrap_or(today);
+    if let Some(from) = from.filter(|from| *from > until) {
+        bail_invalid!("`--from` ({from}) is after `--to` ({until})");
+    }
     let first = saved.trades.iter().map(|t| t.day).min();
     if let Some(first) = first.filter(|first| *first > until) {
         bail_invalid!("your first saved trade is of {first}, after {until}");
@@ -166,9 +218,11 @@ pub(super) async fn report(
         .filter(|(first, _)| *first <= until)
         .map(|(_, left)| left)
         .collect();
+    let skip_missing: BTreeSet<String> = left_out.iter().map(|l| l.share.clone()).collect();
 
     let wanted = !saved.trades.is_empty();
     let mut prices = load_all(feed, &mut saved.trades, now_ns).await;
+    let skip_missing: BTreeSet<String> = skip_missing.union(&prices.missing).cloned().collect();
     left_out.append(&mut prices.left_out);
     if prices.histories.is_empty()
         && wanted
@@ -188,6 +242,7 @@ pub(super) async fn report(
         ..
     } = prices;
     let mut price_notes: Vec<String> = notes.into_iter().map(|(_, note)| note).collect();
+    let mut differing_shares = BTreeSet::new();
     for (broker, trades) in &imported {
         match differing(folder, *broker, trades, &splits, today)? {
             Some(differing) => {
@@ -195,6 +250,7 @@ pub(super) async fn report(
                     let name = plain_name(&t.instrument);
                     differing.iter().all(|left| left.share != name)
                 });
+                differing_shares.extend(differing.iter().map(|left| left.share.clone()));
                 left_out.extend(differing);
             }
             None => price_notes.push(format!(
@@ -209,6 +265,18 @@ pub(super) async fn report(
     let known = histories.values().chain(&fund);
     let last = known.filter_map(|h| h.prices.keys().next_back()).max();
     let as_of = to.or(last.copied()).unwrap_or(today);
+    if let Some(from) = from.filter(|from| *from > as_of) {
+        bail_invalid!("`--from` ({from}) is after the last day with a price ({as_of})");
+    }
+    if let Some(from) = from {
+        // Only silence pre-measure exclusions when nothing was traded in the period and earlier trades net to zero.
+        // Mismatches from `differing` stay visible because holdings prove the balance is uncertain.
+        left_out.retain(|left| {
+            differing_shares.contains(&left.share)
+                || !skip_missing.contains(&left.share)
+                || !is_sold_out_before(&imported, &left.share, from, as_of)
+        });
+    }
     let later = saved.trades.iter().filter(|t| t.day > as_of).count();
     if later > 0 {
         price_notes.push(format!(
@@ -218,9 +286,27 @@ pub(super) async fn report(
             if later == 1 { "is" } else { "are" },
         ));
     }
-    let returns = measure(&saved.trades, &histories, fund.as_ref(), left_out, as_of)?;
+    let returns = match from {
+        Some(from) => measure_period(
+            &saved.trades,
+            &histories,
+            fund.as_ref(),
+            left_out,
+            from,
+            as_of,
+        )?,
+        None => measure(&saved.trades, &histories, fund.as_ref(), left_out, as_of)?,
+    };
+    let counted: BTreeSet<&InstrumentId> = returns.shares.iter().map(|s| &s.instrument).collect();
+    let csv_estimated = csv_est_trades
+        .iter()
+        .filter(|(id, day)| counted.contains(id) && *day <= returns.as_of)
+        .filter(|(_, day)| from.is_none_or(|from| *day >= from))
+        .count();
     Ok(Report {
         returns,
+        csv_estimated,
+        settings_list: settings_charges.filter(|_| csv_estimated > 0),
         price_notes,
         outage: outage.is_some(),
     })
@@ -254,6 +340,27 @@ fn differing(
     Ok(Some(left.collect()))
 }
 
+fn clean_share_name(symbol: &str) -> String {
+    let name = symbol
+        .parse::<InstrumentId>()
+        .map_or_else(|_| symbol.to_string(), |id| plain_name(&id));
+    name.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn is_sold_out_before(
+    imported: &[(Broker, Vec<Trade>)],
+    share: &str,
+    from: NaiveDate,
+    as_of: NaiveDate,
+) -> bool {
+    let trades = imported
+        .iter()
+        .flat_map(|(_, trades)| trades)
+        .filter(|t| t.date <= as_of && clean_share_name(&t.symbol) == share)
+        .map(|t| (t.date, t.side, t.quantity));
+    sold_out_before(trades, from)
+}
+
 /// Names days whose price was left out.
 fn odd_note(share: &str, days: &[NaiveDate]) -> Option<String> {
     let first = days.first()?;
@@ -268,17 +375,29 @@ fn odd_note(share: &str, days: &[NaiveDate]) -> Option<String> {
 }
 
 /// `stockwise holdings returns`.
-pub(super) async fn run(folder: &Path, to: Option<&str>, format: OutputFormat) -> Result<()> {
+pub(super) async fn run(
+    folder: &Path,
+    from: Option<&str>,
+    to: Option<&str>,
+    settings_charges: Option<PriceList>,
+    format: OutputFormat,
+) -> Result<()> {
     if format == OutputFormat::Csv {
         bail_invalid!("`holdings returns` has no CSV output; use `--json`");
     }
+    let from = match from.map(str::parse::<NaiveDate>) {
+        None => None,
+        Some(Ok(day)) => Some(day),
+        Some(Err(_)) => bail_invalid!("`--from` needs a date such as 2026-04-01"),
+    };
     let to = match to.map(str::parse::<NaiveDate>) {
         None => None,
         Some(Ok(day)) => Some(day),
         Some(Err(_)) => bail_invalid!("`--to` needs a date such as 2026-12-31"),
     };
     let feed = YahooFeed::new().context("failed to initialize the price feed")?;
-    let report = report(&feed, folder, to, history::now_ns()).await?;
+    let now_ns = history::now_ns();
+    let report = report_period(&feed, folder, from, to, now_ns, settings_charges).await?;
     if format == OutputFormat::Json {
         println!("{}", serde_json::to_string_pretty(&show::json(&report))?);
     } else {

@@ -61,12 +61,14 @@ async fn no_answer_names_any_broker() {
         std::fs::write(path, file.to_string()).unwrap();
     }
     let now = ns(day("2026-12-24"));
-    let command = returns::report(&Feed::default(), &folder, None, now).await;
+    let command = returns::report(&Feed::default(), &folder, None, now, None).await;
     let command = returns::show::json(&command.unwrap()).to_string();
     for broker in Broker::value_variants() {
         assert!(command.contains(broker.name()), "{command}");
     }
-    let told = earned(&Feed::default(), &folder, None, now).await.unwrap();
+    let told = earned(&Feed::default(), &folder, None, now, None)
+        .await
+        .unwrap();
     clean(&told.to_string());
     clean(&json!(dated(&folder, "TCS.NS").unwrap()).to_string());
     std::fs::remove_dir_all(&folder).unwrap();
@@ -102,8 +104,10 @@ async fn what_was_earned_is_the_answer_of_the_command() {
     let folder = folder("ai-returns", &trades());
     let (feed, now) = (Feed::default(), ns(day("2026-12-24")));
     let to = Some(day("2026-01-01"));
-    let command = returns::report(&feed, &folder, to, now).await.unwrap();
-    let told = earned(&feed, &folder, Some("2026-01-01"), now)
+    let command = returns::report(&feed, &folder, to, now, None)
+        .await
+        .unwrap();
+    let told = earned(&feed, &folder, Some("2026-01-01"), now, None)
         .await
         .unwrap();
     let mut command = returns::show::json(&command);
@@ -121,7 +125,9 @@ async fn what_was_earned_is_the_answer_of_the_command() {
         ("2027-01-01", "in the future"),
         ("2024-12-31", "before the first imported trade"),
     ] {
-        let why = earned(&feed, &folder, Some(to), now).await.unwrap_err();
+        let why = earned(&feed, &folder, Some(to), now, None)
+            .await
+            .unwrap_err();
         assert!(why.message.contains(says), "{why}");
     }
     std::fs::remove_dir_all(&folder).unwrap();
@@ -137,11 +143,11 @@ async fn an_error_names_no_share_no_order_and_no_file() {
         down: true,
         ..Feed::default()
     };
-    let error = earned(&Feed::default(), &damaged, None, now)
+    let error = earned(&Feed::default(), &damaged, None, now, None)
         .await
         .unwrap_err();
     // The command names the order and the folder.
-    let command = returns::report(&Feed::default(), &damaged, None, now).await;
+    let command = returns::report(&Feed::default(), &damaged, None, now, None).await;
     assert!(format!("{:#}", command.err().unwrap()).contains(PRIVATE[0]));
     clean(&error.message);
     std::fs::write(damaged.join("groww-trades.json"), "ORDER-1100000000000001").unwrap();
@@ -149,7 +155,7 @@ async fn an_error_names_no_share_no_order_and_no_file() {
     std::fs::remove_dir_all(&damaged).unwrap();
 
     let whole = folder("ai-down", &trades());
-    let error = earned(&down, &whole, None, now).await.unwrap_err();
+    let error = earned(&down, &whole, None, now, None).await.unwrap_err();
     assert_eq!(error.code, "network");
     assert!(!error.message.contains("TCS"), "{error}");
     clean(&error.message);
@@ -158,7 +164,7 @@ async fn an_error_names_no_share_no_order_and_no_file() {
     let empty = folder("ai-empty", &[]);
     for error in [
         dated(&empty, "TCS.NS").unwrap_err(),
-        earned(&down, &empty, None, now).await.unwrap_err(),
+        earned(&down, &empty, None, now, None).await.unwrap_err(),
     ] {
         assert_eq!(error.code, "not_found");
     }
