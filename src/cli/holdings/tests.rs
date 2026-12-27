@@ -93,8 +93,13 @@ async fn yahoo_while(
     (YahooFeed::with_base_url(url).unwrap(), asked)
 }
 
+/// As it is without any answer about splits.
+fn read_imported(folder: &Path, cfg: &WorkspaceConfig) -> Result<splits::Shown> {
+    splits::shown(folder, cfg, splits::saved(folder)?, &Default::default(), 0)
+}
+
 fn add_imported(folder: &Path, cfg: &WorkspaceConfig) -> Result<WorkspaceConfig> {
-    Ok(imported_from(folder, cfg)?.0)
+    Ok(read_imported(folder, cfg)?.cfg)
 }
 
 const ROWS: &str = "ASIAN PAINTS LIMITED,INE021A01026,100,2410.04\n\
@@ -232,7 +237,7 @@ async fn imported_shares_join_the_typed_ones_and_each_counts_once() {
     ];
     assert_eq!(held, want.map(|(symbol, qty)| (symbol.to_string(), qty)));
 
-    let notes = imported_from(&folder.saved(), &cfg).unwrap().1;
+    let notes = read_imported(&folder.saved(), &cfg).unwrap().dates;
     assert_eq!(
         notes,
         ["your Groww holdings are as of 2026-10-20; left out: MADE UP LIMITED"]
