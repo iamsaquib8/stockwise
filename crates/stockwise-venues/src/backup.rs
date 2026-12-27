@@ -3,7 +3,7 @@
 use crate::VenueError;
 use crate::feeds::massive::{self, MassiveFeed};
 use crate::feeds::venue_label;
-use crate::history::{self, Note, Reporter, day_of, load_saved, with_lead};
+use crate::history::{self, Note, Reporter, day_of, load_saved, session_date, with_lead};
 use crate::sources::{failed, plain};
 use chrono::NaiveDate;
 use serde::Serialize;
@@ -12,6 +12,39 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use stockwise_types::{Bar, InstrumentId, Price};
 use stockwise_vault::{SegmentKind, Vault, series_key};
+
+/// Why nothing that has prices of Massive in it is kept outside its folder: its terms ask for all of them
+/// to be deleted when a plan ends, and there is one place to delete.
+pub const NOT_KEPT: &str =
+    "because it has prices of Massive, which must be deleted when your plan there ends";
+
+/// Tells of the wait for the request limit once something is really asked for.
+struct Telling<'a> {
+    inner: &'a dyn Reporter,
+    feed: &'a MassiveFeed,
+}
+
+impl Reporter for Telling<'_> {
+    fn note(&self, note: Note<'_>) {
+        if let Note::Downloading { id, .. } = note
+            && !self.feed.is_known(id)
+        {
+            let wait = self.feed.wait();
+            if wait > Duration::from_secs(1) {
+                self.inner.note(Note::Waiting { id, wait });
+            }
+        }
+        self.inner.note(note);
+    }
+
+    fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
+        self.inner.hint(id, error)
+    }
+
+    fn warn(&self, text: &str) {
+        self.inner.warn(text);
+    }
+}
 
 /// The failure of a source behind `error`. `None` for anything else, such as a file that cannot be read.
 pub(crate) fn failure(error: &anyhow::Error) -> Option<&VenueError> {
@@ -123,13 +156,13 @@ impl Backup {
         let feed = self.feed.get_or_init(|| (self.open)(&self.root)).as_ref()?;
         match self.series(feed, saved, id, range, lead_ns, report).await {
             Ok(bars) => {
-                let first = bars.first().map(|b| day_of(b.open_ts_ns));
+                let first = bars.first().map(|b| session_date(id, b.open_ts_ns));
                 let instead = Instead {
                     symbol: id.to_string(),
                     source: massive::ID.into(),
                     instead_of: "yahoo".into(),
                     reason: plain(venue_label("yahoo"), error),
-                    last_day: bars.last().map(|b| day_of(b.open_ts_ns))?,
+                    last_day: bars.last().map(|b| session_date(id, b.open_ts_ns))?,
                     starts: first.filter(|_| range.0.is_none() && saved.is_empty()),
                 };
                 report.note(Note::Instead {
@@ -173,10 +206,10 @@ impl Backup {
                 self.vault.get_or_init(|| opened)
             }
         };
-        let wait = feed.wait();
-        if wait > Duration::from_secs(1) {
-            report.note(Note::Waiting { id, wait });
-        }
+        let report = &Telling {
+            inner: report,
+            feed,
+        };
         let words = |e: &anyhow::Error| match failure(e) {
             // Written here, about the key and the plan.
             Some(VenueError::Rejected { reason, .. }) => reason.clone(),

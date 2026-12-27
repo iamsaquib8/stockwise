@@ -1,8 +1,9 @@
 use super::prices::{ForSignal, Loaded, Prices, load, plain_error, progress};
-use super::{Request, Row, check as check_rule, opened_since, output, request};
+use super::{Request, Row, SignalCommand, check as check_rule, opened_since, output, request};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, json_error};
-use crate::cli::history::{DAY_NS, day_of, warmup_lead_ns};
+use crate::cli::history::{DAY_NS, day_of};
+use crate::cli::second_source_tests::with_massive;
 use crate::cli::{Cli, Command};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Weekday};
@@ -12,16 +13,18 @@ use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use stockwise_engine::volume::CutOrder;
-use stockwise_engine::{Answer, PriceList, TomlStrategySpec, lead_bars};
+use stockwise_engine::{Answer, PriceList, Saved, TomlStrategySpec, lead_bars};
 use stockwise_types::{
     Bar, Dividend, InstrumentId, Price, Qty, QuoteUnit, SessionState, Side, Tick, private_fs,
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::Note;
-use stockwise_venues::{
-    Backup, BinanceFeed, CoinbaseFeed, History, KeylessRouter, MarketFeed, MassiveFeed, OddBar,
-    VenueError, YahooFeed,
-};
+use stockwise_venues::history::warmup_lead_ns;
+use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
+
+mod saved;
+mod scored;
+mod told;
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const WARMUP: usize = 10;
@@ -478,7 +481,7 @@ async fn an_index_keeps_the_days_of_its_own_market() {
 }
 
 #[tokio::test]
-async fn a_day_is_finished_twenty_minutes_after_the_close() {
+async fn a_day_is_finished_some_minutes_after_the_close() {
     let bars = [
         days("INFY.NS", "2026-03-05"),
         days("^NSEI", "2026-03-05"),
@@ -487,10 +490,11 @@ async fn a_day_is_finished_twenty_minutes_after_the_close() {
         days("^SP500TR", "2026-03-05"),
         days("BTC-USD", "2026-03-05"),
     ];
-    // India closes at 10:00 UTC and New York at 21:00.
+    // India closes at 10:00 UTC, with an auction until 10:15, and New York at 21:00.
     for (n, (symbol, index, now, last)) in [
         ("INFY.NS", "^NSEI", "2026-03-05T10:05:00Z", "2026-03-04"),
-        ("INFY.NS", "^NSEI", "2026-03-05T10:25:00Z", "2026-03-05"),
+        ("INFY.NS", "^NSEI", "2026-03-05T10:29:00Z", "2026-03-04"),
+        ("INFY.NS", "^NSEI", "2026-03-05T10:31:00Z", "2026-03-05"),
         ("AAPL", "^GSPC", "2026-03-05T21:05:00Z", "2026-03-04"),
         ("AAPL", "^GSPC", "2026-03-05T21:25:00Z", "2026-03-05"),
     ]
@@ -735,10 +739,13 @@ async fn rows_paying(
 /// What `stockwise <line>` asks for, with the settings `cfg`.
 fn asked(cfg: &WorkspaceConfig, line: &[&str]) -> anyhow::Result<Request> {
     let cli = Cli::try_parse_from([&["stockwise", "signal", "check"], line].concat())?;
-    let Some(Command::Signal { action }) = &cli.command else {
+    let Some(Command::Signal {
+        action: SignalCommand::Check(args),
+    }) = &cli.command
+    else {
         panic!("{line:?}");
     };
-    request(cfg, action, at(NOW))
+    request(cfg, args, at(NOW))
 }
 
 fn refusal(cfg: &WorkspaceConfig, line: &[&str]) -> String {
@@ -858,6 +865,7 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
             unofficial: false,
             instead: None,
             opened_since: None,
+            saved: None,
         }
     };
     let failed = || Row {
@@ -1182,6 +1190,24 @@ async fn a_signal_pays_the_charges_of_the_chosen_broker() {
     }
 }
 
+/// The session of 1 January opens in Sydney at 23:00 UTC on 31 December.
+#[tokio::test]
+async fn a_test_in_sydney_begins_on_the_first_day_asked_for() {
+    let vault = TempVault::new("sydney-start");
+    let bars = [
+        ending("BHP.AX", "2026-03-04", &rising(3)),
+        ending("^AXJO", "2026-03-04", &[]),
+        ending("INFY.NS", "2026-03-04", &rising(3)),
+        ending("^NSEI", "2026-03-04", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    for row in rows(&feed, &vault, RULE, &["BHP.AX", "INFY.NS"]).await {
+        let first_ns = row.signal.unwrap().first_ns;
+        let day = stockwise_bus::hours::session_date(&row.id, first_ns);
+        assert_eq!(day.to_string(), FROM, "{}", row.id);
+    }
+}
+
 #[tokio::test]
 async fn an_armed_kill_switch_changes_nothing() {
     let vault = TempVault::new("switch");
@@ -1263,6 +1289,9 @@ async fn json_has_the_documented_keys() {
         "enough_trades",
         "timing_confidence",
         "warnings",
+        "saved",
+        "saved_signal",
+        "not_saved",
         "source",
         "source_note",
     ];
@@ -1305,7 +1334,7 @@ async fn json_has_the_documented_keys() {
             .starts_with("AUTO:INFY.NS,hold,,2026-03-03,2026-03-05,113,INR,true,false,true,true,"),
         "{csv}"
     );
-    let (before, after) = (",".repeat(8), ",".repeat(11));
+    let (before, after) = (",".repeat(8), ",".repeat(14));
     assert_eq!(
         lines[2],
         format!("AUTO:SBIN.NS,no_answer,no price for 5 Mar 2026{before}false{after}")
@@ -1446,6 +1475,7 @@ async fn orders_that_the_volume_cut_are_told_everywhere() {
         unofficial: false,
         instead: None,
         opened_since: None,
+        saved: None,
     };
     let json = output::json(&[row], &rule(RULE), 0);
     let said = "2 orders got less than they wanted on their day, because too little was traded. \
@@ -1654,59 +1684,12 @@ async fn the_open_can_go_by_while_the_prices_load() {
     assert_eq!(rows[0].opened_since, Some(true));
 }
 
-/// Massive with a price for every weekday of the last two years, and no dividends.
-async fn massive_server(now_ns: i64) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let oldest = stockwise_venues::feeds::massive::oldest_ns(now_ns);
-    let days = series(
-        &"AAPL".parse().unwrap(),
-        &day_of(oldest),
-        &day_of(now_ns),
-        &[],
-    );
-    // 21:00 or 22:00 in New York on the evening before.
-    let stamp = |bar: &Bar| (bar.open_ts_ns.div_euclid(DAY_NS) * DAY_NS + 2 * HOUR_NS) / 1_000_000;
-    let rows: Vec<Value> = days
-        .iter()
-        .map(|bar| json!({ "t": stamp(bar), "o": 50, "h": 50, "l": 50, "c": 50, "v": 1000 }))
-        .collect();
-    let bars = json!({ "status": "OK", "adjusted": true, "results": rows }).to_string();
-    let none = json!({ "status": "OK", "results": [] }).to_string();
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let mut head = [0_u8; 4096];
-            let read = socket.read(&mut head).await.unwrap_or(0);
-            let paid = String::from_utf8_lossy(&head[..read]).contains("dividends");
-            let body = if paid { &none } else { &bars };
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = socket.write_all(reply.as_bytes()).await;
-        }
-    });
-    url
-}
-
 /// What `load` says about AAPL since `from` when Yahoo cannot be reached and Massive has another price
 /// for every weekday.
 async fn from_massive(tag: &str, from_ns: i64) -> (Result<Loaded, String>, i64) {
     let now_ns = crate::cli::history::now_ns();
     let dir = TempVault::new(tag);
-    let url = massive_server(now_ns).await;
-    let key = serde_json::from_value(json!({ "api_key": "made-up" })).unwrap();
-    let window = std::time::Duration::from_millis(1);
-    let feed = MassiveFeed::with_base_url(&url, key, &dir.0, window).unwrap();
-    // Nothing listens there.
-    let gone = "http://127.0.0.1:1";
-    let router = KeylessRouter::from_feeds(
-        BinanceFeed::with_base_url(gone).unwrap(),
-        CoinbaseFeed::with_base_url(gone).unwrap(),
-        YahooFeed::with_base_url(gone).unwrap(),
-    )
-    .with_backup(Backup::with_feed(&dir.0, Some(feed)));
+    let router = with_massive(&dir.0).await;
     let ids = ["AAPL".parse().unwrap()];
     let mut prices = load(&router, &dir.1, &ids, WARMUP, from_ns, now_ns).await;
     (prices.shares.remove(0).1, now_ns)

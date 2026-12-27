@@ -1,0 +1,32 @@
+# Made-up holdings to try StockWise with. `unit_cost` is in the main currency of the share.
+currency = "INR"
+
+[[lots]]
+symbol = "RELIANCE.NS"
+qty = "40"
+unit_cost = "1180"
+
+[[lots]]
+symbol = "TCS.NS"
+qty = "12"
+unit_cost = "3250"
+
+[[lots]]
+symbol = "HDFCBANK.NS"
+qty = "30"
+unit_cost = "1450"
+
+[[lots]]
+symbol = "INFY.NS"
+qty = "25"
+unit_cost = "1520"
+
+[[lots]]
+symbol = "AAPL"
+qty = "8"
+unit_cost = "172"
+
+[[lots]]
+symbol = "MSFT"
+qty = "4"
+unit_cost = "380"

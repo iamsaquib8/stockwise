@@ -1,6 +1,8 @@
 //! Automatic keyless feed router across Binance, Coinbase, and Yahoo Finance.
 
 use crate::backup::Backup;
+use crate::broker_quotes::{BrokerQuotes, Quoted};
+use crate::brokers::openalgo;
 use crate::feeds::listing::{self, Listing};
 use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed, massive};
 use crate::traits::{History, MarketFeed, OddBar, VenueError};
@@ -43,6 +45,7 @@ pub fn venue_label(venue: &str) -> &str {
         "coinbase" => "Coinbase",
         "yahoo" => "Yahoo Finance",
         massive::ID => "Massive",
+        openalgo::ID => openalgo::NAME,
         other => other,
     }
 }
@@ -126,6 +129,7 @@ pub struct KeylessRouter {
     coinbase: CoinbaseFeed,
     yahoo: YahooFeed,
     backup: Option<Arc<Backup>>,
+    broker: Option<Arc<BrokerQuotes>>,
 }
 
 impl KeylessRouter {
@@ -136,6 +140,7 @@ impl KeylessRouter {
             coinbase: CoinbaseFeed::new()?,
             yahoo: YahooFeed::new()?,
             backup: None,
+            broker: None,
         })
     }
 
@@ -144,6 +149,13 @@ impl KeylessRouter {
     #[must_use]
     pub fn with_backup(mut self, backup: Backup) -> Self {
         self.backup = Some(Arc::new(backup));
+        self
+    }
+
+    /// Ask `broker` first in [`MarketFeed::fetch_quote_and_source`]. Nothing else asks it.
+    #[must_use]
+    pub fn with_broker(mut self, broker: Arc<BrokerQuotes>) -> Self {
+        self.broker = Some(broker);
         self
     }
 
@@ -159,6 +171,7 @@ impl KeylessRouter {
             coinbase,
             yahoo,
             backup: None,
+            broker: None,
         }
     }
 
@@ -195,6 +208,39 @@ impl MarketFeed for KeylessRouter {
         self.select(instrument)?
             .fetch_quote_with_prev_close(instrument)
             .await
+    }
+
+    async fn fetch_quote_and_source(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<Quoted, VenueError> {
+        let broker = self.broker.as_ref().filter(|b| b.serves(instrument));
+        let why = match broker {
+            Some(broker) => match broker.quote(instrument).await {
+                Ok((tick, prev)) => {
+                    return Ok(Quoted {
+                        tick,
+                        prev,
+                        source: openalgo::ID.into(),
+                        note: None,
+                    });
+                }
+                Err(why) => why,
+            },
+            None => None,
+        };
+        let (tick, prev) = self.fetch_quote_with_prev_close(instrument).await?;
+        let source = route_venue(instrument);
+        Ok(Quoted {
+            tick,
+            prev,
+            source: source.into(),
+            note: why.map(|why| format!("{why}. This price is from {}", venue_label(source))),
+        })
+    }
+
+    fn broker(&self) -> Option<&BrokerQuotes> {
+        self.broker.as_deref()
     }
 
     async fn fetch_bars(

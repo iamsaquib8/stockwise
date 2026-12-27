@@ -16,7 +16,7 @@ fn folder(name: &str) -> PathBuf {
 
 /// An app on `settings` whose feed counts how often it is asked.
 fn app(settings: PathBuf, asked: Arc<AtomicUsize>) -> App {
-    let fetch: Fetch = Arc::new(move |_, _| {
+    let fetch: Fetch = Arc::new(move |_, _, _| {
         let asked = Arc::clone(&asked);
         Box::pin(async move {
             asked.fetch_add(1, Ordering::SeqCst);
@@ -244,11 +244,11 @@ async fn a_feed_that_stops_leaves_the_last_prices_marked_as_old() {
     let working = app(settings(&folder("stops")), Arc::default());
     let fetch = Arc::clone(&working.fetch);
     let app = App {
-        fetch: Arc::new(move |ids, now| {
+        fetch: Arc::new(move |cfg, ids, now| {
             if now > NOW {
                 Box::pin(async { anyhow::bail!("no network") })
             } else {
-                fetch(ids, now)
+                fetch(cfg, ids, now)
             }
         }),
         now: || CLOCK.load(Ordering::SeqCst),
@@ -310,7 +310,7 @@ async fn a_reload_without_the_script_brings_prices() {
 async fn the_page_does_not_wait_while_prices_are_asked_for() {
     let slow = app(settings(&folder("slow")), Arc::default());
     let app = Arc::new(App {
-        fetch: Arc::new(|_, _| {
+        fetch: Arc::new(|_, _, _| {
             Box::pin(async {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 Ok(rows())
@@ -333,9 +333,9 @@ async fn a_new_holding_while_offline_keeps_the_known_prices() {
     let first = Arc::new(AtomicUsize::new(0));
     let fetch = Arc::clone(&working.fetch);
     let app = App {
-        fetch: Arc::new(move |ids, now| {
+        fetch: Arc::new(move |cfg, ids, now| {
             if first.fetch_add(1, Ordering::SeqCst) == 0 {
-                fetch(ids, now)
+                fetch(cfg, ids, now)
             } else {
                 Box::pin(async { anyhow::bail!("no network") })
             }
@@ -368,4 +368,57 @@ async fn a_taken_port_names_the_option() {
         err.contains("--port") && err.contains(&port.to_string()),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn what_the_broker_holds_is_apart_and_asked_for_once_a_minute() {
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
+    let dir = folder("broker");
+    let path = settings(&dir);
+    let own = std::fs::read_to_string(&path).unwrap();
+    let on = "[brokers.openalgo]\nurl = \"http://127.0.0.1:1\"\nholdings = true\n";
+    std::fs::write(&path, format!("{own}{on}")).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let app = App {
+        read: Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                let share = broker::Share {
+                    id: "ZZTEST.NS".parse().unwrap(),
+                    qty: 8.into(),
+                    last: Some(100.into()),
+                    prev: Some(90.into()),
+                    price: Some(("openalgo".into(), NOW * 1_000_000_000)),
+                };
+                Some(Held {
+                    shares: Ok(vec![share]),
+                })
+            })
+        }),
+        now: || CLOCK.load(Ordering::SeqCst),
+        ..app(path.clone(), Arc::default())
+    };
+    let view = app.current().await;
+    let page = page::content(&view);
+    // The total of the user's own holdings is that of the other tests.
+    assert_eq!(view.changes.headline, "Up ₹386 today, all from TCS.NS.");
+    let section = page.split("<section class=\"broker\">").nth(1).unwrap();
+    let section = section.split("</section>").next().unwrap();
+    for part in ["From OpenAlgo", "ZZTEST.NS", "₹800", "Not saved"] {
+        assert!(section.contains(part), "{part}: {section}");
+    }
+    assert_eq!(page.matches("ZZTEST").count(), 1, "{page}");
+    CLOCK.store(NOW + 30, Ordering::SeqCst);
+    app.current().await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    CLOCK.store(NOW + 90, Ordering::SeqCst);
+    app.current().await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    // Turned off again, it is gone at once.
+    std::fs::write(&path, own).unwrap();
+    CLOCK.store(NOW + 200, Ordering::SeqCst);
+    let view = app.current().await;
+    assert!(view.broker.is_none());
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
 }

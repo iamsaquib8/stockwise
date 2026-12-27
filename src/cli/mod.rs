@@ -2,10 +2,13 @@
 
 mod alerts;
 pub mod bhavcopy;
+mod broker;
 mod compare;
 pub mod complete;
 pub mod config;
 mod dashboard;
+mod data_copy;
+pub mod deprecated;
 pub mod error;
 mod exchange_time;
 mod folder;
@@ -20,7 +23,9 @@ mod orders;
 mod output;
 mod own;
 mod paper;
+mod paper_trades;
 mod portfolio;
+mod practice_order;
 mod quotes;
 mod record;
 mod references;
@@ -32,11 +37,17 @@ mod run;
 mod run_compare;
 mod run_days;
 mod run_log;
+mod run_status;
 pub mod runtime;
+#[cfg(test)]
+mod second_source_tests;
 mod signals;
+#[cfg(test)]
+mod stable_tests;
 pub mod statusbar;
 mod symbol_file;
 pub mod symbols;
+mod vault_check;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -147,6 +158,8 @@ pub struct VenueStatus {
     pub login: Option<LoginState>,
     /// When the saved login expires, if known.
     pub login_expires_at: Option<DateTime<Utc>>,
+    /// Which quotes come from here with the settings in use. Set by [`name_quotes`].
+    pub quotes: Option<&'static str>,
 }
 
 /// Output format selected via global `--json` / `--csv` flags.
@@ -224,6 +237,11 @@ pub struct Cli {
     #[arg(long = "csv", global = true, conflicts_with = "json")]
     pub csv: bool,
 
+    /// With `--json` or `--csv`: the version of the output that you can read, for scripts. This
+    /// StockWise writes version 1, and a command that needs another one is refused before it starts.
+    #[arg(long = "output-version", global = true, value_name = "N", value_parser = output_version)]
+    pub output_version: Option<u32>,
+
     /// Subcommand to execute (defaults to `tui` when omitted).
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -240,6 +258,23 @@ impl Cli {
         } else {
             OutputFormat::Human
         }
+    }
+}
+
+/// Version of the `--json` and `--csv` output. It goes up when a key, a column or its meaning changes or
+/// goes away, and stays when something is added.
+pub const OUTPUT_VERSION: u32 = 1;
+
+/// Accept only the version that is written.
+fn output_version(raw: &str) -> std::result::Result<u32, String> {
+    match raw.parse() {
+        Ok(OUTPUT_VERSION) => Ok(OUTPUT_VERSION),
+        Ok(asked) if asked > OUTPUT_VERSION => Err(format!(
+            "this StockWise writes output version {OUTPUT_VERSION}; update stockwise for a newer one"
+        )),
+        _ => Err(format!(
+            "this StockWise writes output version {OUTPUT_VERSION}"
+        )),
     }
 }
 
@@ -410,13 +445,13 @@ pub enum Command {
         #[arg(long, value_name = "LIST", conflicts_with = "symbols")]
         file: Option<PathBuf>,
         /// First day to test (`YYYY-MM-DD`). Default: every saved bar, or on a first
-        /// download the last 5 years (`1d`) or 7 days (`1m`).
+        /// download the last 5 years (`1d` and `1w`), 7 days (`1m`) or 29 days (`5m` to `1h`).
         #[arg(long)]
         from: Option<String>,
         /// Last day to test (`YYYY-MM-DD`).
         #[arg(long)]
         to: Option<String>,
-        /// Bar size: `1d` or `1m`.
+        /// Bar size: `1m`, `5m`, `15m`, `30m`, `1h`, `1d` or `1w`.
         #[arg(long, default_value = "1d")]
         resolution: String,
         /// Also save the result as one self-contained HTML page.
@@ -426,7 +461,7 @@ pub enum Command {
         #[arg(long, requires = "report")]
         force: bool,
         /// Use an exchange's official daily files (Indian shares), adjusted for splits
-        /// and bonuses on NSE. Default: the keyless feed for the symbol.
+        /// and bonuses. Default: the keyless feed for the symbol.
         #[arg(long, value_enum)]
         source: Option<bhavcopy::Source>,
         /// Test on the prices you loaded with `vault import`. Downloaded ones are not used.
@@ -444,11 +479,17 @@ pub enum Command {
     #[command(after_help = "Example: stockwise run sma-cross --symbols AAPL,MSFT")]
     Run {
         /// A built-in name such as `sma-cross`, or a `.toml` rule file.
-        strategy: String,
+        #[arg(required_unless_present = "status")]
+        strategy: Option<String>,
+        /// Trade nothing. Show whether each paper strategy is still alive, or only the one named.
+        #[arg(long, conflicts_with_all = [
+            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "headless",
+        ])]
+        status: bool,
         /// Trade with paper money (the default).
         #[arg(long, conflicts_with = "live")]
         paper: bool,
-        /// Check the setup for real trading (needs `--yes-live`); no real orders are sent yet.
+        /// Not available: StockWise does not trade with real money.
         #[arg(long, conflicts_with = "paper")]
         live: bool,
         /// Symbols to trade, such as `AAPL,MSFT`. Default: the ones in stockwise.toml.
@@ -457,20 +498,20 @@ pub enum Command {
         /// Trade the symbols in this text file: one on each line, or several with commas.
         #[arg(long, value_name = "LIST", conflicts_with = "symbols")]
         file: Option<PathBuf>,
-        /// Bar size the strategy decides on: `1d` or `1m`, as for `backtest`.
+        /// Bar size the strategy decides on, as for `backtest`: `1m`, `5m`, `15m`, `30m`, `1h`, `1d` or `1w`.
         #[arg(long, default_value = "1d")]
         resolution: String,
         /// Size of each buy, instead of the strategy's own: a share of the account (`25%`) or a quantity (`10`).
         #[arg(long)]
         size: Option<String>,
-        /// Confirm that you mean `--live`.
+        /// Has no effect, because `--live` is not available.
         #[arg(long)]
         yes_live: bool,
         /// Decide on the finished day, place the orders for the next open and end. Start it once between
         /// each close and the next open, for example with launchd, cron or systemd.
         #[arg(long, conflicts_with = "live")]
         once: bool,
-        /// Has no effect yet: `run` never opens the desk.
+        /// Deprecated: has no effect and will be removed.
         #[arg(long)]
         headless: bool,
     },
@@ -488,7 +529,7 @@ pub enum Command {
         /// The symbols `run` traded, comma separated.
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
-        /// The bar size of `run`: `1d` or `1m`.
+        /// The bar size of `run`, such as `1d` or `1h`.
         #[arg(long)]
         resolution: Option<String>,
         /// The `--size` given to `run`.
@@ -505,14 +546,17 @@ pub enum Command {
         #[command(subcommand)]
         action: OrderCommand,
     },
-    /// Set up and test where alerts are sent.
+    /// Check your alerts once, and set up and test where they are sent.
     #[command(after_help = "Example: stockwise alert test slack")]
     Alert {
         /// Alert operation.
         #[command(subcommand)]
         action: alerts::commands::AlertCommand,
     },
-    /// Manage broker and exchange connections.
+    /// Manage broker and exchange connections. Those to brokers are experimental.
+    ///
+    /// No broker connection has been checked against a real account yet, so it can change or go away in
+    /// any release.
     #[command(after_help = "Example: stockwise venue ls")]
     Venue {
         /// Venue operation.
@@ -531,7 +575,11 @@ pub enum Command {
     },
     /// Show where the paper account, saved prices and settings are.
     #[command(after_help = "Example: stockwise folder")]
-    Folder,
+    Folder {
+        /// What to do with them. Default: show where they are.
+        #[command(subcommand)]
+        action: Option<data_copy::FolderCommand>,
+    },
     /// Add StockWise to an AI assistant on this computer.
     #[command(after_help = "Example: stockwise connect claude-desktop")]
     Connect {
@@ -623,6 +671,13 @@ pub enum VaultCommand {
         #[arg(long)]
         own: bool,
     },
+    /// Look for missing days and odd jumps in the saved daily prices.
+    ///
+    /// `vault verify` tells whether the files are damaged. This tells whether what is in them is
+    /// complete: days on which others of the same market traded, jumps like those of a split, days
+    /// without volume, and prices that end early. It downloads nothing and changes nothing.
+    #[command(after_help = "Example: stockwise vault check INFY.NS")]
+    Check(vault_check::CheckArgs),
     /// Write saved history to a CSV or JSON file.
     #[command(after_help = "Example: stockwise vault export AAPL --out aapl.csv")]
     Export {
@@ -690,6 +745,24 @@ pub enum OrderCommand {
     /// Show your paper cash and holdings.
     #[command(after_help = "Example: stockwise order positions")]
     Positions,
+    /// List every paper trade with what it earned after charges. Only reads.
+    #[command(
+        after_help = "Example: stockwise order trades --strategy sma-cross --from 2027-01-04"
+    )]
+    Trades {
+        /// Only those of this strategy, by the name that `run` was started with.
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Only these symbols, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        symbols: Vec<String>,
+        /// Only trades that ended on this day or later (`YYYY-MM-DD`). An open one counts by its first day.
+        #[arg(long)]
+        from: Option<String>,
+        /// Only trades that ended on this day or earlier (`YYYY-MM-DD`). An open one counts by its first day.
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Accept that a share you traded before is quoted in another currency now.
     #[command(after_help = "Example: stockwise order currency VOD.L GBp")]
     Currency {
@@ -703,6 +776,15 @@ pub enum OrderCommand {
     /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
     #[command(after_help = "Example: stockwise order check")]
     Check,
+    /// Send an order that an AI app prepared to your Alpaca practice account (no real money).
+    ///
+    /// Shows the order and your account, then asks you to type a code. Without an ID it lists the
+    /// waiting orders. Needs `alpaca = true` under `[practice_orders]` in the settings file.
+    #[command(after_help = "Example: stockwise order confirm")]
+    Confirm {
+        /// ID that the AI app gave you.
+        id: Option<String>,
+    },
 }
 
 /// Venue subcommands.
@@ -711,7 +793,7 @@ pub enum VenueCommand {
     /// List supported brokers and exchanges and whether keys are saved.
     #[command(after_help = "Example: stockwise venue ls")]
     Ls,
-    /// Save API keys in your system keychain (read from standard input).
+    /// Save API keys in your system keychain (read from standard input). Brokers are experimental.
     #[command(after_help = "Example: stockwise venue login alpaca")]
     Login {
         /// Venue identifier.
@@ -723,7 +805,7 @@ pub enum VenueCommand {
         /// Optional venue identifier filter.
         venue: Option<String>,
     },
-    /// Check that a connection works.
+    /// Check that a connection works. Brokers are experimental.
     #[command(after_help = "Example: stockwise venue test coinbase")]
     Test {
         /// Venue identifier.
@@ -763,9 +845,35 @@ pub fn list_venues(backend: &dyn SecretBackend, now: DateTime<Utc>) -> Vec<Venue
                 backend: backend_name,
                 login: login.map(|l| l.state),
                 login_expires_at: login.and_then(|l| l.expires_at),
+                quotes: None,
             }
         })
         .collect()
+}
+
+/// Say in `statuses` which source `watch`, `statusbar` and `dashboard` take their quotes from.
+fn name_quotes(statuses: &mut [VenueStatus], cfg: &WorkspaceConfig, backend: &dyn SecretBackend) {
+    let ready = broker::is_ready(cfg, backend);
+    for status in statuses {
+        status.quotes = match status.id {
+            "openalgo" if ready => Some("NSE and BSE shares"),
+            "openalgo" if cfg.broker_quotes => Some(
+                "nothing yet: it is chosen, and `stockwise venue test openalgo` says what is missing",
+            ),
+            "keyless_quotes" if ready => Some("everything else, and when openalgo fails"),
+            "keyless_quotes" => Some("everything"),
+            _ => None,
+        };
+    }
+}
+
+/// [`list_venues`] with the settings in use. Settings that cannot be read do not stop it.
+fn venues_now(config: Option<&Path>) -> Vec<VenueStatus> {
+    let mut statuses = list_venues(&OsKeyring, Utc::now());
+    if let Ok(cfg) = load_config(config) {
+        name_quotes(&mut statuses, &cfg, &OsKeyring);
+    }
+    statuses
 }
 
 /// Register a single MCP host or list all 14 supported hosts relative to `home`.
@@ -825,6 +933,9 @@ fn reject_watch_list(cli: &Cli) -> Result<()> {
 /// Dispatch the parsed CLI command.
 pub async fn dispatch(cli: &Cli) -> Result<()> {
     let format = cli.output_format();
+    if cli.output_version.is_some() && format == OutputFormat::Human {
+        bail_invalid!("`--output-version` is about `--json` and `--csv` output; add one of them");
+    }
     // Before anything looks for a file.
     folder::choose(cli.data_dir.as_deref())?;
 
@@ -851,12 +962,16 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             )?;
             return emit_connect_reports(format, &reports);
         }
-        Some(Command::Folder) => return folder::show(cli.config.as_deref(), format),
+        Some(Command::Folder { action: None }) => {
+            return folder::show(cli.config.as_deref(), format);
+        }
+        Some(Command::Folder {
+            action: Some(action),
+        }) => return data_copy::run(action, cli.config.as_deref(), format),
         Some(Command::Venue {
             action: VenueCommand::Ls,
         }) => {
-            let keyring = OsKeyring;
-            let statuses = list_venues(&keyring, Utc::now());
+            let statuses = venues_now(cli.config.as_deref());
             return emit_venues(format, &statuses);
         }
         Some(Command::Venue {
@@ -865,8 +980,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if let Some(v) = venue {
                 ensure_known_venue(v)?;
             }
-            let keyring = OsKeyring;
-            let statuses: Vec<VenueStatus> = list_venues(&keyring, Utc::now())
+            let statuses: Vec<VenueStatus> = venues_now(cli.config.as_deref())
                 .into_iter()
                 .filter(|s| {
                     venue
@@ -884,9 +998,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     let used = used.and_then(|path| std::path::absolute(path).ok());
     let own_webhook = cfg.account_webhook(used.as_deref());
     if let Some(Command::Alert { action }) = &cli.command {
-        return alerts::commands::run(action, own_webhook).await;
+        return alerts::commands::run(&cfg, action, own_webhook, format).await;
     }
-    let _notifications = alerts::listen(&cfg.notify, own_webhook);
+    let _notifications = alerts::listen(&cfg.notify, own_webhook.clone());
 
     match &cli.command {
         None | Some(Command::Tui { .. }) => {
@@ -957,7 +1071,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             ..
         }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            statusbar::run_statusbar(&effective_symbols, *bar, *pct_only, format).await
+            statusbar::run_statusbar(&cfg, &effective_symbols, *bar, *pct_only, format).await
         }
         Some(Command::Holdings { action }) => holdings::run(action, &cfg, format).await,
         Some(Command::Vault { action }) => runtime::run_vault(action, format).await,
@@ -989,7 +1103,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 // Nobody is asked about a file: it would ask the same every time.
                 (Vec::new(), None)
             } else if *own_prices && !typed.is_empty() {
-                let (root, kind) = (paper::vault_dir(), history::bar_kind(resolution)?);
+                let (root, kind) = (paper::vault_dir(), history::time_frame(resolution)?.base());
                 let has = |id: &stockwise_types::InstrumentId| own::has(&root, id, kind);
                 let settled = symbols::settle_own(typed, &has, choose)?;
                 (parse_symbol_list(&settled)?, None)
@@ -1031,7 +1145,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 }
             }
         }
-        Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
+        Some(Command::Signal { action }) => {
+            signals::execute(&cfg, action, own_webhook, format).await
+        }
+        Some(Command::Run {
+            strategy,
+            status: true,
+            ..
+        }) => run_status::show(strategy.as_deref(), format).await,
         Some(Command::Run {
             strategy,
             symbols,
@@ -1039,25 +1160,18 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             resolution,
             size,
             live,
-            yes_live,
             once,
             ..
         }) => {
+            let strategy = strategy.as_deref().unwrap_or_default();
             cfg.risk
                 .validate()
                 .context("risk configuration is invalid")?;
             if *live {
-                if !*yes_live {
-                    bail_rejected!(
-                        "live run blocked: pass `--yes-live` to confirm live execution intent"
-                    );
-                }
-                if cfg.risk.kill_switch_armed {
-                    bail_rejected!("live run blocked: kill switch is armed in risk configuration");
-                }
-            }
-            if *live {
-                return run::live(&cfg, strategy, *yes_live);
+                bail_rejected!(
+                    "`run --live` does not trade: StockWise does not trade with real money. Run it \
+                     without `--live` to use the paper account"
+                );
             }
             let running = async {
                 let file = SymbolFile::given(file.as_deref())?;
@@ -1085,7 +1199,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             };
             let ended = running.await;
             if *once && let Err(e) = &ended {
-                run::tell_failure(strategy, e);
+                run::tell_failure("run --once", strategy, e);
             }
             ended
         }
@@ -1151,10 +1265,23 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 paper::status(&cfg, order_id.as_deref(), format).await
             }
             OrderCommand::Positions => paper::positions(&cfg, format).await,
+            OrderCommand::Trades {
+                strategy,
+                symbols,
+                from,
+                to,
+            } => {
+                let chosen = (strategy.as_deref(), symbols.as_slice());
+                let filter = paper_trades::Filter::new(chosen, from.as_deref(), to.as_deref())?;
+                paper_trades::show(&filter, format)
+            }
             OrderCommand::Currency { symbol, code } => {
                 listed::accept(cfg.currency, symbol, code, format).await
             }
             OrderCommand::Check => kite_order::run(&cfg, format).await,
+            OrderCommand::Confirm { id } => {
+                practice_order::run(&cfg, cli.config.as_deref(), id.as_deref(), format).await
+            }
         },
         Some(Command::Venue { action }) => match action {
             VenueCommand::Ls | VenueCommand::Status { .. } => {
@@ -1191,7 +1318,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let watch = resolve_symbols(&cfg, cli.watch.as_deref())?;
             runtime::run_mcp(&cfg, cli.config.as_deref(), &watch, &transport_norm, *port).await
         }
-        Some(Command::Connect { .. } | Command::Folder) => {
+        Some(Command::Connect { .. } | Command::Folder { .. }) => {
             unreachable!("handled before loading config")
         }
         Some(Command::Alert { .. }) => unreachable!("handled after loading config"),
@@ -1307,10 +1434,11 @@ fn csv_escape(field: &str) -> String {
 /// Format venue status rows as RFC 4180 CSV.
 #[must_use]
 pub fn format_venues_csv(statuses: &[VenueStatus]) -> String {
-    let mut out = String::from("id,market,auth_required,status,backend,login,login_expires_at\n");
+    let mut out =
+        String::from("id,market,auth_required,status,backend,login,login_expires_at,quotes\n");
     for s in statuses {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{}\n",
             csv_escape(s.id),
             csv_escape(s.market),
             s.auth_required,
@@ -1320,6 +1448,7 @@ pub fn format_venues_csv(statuses: &[VenueStatus]) -> String {
             s.login_expires_at
                 .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true))
                 .unwrap_or_default(),
+            csv_escape(s.quotes.unwrap_or_default()),
         ));
     }
     out
@@ -1354,6 +1483,18 @@ fn format_venues_human(statuses: &[VenueStatus]) -> String {
             s.backend,
             login.as_deref().unwrap_or(""),
         ]));
+    }
+    for (n, (id, what)) in statuses
+        .iter()
+        .filter_map(|s| Some((s.id, s.quotes?)))
+        .enumerate()
+    {
+        let start = if n == 0 {
+            "\nQuotes in use: "
+        } else {
+            "               "
+        };
+        out.push_str(&format!("{start}{id} for {what}\n"));
     }
     if statuses.iter().any(|s| s.login.is_some()) {
         out.push_str(
@@ -1429,20 +1570,21 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
         }
         OutputFormat::Csv => {
             println!(
-                "side,symbol,qty,limit,estimated_notional,status,dry_run,cost_model,currency,fill_price,slippage,fees,exit_fees,breakeven_price"
+                "side,symbol,qty,limit,estimated_notional,status,dry_run,cost_model,currency,fill_price,slippage,fees,exit_fees,breakeven_price,size_cost"
             );
             let costs = preview.costs.as_ref().map_or_else(
-                || ",,,,,,".to_string(),
+                || ",,,,,,,".to_string(),
                 |c| {
                     format!(
-                        "{},{},{},{},{},{},{}",
+                        "{},{},{},{},{},{},{},{}",
                         csv_escape(&c.model),
                         c.currency.code(),
                         c.fill_price,
                         c.slippage,
                         c.fees,
                         c.exit_fees,
-                        c.breakeven_price.map(|p| p.to_string()).unwrap_or_default()
+                        c.breakeven_price.map(|p| p.to_string()).unwrap_or_default(),
+                        c.size_cost.map(|c| c.to_string()).unwrap_or_default()
                     )
                 },
             );
@@ -1489,7 +1631,14 @@ fn format_costs(side: &str, c: &CostEstimate) -> String {
     };
     let mut out = format!("  {fill} : {} {ccy}\n", c.fill_price);
     if !c.slippage.is_zero() {
-        out.push_str(&format!("  Slippage      : {} {ccy}\n", c.slippage));
+        let size = match c.size_cost {
+            Some(size) => format!(
+                "{} of it for the size of the order",
+                size.round_dp(4).normalize()
+            ),
+            None => "the size of the order was not checked".into(),
+        };
+        out.push_str(&format!("  Slippage      : {} {ccy}, {size}\n", c.slippage));
     }
     out.push_str(&format!(
         "  Charges       : {} {ccy} ({})\n",
@@ -1653,6 +1802,54 @@ mod tests {
     }
 
     #[test]
+    fn venue_status_shows_which_source_gives_the_quotes() {
+        let keyring = MemoryKeyring::new();
+        let shown = |settings: &str| {
+            let mut statuses = list_venues(&keyring, Utc::now());
+            name_quotes(
+                &mut statuses,
+                &WorkspaceConfig::load_from_str(settings).unwrap(),
+                &keyring,
+            );
+            let text = format_venues_human(&statuses);
+            let at = text.find("\nQuotes in use: ").unwrap();
+            (
+                text[at..].to_string(),
+                serde_json::to_value(&statuses).unwrap(),
+            )
+        };
+        let on = "quotes = \"openalgo\"\n[brokers.openalgo]\nurl = \"http://127.0.0.1:5000\"";
+        let (text, _) = shown("");
+        assert_eq!(text, "\nQuotes in use: keyless_quotes for everything\n");
+        // Chosen, but only the free sources answer: without a key, with one that was saved for another
+        // address, and without an address.
+        let login = |url: &str| format!(r#"{{"api_key":"k","url":"{url}"}}"#);
+        let not_ready = |settings: &str| {
+            let (text, _) = shown(settings);
+            assert!(text.contains("keyless_quotes for everything\n"), "{text}");
+            assert!(text.contains("openalgo for nothing yet"), "{text}");
+        };
+        not_ready(on);
+        keyring
+            .set("venue:openalgo", &login("https://other.example"))
+            .unwrap();
+        not_ready(on);
+        keyring
+            .set("venue:openalgo", &login("http://127.0.0.1:5000"))
+            .unwrap();
+        not_ready("quotes = \"openalgo\"");
+        let (text, json) = shown(on);
+        assert!(text.contains("openalgo for NSE and BSE shares\n"), "{text}");
+        assert!(text.contains("keyless_quotes for everything else, and when openalgo fails\n"));
+        let of = |id: &str| {
+            let all = json.as_array().unwrap();
+            all.iter().find(|v| v["id"] == id).unwrap()["quotes"].clone()
+        };
+        assert_eq!(of("openalgo"), "NSE and BSE shares");
+        assert!(of("zerodha").is_null());
+    }
+
+    #[test]
     fn venue_ls_reports_all_planned_venues_with_keyring_status() {
         let kr = MemoryKeyring::new();
         kr.set("venue:binance", r#"{"key":"k"}"#).unwrap();
@@ -1689,8 +1886,12 @@ mod tests {
         assert_eq!(keyless.status, "keyless");
 
         let csv = format_venues_csv(&statuses);
-        assert!(csv.starts_with("id,market,auth_required,status,backend,login,login_expires_at\n"));
-        assert!(csv.contains("binance,crypto,true,configured,in-memory keyring,,\n"));
+        assert!(
+            csv.starts_with(
+                "id,market,auth_required,status,backend,login,login_expires_at,quotes\n"
+            )
+        );
+        assert!(csv.contains("binance,crypto,true,configured,in-memory keyring,,,\n"));
         assert!(!format_venues_human(&statuses).contains("real accounts"));
     }
 
@@ -1718,7 +1919,7 @@ mod tests {
             csv.contains("dhan,in,true,configured,in-memory keyring,active,2026-12-"),
             "{csv}"
         );
-        assert!(csv.contains("upstox,in,true,configured,in-memory keyring,unknown,\n"));
+        assert!(csv.contains("upstox,in,true,configured,in-memory keyring,unknown,,\n"));
         let json = serde_json::to_value(&statuses).unwrap();
         let row = |id: &str| {
             let rows = json.as_array().unwrap();

@@ -1,8 +1,10 @@
 //! Pure-`Decimal` trading cost models, statutory charge presets, and slippage.
 
+use crate::volume::OrderSize;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use stockwise_types::{Currency, InstrumentId, Money, Price, Qty, Side};
 
 /// Name of [`CostModel::uk_shares`].
@@ -124,6 +126,10 @@ pub struct CostEstimate {
     pub fill_price: Decimal,
     /// Slippage cost against the reference price (zero for limit orders).
     pub slippage: Decimal,
+    /// The part of `slippage` that comes from the size of the order. `None` when it is not known how
+    /// much is traded, and for limit orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_cost: Option<Decimal>,
     /// Itemised, unrounded charges for this order.
     pub charges: Charges,
     /// Total charges for this order, rounded as they are on a fill.
@@ -166,7 +172,31 @@ pub struct CostModel {
     pub dp_small_sale: Option<SmallSale>,
     /// Adverse execution slippage in basis points (`1 bp = 0.01%`).
     pub slippage_bps: Decimal,
+    /// What the size of a paper order adds to the slippage. `None` when size does not count or cannot be
+    /// judged; a backtest has [`crate::FillModel`] for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<OrderSize>,
+    /// The exchange charge from a day on. [`Self::at`] settles it when an order is placed, so the charges
+    /// saved with an order never have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_change: Option<ExchangeChange>,
 }
+
+/// A new exchange charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeChange {
+    /// The first moment it counts, in UTC nanoseconds.
+    pub from_ns: i64,
+    /// Percent of turnover, instead of [`CostModel::exchange_pct`].
+    pub pct: Decimal,
+}
+
+/// 1 January 2027 in India, from which BSE takes 300 and no longer 375 rupees per crore on each side. BSE's
+/// notice 20261217-21 names groups A, B, E, F, FC, G, GC, NS, NT, W and T, and changes no other one.
+const BSE_2027: ExchangeChange = ExchangeChange {
+    from_ns: 1_798_741_800 * 1_000_000_000,
+    pct: dec!(0.003),
+};
 
 /// Whose charges a trade pays: the `charges` setting. Every order and backtest asks this for its
 /// cost model, so that the same trade costs the same in all of them.
@@ -239,8 +269,9 @@ impl PriceList {
 }
 
 /// What the exchange of an Indian share takes, in percent of each trade, with its investor protection
-/// fund. `None` for any other listing. BSE takes more in some share groups, which the symbol does not tell.
-fn exchange_pct(instrument: &InstrumentId) -> Option<Decimal> {
+/// fund, and what it takes from a later day on. `None` for any other listing. BSE takes more in some share
+/// groups, which the symbol does not tell.
+fn exchange_charge(instrument: &InstrumentId) -> Option<(Decimal, Option<ExchangeChange>)> {
     if !instrument.is_indian_market() {
         return None;
     }
@@ -248,7 +279,11 @@ fn exchange_pct(instrument: &InstrumentId) -> Option<Decimal> {
     let symbol = name.symbol();
     let bse =
         symbol.ends_with(".BO") || symbol.starts_with("^BSE") || name.venue().starts_with("BSE");
-    Some(if bse { dec!(0.00375) } else { dec!(0.00307) })
+    Some(if bse {
+        (dec!(0.00375), Some(BSE_2027))
+    } else {
+        (dec!(0.00307), None)
+    })
 }
 
 /// The most that `budget` buys at `price` in steps of `step`, with what `fee` says that a quantity costs.
@@ -288,6 +323,17 @@ pub(crate) fn most_payable(
 }
 
 impl CostModel {
+    /// The charges of an order placed at `ns`: those that count on that day, whatever comes later.
+    #[must_use]
+    pub fn at(&self, ns: i64) -> Self {
+        let changed = self.exchange_change.filter(|new| ns >= new.from_ns);
+        Self {
+            exchange_pct: changed.map_or(self.exchange_pct, |new| new.pct),
+            exchange_change: None,
+            ..self.clone()
+        }
+    }
+
     /// Zero-cost, zero-slippage model.
     #[must_use]
     pub fn none() -> Self {
@@ -303,6 +349,8 @@ impl CostModel {
             dp_per_sell: Decimal::ZERO,
             dp_small_sale: None,
             slippage_bps: Decimal::ZERO,
+            size: None,
+            exchange_change: None,
         }
     }
 
@@ -325,6 +373,8 @@ impl CostModel {
             dp_per_sell: dec!(15.93),
             dp_small_sale: None,
             slippage_bps: dec!(5),
+            size: None,
+            exchange_change: None,
         }
     }
 
@@ -352,11 +402,12 @@ impl CostModel {
     /// some share groups, which the symbol does not tell.
     #[must_use]
     pub fn zerodha(instrument: &InstrumentId, intraday: bool) -> Option<Self> {
-        let exchange_pct = exchange_pct(instrument)?;
+        let (exchange_pct, exchange_change) = exchange_charge(instrument)?;
         Some(if intraday {
             Self {
                 name: "zerodha-intraday".into(),
                 exchange_pct,
+                exchange_change,
                 ..Self::in_intraday()
             }
         } else {
@@ -364,6 +415,7 @@ impl CostModel {
                 name: "zerodha-delivery".into(),
                 brokerage: Brokerage::default(),
                 exchange_pct,
+                exchange_change,
                 dp_per_sell: dec!(15.34),
                 ..Self::in_delivery()
             }
@@ -384,7 +436,7 @@ impl CostModel {
     ///   protection fund. The price page names the whole and the fund, which is not added a second time.
     #[must_use]
     pub fn groww(instrument: &InstrumentId, intraday: bool) -> Option<Self> {
-        let exchange_pct = exchange_pct(instrument)?;
+        let (exchange_pct, exchange_change) = exchange_charge(instrument)?;
         let brokerage = Brokerage {
             flat: Some(dec!(20)),
             pct: Some(dec!(0.1)),
@@ -398,6 +450,7 @@ impl CostModel {
                 name: "groww-intraday".into(),
                 brokerage,
                 exchange_pct,
+                exchange_change,
                 ..Self::in_intraday()
             }
         } else {
@@ -405,6 +458,7 @@ impl CostModel {
                 name: "groww-delivery".into(),
                 brokerage,
                 exchange_pct,
+                exchange_change,
                 dp_per_sell: dec!(23.60),
                 dp_small_sale: Some(SmallSale {
                     under: dec!(100),
@@ -501,6 +555,19 @@ impl CostModel {
             return Some(default);
         }
         (default == Self::in_delivery()).then(Self::in_intraday)
+    }
+
+    /// The model with the slippage that a market order for `qty` pays, its size included.
+    #[must_use]
+    pub fn for_size(&self, qty: Qty) -> Cow<'_, Self> {
+        match &self.size {
+            None => Cow::Borrowed(self),
+            Some(size) => Cow::Owned(Self {
+                slippage_bps: self.slippage_bps + size.impact_bps(qty),
+                size: None,
+                ..self.clone()
+            }),
+        }
     }
 
     /// Whether these are the charges of an Indian intraday trade.
@@ -659,7 +726,7 @@ impl CostModel {
             return None;
         }
         let fill = if is_market {
-            self.try_fill_price(side, price)?
+            self.for_size(qty).try_fill_price(side, price)?
         } else {
             price
         };
@@ -669,6 +736,14 @@ impl CostModel {
             .checked_sub(price.as_decimal())?
             .abs()
             .checked_mul(q)?;
+        let size_cost = match self.size.as_ref().filter(|_| is_market) {
+            None => None,
+            Some(_) => {
+                let small = self.try_fill_price(side, price)?;
+                let added = fill_price.checked_sub(small.as_decimal())?.abs();
+                Some(added.checked_mul(q)?.normalize())
+            }
+        };
         let exit_side = match side {
             Side::Buy => Side::Sell,
             Side::Sell => Side::Buy,
@@ -723,6 +798,7 @@ impl CostModel {
             currency,
             fill_price: fill_price.normalize(),
             slippage: slippage.normalize(),
+            size_cost,
             charges: self.checked_charges(side, turnover)?,
             fees,
             exit_fees,
@@ -760,6 +836,41 @@ impl CostModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_estimate_names_what_the_size_adds_to_a_market_order_only() {
+        let bar = |close: Decimal| stockwise_types::Bar {
+            instrument: "AAPL".parse().unwrap(),
+            open_ts_ns: 0,
+            close_ts_ns: 1,
+            open: Price::try_new(dec!(100)).unwrap(),
+            high: Price::try_new(close).unwrap(),
+            low: Price::try_new(dec!(100)).unwrap(),
+            close: Price::try_new(close).unwrap(),
+            volume: dec!(10000),
+        };
+        // One day that moved 2%. 400 of 10,000 shares are 4%, and the root of that is 0.2.
+        let model = CostModel {
+            size: OrderSize::from_bars(&[bar(dec!(102))]),
+            ..CostModel::us_zero()
+        };
+        let estimate = |model: &CostModel, market| {
+            let (price, qty) = (Price::try_new(dec!(100)).unwrap(), Qty::new(dec!(400)));
+            model
+                .estimate_order(Side::Buy, price, qty, Currency::USD, market)
+                .unwrap()
+        };
+        let sized = estimate(&model, true);
+        assert_eq!(sized.fill_price, dec!(100.45));
+        assert_eq!(
+            (sized.slippage, sized.size_cost),
+            (dec!(180), Some(dec!(160)))
+        );
+        let limit = estimate(&model, false);
+        assert_eq!((limit.slippage, limit.size_cost), (dec!(0), None));
+        let unknown = estimate(&CostModel::us_zero(), true);
+        assert_eq!((unknown.slippage, unknown.size_cost), (dec!(20), None));
+    }
 
     #[test]
     fn the_most_a_budget_buys_counts_charges_and_rebates_and_never_panics() {
@@ -1096,7 +1207,7 @@ mod tests {
                 .charges(side, dec!(100_000))
                 .total()
         };
-        // Per 100,000: STT 100, stamp 15, exchange 3.07 (BSE 3.75), SEBI 0.10, GST 18% of the
+        // Per 100,000: STT 100, stamp 15, exchange 3.07 (BSE 3.75 until 2026), SEBI 0.10, GST 18% of the
         // last two and of brokerage, depository 15.34.
         assert_eq!(total("NSE:INFY", false, Side::Buy), dec!(118.7406));
         assert_eq!(total("NSE:INFY", false, Side::Sell), dec!(119.0806));
@@ -1109,7 +1220,7 @@ mod tests {
 
     /// Worked out by hand from Groww's price list, for one order of each value. STT is 0.1% each way, or
     /// 0.025% of an intraday sale; stamp duty is 0.015% or 0.003% of a buy; the exchange takes 0.00307%
-    /// (BSE 0.00375%) and SEBI 0.0001%. GST is 18% of brokerage, exchange and SEBI, and inside `dp`.
+    /// (BSE 0.00375% until 2026) and SEBI 0.0001%. GST is 18% of brokerage, exchange and SEBI, and inside `dp`.
     #[test]
     fn groww_charges_match_its_price_list() {
         let cost = |symbol: &str, intraday, side, value| {
@@ -1304,6 +1415,81 @@ mod tests {
         assert_eq!(estimate(Side::Sell).unwrap().note, None);
     }
 
+    /// BSE takes 300 rupees per crore from 1 January 2027, and 375 before. Worked out by hand for 100,000 rupees:
+    /// 0.75 rupees less, and 18% GST on them.
+    #[test]
+    fn bse_takes_less_from_new_year_2027_in_india() {
+        let ns = |time: &str| {
+            let at = chrono::DateTime::parse_from_rfc3339(time).unwrap();
+            at.timestamp_nanos_opt().unwrap()
+        };
+        let total = |list: PriceList, symbol: &str, intraday, side, time: &str| {
+            let model = list.for_order(&symbol.parse().unwrap(), intraday).unwrap();
+            model.at(ns(time)).charges(side, dec!(100_000)).total()
+        };
+        let last = "2026-12-31T23:59:59.999999999+05:30";
+        let first = "2027-01-01T00:00:00+05:30";
+        assert_eq!(ns(first) - ns(last), 1);
+        for (list, side, intraday, before, after) in [
+            (
+                PriceList::Zerodha,
+                Side::Buy,
+                false,
+                dec!(119.543),
+                dec!(118.658),
+            ),
+            (
+                PriceList::Zerodha,
+                Side::Sell,
+                false,
+                dec!(119.883),
+                dec!(118.998),
+            ),
+            (
+                PriceList::Zerodha,
+                Side::Buy,
+                true,
+                dec!(31.143),
+                dec!(30.258),
+            ),
+            (
+                PriceList::Groww,
+                Side::Buy,
+                false,
+                dec!(143.143),
+                dec!(142.258),
+            ),
+            (
+                PriceList::Groww,
+                Side::Sell,
+                true,
+                dec!(53.143),
+                dec!(52.258),
+            ),
+        ] {
+            for symbol in ["BSE:SBIN", "SBIN.BO", "500325.BO"] {
+                let paid = |time| total(list, symbol, intraday, side, time);
+                assert_eq!(paid("2026-12-31T10:00:00+05:30"), before, "{symbol}");
+                assert_eq!(paid(last), before, "{symbol}");
+                assert_eq!(paid(first), after, "{symbol}");
+                assert_eq!(paid("2030-06-03T10:00:00+05:30"), after, "{symbol}");
+            }
+            let nse = |time| total(list, "INFY.NS", intraday, side, time);
+            assert_eq!(nse(last), nse(first));
+        }
+        // The usual models know nothing of it.
+        let usual = CostModel::for_instrument(&"SBIN.BO".parse().unwrap());
+        assert_eq!(usual.at(ns(first)), usual);
+        // What is saved with an order is settled, and reads as it always did.
+        let model = CostModel::zerodha(&"SBIN.BO".parse().unwrap(), false).unwrap();
+        for time in [last, first] {
+            let settled = model.at(ns(time));
+            assert_eq!(settled.at(ns(first)), settled);
+            let saved = serde_json::to_string(&settled).unwrap();
+            assert!(!saved.contains("exchange_change"), "{saved}");
+        }
+    }
+
     #[test]
     fn a_price_list_covers_its_own_market_and_leaves_the_rest_alone() {
         let id = |sym: &str| sym.parse::<InstrumentId>().unwrap();
@@ -1320,6 +1506,8 @@ mod tests {
             let model = zerodha.for_instrument(&id(sym));
             assert_eq!(model.name, "zerodha-delivery", "{sym}");
             assert_eq!(model.exchange_pct, exchange_pct, "{sym}");
+            let bse = exchange_pct == dec!(0.00375);
+            assert_eq!(model.exchange_change, bse.then_some(BSE_2027), "{sym}");
             let intraday = zerodha.for_order(&id(sym), true).unwrap();
             assert_eq!(intraday.name, "zerodha-intraday", "{sym}");
             assert!(intraday.is_intraday() && !model.is_intraday());

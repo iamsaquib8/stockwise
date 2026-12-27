@@ -2,13 +2,14 @@
 //! apart from downloaded ones, see [`OwnPrices`].
 
 use crate::cli::error::bail_invalid;
-use crate::cli::history::{bar_kind, day_of, now_ns};
+use crate::cli::history::{bar_kind, now_ns};
+use crate::cli::report::short;
 use crate::cli::{OutputFormat, YesNo, bhavcopy, runtime, symbols};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 use stockwise_types::{Bar, InstrumentId, QuoteUnit};
-use stockwise_vault::{BadRow, CsvBars, OwnPrices, SegmentKind, read_bars_csv};
-use stockwise_venues::history::without_hole;
+use stockwise_vault::{BadRow, CsvBars, OwnPrices, SegmentKind, VaultError, read_bars_csv};
+use stockwise_venues::history::{session_date, without_hole};
 
 /// Where the prices of a backtest are from, for a reader.
 pub const LABEL: &str = "your own file";
@@ -126,10 +127,10 @@ pub fn import(vault_root: &Path, asked: Import<'_>, format: OutputFormat) -> Res
          test on them: stockwise backtest sma-cross --symbols {}{} --own-prices",
         read.bars.len(),
         bars_name(kind),
-        day_of(first.open_ts_ns),
-        day_of(last.open_ts_ns),
+        session_date(&id, first.open_ts_ns),
+        session_date(&id, last.open_ts_ns),
         if adjusted { "" } else { "not " },
-        id.symbol(),
+        short(&id.to_string()),
         resolution_flag(kind),
     );
     runtime::emit_segments(format, &segments, &summary)
@@ -159,17 +160,28 @@ pub fn load_bars(
         bail_invalid!(
             "you have no {} of {id} of your own; load a file with `stockwise vault import {} <FILE> --split-adjusted <yes|no>{}`",
             bars_name(kind),
-            id.symbol(),
+            short(&id.to_string()),
             resolution_flag(kind)
         );
     };
     let start = from.map_or(i64::MIN, |from| from.saturating_sub(lead_ns));
-    let mut bars = own
-        .vault()
-        .read_bars(id, kind, start, to.unwrap_or(i64::MAX))
-        .with_context(|| {
-            format!("cannot read your own prices of {id}; load the file again with `--replace`")
-        })?;
+    let range = (start, to.unwrap_or(i64::MAX));
+    let read = || {
+        // Reading alone does not notice a changed header, such as another number of decimals.
+        let damaged = own.vault().damaged(id, kind)?;
+        if let Some(month) = damaged.into_iter().find(|d| d.touches(range)) {
+            bail!("the saved file for {} is damaged or gone", month.period);
+        }
+        Ok(own.vault().read_bars(id, kind, range.0, range.1)?)
+    };
+    let mut bars = read().map_err(|e| {
+        // Loading the file again would delete one that only a newer StockWise can read.
+        let advice = match e.downcast_ref() {
+            Some(VaultError::NewerSegment(_)) => "",
+            _ => "; load the file again with `--replace`",
+        };
+        e.context(format!("cannot read your own prices of {id}{advice}"))
+    })?;
     if let Some(from) = from {
         bars.drain(..without_hole(&bars, from, kind));
     }

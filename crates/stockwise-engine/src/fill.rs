@@ -158,7 +158,7 @@ pub fn match_waiting(
 }
 
 /// Buyers pay the ask and sellers get the bid, or the last price when the quote has neither.
-fn tick_price(tick: &Tick, side: Side) -> Price {
+pub(crate) fn tick_price(tick: &Tick, side: Side) -> Price {
     match side {
         Side::Buy => tick.ask,
         Side::Sell => tick.bid,

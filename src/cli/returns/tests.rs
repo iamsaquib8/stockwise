@@ -321,6 +321,7 @@ async fn when_nothing_can_be_measured_no_zero_stands_for_it() {
     ] {
         assert_eq!(out[field], Value::Null, "{field}");
     }
+    assert_eq!(out["charges"]["total"], Value::Null);
 }
 
 #[tokio::test]
@@ -535,4 +536,89 @@ async fn the_report_gives_no_advice_and_no_promise() {
     for word in ["should", "will earn", "expect", "recommend", "guarantee"] {
         assert!(!text.contains(word), "`{word}` in:\n{text}");
     }
+}
+
+/// Add the trades of Zerodha to `folder`, without charges, as its tradebook has none.
+fn add_zerodha(folder: &Path, trades: &[Value]) {
+    let mut trades = trades.to_vec();
+    for trade in &mut trades {
+        trade["charges"] = Value::Null;
+    }
+    let file = json!({"format": 1, "broker": "zerodha", "trades": trades});
+    std::fs::write(folder.join("zerodha-trades.json"), file.to_string()).unwrap();
+}
+
+/// One buy in two parts, a sale in three, and one more sale on the next day.
+fn in_parts() -> [Value; 6] {
+    [
+        line("TCS.NS", "2025-01-01", "buy", "6", "600"),
+        line("TCS.NS", "2025-01-01", "buy", "4", "400"),
+        line("TCS.NS", "2025-07-01", "sell", "1", "150"),
+        line("TCS.NS", "2025-07-01", "sell", "2", "300"),
+        line("TCS.NS", "2025-07-01", "sell", "1", "150"),
+        line("TCS.NS", "2025-07-02", "sell", "1", "150"),
+    ]
+}
+
+#[tokio::test]
+async fn zerodha_takes_the_depository_charge_once_for_a_share_and_day() {
+    let folder = folder("zerodha", &[]);
+    std::fs::remove_file(folder.join("groww-trades.json")).unwrap();
+    add_zerodha(&folder, &in_parts());
+    let report = report(
+        &Feed::default(),
+        &folder,
+        Some(day("2026-01-01")),
+        ns(day("2026-12-24")),
+    )
+    .await;
+    std::fs::remove_dir_all(&folder).unwrap();
+    let report = report.unwrap();
+    let r = &report.returns;
+    // Worked out apart from the program, on each day's money, no brokerage:
+    // bought for 1,000: tax 1, stamp duty 0.15, exchange and SEBI 0.0317, 18% GST on these two: 1.19.
+    // sold for 600: tax 0.60, exchange and SEBI 0.01902, GST, depository 15.34: 15.96.
+    // sold for 150: tax 0.15, exchange and SEBI 0.004755, GST, depository 15.34: 15.50.
+    assert_eq!(r.charges, dec!(32.65));
+    assert_eq!((r.trades, r.charges_estimated), (6, 6));
+    assert_eq!((r.paid_in, r.taken_out), (dec!(1001.19), dec!(718.54)));
+    assert_eq!((r.value, r.profit), (dec!(750), dec!(467.35)));
+    let text = show::text(&report);
+    assert!(text.contains("no charges for 6 of 6 trades"), "{text}");
+    assert!(
+        text.contains("your Zerodha holdings are not imported"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_share_held_at_two_brokers_is_one_share_with_the_charges_of_each() {
+    let mut at_groww = line("TCS.NS", "2025-01-01", "buy", "10", "1000");
+    at_groww["charges"] = Value::Null;
+    let folder = folder("both", &[at_groww]);
+    add_zerodha(&folder, &in_parts());
+    let (feed, now) = (Feed::default(), ns(day("2026-12-24")));
+    let to = Some(day("2026-01-01"));
+    let both = report(&feed, &folder, to, now).await.unwrap();
+    // The holdings of each broker are compared with its own trades only.
+    add_holdings(&folder, &[("TCS.NS", "10")], None);
+    let agrees = report(&feed, &folder, to, now).await.unwrap();
+    add_holdings(&folder, &[("TCS.NS", "15")], None);
+    let differs = report(&feed, &folder, to, now).await.unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    let r = &both.returns;
+    assert_eq!(
+        (r.shares.len(), r.shares[0].qty, r.trades),
+        (1, dec!(15), 7)
+    );
+    // 7.09 at Groww and 32.65 at Zerodha, as worked out in the tests of each.
+    assert_eq!((r.charges, r.value), (dec!(39.74), dec!(2250)));
+    assert_eq!(agrees.returns.shares[0].qty, dec!(15));
+    let text = show::text(&agrees);
+    assert!(text.contains("your Zerodha holdings are not"), "{text}");
+    assert!(!text.contains("your Groww holdings are not"), "{text}");
+    // Then nobody knows which trades are missing, so the whole share is left out.
+    assert!(differs.returns.shares.is_empty());
+    assert_eq!(differs.returns.left_out[0].share, "TCS.NS");
 }

@@ -17,9 +17,15 @@ noticed. Shares in India only, in rupees.
 
 - **Profit** is what the shares are worth now, plus what you sold for, plus dividends, less what you put in.
   Charges are taken off.
-- **Charges** come from your broker's file. When the file has none, StockWise estimates them with the
-  [delivery charges of that broker](methodology.md#what-is-assumed-for-groww) and says for how many trades. It
-  uses today's price list for old trades too.
+- **Charges** come from your broker's file. The files of Groww and Zerodha have none, so StockWise estimates them
+  with the [delivery charges of that broker](methodology.md#costs) and says for how many trades. It
+  uses today's price list for old trades too. Only the [new charge of BSE](methodology.md#costs) from 1 January
+  2027 goes by the day of the trade. Zerodha's [price list](https://zerodha.com/charges) has the depository
+  charge "per scrip" and for any quantity. StockWise counts it once for each share and day on which you sold it,
+  however many trades that took.
+- **Trades at two brokers are counted together.** The same share at both is one line, and each trade has the charges of
+  its own broker. When the holdings of one broker do not fit its trades, the share is left out for both. A share that
+  you traded only on BSE at one broker and on NSE at the other shows as two lines.
 - **The yearly return is money-weighted**, like `XIRR` in a spreadsheet: money that was in for longer counts
   for more. A year has 365 days.
 - **There is no yearly return for less than a year.** Only days on which you held shares count: ten days this

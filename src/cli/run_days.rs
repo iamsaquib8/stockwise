@@ -55,6 +55,8 @@ pub(super) struct Kept {
     pub(super) state: Option<Value>,
     /// Orders that waited then, by their id in the account, with their share.
     pub(super) orders: BTreeMap<String, InstrumentId>,
+    /// How many fills of each of these the strategy had heard of. `state` has them already.
+    pub(super) told_fills: BTreeMap<String, usize>,
     /// The order of the account's last fill then. Another account does not have it.
     pub(super) last_fill: Option<String>,
 }
@@ -88,7 +90,8 @@ fn file_name(text: &str) -> String {
     out
 }
 
-fn open_lock(path: &Path) -> std::io::Result<File> {
+/// Open the lock file at `path`, and create it if there is none.
+pub(super) fn open_lock(path: &Path) -> std::io::Result<File> {
     match private_fs::create_new(path) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => OpenOptions::new().write(true).open(path),
         created => created,

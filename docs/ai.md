@@ -1,8 +1,8 @@
 # MCP and AI hosts
 
 `stockwise mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server. It lets an
-AI assistant read market data, run backtests and place **paper** orders. It has no tool that
-places a live order.
+AI assistant read market data, run backtests and place **paper** orders. It has no tool that sends an
+order to a broker.
 
 ## Connect
 
@@ -54,7 +54,17 @@ There are 16 tools, grouped here by what they change.
 | Changes the paper account | `get_paper_positions` (corrects splits and fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
 
-There is no live order tool.
+No tool sends an order to a broker.
+
+A tool that fails answers with `isError`, a `message` and a `code`, the same codes as
+[`--json` errors](commands.md#options-for-every-command), such as `not_found` for a share that
+the price feed does not have. `error` repeats the message for apps that read it there.
+
+A refused order can come in two ways, so an app has to look for both. `place_paper_order` answers with a `Rejected`
+`event` and its reason when the order reached the paper account and a limit blocked it. It answers with an error and
+the code `rejected` when the order could not even be checked, for example because a holding has no price.
+`preview_order` says `allowed: false` with a `reject_reason` instead of the event. `stage_practice_order` always
+gives the error.
 
 `run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
 `AAPL,MSFT,JNJ,JPM`. Several symbols share one account and must trade in one currency. This is also how
@@ -78,6 +88,22 @@ differences are left:
 backtest, with the numbers of `stockwise compare`
 ([paper trading](paper.md#compare-run-with-its-backtest)). It lists the newest 50 trades that only one of
 them made, and counts all. It only reads the paper account.
+
+### Orders for your Alpaca practice account
+
+These three tools are there only when you add `alpaca = true` under `[practice_orders]` to your settings file,
+and never over HTTP. The account has no real money. See
+[how to set it up](brokers.md#your-alpaca-practice-account).
+
+| Tool | What it does |
+|---|---|
+| `stage_practice_order` | Prepares an order and sends nothing. It answers with the amount, the charges, the last price and what your risk limits say |
+| `list_practice_orders` | Orders that wait for you, and what became of earlier ones |
+| `cancel_practice_order` | Withdraws an order that you have not confirmed |
+
+Only you can send one, by typing a code that `stockwise order confirm` shows in your terminal. The assistant never
+gets that code. An assistant that can also run programs on your computer can start that command itself and read
+the code: nothing in StockWise can prevent that.
 
 ## Resources
 

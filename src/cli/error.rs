@@ -2,9 +2,8 @@
 
 use clap::error::ErrorKind;
 use serde_json::json;
-use stockwise_engine::EngineError;
-use stockwise_types::{InstrumentId, TypesError, folders::FolderError};
-use stockwise_venues::VenueError;
+use stockwise_mcp::io_code;
+use stockwise_types::InstrumentId;
 
 use super::config::ConfigError;
 
@@ -45,47 +44,6 @@ macro_rules! bail_invalid {
 
 pub(crate) use {bail_invalid, bail_rejected};
 
-fn engine_code(err: &EngineError) -> &'static str {
-    match err {
-        EngineError::RiskRejected { .. }
-        | EngineError::InsufficientCash { .. }
-        | EngineError::ShortNotAllowed(_)
-        | EngineError::CurrencyChanged(_)
-        | EngineError::SplitUnknown
-        | EngineError::LiveNotConfirmed => "rejected",
-        EngineError::Types(_)
-        | EngineError::InvalidParameter { .. }
-        | EngineError::InvalidStrategySpec(_)
-        | EngineError::TomlInlineParse(_)
-        | EngineError::TomlParse { .. } => "invalid_input",
-        EngineError::OrderNotFound(_) => "not_found",
-        EngineError::Io { source, .. } | EngineError::PaperFolder { source, .. } => io_code(source),
-        EngineError::PaperCopy { .. } => "io",
-        EngineError::VenueError(_) => "venue",
-        _ => "error",
-    }
-}
-
-fn venue_code(err: &VenueError) -> &'static str {
-    match err {
-        VenueError::AuthMissing(_) | VenueError::Secret(_) => "auth",
-        VenueError::Disconnected(_) | VenueError::Timeout(_) => "network",
-        VenueError::RateLimited { .. } => "rate_limited",
-        VenueError::Rejected { .. } => "rejected",
-        VenueError::Unsupported(_) => "invalid_input",
-        VenueError::NotFound(_) => "not_found",
-        _ => "venue",
-    }
-}
-
-fn io_code(err: &std::io::Error) -> &'static str {
-    if err.kind() == std::io::ErrorKind::NotFound {
-        "not_found"
-    } else {
-        "io"
-    }
-}
-
 /// Stable code from the first typed error in the chain; untyped failures are `"error"`.
 fn error_code(err: &anyhow::Error) -> &'static str {
     err.chain()
@@ -95,25 +53,15 @@ fn error_code(err: &anyhow::Error) -> &'static str {
                     CliError::Rejected(_) => "rejected",
                     CliError::InvalidInput(_) | CliError::NotInFiles { .. } => "invalid_input",
                 })
-            } else if let Some(e) = e.downcast_ref::<VenueError>() {
-                Some(venue_code(e))
-            } else if let Some(e) = e.downcast_ref::<EngineError>() {
-                Some(engine_code(e))
-            } else if let Some(e) = e.downcast_ref::<std::io::Error>() {
-                Some(io_code(e))
-            } else if let Some(e) = e.downcast_ref::<FolderError>() {
+            } else if let Some(e) = e.downcast_ref::<ConfigError>() {
                 Some(match e {
-                    FolderError::NotAFullPath { .. } => "invalid_input",
-                    FolderError::NotWritable { .. } => "io",
+                    ConfigError::Io(e) => io_code(e),
+                    _ => "invalid_input",
                 })
-            } else if let Some(ConfigError::Io(e)) = e.downcast_ref::<ConfigError>() {
-                Some(io_code(e))
+            } else if e.is::<chrono::ParseError>() {
+                Some("invalid_input")
             } else {
-                (e.is::<ConfigError>()
-                    || e.is::<TypesError>()
-                    || e.is::<rust_decimal::Error>()
-                    || e.is::<chrono::ParseError>())
-                .then_some("invalid_input")
+                stockwise_mcp::error_code(e)
             }
         })
         .unwrap_or("error")
@@ -127,6 +75,11 @@ fn render(code: &str, message: &str) -> String {
 #[must_use]
 pub fn json_error(err: &anyhow::Error) -> String {
     render(error_code(err), &format!("{err:#}"))
+}
+
+/// The same failure as an answer of the AI server.
+pub(super) fn for_ai(err: &anyhow::Error) -> stockwise_mcp::ToolError {
+    stockwise_mcp::ToolError::new(error_code(err), format!("{err:#}"))
 }
 
 /// One-line JSON for arguments clap refused, without its usage and help hints.
@@ -148,6 +101,8 @@ mod tests {
     use super::*;
     use anyhow::Context;
     use clap::Parser;
+    use stockwise_engine::EngineError;
+    use stockwise_venues::VenueError;
 
     fn parse(line: &str) -> (String, String) {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();

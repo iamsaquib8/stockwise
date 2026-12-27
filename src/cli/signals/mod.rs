@@ -1,29 +1,38 @@
 //! `stockwise signal`: what the rule the user chose says about each share today, and how good it has
 //! been on it.
 
+mod list;
+mod log;
 mod output;
+mod past;
 mod prices;
+mod scored;
+mod tell;
 
+use crate::cli::alerts::Courier;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::exchange_time::{hours_known, time_zone};
 use crate::cli::history::{DAY_NS, date_range, now_ns};
 use crate::cli::symbol_file::SymbolFile;
-use crate::cli::{OutputFormat, paper, report, symbols};
-use anyhow::{Context, Result, bail};
+use crate::cli::{OutputFormat, paper, report, run, symbols};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::DateTime;
-use clap::{ArgGroup, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
+use list::Wanted;
+pub(super) use log::log_path;
+use log::{IS_OTHER_PERIOD, NOT_ASKED, keep, leave_out};
 use prices::{Prices, is_weekend, load};
 use std::path::PathBuf;
 use std::slice::from_ref;
 use stockwise_engine::benchmark::market_index;
 use stockwise_engine::{
-    Answer, DEFAULT_ORDER_QTY, PriceList, ShareSignal, StrategyKind, TomlStrategySpec,
-    resolve_strategy_spec, test_share,
+    Answer, DEFAULT_ORDER_QTY, LogEntry, PriceList, Saved, ShareSignal, SignalLog, StrategyKind,
+    TomlStrategySpec, resolve_strategy_spec, test_share,
 };
 use stockwise_types::{Bar, InstrumentId, Qty};
 use stockwise_vault::Vault;
-use stockwise_venues::{Backup, Instead, KeylessRouter, MarketFeed};
+use stockwise_venues::{Backup, Instead, KeylessRouter, MarketFeed, route_venue};
 
 /// How far back a rule is tested: 5 years.
 const TESTED_DAYS: i64 = 1826;
@@ -33,27 +42,57 @@ const MAX_SHARES: usize = 100;
 #[derive(Debug, Clone, Subcommand)]
 pub enum SignalCommand {
     /// Show what your rule says about each share after its last finished day, and how good the rule
-    /// has been on it.
-    #[command(
-        after_help = "Example: stockwise signal check sma-cross --symbols AAPL,INFY.NS",
-        group(ArgGroup::new("shares").required(true).args(["symbols", "group", "file"]))
-    )]
-    Check {
-        /// A built-in name such as `sma-cross`, or a `.toml` rule file.
-        strategy: String,
-        /// Shares to check, comma separated.
+    /// has been on it. Every answer is saved in your signal log.
+    #[command(after_help = "Example: stockwise signal check sma-cross --symbols AAPL,INFY.NS")]
+    Check(CheckArgs),
+    /// Show the saved signals, newest first. Nothing changes or deletes them.
+    #[command(after_help = "Example: stockwise signal list --symbols INFY.NS --all")]
+    List {
+        /// Only these shares, comma separated.
         #[arg(long, value_delimiter = ',')]
         symbols: Vec<String>,
-        /// Check the shares of this group in `stockwise.toml`.
-        #[arg(long, value_name = "NAME")]
-        group: Option<String>,
-        /// Check the shares in this text file: one on each line, or several with commas.
-        #[arg(long, value_name = "LIST")]
-        file: Option<PathBuf>,
-        /// First day to test (`YYYY-MM-DD`). Default: 5 years ago.
+        /// Only this rule with the settings it has now: a built-in name or a `.toml` rule file.
         #[arg(long)]
-        from: Option<String>,
+        strategy: Option<String>,
+        /// Also the checks that said HOLD or OUT, not only ENTER and EXIT.
+        #[arg(long)]
+        all: bool,
     },
+    /// Show how the saved signals turned out after 20 trading days, against ordinary days of the same
+    /// shares.
+    #[command(after_help = "Example: stockwise signal score --strategy sma-cross")]
+    Score {
+        /// Only this rule with the settings it has now: a built-in name or a `.toml` rule file.
+        #[arg(long)]
+        strategy: Option<String>,
+    },
+}
+
+/// What `signal check` is asked for.
+#[derive(Debug, Clone, Args)]
+#[command(group(ArgGroup::new("shares").required(true).args(["symbols", "group", "file"])))]
+pub struct CheckArgs {
+    /// A built-in name such as `sma-cross`, or a `.toml` rule file.
+    strategy: String,
+    /// Shares to check, comma separated.
+    #[arg(long, value_delimiter = ',')]
+    symbols: Vec<String>,
+    /// Check the shares of this group in `stockwise.toml`.
+    #[arg(long, value_name = "NAME")]
+    group: Option<String>,
+    /// Check the shares in this text file: one on each line, or several with commas.
+    #[arg(long, value_name = "LIST")]
+    file: Option<PathBuf>,
+    /// First day to test (`YYYY-MM-DD`). Default: 5 years ago. Such a check is not saved.
+    #[arg(long)]
+    from: Option<String>,
+    /// Do not save the answers in your signal log.
+    #[arg(long)]
+    no_log: bool,
+    /// Send one message to the targets of `notify` when your rule changed to ENTER or EXIT since the last
+    /// saved check, or has no answer. The same day is not told twice.
+    #[arg(long, conflicts_with_all = ["no_log", "from"])]
+    tell_changes: bool,
 }
 
 /// A check that can start.
@@ -77,9 +116,17 @@ pub(super) struct Row {
     pub instead: Option<Instead>,
     /// Whether the market has opened since the last finished day. `None` when its hours are not known.
     pub opened_since: Option<bool>,
+    /// What became of the answer in the signal log, or why it was not saved. `None` without an answer.
+    pub saved: Option<Result<Saved, &'static str>>,
 }
 
 impl Row {
+    /// The source of the prices, for machines.
+    fn source(&self) -> &str {
+        let other = self.instead.as_ref().map(|instead| instead.source.as_str());
+        other.unwrap_or_else(|| route_venue(&self.id))
+    }
+
     /// The test behind an answer, or the reason for NO ANSWER.
     fn tested(&self) -> Result<&ShareSignal, &str> {
         match &self.signal {
@@ -106,22 +153,118 @@ impl Row {
 }
 
 /// Execute `stockwise signal …`.
-pub(crate) async fn run(
+pub(crate) async fn execute(
     cfg: &WorkspaceConfig,
     action: &SignalCommand,
+    webhook: Option<String>,
     format: OutputFormat,
 ) -> Result<()> {
+    match action {
+        SignalCommand::Check(args) => run_check(cfg, args, webhook, format).await,
+        SignalCommand::List {
+            symbols,
+            strategy,
+            all,
+        } => {
+            let choose = symbols::chooser(format);
+            let wanted = wanted(symbols, strategy.as_deref(), *all, choose)?;
+            list::emit(&saved()?, &wanted, format)
+        }
+        SignalCommand::Score { strategy } => {
+            let wanted = wanted(&[], strategy.as_deref(), true, None)?;
+            let saved = saved()?;
+            let vault = Vault::open(&paper::vault_dir())?;
+            let feed = KeylessRouter::new()?;
+            let scores =
+                scored::scores(&feed, &vault, &saved, &wanted, cfg.charges, now_ns()).await;
+            if let Some(warning) = scored::not_updated_text(&scores.not_updated) {
+                eprintln!("warning: {warning}");
+            }
+            scored::emit(&scores, &saved, &wanted, format)
+        }
+    }
+}
+
+/// The saved signals, newest first.
+fn saved() -> Result<Vec<LogEntry>> {
+    let path = log_path();
+    let read = || match SignalLog::open_existing(&path)? {
+        Some(log) => log.entries(),
+        None => Ok(Vec::new()),
+    };
+    read().with_context(|| format!("failed to read the signal log at {}", path.display()))
+}
+
+/// Which saved signals to show.
+fn wanted(
+    symbols: &[String],
+    strategy: Option<&str>,
+    all: bool,
+    choose: symbols::Choose<'_>,
+) -> Result<Wanted> {
+    let ids = symbols
+        .iter()
+        .map(|typed| Ok(symbols::settle_offline(typed, choose)?.0));
+    Ok(Wanted {
+        ids: ids.collect::<Result<_>>()?,
+        settings_hash: strategy
+            .map(|name| Ok::<_, anyhow::Error>(rule(name)?.signal_settings().1))
+            .transpose()?,
+        all,
+    })
+}
+
+async fn run_check(
+    cfg: &WorkspaceConfig,
+    args: &CheckArgs,
+    webhook: Option<String>,
+    format: OutputFormat,
+) -> Result<()> {
+    if !args.tell_changes {
+        let (rows, spec, from_ns) = checked(cfg, args, format).await?.0;
+        return shown(&rows, &spec, from_ns, format);
+    }
+    let targets = tell::targets(&cfg.notify)?;
+    // The computer may have started this, and then nobody reads what it prints.
+    let told = |e: &anyhow::Error| run::tell_failure("signal check", &args.strategy, e);
+    let ((rows, spec, from_ns), warning) =
+        checked(cfg, args, format).await.inspect_err(|e| told(e))?;
+    // Before the answers are printed: whoever reads those may stop reading.
+    let courier = Courier::new(webhook);
+    let sent = match warning {
+        Some(warning) => Err(anyhow!(warning)),
+        None => tell::tell(&log_path(), &rows, &spec, (&targets, &courier), &now_ns).await,
+    };
+    let printed = shown(&rows, &spec, from_ns, format);
+    let sent = sent.inspect_err(|e| told(e))?;
+    for note in &sent.notes {
+        eprintln!("note: {note}");
+    }
+    if !sent.failed.is_empty() {
+        bail!(tell::not_sent(&sent.failed));
+    }
+    printed
+}
+
+/// The rows of a check, its rule and the first day of the test.
+type Checked = (Vec<Row>, TomlStrategySpec, i64);
+
+/// Load the prices, test the rule and save the answers. Also returns why they could not be saved.
+async fn checked(
+    cfg: &WorkspaceConfig,
+    args: &CheckArgs,
+    format: OutputFormat,
+) -> Result<(Checked, Option<String>)> {
     let began_ns = now_ns();
-    let mut action = action.clone();
-    let SignalCommand::Check { symbols, .. } = &mut action;
+    let mut args = args.clone();
     // The settings and a list file would bring the same question every time.
-    *symbols = symbols::settle(symbols, symbols::chooser(format)).await?;
+    args.symbols = symbols::settle(&args.symbols, symbols::chooser(format)).await?;
     let Request {
         spec,
         ids,
         file,
         from_ns,
-    } = request(cfg, &action, began_ns)?;
+    } = request(cfg, &args, began_ns)?;
     let vault = Vault::open(&paper::vault_dir())?;
     let router = KeylessRouter::new()?.with_backup(Backup::new(vault.root()));
     let mut rows = check(
@@ -137,7 +280,22 @@ pub(crate) async fn run(
     if let Some(file) = &file {
         name_lines(&mut rows, file);
     }
-    output::emit(&rows, &spec, from_ns, format)?;
+    let mut warning = None;
+    if args.no_log {
+        leave_out(&mut rows, NOT_ASKED);
+    } else if args.from.is_some() {
+        leave_out(&mut rows, IS_OTHER_PERIOD);
+    } else {
+        warning = keep(&mut rows, &spec, &log_path(), now_ns());
+    }
+    if let Some(warning) = &warning {
+        eprintln!("warning: {warning}");
+    }
+    Ok(((rows, spec, from_ns), warning))
+}
+
+fn shown(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64, format: OutputFormat) -> Result<()> {
+    output::emit(rows, spec, from_ns, format)?;
     if rows.iter().all(|row| row.tested().is_err()) {
         bail!("no share has an answer");
     }
@@ -145,14 +303,16 @@ pub(crate) async fn run(
 }
 
 /// Check everything that needs no prices, so that a mistake costs no download.
-fn request(cfg: &WorkspaceConfig, action: &SignalCommand, now_ns: i64) -> Result<Request> {
-    let SignalCommand::Check {
+fn request(cfg: &WorkspaceConfig, args: &CheckArgs, now_ns: i64) -> Result<Request> {
+    let CheckArgs {
         strategy,
         symbols,
         group,
         file,
         from,
-    } = action;
+        no_log: _,
+        tell_changes: _,
+    } = args;
     let file = SymbolFile::given(file.as_deref())?;
     let ids = InstrumentId::one_per_listing(shares(cfg, symbols, group.as_deref(), file.as_ref())?);
     if ids.is_empty() {
@@ -264,7 +424,7 @@ pub(super) async fn check(
                 spec,
                 &share.id,
                 share.bars,
-                from_ns,
+                prices::start_of_day(&share.id, from_ns),
                 share.dividends,
                 index,
                 charges,
@@ -276,6 +436,7 @@ pub(super) async fn check(
             unofficial,
             instead,
             opened_since: opened,
+            saved: None,
         });
     }
     rows.sort_by_key(Row::place);

@@ -2,6 +2,7 @@
 
 use crate::app::{DeskState, DeskTab, OrderTicket, WatchRow};
 use crate::fit::{self, Col, truncate};
+use crate::search::SearchLine;
 use crate::totals::Total;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -41,7 +42,9 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         .constraints([
             Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(u16::from(!state.status_line.is_empty())),
+            Constraint::Length(u16::from(
+                !state.status_line.is_empty() || state.search.is_some(),
+            )),
             Constraint::Length(1),
         ])
         .split(area);
@@ -55,11 +58,15 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         DeskTab::Execution => draw_execution_tab(frame, chunks[1], state),
     }
 
-    draw_status(frame, chunks[2], state);
-    draw_footer(frame, chunks[3]);
+    match &state.search {
+        Some(search) => draw_search(frame, chunks[2], search, state),
+        None => draw_status(frame, chunks[2], state),
+    }
+    draw_footer(frame, chunks[3], state.search.is_some());
 
     if let Some(ticket) = &state.order_ticket {
-        draw_order_ticket_modal(frame, area, ticket, state.halted_by().is_some());
+        let size = state.size_line();
+        draw_order_ticket_modal(frame, area, ticket, size, state.halted_by().is_some());
     }
 }
 
@@ -123,11 +130,32 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     frame.render_widget(status, area);
 }
 
-fn draw_footer(frame: &mut Frame<'_>, area: Rect) {
-    let text = if area.width >= 128 {
-        " 1-4 Tabs  Tab Group  a Account  j/k Move  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
+/// The line that a share is searched with, and what it found.
+fn draw_search(frame: &mut Frame<'_>, area: Rect, search: &SearchLine, state: &DeskState) {
+    let found = match state.selected_instrument().filter(|_| search.found) {
+        _ if search.typed.is_empty() => "type a part of a symbol".to_string(),
+        Some(id) => id.symbol().to_string(),
+        None => "not in your list. Enter looks for exactly this symbol".to_string(),
+    };
+    let typed = format!(" Find: {}█", search.typed);
+    let room = usize::from(area.width).saturating_sub(typed.chars().count() + 2);
+    let line = Line::from(vec![
+        Span::styled(typed, Style::default().fg(ACCENT)),
+        Span::styled(
+            format!("  {}", truncate(&found, room)),
+            Style::default().fg(TEXT_MUTED),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, searching: bool) {
+    let text = if searching {
+        " Enter Stay there   Esc Go back   Every letter goes into the line above"
+    } else if area.width >= 136 {
+        " 1-4 Tabs  Tab Group  a Account  j/k Move  / Find  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
     } else {
-        " 1-4 Tabs Tab Group a Account j/k Move s Sort o Order ! Halt r Refresh q Quit"
+        " 1-4 Tabs Tab Group a Acct j/k Move / Find s Sort o Order ! Halt r Reload q Quit"
     };
     let footer = Paragraph::new(text).style(Style::default().fg(TEXT_MUTED).bg(BG_BAR));
     frame.render_widget(footer, area);
@@ -141,7 +169,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 
     let muted = Style::default().fg(TEXT_MUTED);
     let account = Span::styled(
-        format!(" {}", state.account().label()),
+        format!(" {}", state.holder()),
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     );
     let group = Span::styled(
@@ -279,6 +307,9 @@ fn total_lines(state: &DeskState, width: u16) -> Vec<Line<'static>> {
                     ],
                 ),
             ];
+            if state.at_broker() {
+                parts.pop();
+            }
             if let Some(source) = source {
                 parts.push((1, vec![Span::styled(format!("  ({source})"), muted)]));
             }
@@ -1280,6 +1311,7 @@ fn draw_order_ticket_modal(
     frame: &mut Frame<'_>,
     area: Rect,
     ticket: &OrderTicket,
+    size: Option<String>,
     kill_switch_armed: bool,
 ) {
     let w = 54_u16
@@ -1364,6 +1396,11 @@ fn draw_order_ticket_modal(
         lines.push(Line::from(Span::styled(
             format!("  {}", truncate(status, w.saturating_sub(4) as usize)),
             Style::default().fg(WARN),
+        )));
+    } else if let Some(size) = size {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", truncate(&size, w.saturating_sub(4) as usize)),
+            Style::default().fg(TEXT_MUTED),
         )));
     } else {
         lines.push(Line::from(""));

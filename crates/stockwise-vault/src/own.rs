@@ -2,9 +2,7 @@
 //! `own` of the vault for downloaded prices, so that no command can mix the two.
 
 use crate::catalog::sqlite_err;
-use crate::segment::fit_bars;
-use crate::vault::partition_bars;
-use crate::{SegmentKind, SegmentMeta, Vault, VaultError, infer_bars_scales};
+use crate::{SegmentKind, SegmentMeta, Vault, VaultError};
 use rusqlite::{OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use stockwise_types::{Bar, InstrumentId};
@@ -77,8 +75,8 @@ impl OwnPrices {
         Ok(segments.iter().any(|s| wanted(s.kind)))
     }
 
-    /// Put `bars` in the place of the whole series, so that two files are never mixed. Bars that
-    /// cannot be saved are refused before the old ones are removed.
+    /// Put `bars` in the place of the whole series, all or nothing: an interrupted or refused call leaves
+    /// the old bars, and of two calls at once the later one counts. So two files are never mixed.
     pub fn replace(
         &self,
         instrument: &InstrumentId,
@@ -86,28 +84,16 @@ impl OwnPrices {
         bars: &[Bar],
         split_adjusted: bool,
     ) -> Result<Vec<SegmentMeta>, VaultError> {
-        for mut month in partition_bars(instrument, kind, bars)?.into_values() {
-            fit_bars(&mut month)?;
-            infer_bars_scales(&month)?;
-        }
         let id = instrument.canonical();
-        if !self.has(&id, |k| k != kind)? {
-            // Nothing else is saved in the old currency.
-            self.vault.catalog().forget_unit(&id)?;
-        } else if let Some(bar) = bars.first() {
-            self.vault.learn_unit(&bar.instrument)?;
-        }
-        self.vault.remove_series(&id, kind)?;
-        self.vault
-            .catalog()
-            .lock_conn()?
-            .execute(
+        self.vault.replace_series(instrument, kind, bars, |tx| {
+            tx.execute(
                 "INSERT OR REPLACE INTO own_series (venue, symbol, kind, split_adjusted)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![id.venue(), id.symbol(), kind.as_str(), split_adjusted],
             )
-            .map_err(|err| sqlite_err("save own prices".to_string(), err))?;
-        self.vault.write_bars(instrument, kind, bars)
+            .map(drop)
+            .map_err(|err| sqlite_err("save own prices".to_string(), err))
+        })
     }
 }
 

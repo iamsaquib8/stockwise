@@ -208,3 +208,46 @@ fn an_account_behind_a_link_shows_its_latest_trades() {
     let look = PaperBackplane::open_read_only(&link).unwrap().unwrap();
     assert_eq!(look.positions().unwrap()[0].net_qty(), dec!(2));
 }
+
+#[test]
+fn a_look_shows_an_older_account_and_leaves_its_file_alone() {
+    let dir = folder("older");
+    let path = dir.join("paper.db");
+    assert!(PaperBackplane::look(&path).unwrap().is_none());
+    assert!(everything_in(&dir).is_empty());
+
+    let sql = include_str!("fixtures/paper_format_5.sql");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(sql).unwrap();
+    drop(conn);
+    let before = everything_in(&dir);
+    let mut look = PaperBackplane::look(&path).unwrap().unwrap();
+    let seen = (look.positions().unwrap(), look.cash_balances().unwrap());
+    let fills = look.recent_fills(100).unwrap();
+    assert!(look.deposit(Money::new(dec!(1), Currency::USD)).is_err());
+    assert!(before == everything_in(&dir));
+
+    // The same as after the format has changed.
+    let account = PaperBackplane::open(&path).unwrap();
+    assert!(!fills.is_empty());
+    assert_eq!(
+        seen,
+        (
+            account.positions().unwrap(),
+            account.cash_balances().unwrap()
+        )
+    );
+    assert_eq!(fills, account.recent_fills(100).unwrap());
+}
+
+#[test]
+fn a_look_while_another_program_trades_has_its_latest_trades() {
+    let dir = folder("look-busy");
+    let path = account(&dir);
+    // It stays open, so its trades are in the write-ahead log.
+    let mut other = PaperBackplane::open(&path).unwrap();
+    buy(&mut other, "second", dec!(100), dec!(500)).unwrap();
+    let look = PaperBackplane::look(&path).unwrap().unwrap();
+    assert_eq!(look.recent_fills(9).unwrap().len(), 2);
+    assert_eq!(look.positions().unwrap(), other.positions().unwrap());
+}

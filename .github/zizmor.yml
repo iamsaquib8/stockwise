@@ -15,9 +15,3 @@ rules:
       # with a `gh release` script would change how releases are published.
       # It is pinned to a commit like every other action.
       - release.yml
-  use-trusted-publishing:
-    ignore:
-      # `cargo publish` uses the CARGO_REGISTRY_TOKEN secret, scoped to the
-      # publish-crate job. crates.io trusted publishing needs the maintainer
-      # to register this workflow on crates.io first; switch then.
-      - release.yml

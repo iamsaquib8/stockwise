@@ -7,10 +7,11 @@ mod groww;
 pub(super) mod isin;
 mod table;
 pub(super) mod trades;
+mod zerodha;
 
 use super::config::{ConfigLot, WorkspaceConfig};
 use super::error::bail_invalid;
-use super::{OutputFormat, csv_escape};
+use super::{OutputFormat, csv_escape, run_days};
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Subcommand, ValueEnum};
@@ -35,18 +36,21 @@ const FORMAT: u32 = 1;
 #[serde(rename_all = "lowercase")]
 pub enum Broker {
     Groww,
+    Zerodha,
 }
 
 impl Broker {
     const fn id(self) -> &'static str {
         match self {
             Self::Groww => "groww",
+            Self::Zerodha => "zerodha",
         }
     }
 
     pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Groww => "Groww",
+            Self::Zerodha => "Zerodha",
         }
     }
 
@@ -54,6 +58,7 @@ impl Broker {
     pub(super) const fn price_list(self) -> PriceList {
         match self {
             Self::Groww => PriceList::Groww,
+            Self::Zerodha => PriceList::Zerodha,
         }
     }
 }
@@ -79,7 +84,7 @@ pub enum HoldingsCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Read your dated buys and sells from the order history file of your broker, `.xlsx` or CSV.
+    /// Read your dated buys and sells from the order history or tradebook of your broker, `.xlsx` or CSV.
     ///
     /// Shows a summary and saves only after you agree. A trade that is saved already is not added again.
     /// With imported holdings it also names every share whose number does not follow from the trades.
@@ -173,6 +178,17 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .with_context(|| format!("cannot save `{}`", path.display()))
 }
 
+/// Do `work`, which reads a file here and writes it again, while no other import does the same. Otherwise the
+/// one that writes last would throw away what the other has just saved.
+fn alone<T>(folder: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let path = folder.join("import.lock");
+    let _lock = private_fs::create_dir_all(folder)
+        .and_then(|()| run_days::open_lock(&path))
+        .and_then(|file| file.lock().map(|()| file))
+        .with_context(|| format!("cannot lock `{}`", path.display()))?;
+    work()
+}
+
 fn load(folder: &Path, broker: Broker) -> Result<Option<Snapshot>> {
     let path = snapshot_path(folder, broker);
     let snapshot: Option<Snapshot> = read_json(&path)?;
@@ -188,8 +204,11 @@ fn load(folder: &Path, broker: Broker) -> Result<Option<Snapshot>> {
 /// The imported trades of each broker that has any, oldest first.
 pub(super) fn saved_trades(folder: &Path) -> Result<Vec<(Broker, Vec<trades::Trade>)>> {
     let mut all = Vec::new();
+    let known = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
     for &broker in Broker::value_variants() {
-        let trades = trades::saved(folder, broker)?;
+        let mut trades = trades::saved(folder, broker)?;
+        // The holdings can have been imported after them.
+        trades::name_shares(&mut trades, &known);
         if !trades.is_empty() {
             all.push((broker, trades));
         }
@@ -269,6 +288,8 @@ struct Found {
     old: Option<Snapshot>,
     /// Shares that are also typed under `[[lots]]`.
     typed: Vec<String>,
+    /// What to know about the file.
+    notes: Vec<String>,
 }
 
 impl Found {
@@ -288,11 +309,19 @@ async fn look(
     let tables = table::read(file)?;
     let read = match broker {
         Broker::Groww => groww::holdings(&tables),
+        Broker::Zerodha => zerodha::holdings(&tables),
     };
     let read = match read {
         Ok(read) => read,
         Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
     };
+    let today = trades::india(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX));
+    if let Some(day) = read.as_of.filter(|day| *day > today) {
+        bail_invalid!(
+            "cannot use `{}`: it says that it is from {day}, which is in the future",
+            file.display()
+        );
+    }
     let old = load(folder, broker)?;
     if let Some(saved) = old.as_ref().and_then(|s| s.as_of)
         && read.as_of.is_none_or(|new| new < saved)
@@ -314,11 +343,15 @@ async fn look(
         bail_invalid!("`--match {isin}=...`: this ISIN is not in the file");
     }
     // Without a cost there is no gain to show, so its symbol is not asked for.
-    let shares: Vec<(&str, &str)> = read
+    let shares: Vec<isin::Share<'_>> = read
         .held
         .iter()
-        .filter(|h| h.average_price.is_some())
-        .map(|h| (h.isin.as_str(), h.name.as_str()))
+        .filter(|h| h.average_price.is_some() && h.unsure.is_none())
+        .map(|h| isin::Share {
+            isin: &h.isin,
+            name: &h.name,
+            symbol: h.symbol.as_deref(),
+        })
         .collect();
     let symbols = isin::resolve(feed, &folder.join(SYMBOLS), &shares, matches).await?;
     let mut new = Snapshot {
@@ -342,8 +375,9 @@ async fn look(
                 isin: held.isin,
                 name: held.name,
                 quantity: held.quantity,
-                reason: symbol
-                    .and_then(Result::err)
+                reason: held
+                    .unsure
+                    .or_else(|| symbol.and_then(Result::err))
                     .unwrap_or_else(|| "the file has no average buy price".into()),
             }),
         }
@@ -355,6 +389,7 @@ async fn look(
     let typed = new.holdings.iter().filter(typed).map(|h| h.symbol.clone());
     Ok(Found {
         typed: typed.collect(),
+        notes: read.notes,
         new,
         old,
     })
@@ -392,6 +427,9 @@ fn preview(found: &Found) -> String {
             new.holdings.len(),
             total.round_dp(2)
         );
+    }
+    for note in &found.notes {
+        out += &format!("\n{note}");
     }
     for l in &new.left_out {
         out += &format!(
@@ -464,14 +502,16 @@ fn outcome(changed: bool, saved: bool, path: &Path) -> String {
 /// Save what the user agreed to, unless another import saved something since the preview.
 fn save(folder: &Path, found: &Found) -> Result<()> {
     let broker = found.new.broker;
-    if load(folder, broker)? != found.old {
-        bail_invalid!(
-            "your saved {} holdings changed while this import was waiting, so nothing was saved; \
-             run the command again",
-            broker.name()
-        );
-    }
-    write_json(&snapshot_path(folder, broker), &found.new)
+    alone(folder, || {
+        if load(folder, broker)? != found.old {
+            bail_invalid!(
+                "your saved {} holdings changed while this import was waiting, so nothing was saved; \
+                 run the command again",
+                broker.name()
+            );
+        }
+        write_json(&snapshot_path(folder, broker), &found.new)
+    })
 }
 
 /// Execute `stockwise holdings`.
@@ -514,6 +554,7 @@ pub(super) async fn run(
                 "holdings": new.holdings,
                 "left_out": new.left_out,
                 "also_typed": found.typed,
+                "notes": found.notes,
                 "changed": found.changed(),
                 "saved": saved,
                 "path": path,
@@ -522,6 +563,9 @@ pub(super) async fn run(
         }
         OutputFormat::Csv => {
             println!("{}", preview_csv(&found.new));
+            for note in &found.notes {
+                eprintln!("note: {note}");
+            }
             if !saved {
                 eprintln!("note: nothing was saved; add `--yes`");
             }

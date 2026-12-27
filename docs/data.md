@@ -10,6 +10,8 @@ No API key is needed. With one, there is a [second source](#a-second-source-for-
 | `COINBASE:` symbols and symbols ending in `-USD` | Coinbase |
 | Everything else, including US and Indian stocks | Yahoo Finance |
 
+For NSE and BSE shares you can ask [your own broker](brokers.md#quotes-from-your-broker) first.
+
 These are free public feeds. They can be delayed, rate limited, wrong or unavailable.
 
 `watch --stream` and the desk stream US shares and ETFs from Yahoo's unofficial feed (about 2 seconds
@@ -31,6 +33,10 @@ says up to which day.
 Orders, `run` and the risk checks never use such a price. Without a current price from the source, an order is
 refused and a waiting order goes on waiting.
 
+The last good prices are kept in `stockwise/` in your OS cache directory (`~/.cache` on Linux,
+`~/Library/Caches` on macOS), or in `cache/` in
+[your own folder](commands.md#one-folder-for-everything). You can delete them at any time.
+
 ### A second source for daily US prices
 
 When Yahoo fails, `backtest` and `signal check` can take the daily prices of US shares and funds from
@@ -51,6 +57,8 @@ stockwise venue test massive     # reads the last close of AAPL
 - **Never mixed.** All prices of a share, and its dividends, then come from Massive. They are adjusted for splits
   and not for dividends, like Yahoo's. In a test of several shares, one can be from Massive and another from
   Yahoo; the report says which.
+- **Daily prices only.** Weekly bars are built from them and name Massive too. Bars shorter than a day never come
+  from Massive.
 - **Two years.** StockWise asks only for what the free plan has. A test that needs older prices, also by your saved
   ones, is not shortened: it says so and names the earliest `--from`. `signal check` tests five years unless you
   give `--from`. When you give no `--from` and have no saved prices, a backtest uses the two years and says so.
@@ -58,16 +66,23 @@ stockwise venue test massive     # reads the last close of AAPL
   minutes the first time. Your other programs with the same key count at Massive too.
 - **Results can differ.** A day at Massive can include trades before and after the regular session, and since
   7 December 2026 also at night. So its open, high and low can be others than Yahoo's.
-- **Not used** for quotes, orders, `run`, `compare`, `vault pull`, the reports on your holdings, the market index,
-  or by the AI server.
-- **Your licence.** Massive's [terms](https://massive.com/legal/market-data-terms-of-service) apply to you: personal
-  use only, and you must delete its prices within 30 days after your plan ends. They are in the folder `massive/`
-  of the vault folder and nowhere else, so deleting that folder is enough. `stockwise folder` shows where the
-  vault is.
+- **Not used** for quotes, orders, `run`, `compare`, `vault pull`, `signal score`, the reports on your holdings, the market
+  index, or by the AI server.
 
-The last good prices are kept in `stockwise/` in your OS cache directory (`~/.cache` on Linux,
-`~/Library/Caches` on macOS), or in `cache/` in
-[your own folder](commands.md#one-folder-for-everything). You can delete them at any time.
+**You need your own Massive account, and you are responsible for following its
+[terms](https://massive.com/legal/market-data-terms-of-service).** Massive has not checked or approved StockWise, and has
+not confirmed how its terms apply to it. StockWise comes with no key and no prices of Massive. Read the terms yourself;
+among other things they say this:
+
+- **Personal use only.** You may not pass its prices on. A report that you save, as HTML or with `--json`, can contain
+  them, in fills and charts. Do not publish or share such a report.
+- **Delete the prices within 30 days after your plan ends.** StockWise saves them only on your computer, in the folder
+  `massive/` of the vault folder, so delete that folder. `stockwise folder` shows where the vault is. Reports that you
+  saved yourself are where you put them.
+- **Do not train AI models with them.**
+
+For the same reason a signal that Massive's prices gave is not saved in your [signal log](commands.md#saved-signals), and
+such a backtest is not kept for the dashboard. The output says so.
 
 ## The vault
 
@@ -87,7 +102,8 @@ stockwise vault verify
 stockwise vault export AAPL --out aapl.csv
 ```
 
-`pull` takes `1d` or `1m`. It downloads the range, resumes, and later fetches only what is new.
+`pull` takes `1d` or `1m`. Other [bar sizes](backtesting.md#bar-sizes) are not saved: `backtest` and `run`
+build them from these. It downloads the range, resumes, and later fetches only what is new.
 Without `--from`, a first pull takes 5 years of daily bars or 7 days of minute bars. Yahoo keeps
 about 30 days of minute bars. Prices are split-adjusted. `record` saves every streamed price (10
 seconds by default). `export` writes daily bars.
@@ -109,6 +125,30 @@ command that needs the month tries again.
 
 [Your own prices](#your-own-prices) are never repaired with downloaded ones, because those are not the
 same data. A backtest that needs a damaged month of them stops. Load your file again with `--replace`.
+
+### Missing days and odd jumps
+
+`vault verify` tells whether the files are damaged. `vault check` tells whether what is in them is complete:
+
+```bash
+stockwise vault check INFY.NS
+stockwise vault check --file my-list.txt --csv
+```
+
+It needs no connection and changes nothing. Without a symbol it checks everything that is saved, and with `--own`
+the prices from your own files. For each symbol you see the first and last day, the number of days, and:
+
+- **Days without a price** on which another saved symbol of the same market traded. StockWise has no
+  calendar of holidays, so with nothing to compare with it only counts the weekdays without a price. Two
+  shares that miss the same day hide it from each other, so it says how many were compared. NSE and BSE
+  count as one market, and so do the US exchanges, each with its indices. Coins trade every day. Your own prices are
+  compared with downloaded ones too.
+- **Jumps** from one close to the next: a fall of more than 15%, or a rise that would undo one, that was
+  there at the open already. That is how a split looks that nobody corrected. It can also be a real move.
+- **Days without volume**, but not for an index.
+- **Prices that end earlier** than those of the others.
+
+None of this has to be an error. The text says what you can do about it.
 
 ### The last day before its official close
 
@@ -170,8 +210,12 @@ date,open,high,low,close,volume
   With `no`, every backtest warns that a split looks like a sudden fall or rise.
 - **Bad rows.** A missing price, a high below the low, a date that is there twice or out of order: each is
   named with its line number, and then nothing of the file is loaded.
+- **Days.** A row with a date ends when its exchange closes, so rules that look at another market see only
+  what had ended there by then. Where StockWise does not know the hours, and for coins, the day ends at
+  midnight UTC.
 - **Minute bars.** Add `--resolution 1m` to both commands. Times need a time zone, such as
-  `2026-01-05T09:30:00-05:00`.
+  `2026-01-05T09:30:00-05:00`. `backtest --own-prices --resolution 1h` builds hours from them. That is the way
+  to test hours over more than the month that the free sources keep.
 - **Currency.** Most symbols settle it. For the others, such as `VOD.L`, add `--currency GBP` for pounds or
   `--currency GBp` for pence.
 - **Exported files.** A file from `vault export` loads without changes. Its prices are adjusted for splits
@@ -179,7 +223,8 @@ date,open,high,low,close,volume
 - **Kept apart.** Your prices are in `own/` in the vault folder and never mixed with downloaded ones. The
   backtest says `Prices: your own file`, and `"source": "own"` with `--json`. Only the market index it
   compares with is still downloaded.
-- **Loading again.** `--replace` uses the new file instead of the old one. Two files are never joined.
+- **Loading again.** `--replace` uses the new file instead of the old one. Two files are never joined, and an
+  interrupted load leaves the old prices.
 - `vault ls --own` and `vault verify --own` list and check them. Dividends are not counted.
 
 ## Official Indian prices
@@ -200,6 +245,13 @@ stockwise backtest sma-cross --symbols RELIANCE.NS --source nse
   You get a warning when the prices do not fit a ratio, or when NSE lists a split without its date.
 - Rights issues, demergers and capital reductions are not adjusted; you get a warning. For
   dividends see [current limits](backtesting.md#current-limits).
-- BSE (`--source bse`, from January 2024) is not adjusted at all.
+- BSE prices (`--source bse`, from January 2024) use the same ratios. The two exchanges can write a symbol
+  differently, so shares are matched by ISIN, the international number that both files have. NSE's lists are
+  downloaded with the BSE files, and NSE's prices for some of the days.
+- A share that is only on BSE is in none of NSE's lists. Its prices stay as traded and you get a warning, also
+  when it gets a new ISIN, as after a split.
 - `^NSEI`, `^NSEBANK`, `^CNXIT` and `^INDIAVIX` come from NSE's index file.
-- A renamed share starts at its new symbol.
+- A renamed share keeps its earlier prices: `NEW.NS` includes the days on which it was `OLD.NS`. The output
+  says so. This works by ISIN, so not for files without one, the oldest.
+- When another company has the old symbol now, its prices are never joined with those of the first one. You get
+  only the company that had the symbol at the end of the days you ask for, and a warning.

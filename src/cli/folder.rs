@@ -1,7 +1,7 @@
 //! `folder`, and what every command does first: settle where things are saved.
 
 use super::config::WorkspaceConfig;
-use super::{OutputFormat, csv_escape, holdings, paper};
+use super::{OutputFormat, alerts, csv_escape, holdings, paper, signals};
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -35,10 +35,12 @@ pub(super) fn choose(option: Option<&Path>) -> Result<()> {
 pub(super) fn show(config: Option<&Path>, format: OutputFormat) -> Result<()> {
     let settings =
         WorkspaceConfig::path_in_use(config).context("cannot look for the settings file")?;
-    let places: [(&str, &str, Option<PathBuf>); 5] = [
+    let places: [(&str, &str, Option<PathBuf>); 7] = [
         ("settings", "Settings", settings),
         ("paper_account", "Paper account", Some(paper::db_path())),
         ("saved_prices", "Saved prices", Some(paper::vault_dir())),
+        ("signal_log", "Saved signals", Some(signals::log_path())),
+        ("alert_notes", "Alerts told", Some(alerts::notes_path())),
         ("holdings", "Your holdings", holdings::folder().ok()),
         ("cache", "Cache", folders::cache_dir()),
     ];

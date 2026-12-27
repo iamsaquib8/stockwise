@@ -10,6 +10,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+use stockwise_bus::hours;
 use stockwise_types::{Bar, Dividend, InstrumentId};
 use stockwise_vault::{Damaged, SegmentKind, SetAside, Vault, series_key};
 
@@ -63,8 +64,9 @@ pub enum Note<'a> {
 /// What to tell the person when the bars before a test could not be downloaded.
 pub fn no_lead_text(id: &InstrumentId, from_ns: i64, error: &anyhow::Error) -> String {
     format!(
-        "could not download the bars of {id} before {}, which get the averages ready: {error:#}",
-        day_of(from_ns)
+        "could not download the bars of {id} before {}, which the averages and the cost of large orders \
+         start from: {error:#}",
+        session_date(id, from_ns)
     )
 }
 
@@ -261,7 +263,7 @@ pub fn bar_kind(resolution: &str) -> Result<SegmentKind, String> {
         "1m" => Ok(SegmentKind::Bars1m),
         "1d" | "d" => Ok(SegmentKind::Bars1d),
         other => Err(format!(
-            "unsupported vault bar resolution `{other}`: expected `1m` or `1d`"
+            "unsupported vault bar resolution `{other}`: expected `1m` or `1d`. Other sizes are not saved; `backtest` and `run` build them from these"
         )),
     }
 }
@@ -289,6 +291,27 @@ pub fn date_range(
     Ok((from, to))
 }
 
+/// The range that [`date_range`] gave, for `id`: its days are those of the exchange, and in summer
+/// Sydney opens before midnight UTC.
+#[must_use]
+pub fn range_of(
+    id: &InstrumentId,
+    (from, to): (Option<i64>, Option<i64>),
+) -> (Option<i64>, Option<i64>) {
+    let at_exchange = |ts_ns: i64| {
+        let day = ts_ns.div_euclid(DAY_NS);
+        hours::day_start_ns(id, day).saturating_add(ts_ns.rem_euclid(DAY_NS))
+    };
+    (from.map(at_exchange), to.map(at_exchange))
+}
+
+/// The day of the session of `id` that `ts_ns` falls in.
+#[must_use]
+pub fn session_date(id: &InstrumentId, ts_ns: i64) -> String {
+    hours::session_date(id, ts_ns).to_string()
+}
+
+/// The UTC day of `ts_ns`. For the bars of an instrument use [`session_date`].
 pub fn day_of(ts_ns: i64) -> String {
     DateTime::from_timestamp_nanos(ts_ns)
         .date_naive()
@@ -880,8 +903,8 @@ pub fn warn_of_hole(id: &InstrumentId, bars: &[Bar], kind: SegmentKind, report: 
     if let Some((last, next)) = hole(bars, kind) {
         report.warn(&format!(
             "there are no bars of {id} between {} and {}, and what follows goes on across that gap",
-            day_of(last),
-            day_of(next)
+            session_date(id, last),
+            session_date(id, next)
         ));
     }
 }
@@ -981,6 +1004,15 @@ pub(crate) async fn with_lead(
     Ok(all)
 }
 
+/// Whether a saved bar counts at `now_ns`. An older version can have saved an Indian day before its closing
+/// auction was over.
+pub(crate) fn has_ended(kind: SegmentKind, bar: &Bar, now_ns: i64) -> bool {
+    match kind {
+        SegmentKind::Bars1d => hours::is_final_day(bar, now_ns),
+        _ => bar.close_ts_ns <= now_ns,
+    }
+}
+
 /// Bars for a backtest: the saved ones, topped up first. A failed download is only a
 /// warning while the vault still has something to work with.
 pub async fn load_bars(
@@ -1041,7 +1073,7 @@ pub(crate) async fn load_saved(
         synced = Err(err);
     }
     let mut bars = vault.read_bars(id, kind, start, end)?;
-    bars.retain(|b| b.close_ts_ns <= now_ns());
+    bars.retain(|b| has_ended(kind, b, now_ns()));
     // Older versions saved them. The day before the first one can be a week back.
     let before = vault.read_bars(id, kind, start.saturating_sub(10 * DAY_NS), start - 1);
     leave_out_idle(id, kind, &before.unwrap_or_default(), &[], &mut bars);

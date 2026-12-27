@@ -37,6 +37,7 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | Key | For | Meaning |
 |---|---|---|
 | `name`, `kind` | all | Required, with one [size](#size) key (baskets use weights). `kind` is `sma_cross`, `rsi_reversion`, `breakout`, `rules` or `rebalance` |
+| `format_version` | all | Optional, always `1` for now. See [version numbers](stability.md#version-numbers) |
 | `fast`, `slow` | `sma_cross` | Window lengths, `fast < slow` |
 | `period`, `oversold`, `overbought` | `rsi_reversion` | RSI window and thresholds |
 | `lookback` | `breakout` | Channel length |
@@ -88,6 +89,8 @@ conditions, or group them with `any_of`.
 | `macd`, `macd_signal`, `macd_hist`, each `(fast, slow, signal)` | All three numbers are required |
 | `bb_upper(n[, k])`, `bb_lower(n[, k])` | Bollinger bands, `k` is 2 by default |
 | `return(n)` | Change of the close over `n` bars (0.10 is 10%) |
+| `stoch_k(n, k)`, `stoch_d(n, k, d)` | Stochastic oscillator, including the current bar: raw = 100 * (close - LL) / (HH - LL) over the last `n` bars, `stoch_k` is the `k`-bar simple average of raw, `stoch_d` is the `d`-bar simple average of `stoch_k`. Unknown when HH equals LL |
+| any of these, then `[m]` | The value `m` finished bars ago (`m` is 0 to 1000; `[0]` is the current bar). `highest(5)[1]` is what `highest(5)` was one bar ago. With another symbol, write `[m]` before `of`: `close[1] of ^NSEI` |
 | any of these, then `of SYMBOL` | The same for [another symbol](#rules-that-look-at-another-symbol) |
 
 Conditions are judged on finished bars. While an indicator warms up, its condition is false. Exits
@@ -114,12 +117,12 @@ stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS
   other symbol see that day's close.
 - On a day without a bar of the other symbol, its last value stays. Before its indicators are ready, the
   condition is false. The report says so when its earlier bars are too few, or its prices end early.
-- Its bars have the size of the test, so with `--resolution 1m` `sma(200)` is 200 minutes. They come from the
+- Its bars have the size of the test, so with `--resolution 1h` `sma(200)` is 200 hours. They come from the
   default feed, also with `--source` or `--own-prices`.
 - It works in `entry`, `exit`, `filter`, `hold_if` and `rank_by`, not in alerts. `--cpcv` tries other windows
   for it too.
-- `run` waits up to an hour after the close (20 seconds for minute bars) when the other symbol's bar is late.
-  Then it decides with the bar before and says so.
+- `run` waits up to an hour after the close when the other symbol's bar is late: 20 seconds for minute bars, half an
+  hour for bars of 5 minutes to an hour, and two days for weekly ones. Then it decides with the bar before and says so.
 
 ### Baskets
 
@@ -160,7 +163,7 @@ equal-weight basket needs at least four symbols. Put a long list in a text file 
 
 - Saved bars come from the [vault](data.md) and are refreshed first. Offline, the saved ones are used.
 - A first download takes the last 5 years of daily bars (7 days of minute bars). `--from` and
-  `--to` choose the range, and `--resolution 1m` uses minute bars.
+  `--to` choose the range, and `--resolution` the [bar size](#bar-sizes).
 - Averages and other indicators are ready on the first day: earlier bars are loaded and shown to the
   strategy without trading. Without `--from`, the first saved bars do this and the test starts after them:
   four times as many as the strategy needs and at least 250, or only as many as it needs when that
@@ -171,7 +174,8 @@ equal-weight basket needs at least four symbols. Put a long list in a text file 
 - With several symbols, all of a day's opens and fills come before the first close. Signals of the same
   day are handled in the order of `--symbols`, which matters when the cash is not enough for all.
 - [Large orders](#large-orders) cost more, and a bar fills only a part of its volume.
-- Backtest and paper trading share one set of rules for orders. Only the backtest looks at volume.
+- Backtest and paper trading share one set of rules for orders. `run` has [the same volume
+  limit](paper.md#the-size-of-an-order).
 - Starting cash is 100,000 in the instrument's currency.
 - A buy gets what the free cash pays for, charges included. The rest is refused and counted. An
   order that fills the moment it is placed, as with `--fill close` or `order buy` at a live price, is
@@ -182,10 +186,51 @@ equal-weight basket needs at least four symbols. Put a long list in a text file 
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.
 
+### Bar sizes
+
+```bash
+stockwise backtest sma-cross --symbols AAPL --resolution 1h
+stockwise backtest sma-cross --symbols RELIANCE.NS --resolution 1w --from 2023-01-02
+```
+
+| `--resolution` | A bar is | Built from | Without `--from` |
+|---|---|---|---|
+| `1m` | one minute | saved as it is | 7 days at first |
+| `5m`, `15m`, `30m`, `1h` | a part of a session | saved minutes | all saved minutes, at least the last 29 days |
+| `1d` (default) | a session, or a UTC day for coins | saved as it is | 5 years at first |
+| `1w` | a week | saved days | 5 years at first |
+
+Only minutes and days are saved, so all sizes come from the same prices, splits included.
+
+- **A bar counts only once it is over.** The strategy sees it then, and its orders fill at the open of the next one.
+  An hour or a week that is still running, or whose beginning is missing, is left out. So `--to` on a Wednesday
+  ends the test with the week before.
+- **Hours begin with the session.** In New York they begin at 9:30, 10:30 and so on, in Mumbai at 9:15, in London at
+  8:00 and in Sydney at 10:00, on the clock of the exchange. The last one can be shorter: in New York it has
+  30 minutes. Coins have hours of UTC.
+- **Prices outside of the regular session are left out**, the closing auctions in India, London and Sydney included. The
+  last hour can therefore close at another price than the day.
+- **A week ends with its last trading day**, for shares Friday or the day before a holiday. The rare session on a
+  Saturday or Sunday belongs to the next week. A week of coins goes from Monday to Sunday in UTC.
+- **Too little history is refused.** Yahoo keeps minutes for about 30 days, which is about 140 hours of a US share. A
+  strategy that needs 200 bars cannot be tested on that, and the message says from when prices exist. Minutes that you
+  saved earlier count too, and so do [your own](data.md#your-own-prices). Coins have more: Binance and Coinbase
+  keep years of minutes, and `--from` asks for them.
+- **Everything counted in bars** follows the size: `sma(20)` on weekly bars is 20 weeks, `exit_after_bars = 10` on
+  hourly bars is 10 hours, and the walk-forward windows are bars too. Sharpe and Sortino ratios are turned into
+  [yearly figures](methodology.md#statistics) by the number of bars in a year.
+- **Volume.** An order gets up to 10% of the volume of its bar, in a backtest and in `run`. On weekly bars that is 10%
+  of a week, all at Monday's open. With large orders that is more than anyone could buy then; `--max-volume 2%`
+  makes a backtest come close to a day.
+- **Baskets** decide once a day on bars shorter than a day, at the end of the day's first bar. On weekly bars they
+  decide once a week, and a week belongs to the month in which it ends.
+- **Dividends** inside a week go to whoever held the share since the open of that week.
+- **Exchange files** (`--source`) have days, so they can be used for `1w`.
+
 ### Large orders
 
 An order gets at most 10% of a bar's volume, and [costs more the larger it
-is](methodology.md#large-orders-in-a-backtest). For 100 shares of a large company this hardly changes
+is](methodology.md#large-orders). For 100 shares of a large company this hardly changes
 anything.
 
 ```bash
@@ -282,7 +327,7 @@ who was in an index in the past, and it has no list of today's members.
 
 ## Current limits
 
-This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned. To see what the
+This is the one list of known gaps. The [roadmap](../ROADMAP.md) says what is planned. To see what the
 differences between `run` and a backtest did to your own strategy, use
 [`stockwise compare`](paper.md#compare-run-with-its-backtest).
 
@@ -298,7 +343,8 @@ differences between `run` and a backtest did to your own strategy, use
   cases.** Both fill orders in the order they were placed, and count money from a sale from the next bar.
   But `run` waits only a minute for a share without a first price. After an interruption it uses the
   first minute each share traded, and money from a sale a minute earlier counts. While only the desk is
-  open, orders fill as prices arrive.
+  open, orders fill as prices arrive. And when the closing prices of two shares come minutes apart, `run`
+  keeps the cash back that an earlier buy could need at most, so a later one can get less.
 - **With markets that open at different hours in one backtest**, a fill can be checked against an older
   price of another symbol, never against a later one.
 - **With several symbols, a decision can already see that a limit order filled later that day**, at a
@@ -307,23 +353,36 @@ differences between `run` and a backtest did to your own strategy, use
   answers.
 - **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
   exchange files. A day with [impossible prices](data.md#days-with-impossible-prices) is named only when
-  it is downloaded.
+  it is downloaded. [`stockwise vault check`](data.md#missing-days-and-odd-jumps) finds such days later, but
+  only where another saved symbol of the same market traded.
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
   outside the US saves every day as if it ended early. This matters only in a test with several symbols.
   Move the `vault` folder away and download again on a full trading day.
-- **Paper orders and `run` do not look at volume.** The day's volume is not known while it trades, so a
-  large order is neither cut for it nor costs more. It does better there than in a backtest.
+- **An order that you place yourself on paper is not cut for the volume.** It costs more the larger it is, by the
+  rule of a backtest, but only the cash can cut it.
+- **`run` can fill an order of a coin or a thinly traded share a little differently than a backtest.** It adds up
+  the volume of the minutes until an order is covered. When a venue later lowers the volume of that day, the
+  backtest can cut an order that `run` filled.
+- **On minute bars, a `run` that was off while an order waited** counts each minute it missed on its own, as a
+  backtest does. On daily bars it counts the whole day.
 - **When the bars of one day end at different times**, an order decided when the first one ends can already
   know how much of another share was bought that morning. That quantity depends on the other share's volume
   for the whole day. Bars that end together have no such gap.
-- **BSE prices are as traded**, so a split in them also looks like a large move, and larger orders cost too much for
-  20 days after it. Yahoo and NSE prices and volumes are both restated.
+- **A split that is not known looks like a large move**, and larger orders cost too much for 20 days after it. That
+  can happen with a share that is only on BSE: its ratios are not published where StockWise reads them. You get a warning.
 - **Buy and hold ignores volume too**: it buys whole on the first day, at the fixed slippage.
 - **The volume of coins from Yahoo is in money, not in coins**, so the volume limit is wrong for them. It is
   right for Binance and Coinbase.
 - **A list of today's shares leaves out those that failed** and left an index or the market, so a backtest on
   it looks better than it was. The report says so, but cannot correct it. See
   [the trap of today's list](#the-trap-of-todays-list).
+- **Bars of 5 minutes to an hour reach back only about a month** for shares, because the free sources keep
+  no older minutes. Exchanges whose hours StockWise does not know to the minute, such as those in Tel Aviv,
+  Auckland, São Paulo and Mexico, are refused for these sizes. A weekly bar works everywhere.
+- **On weekly bars the [daily loss limit](paper.md#risk-limits) counts a whole week** when a backtest decides, because there
+  are no prices of the days between. `run` counts the last day only, so it can place an order that the backtest refuses.
+- **After an early close the last hour of a backtest is dated to its usual end.** Its prices are right, and its
+  orders fill at the next open as always.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
 - **Paper positions follow splits only as well as Yahoo names them.** A spin-off changes nothing, and
   when Yahoo names no ratio StockWise only [says so](paper.md#splits-and-bonus-issues). No cash is paid for
@@ -334,6 +393,6 @@ differences between `run` and a backtest did to your own strategy, use
 - **Local taxes are charged only for India and the UK.** Those of other countries, such as France, are not.
   The [UK stamp duty](methodology.md#uk-stamp-duty) also counts for ETFs and AIM shares, which pay none.
 - **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols,
-  strategies and baskets, but it has no `--fill close`, `--source` or `--report`.
+  strategies, baskets and all bar sizes, but it has no `--fill close`, `--source` or `--report`.
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**

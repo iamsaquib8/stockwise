@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use stockwise_engine::PriceList;
+use stockwise_engine::{FormatVersion, PriceList, SETTINGS_FILE_FORMAT, newer_format};
 use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError};
 use thiserror::Error;
 
@@ -90,6 +90,15 @@ pub enum ConfigError {
     #[error("failed to read configuration file: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The file was written for a newer version.
+    #[error(
+        "the settings file has format {found}, but this version reads up to {SETTINGS_FILE_FORMAT}; update stockwise"
+    )]
+    NewerFormat {
+        /// Format named in the file.
+        found: i64,
+    },
+
     /// TOML syntax or schema deserialization error.
     #[error("invalid TOML configuration: {0}")]
     Toml(#[from] toml::de::Error),
@@ -145,6 +154,10 @@ pub enum ConfigError {
         "invalid charges {0:?}: expected \"zerodha\" or \"groww\"; leave the line out for the usual charges"
     )]
     InvalidCharges(String),
+
+    /// Unknown `quotes` value.
+    #[error("invalid quotes {0:?}: expected \"openalgo\" or \"free\"")]
+    InvalidQuotes(String),
 
     /// Invalid refresh interval (`refresh_ms = 0`).
     #[error("refresh_ms must be strictly positive, got {0}")]
@@ -265,6 +278,22 @@ pub struct WorkspaceConfig {
     /// `[brokers.openalgo] url`, checked when it is used.
     #[serde(skip_serializing)]
     pub openalgo_url: Option<String>,
+    /// `quotes = "openalgo"`: commands that show prices ask the user's own broker first.
+    pub broker_quotes: bool,
+    /// `[brokers.openalgo] holdings`: show what the broker holds, apart from the user's own holdings.
+    pub broker_holdings: bool,
+    /// Whether AI apps may prepare orders for the user's Alpaca practice account.
+    pub practice_orders: PracticeOrders,
+}
+
+/// `[practice_orders]`: practice accounts that a person can send a prepared order to. None has real
+/// money, and there is on purpose no setting for one that does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PracticeOrders {
+    /// The Alpaca practice account.
+    #[serde(default)]
+    pub alpaca: bool,
 }
 
 /// One `[[alerts]]` entry; the condition is read when watching starts.
@@ -305,6 +334,9 @@ impl Default for WorkspaceConfig {
             webhook: None,
             notify: Vec::new(),
             openalgo_url: None,
+            broker_quotes: false,
+            broker_holdings: false,
+            practice_orders: PracticeOrders::default(),
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -326,6 +358,9 @@ impl TryFrom<RawWorkspaceConfig> for WorkspaceConfig {
 impl WorkspaceConfig {
     /// Parse and validate a declarative TOML configuration string.
     pub fn load_from_str(s: &str) -> Result<Self, ConfigError> {
+        if let Some(found) = newer_format(s, SETTINGS_FILE_FORMAT) {
+            return Err(ConfigError::NewerFormat { found });
+        }
         let raw: RawWorkspaceConfig = toml::from_str(s).map_err(|err| hide_urls(s, err))?;
         Self::from_raw(raw)
     }
@@ -366,6 +401,16 @@ impl WorkspaceConfig {
                 _ => return Err(ConfigError::InvalidCharges(broker)),
             },
         };
+
+        let broker_quotes = match raw.quotes {
+            None => false,
+            Some(source) => match source.trim().to_ascii_lowercase().as_str() {
+                "free" => false,
+                "openalgo" => true,
+                _ => return Err(ConfigError::InvalidQuotes(source)),
+            },
+        };
+        let openalgo = raw.brokers.and_then(|b| b.openalgo);
 
         let sort = match raw.sort {
             None => defaults.sort,
@@ -486,7 +531,10 @@ impl WorkspaceConfig {
             alerts: raw.alerts,
             webhook: raw.alert_webhook,
             notify: raw.notify,
-            openalgo_url: raw.brokers.and_then(|b| b.openalgo).map(|o| o.url),
+            broker_quotes,
+            broker_holdings: openalgo.as_ref().is_some_and(|o| o.holdings),
+            openalgo_url: openalgo.map(|o| o.url),
+            practice_orders: raw.practice_orders,
         })
     }
 
@@ -594,10 +642,13 @@ fn parse_exact_decimal(field: &str, input: &ExactDecimalInput) -> Result<Decimal
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkspaceConfig {
+    #[serde(default, rename = "format_version")]
+    _format_version: FormatVersion<SETTINGS_FILE_FORMAT>,
     refresh_ms: Option<u64>,
     currency: Option<String>,
     default_mode: Option<String>,
     charges: Option<String>,
+    quotes: Option<String>,
     sort: Option<String>,
     display: Option<RawDisplayConfig>,
     #[serde(default)]
@@ -611,6 +662,8 @@ struct RawWorkspaceConfig {
     #[serde(default)]
     notify: Vec<String>,
     brokers: Option<RawBrokers>,
+    #[serde(default)]
+    practice_orders: PracticeOrders,
 }
 
 #[derive(Debug, Deserialize)]
@@ -623,6 +676,8 @@ struct RawBrokers {
 #[serde(deny_unknown_fields)]
 struct RawOpenAlgo {
     url: String,
+    #[serde(default)]
+    holdings: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -677,6 +732,39 @@ mod tests {
         assert_eq!(cfg.account_webhook(None), None);
         // `--alert` still uses it.
         assert!(cfg.alert_webhook().is_some());
+    }
+
+    #[test]
+    fn settings_of_a_newer_version_are_refused_for_their_format() {
+        let same = WorkspaceConfig::load_from_str("format_version = 1\nrefresh_ms = 5").unwrap();
+        assert_eq!(same.refresh_ms, 5);
+        let newer = "brand_new = 1\nformat_version = 2\nalert_webhook = 'https://example.com/x'";
+        let err = WorkspaceConfig::load_from_str(newer).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::NewerFormat { found: 2 }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("update stockwise"), "{err}");
+        assert!(WorkspaceConfig::load_from_str("format_version = 0").is_err());
+    }
+
+    #[test]
+    fn practice_orders_are_off_unless_turned_on_and_know_no_other_account() {
+        let on =
+            |text: &str| WorkspaceConfig::load_from_str(text).map(|c| c.practice_orders.alpaca);
+        assert!(!WorkspaceConfig::default().practice_orders.alpaca);
+        assert!(!on("refresh_ms = 5").unwrap());
+        assert!(!on("[practice_orders]").unwrap());
+        assert!(!on("[practice_orders]\nalpaca = false").unwrap());
+        assert!(on("[practice_orders]\nalpaca = true").unwrap());
+        for bad in [
+            "[practice_orders]\nalpaca = \"live\"",
+            "[practice_orders]\nzerodha = true",
+            "[practice_orders]\nalpaca = true\nurl = \"https://example.com\"",
+            "[live_orders]\nalpaca = true",
+        ] {
+            assert!(on(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -740,6 +828,22 @@ mod tests {
         assert_eq!(converted.opened_ts_ns, 42);
         assert_eq!(converted.qty.as_decimal(), dec!(25));
         assert_eq!(cfg.all_watch_symbols().len(), 3);
+    }
+
+    #[test]
+    fn nothing_comes_from_a_broker_unless_the_settings_say_so() {
+        let read = WorkspaceConfig::load_from_str;
+        let server = "[brokers.openalgo]\nurl = \"http://127.0.0.1:5000\"\n";
+        for text in ["", server, "quotes = \"free\""] {
+            let cfg = read(text).unwrap();
+            assert!(!cfg.broker_quotes && !cfg.broker_holdings, "{text}");
+        }
+        let cfg = read(&format!("quotes = \"openalgo\"\n{server}")).unwrap();
+        assert!(cfg.broker_quotes && !cfg.broker_holdings);
+        let cfg = read(&format!("{server}holdings = true")).unwrap();
+        assert!(!cfg.broker_quotes && cfg.broker_holdings);
+        let err = read("quotes = \"zerodha\"").unwrap_err();
+        assert!(err.to_string().contains("\"openalgo\""), "{err}");
     }
 
     #[test]

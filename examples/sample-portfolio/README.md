@@ -1,14 +1,20 @@
 # Sample portfolio
 
-Four NSE stocks and two US stocks with purchase dates, so `portfolio`,
-`portfolio review`, `tax in` and `portfolio analyze` have something to show.
-The devcontainer (`.devcontainer/devcontainer.json`) copies it into
-`STOCKWISE_HOME`. To try it on your own machine without touching your data:
+Made-up holdings, four shares on NSE and two in the US, so that the views of your holdings have
+something to show. StockWise reads `stockwise.toml` in the folder where you start it:
 
 ```bash
-export STOCKWISE_HOME="$(mktemp -d)"
-cp examples/sample-portfolio/sample-portfolio.json "$STOCKWISE_HOME/portfolio.json"
-stockwise portfolio review
+cd examples/sample-portfolio
+stockwise watch --portfolio
+stockwise statusbar --portfolio
+stockwise dashboard
 ```
 
-The figures are illustrative, not anyone's real holdings.
+To keep your own data apart, name an empty folder for everything StockWise saves:
+
+```bash
+export STOCKWISE_DATA_DIR="$(mktemp -d)"
+```
+
+For your own holdings write `[[lots]]` like these in [your settings](../../docs/commands.md#configuration),
+or load your broker's file with [`stockwise holdings import`](../../docs/commands.md#holdings).

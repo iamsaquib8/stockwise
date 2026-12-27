@@ -10,13 +10,14 @@
 //! next opens, and buys go out each day with the cash it brought. A new period starts afresh: a sell
 //! that still waits is cancelled, and what is too much by then is sold instead.
 
+use crate::calendar;
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::rules::{self, RuleText, Screen};
 use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
 use crate::strategies::{market_submit, next_order_id};
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
-use crate::today::utc_day_index;
+use crate::today::session_day;
 use crate::toml_strategy::TomlStrategySpec;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -90,15 +91,25 @@ fn year_month(day: i64) -> (i64, i64) {
 }
 
 /// The date a bar or quote trades on. Some feeds stamp Indian daily bars at midnight in India,
-/// which is still the day before in UTC.
+/// which is still the day before in UTC, and in summer Sydney opens before midnight UTC.
+///
+/// A weekly bar counts as the Friday that ends it, so that a week that begins in one month and ends in
+/// the next is the first of the new month, and holidays do not change how far two weeks are apart.
 fn trading_day(event: &MarketEvent) -> i64 {
     const INDIA_OFFSET_NS: i64 = 19_800 * 1_000_000_000;
+    if let MarketEvent::Bar(bar) = event
+        && calendar::is_long(bar)
+    {
+        let day = calendar::trading_day(&bar.instrument, bar.open_ts_ns);
+        return calendar::week_start(&bar.instrument, day) + 6;
+    }
     let offset = if event.instrument().is_indian_market() {
         INDIA_OFFSET_NS
     } else {
         0
     };
-    utc_day_index(first_price_ts_ns(event).saturating_add(offset))
+    let opened = first_price_ts_ns(event).saturating_add(offset);
+    session_day(event.instrument(), opened)
 }
 
 /// `weights` of a strategy file.

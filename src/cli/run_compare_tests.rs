@@ -3,6 +3,7 @@ use crate::cli::run_log::{Asked, Line, Seen, Settings};
 use async_trait::async_trait;
 use rust_decimal_macros::dec;
 use stockwise_types::{Price, Tick};
+use stockwise_vault::SegmentKind;
 use stockwise_venues::VenueError;
 
 const DAY: i64 = 86_400 * 1_000_000_000;
@@ -490,4 +491,42 @@ fn a_run_with_other_charges_than_the_settings_have_now_says_so() {
         assert_eq!(note.is_some(), told, "{then:?} {now:?}");
         assert!(note.is_none_or(|n| n.contains("`charges`")));
     }
+}
+
+/// Whether the volume limited an order is asked of the start that sent it, also after a split gave it a later time.
+#[test]
+fn an_order_belongs_to_the_start_before_it() {
+    let mut old = settings("sma-cross", MONDAY, None);
+    old.by_volume = false;
+    let new = settings("sma-cross", MONDAY + 5 * DAY, None);
+    let starts = [past(old, Vec::new()), past(new, Vec::new())];
+    let limited = |time: i64| {
+        let start = started_by(&starts, &format!("run-{time}-sma-cross-3"));
+        start.map(|p| p.settings.by_volume)
+    };
+    assert_eq!(limited(MONDAY), Some(false));
+    assert_eq!(limited(MONDAY + 2 * DAY), Some(false));
+    assert_eq!(limited(MONDAY + 5 * DAY), Some(true));
+    assert_eq!(limited(MONDAY + 7 * DAY), Some(true));
+    assert_eq!(limited(MONDAY - 1), None);
+    assert!(started_by(&starts, "tui-5-1").is_none());
+}
+
+/// The paper account can give two orders of one evening the same number, and a basket fills both at one open.
+#[test]
+fn orders_with_the_same_paper_number_keep_their_own_quantity() {
+    let mut fills = [
+        fill("a", Side::Buy, 12, dec!(1900), 7),
+        fill("b", Side::Buy, 145, dec!(17), 7),
+    ];
+    for fill in &mut fills {
+        fill.venue_order_id = "paper-17".into();
+    }
+    let account = account(&fills).in_new_shares(&[]).unwrap();
+    let kept = account.ledger.fills.iter();
+    let kept: Vec<_> = kept
+        .map(|f| (f.fill_qty.as_decimal(), f.fill_price))
+        .collect();
+    assert_eq!(kept[0], (dec!(12), fills[0].fill_price));
+    assert_eq!(kept[1], (dec!(145), fills[1].fill_price));
 }

@@ -10,14 +10,17 @@ use rust_decimal_macros::dec;
 use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use stockwise_types::{Bar, InstrumentId};
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault};
+use stockwise_venues::feeds::massive;
+use stockwise_venues::frames::Known;
 use stockwise_venues::history::{self, Note, Reporter, start_of};
-use stockwise_venues::{Instead, KeylessRouter, MarketFeed, OddBar, VenueError};
+use stockwise_venues::{Instead, KeylessRouter, MarketFeed, OddBar, TimeFrame, VenueError};
 
 pub use history::Synced;
-pub(crate) use history::{DAY_NS, day_of, missing, now_ns, warmup_lead_ns};
+pub(crate) use history::{DAY_NS, day_of, missing, now_ns, range_of, session_date};
 
 /// Which bars a command asked for, as typed.
 #[derive(Debug, Clone)]
@@ -30,7 +33,7 @@ pub struct BarQuery {
     pub from: Option<String>,
     /// Last day, `YYYY-MM-DD`.
     pub to: Option<String>,
-    /// `1d` or `1m`.
+    /// The name of a [`TimeFrame`].
     pub resolution: String,
     /// Exchange files to use instead of the default feed.
     pub source: Option<bhavcopy::Source>,
@@ -79,6 +82,14 @@ impl BarQuery {
 pub fn bar_kind(resolution: &str) -> Result<SegmentKind> {
     match history::bar_kind(resolution) {
         Ok(kind) => Ok(kind),
+        Err(message) => bail_invalid!("{message}"),
+    }
+}
+
+/// The size of the bars to test on, for a `--resolution` value.
+pub fn time_frame(resolution: &str) -> Result<TimeFrame> {
+    match TimeFrame::parse(resolution) {
+        Ok(frame) => Ok(frame),
         Err(message) => bail_invalid!("{message}"),
     }
 }
@@ -194,11 +205,10 @@ fn downloading_text(
     resolution: &str,
     from_ns: i64,
 ) -> String {
-    let id = id.to_string();
-    let from = day_of(from_ns);
+    let (name, from) = (id.to_string(), session_date(id, from_ns));
     format!(
         "{}: downloading {resolution} bars from {from}",
-        place.unwrap_or(&id)
+        place.unwrap_or(&name)
     )
 }
 
@@ -225,19 +235,12 @@ pub(crate) fn say_odd(id: &InstrumentId, odd: &[OddBar]) {
 /// Words the notes on stderr.
 pub(super) struct Terminal;
 
-/// Bars for a test, and what a report has to say about them.
-pub(super) struct Loaded {
-    pub bars: Vec<Bar>,
-    /// The last of `bars`, when its official close is not published yet.
-    pub unofficial: Option<Bar>,
-    /// Set when all of `bars` are from another source than usual.
-    pub instead: Option<Instead>,
-}
-
 /// [`Terminal`] that keeps a last bar without an official close, and another source than usual, for the
 /// caller to report.
 #[derive(Default)]
 struct ForReport {
+    /// The refresh failed, and the saved bars have to do.
+    stale: AtomicBool,
     unofficial: Mutex<Option<Bar>>,
     instead: Mutex<Option<Instead>>,
     place: Option<Place>,
@@ -264,6 +267,9 @@ impl Reporter for ForReport {
                 eprint!("\r\x1b[K{text} ");
             }
             (other, place) => {
+                if matches!(other, Note::Stale { .. }) {
+                    self.stale.store(true, Ordering::Relaxed);
+                }
                 if place.is_some() {
                     clear_progress();
                 }
@@ -294,12 +300,12 @@ impl Reporter for Terminal {
             ),
             Note::Truncated { id, first_ns } => eprintln!(
                 "note: the venue no longer offers {id} bars before {}; older ones had the old prices and were removed",
-                day_of(first_ns)
+                session_date(id, first_ns)
             ),
             Note::Finished => clear_progress(),
             Note::Stale { id, last_ns, error } => eprintln!(
                 "warning: could not refresh {id}, using saved bars up to {}: {error:#}",
-                day_of(last_ns)
+                session_date(id, last_ns)
             ),
             Note::NoLead { id, from_ns, error } => {
                 eprintln!("warning: {}", history::no_lead_text(id, from_ns, error));
@@ -338,9 +344,58 @@ pub async fn sync(
     synced
 }
 
+/// [`load_saved`] for bars of any size. Those that are not saved are built from the saved ones.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn load_frame(
+    place: Option<Place>,
+    source: Option<bhavcopy::Source>,
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    frame: TimeFrame,
+    from: Option<i64>,
+    to: Option<i64>,
+    lead_ns: i64,
+) -> Result<Loaded> {
+    ensure_frame(frame, id)?;
+    let start = frame.base_from(vault, id, from, to)?;
+    // Without a first day the strategy gets ready on the first bars there are.
+    let lead_ns = if from.is_some() { lead_ns } else { 0 };
+    let kind = frame.base();
+    let mut loaded = load_saved(place, source, feed, vault, id, kind, start, to, lead_ns).await?;
+    // Of exchange files only the saved ones come before the first day.
+    let known = start.filter(|_| source.is_none());
+    let mut known = Known::of(frame, known.map(|from| from.saturating_sub(lead_ns)), to);
+    if loaded.instead.is_some() {
+        // It has nothing older, so a first week can lack its first days.
+        let oldest = massive::oldest_ns(now_ns());
+        known.from = known.from.map(|from| from.max(oldest));
+    }
+    let known = loaded.known(known);
+    loaded.bars = build(frame, loaded.bars, known)?;
+    Ok(loaded)
+}
+
+/// Refuse a size whose bars cannot be built for `id`.
+pub(super) fn ensure_frame(frame: TimeFrame, id: &InstrumentId) -> Result<()> {
+    match frame.ensure(id) {
+        Ok(()) => Ok(()),
+        Err(message) => bail_invalid!("{message}"),
+    }
+}
+
+/// [`TimeFrame::build`] for a command.
+pub(super) fn build(frame: TimeFrame, bars: Vec<Bar>, known: Known) -> Result<Vec<Bar>> {
+    match frame.build(bars, known) {
+        Ok(bars) => Ok(bars),
+        Err(message) => bail_invalid!("{message}"),
+    }
+}
+
 /// Bars for a backtest from the exchange files or feed that was asked for, starting up to `lead_ns`
 /// before `from`, and the last of them when its official close is not published yet. From exchange
 /// files, the earlier ones are only the saved ones.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn load_from(
     source: Option<bhavcopy::Source>,
@@ -352,13 +407,37 @@ pub async fn load_from(
     to: Option<i64>,
     lead_ns: i64,
 ) -> Result<(Vec<Bar>, Option<Bar>)> {
-    let loaded = load_next(None, source, feed, vault, id, kind, from, to, lead_ns).await?;
+    let loaded = load_saved(None, source, feed, vault, id, kind, from, to, lead_ns).await?;
     Ok((loaded.bars, loaded.unofficial))
 }
 
-/// [`load_from`] for one of several symbols, whose `place` [`Loading::next`] has shown.
+/// What [`load_saved`] found.
+pub(super) struct Loaded {
+    pub(super) bars: Vec<Bar>,
+    /// The last of them, when its official close is not published yet.
+    pub(super) unofficial: Option<Bar>,
+    /// Set when all of them are from another source than usual, or built from bars that are.
+    pub(super) instead: Option<Instead>,
+    /// Nobody could be asked for newer ones.
+    stale: bool,
+}
+
+impl Loaded {
+    /// `known` as far as these bars go.
+    pub(super) fn known(&self, known: Known) -> Known {
+        if self.stale {
+            known.at_the_end_of(&self.bars)
+        } else {
+            known
+        }
+    }
+}
+
+/// Saved bars from the exchange files or feed that was asked for, starting up to `lead_ns` before `from`.
+/// From exchange files, the earlier ones are only the saved ones. `place` is that of one of several
+/// symbols, which [`Loading::next`] has shown.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn load_next(
+pub(super) async fn load_saved(
     place: Option<Place>,
     source: Option<bhavcopy::Source>,
     feed: &dyn MarketFeed,
@@ -378,6 +457,7 @@ pub(super) async fn load_next(
             bars,
             unofficial: None,
             instead: None,
+            stale: true,
         });
     }
     let report = ForReport {
@@ -391,6 +471,7 @@ pub(super) async fn load_next(
         bars,
         unofficial: unofficial.unwrap_or_else(|e| e.into_inner()),
         instead: instead.unwrap_or_else(|e| e.into_inner()),
+        stale: report.stale.into_inner(),
     })
 }
 
@@ -503,9 +584,10 @@ async fn pull_one(
     vault: &Vault,
     id: &InstrumentId,
     kind: SegmentKind,
-    (from, to): (Option<i64>, Option<i64>),
+    range: (Option<i64>, Option<i64>),
 ) -> Result<(Vec<SegmentMeta>, String)> {
     bhavcopy::refuse_raw(id)?;
+    let (from, to) = history::range_of(id, range);
     let end = to.unwrap_or_else(now_ns);
     let start = start_of(feed, vault, id, kind, from, end, &Terminal).await?;
     let synced = sync(feed, vault, id, kind, start, end.min(now_ns())).await;
@@ -517,14 +599,14 @@ async fn pull_one(
         summary.push_str(&format!(
             "; vault has {} from {} to {}",
             bars.len(),
-            day_of(first.open_ts_ns),
-            day_of(last.open_ts_ns)
+            session_date(id, first.open_ts_ns),
+            session_date(id, last.open_ts_ns)
         ));
         // A week of slack covers weekends and holidays at the start.
         if from.is_some_and(|f| first.open_ts_ns > f + 7 * DAY_NS) {
             eprintln!(
                 "note: {id} data from the venue starts on {}, later than asked",
-                day_of(first.open_ts_ns)
+                session_date(id, first.open_ts_ns)
             );
         }
     } else {

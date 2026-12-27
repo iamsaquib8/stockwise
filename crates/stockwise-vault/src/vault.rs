@@ -67,6 +67,39 @@ struct WrittenPeriod {
     legacy: Option<(String, PathBuf)>,
 }
 
+/// Write the bars of one month to `path`, the oldest first, and describe the file for the catalog.
+fn write_month(
+    path: &Path,
+    rel_path: String,
+    instrument: &InstrumentId,
+    kind: SegmentKind,
+    period: String,
+    mut bars: Vec<Bar>,
+) -> Result<SegmentMeta, VaultError> {
+    fit_bars(&mut bars)?;
+    let (price_scale, qty_scale) = infer_bars_scales(&bars)?;
+    let (header, byte_len) = write_bars_segment(path, kind, price_scale, qty_scale, &bars)?;
+    let min_ts_ns = bars.first().map_or(0, |b| b.open_ts_ns);
+    Ok(SegmentMeta {
+        instrument: instrument.clone(),
+        kind,
+        period,
+        rel_path,
+        price_scale: header.price_scale,
+        qty_scale: header.qty_scale,
+        record_count: header.record_count,
+        min_ts_ns,
+        max_ts_ns: bars
+            .iter()
+            .map(|b| b.close_ts_ns)
+            .max()
+            .unwrap_or(min_ts_ns),
+        crc32: header.crc32,
+        byte_len,
+        updated_at_ns: now_unix_ns(),
+    })
+}
+
 /// Check `bars` and split them by UTC month.
 pub(crate) fn partition_bars(
     instrument: &InstrumentId,
@@ -98,6 +131,9 @@ pub struct VerifyResult {
     pub ok: bool,
     /// Error description when `ok == false`.
     pub error: Option<String>,
+    /// `ok` is `false` only because a newer StockWise wrote the file, so it must not be replaced.
+    #[serde(skip)]
+    pub newer: bool,
 }
 
 /// Local market-data vault combining partitioned `.swv` files and a SQLite WAL catalog.
@@ -265,38 +301,98 @@ impl Vault {
         for bar in incoming {
             merged_map.insert(key(&bar), bar);
         }
-        let mut merged: Vec<Bar> = merged_map.into_values().collect();
-        fit_bars(&mut merged)?;
-        let (price_scale, qty_scale) = infer_bars_scales(&merged)?;
-        let (header, byte_len) =
-            write_bars_segment(&abs_path, kind, price_scale, qty_scale, &merged)?;
-
-        let min_ts_ns = merged.first().map(|b| b.open_ts_ns).unwrap_or(0);
-        let max_ts_ns = merged
-            .iter()
-            .map(|b| b.close_ts_ns)
-            .max()
-            .unwrap_or(min_ts_ns);
-
+        let merged = merged_map.into_values().collect();
         Ok(WrittenPeriod {
-            meta: SegmentMeta {
-                instrument: instrument.clone(),
-                kind,
-                period,
-                rel_path,
-                price_scale: header.price_scale,
-                qty_scale: header.qty_scale,
-                record_count: header.record_count,
-                min_ts_ns,
-                max_ts_ns,
-                crc32: header.crc32,
-                byte_len,
-                updated_at_ns: now_unix_ns(),
-            },
+            meta: write_month(&abs_path, rel_path, instrument, kind, period, merged)?,
             path: abs_path,
             existed,
             legacy,
         })
+    }
+
+    /// Put `bars`, with prices as the files keep them, in the place of a whole series, all or nothing.
+    /// `also` changes the catalog in the same step.
+    ///
+    /// The new files go into a folder of their own, so the old series stays whole until the catalog
+    /// names the new one. A series changes between two folders, and what an interrupted call left in the
+    /// other one is removed by the next.
+    pub(crate) fn replace_series_stored(
+        &self,
+        _writer: &WriterLock<'_>,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        bars: &[Bar],
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), VaultError>,
+    ) -> Result<Vec<SegmentMeta>, VaultError> {
+        let id = &instrument.canonical();
+        let folder = format!(
+            "segments/{}/{}/{}",
+            sanitize_path_component(id.venue())?,
+            sanitize_path_component(id.symbol())?,
+            kind.as_str()
+        );
+        let mut folders = [folder.clone(), format!("{folder}-other")];
+        let in_first = format!("{}/", folders[0]);
+        let saved = self.catalog.list_segments(Some(id))?;
+        if saved
+            .iter()
+            .any(|s| s.kind == kind && s.rel_path.starts_with(&in_first))
+        {
+            folders.reverse();
+        }
+        for folder in &folders {
+            self.refuse_newer(folder)?;
+        }
+        let [new, old] = folders;
+        self.remove_folder(&new)?;
+        let written: Result<Vec<_>, VaultError> = partition_bars(instrument, kind, bars)?
+            .into_iter()
+            .map(|(period, month)| {
+                let rel_path = format!("{new}/{period}.swv");
+                let path = self.resolve_segment_path(&rel_path)?;
+                write_month(&path, rel_path, id, kind, period, month)
+            })
+            .collect();
+        let replaced = written.and_then(|written| {
+            self.catalog.replace_series(id, kind, &written, also)?;
+            Ok(written)
+        });
+        // Nothing reads the other folder now. If it cannot be removed, the next call tries again.
+        let _ = self.remove_folder(if replaced.is_ok() { &old } else { &new });
+        replaced
+    }
+
+    /// An error when a newer StockWise wrote one of the files in this folder, which must not be deleted.
+    fn refuse_newer(&self, rel_path: &str) -> Result<(), VaultError> {
+        let folder = self.root.join(rel_path);
+        let io = |err: std::io::Error| VaultError::Io {
+            context: format!("list {}", folder.display()),
+            message: err.to_string(),
+        };
+        let entries = match std::fs::read_dir(&folder) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            entries => entries.map_err(io)?,
+        };
+        for entry in entries {
+            // Any other fault is why the file gets replaced.
+            if let Err(err @ VaultError::NewerSegment(_)) =
+                verify_segment_file(&entry.map_err(io)?.path())
+            {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_folder(&self, rel_path: &str) -> Result<(), VaultError> {
+        let path = self.root.join(rel_path);
+        match fs::remove_dir_all(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(VaultError::Io {
+                context: format!("remove {}", path.display()),
+                message: err.to_string(),
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// [`Self::read_bars`] of the series saved under exactly the name `stored`, with prices as the
@@ -562,11 +658,13 @@ impl Vault {
                         segment,
                         ok: true,
                         error: None,
+                        newer: false,
                     },
                     Err(err) => VerifyResult {
                         segment,
                         ok: false,
                         error: Some(err.to_string()),
+                        newer: matches!(err, VaultError::NewerSegment(_)),
                     },
                 }
             })

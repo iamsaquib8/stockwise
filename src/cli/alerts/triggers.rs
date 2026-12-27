@@ -9,8 +9,9 @@ use std::time::Duration;
 use stockwise_bus::notice;
 use stockwise_engine::Watched;
 use stockwise_types::{Bar, InstrumentId, OrderBookL2, Tick};
-use stockwise_venues::history::odd_texts;
-use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
+use stockwise_vault::SegmentKind;
+use stockwise_venues::history::{leave_out_idle, odd_texts};
+use stockwise_venues::{History, KeylessRouter, MarketFeed, VenueError};
 use tokio::sync::mpsc;
 
 /// Levels on each side that imbalance counts.
@@ -46,6 +47,19 @@ impl Indicator {
         if self.minute { "1m" } else { "1d" }
     }
 
+    /// The bars of `history` that count: without the Indian days on which nothing was traded, as in
+    /// `run` and in a backtest.
+    pub(super) fn bars(&self, id: &InstrumentId, history: History) -> Vec<Bar> {
+        let kind = if self.minute {
+            SegmentKind::Bars1m
+        } else {
+            SegmentKind::Bars1d
+        };
+        let mut bars = history.bars;
+        leave_out_idle(id, kind, &[], &history.odd, &mut bars);
+        bars
+    }
+
     /// How far back to ask: enough for averages to settle, and past weekends and holidays.
     fn lookback_ns(&self) -> i64 {
         if self.minute {
@@ -69,6 +83,26 @@ pub(super) enum Need {
     Book,
 }
 
+/// The finished bars that `indicator` is judged on. What is in `told` was said before.
+pub(super) async fn bars(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    indicator: &Indicator,
+    told: &mut BTreeSet<String>,
+) -> Result<Vec<Bar>, VenueError> {
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let from = now - indicator.lookback_ns();
+    let history = feed
+        .fetch_history(id, indicator.resolution(), from, now)
+        .await?;
+    for text in odd_texts(id, &history.odd) {
+        if told.insert(text.clone()) {
+            notice::warn(format!("note: alert on {}: {text}", indicator.text));
+        }
+    }
+    Ok(indicator.bars(id, history))
+}
+
 /// Fetch what alert `index` needs, again and again, away from the drawing loop.
 pub(super) async fn follow(
     router: Arc<KeylessRouter>,
@@ -83,20 +117,8 @@ pub(super) async fn follow(
     loop {
         let (data, wait) = match &need {
             Need::Bars(indicator) => {
-                let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-                let from = now - indicator.lookback_ns();
-                let resolution = indicator.resolution();
-                let bars = router
-                    .fetch_history(&id, resolution, from, now)
+                let bars = bars(router.as_ref(), &id, indicator, &mut told)
                     .await
-                    .map(|history| {
-                        for text in odd_texts(&id, &history.odd) {
-                            if told.insert(text.clone()) {
-                                notice::warn(format!("note: alert on {}: {text}", indicator.text));
-                            }
-                        }
-                        history.bars
-                    })
                     .map_or_else(Data::Failed, Data::Bars);
                 let wait = if indicator.minute { 30 } else { 300 };
                 (bars, every.max(Duration::from_secs(wait)))

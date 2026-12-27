@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Commands with subcommands of their own.
-const GROUPS: [&str; 5] = ["holdings", "vault", "signal", "order", "venue"];
+const GROUPS: [&str; 6] = ["alert", "holdings", "vault", "signal", "order", "venue"];
 
 /// Subcommand names listed by `stockwise [command] --help`.
 fn subcommands(command: &[&str]) -> BTreeSet<String> {
@@ -165,6 +165,45 @@ fn unknown_flags(text: &str, top: &BTreeSet<String>) -> Vec<String> {
         }
     }
     bad
+}
+
+/// Targets of the links in `markdown` that lead to a file of the repository.
+fn linked_files(markdown: &str) -> Vec<&str> {
+    let targets = markdown.split("](").skip(1);
+    targets
+        .filter_map(|rest| rest.split([')', ' ', '#']).next())
+        .filter(|to| !to.is_empty() && !to.contains(':'))
+        .collect()
+}
+
+/// On GitHub a link is followed from the page's own folder. `site/build.py` moves the pages and adapts
+/// the links, so one that only works on the site is easy to miss.
+#[test]
+fn links_between_files_work_on_github() {
+    assert_eq!(
+        linked_files("[a](b.md#c) [d](#e) [f](https://g.h/i.md) ![j](../k.png)"),
+        ["b.md", "../k.png"]
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The published package leaves most files out.
+    if !root.join("ROADMAP.md").exists() {
+        return;
+    }
+    let mut all = pages(root);
+    // Its links are those of the site.
+    all.retain(|page| !page.ends_with("site/index.md"));
+    all.extend(["ROADMAP.md", "DISCLAIMER.md", "SECURITY.md"].map(|page| root.join(page)));
+    let examples = std::fs::read_dir(root.join("examples")).unwrap();
+    all.extend(examples.map(|e| e.unwrap().path().join("README.md")));
+    let mut bad = Vec::new();
+    for page in all.iter().filter(|page| page.exists()) {
+        let text = std::fs::read_to_string(page).unwrap();
+        let folder = page.parent().unwrap();
+        let gone = linked_files(&text).into_iter();
+        let gone = gone.filter(|to| !folder.join(to).exists());
+        bad.extend(gone.map(|to| format!("{}: {to}", page.display())));
+    }
+    assert!(bad.is_empty(), "links to nothing:\n{}", bad.join("\n"));
 }
 
 fn pages(root: &Path) -> Vec<PathBuf> {

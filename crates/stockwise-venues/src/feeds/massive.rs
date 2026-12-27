@@ -316,6 +316,12 @@ impl MassiveFeed {
         self.pace.wait(REQUESTS_A_SHARE)
     }
 
+    /// Whether everything there is of `instrument` was downloaded in this run.
+    pub(crate) fn is_known(&self, instrument: &InstrumentId) -> bool {
+        let known = self.known.try_lock();
+        ticker(instrument).is_some_and(|ticker| known.is_ok_and(|k| k.contains_key(&ticker)))
+    }
+
     /// The body of a good answer. Nothing else of an answer gets into an error, and the key is only in
     /// the header.
     async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<String, VenueError> {
@@ -349,7 +355,8 @@ impl MassiveFeed {
         }
     }
 
-    /// Everything there is of `instrument`, downloaded once.
+    /// Everything there is of `instrument`, downloaded once. It can name the share as an earlier request
+    /// did, such as `BRK.B` for `BRK-B`.
     async fn all(&self, instrument: &InstrumentId) -> Result<History, VenueError> {
         let ticker = ticker(instrument).ok_or_else(|| {
             VenueError::Unsupported(format!(
@@ -452,6 +459,11 @@ impl MarketFeed for MassiveFeed {
         let mut all = self.all(instrument).await?;
         all.dividends
             .retain(|d| (from_ns..=to_ns).contains(&d.ex_ns));
+        let bars = all.bars.iter_mut().map(|b| &mut b.instrument);
+        let dividends = all.dividends.iter_mut().map(|d| &mut d.instrument);
+        for name in bars.chain(dividends) {
+            *name = instrument.clone();
+        }
         Ok(History {
             bars: finished_in_range(all.bars, from_ns, to_ns),
             odd: finished_odd_in_range(all.odd, from_ns, to_ns),

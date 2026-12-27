@@ -5,9 +5,9 @@ use crate::cli::{history, symbols};
 use anyhow::{Context, Result};
 use stockwise_engine::TomlStrategySpec;
 use stockwise_types::{Bar, InstrumentId, MarketEvent};
-use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::MarketFeed;
+use stockwise_vault::Vault;
 use stockwise_venues::references::{Needed, name, no_prices_text};
+use stockwise_venues::{MarketFeed, TimeFrame};
 
 /// Load what the rules of `spec` look at for a test over `events`, with enough earlier bars to get
 /// their indicators ready. Returns the last bars that have no official close yet, and what the user
@@ -16,18 +16,18 @@ pub(super) async fn load(
     spec: TomlStrategySpec,
     feed: &dyn MarketFeed,
     vault: &Vault,
-    kind: SegmentKind,
+    frame: TimeFrame,
     events: &[MarketEvent],
 ) -> Result<(TomlStrategySpec, Vec<Bar>, Vec<String>)> {
     let looked_at = spec.reference_symbols()?;
     let (mut all, mut unofficial, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
-    let Some(needed) = Needed::new(&spec, kind, events).filter(|_| !looked_at.is_empty()) else {
+    let Some(needed) = Needed::new(&spec, frame, events).filter(|_| !looked_at.is_empty()) else {
         return Ok((spec, unofficial, warnings));
     };
     let (from, end) = (Some(needed.from), Some(needed.end));
     for id in &looked_at {
         let lead_ns = needed.lead_ns;
-        let loaded = history::load_next(None, None, feed, vault, id, kind, from, end, lead_ns)
+        let loaded = history::load_frame(None, None, feed, vault, id, frame, from, end, lead_ns)
             .await
             .with_context(|| no_prices_text(id));
         let loaded = symbols::suggest(id, loaded).await?;
@@ -111,7 +111,7 @@ pub(super) mod tests {
             close: price,
             volume: rust_decimal::Decimal::ONE,
         });
-        let err = load(spec, &Nothing, &vault, SegmentKind::Bars1d, &[bar])
+        let err = load(spec, &Nothing, &vault, TimeFrame::D1, &[bar])
             .await
             .unwrap_err();
         let text = format!("{err:#}");

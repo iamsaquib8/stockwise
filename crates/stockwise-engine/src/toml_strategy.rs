@@ -1,7 +1,8 @@
-//! Declarative TOML v2 strategy parser and strategy resolver.
+//! Declarative TOML strategy parser and strategy resolver.
 
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
+use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
 use crate::rebalance::{self, Every, RebalanceStrategy, Weights};
 use crate::rules::{self, RuleCondition, RuleText, RulesStrategy};
 use crate::session::warm_up;
@@ -16,7 +17,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use stockwise_types::{Bar, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
 
-/// Supported built-in declarative strategy kinds for TOML v2 files.
+/// Supported built-in declarative strategy kinds for TOML files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StrategyKind {
@@ -32,10 +33,13 @@ pub enum StrategyKind {
     Rebalance,
 }
 
-/// Strictly validated TOML v2 declarative strategy specification (`deny_unknown_fields`).
+/// Strictly validated TOML declarative strategy specification (`deny_unknown_fields`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TomlStrategySpec {
+    /// Format of the file. Left out, it is read as the first one.
+    #[serde(default)]
+    pub format_version: FormatVersion<STRATEGY_FILE_FORMAT>,
     /// Strategy name used in reports and order ID prefixes.
     pub name: String,
     /// Strategy family.
@@ -101,9 +105,16 @@ pub struct TomlStrategySpec {
 }
 
 impl TomlStrategySpec {
+    /// Read the text of a strategy file.
+    pub fn from_toml(text: &str) -> Result<Self, EngineError> {
+        refuse_newer("given as text", text)?;
+        Ok(toml::from_str(text)?)
+    }
+
     /// Built-in preset of `kind`, with every tunable parameter left at its default.
     fn preset(name: &str, kind: StrategyKind, order_qty: Qty) -> Self {
         Self {
+            format_version: FormatVersion,
             name: name.into(),
             kind,
             order_qty: Some(order_qty.as_decimal().to_string()),
@@ -435,6 +446,13 @@ impl TomlStrategySpec {
     /// saved record of a rule belongs to these settings.
     #[must_use]
     pub fn signal_settings(&self) -> (String, String) {
+        let mut spec = self.clone();
+        // "5" and "5.0" are the same stop.
+        if let Some(pct) = &mut spec.trailing_stop_pct
+            && let Ok(number) = Decimal::from_str(pct.trim())
+        {
+            *pct = number.normalize().to_string();
+        }
         let kind = match self.kind {
             StrategyKind::SmaCross => "sma_cross",
             StrategyKind::RsiReversion => "rsi_reversion",
@@ -451,13 +469,13 @@ impl TomlStrategySpec {
             };
             format!(
                 "entry={} filter={} exit={}{}",
-                json(&self.entry),
-                json(&self.filter),
-                json(&self.exit),
-                self.stops_label()
+                json(&spec.entry),
+                json(&spec.filter),
+                json(&spec.exit),
+                spec.stops_label()
             )
         } else {
-            self.params_label()
+            spec.params_label()
         };
         let settings = format!("{kind} {params}");
         let hash = Sha256::digest(settings.as_bytes())
@@ -650,10 +668,20 @@ impl TomlStrategySpec {
     }
 }
 
-/// Parse an inline TOML v2 strategy definition into a boxed [`Strategy`].
+/// Parse an inline TOML strategy definition into a boxed [`Strategy`].
 pub fn parse_toml_strategy(toml_str: &str) -> Result<Box<dyn Strategy>, EngineError> {
-    let spec: TomlStrategySpec = toml::from_str(toml_str)?;
-    spec.build()
+    TomlStrategySpec::from_toml(toml_str)?.build()
+}
+
+fn refuse_newer(path: &str, text: &str) -> Result<(), EngineError> {
+    match newer_format(text, STRATEGY_FILE_FORMAT) {
+        None => Ok(()),
+        Some(found) => Err(EngineError::NewerStrategyFile {
+            path: path.into(),
+            found,
+            supported: STRATEGY_FILE_FORMAT,
+        }),
+    }
 }
 
 fn load_toml_spec(path: &Path) -> Result<(TomlStrategySpec, String), EngineError> {
@@ -661,6 +689,7 @@ fn load_toml_spec(path: &Path) -> Result<(TomlStrategySpec, String), EngineError
         path: path.display().to_string(),
         source,
     })?;
+    refuse_newer(&path.display().to_string(), &text)?;
     let spec = toml::from_str(&text).map_err(|source| EngineError::TomlParse {
         path: path.display().to_string(),
         source,
@@ -668,12 +697,12 @@ fn load_toml_spec(path: &Path) -> Result<(TomlStrategySpec, String), EngineError
     Ok((spec, text))
 }
 
-/// Read and parse a TOML v2 strategy definition from `path`.
+/// Read and parse a TOML strategy definition from `path`.
 pub fn load_toml_strategy(path: &Path) -> Result<Box<dyn Strategy>, EngineError> {
     load_toml_spec(path)?.0.build()
 }
 
-/// Resolve a built-in identifier or TOML v2 file path to its declarative spec.
+/// Resolve a built-in identifier or TOML file path to its declarative spec.
 pub fn resolve_strategy_spec(
     spec: &str,
     default_qty: Qty,
@@ -700,7 +729,7 @@ pub fn resolve_strategy_source(
     Ok((TomlStrategySpec::preset(name, kind, default_qty), None))
 }
 
-/// Resolve a strategy by built-in identifier or TOML v2 file path.
+/// Resolve a strategy by built-in identifier or TOML file path.
 pub fn resolve_strategy(spec: &str, default_qty: Qty) -> Result<Box<dyn Strategy>, EngineError> {
     resolve_strategy_spec(spec, default_qty)?.build()
 }
@@ -754,6 +783,26 @@ mod tests {
             assert!(ten.0.ends_with(" exit_after_bars=10"), "{}", ten.0);
             assert_ne!(ten.1, after("exit_after_bars=11").1);
             assert_ne!(ten.1, after("").1);
+        }
+    }
+
+    #[test]
+    fn a_stop_written_in_another_way_is_the_same_rule() {
+        for kind in [
+            "kind='sma_cross'",
+            "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) > 70']",
+        ] {
+            let stop = |pct: &str| {
+                settings(&format!(
+                    "name='t'\norder_qty='1'\n{kind}\ntrailing_stop_pct='{pct}'"
+                ))
+            };
+            let five = stop("5");
+            assert!(five.0.ends_with(" trailing_stop_pct=5"), "{}", five.0);
+            for same in ["5.0", " 5.00 ", "05"] {
+                assert_eq!(five, stop(same), "{same}");
+            }
+            assert_ne!(five.1, stop("5.5").1);
         }
     }
 

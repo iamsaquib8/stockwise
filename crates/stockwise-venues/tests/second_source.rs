@@ -173,6 +173,7 @@ impl Reporter for Notes {
             }
             Note::NotInstead { why, .. } => format!("not instead: {why}"),
             Note::Stale { error, .. } => format!("stale: {error:#}"),
+            Note::Waiting { .. } => "waits".into(),
             Note::NoLead { error, .. } => format!("no lead: {error:#}"),
             _ => return,
         };
@@ -448,6 +449,117 @@ async fn a_minute_never_has_more_than_five_requests() {
         let apart = six[5] - six[0];
         assert!(apart > Duration::from_millis(1_300), "{apart:?}");
     }
+}
+
+#[tokio::test]
+async fn one_share_under_two_names_gets_the_name_that_was_asked_for() {
+    let place = Place::new("names");
+    let (url, seen) = server(massive).await;
+    let feed = feed(&url, &place, QUICK);
+    let range = (days_ago(200), days_ago(20));
+    for name in ["BRK-B", "BRK.B", "NASDAQ:AAPL", "AAPL"] {
+        let id = id(name);
+        let found = feed
+            .fetch_history(&id, "1d", range.0, range.1)
+            .await
+            .unwrap();
+        assert!(found.bars.len() > 100, "{name}");
+        let bars = found.bars.iter().map(|b| &b.instrument);
+        let paid = found.dividends.iter().map(|d| &d.instrument);
+        assert_eq!(found.dividends.len(), 1, "{name}");
+        assert!(
+            bars.chain(paid)
+                .all(|named| named.to_string() == id.to_string()),
+            "{name}"
+        );
+    }
+    // Two shares, two requests each.
+    assert_eq!(seen.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_split_replaces_the_whole_series_and_its_dividends() {
+    let place = Place::new("split");
+    let from = Some(days_ago(150));
+    let (before, _) = server(|head| {
+        let (status, mut answer) = massive(head);
+        // Without its newest days, so that the next time has something to ask for.
+        if let Some(rows) = answer["results"]
+            .as_array_mut()
+            .filter(|rows| rows.len() > 30)
+        {
+            rows.truncate(rows.len() - 3);
+        }
+        (status, answer)
+    })
+    .await;
+    let old = router(GONE, &place, Some(feed(&before, &place, QUICK)));
+    let (bars, ..) = load(&old, &place, "KO", from, 0).await;
+    assert_eq!(closes(&bars.unwrap()), [dec!(200)]);
+
+    // Four new shares for one: every price and every dividend is a quarter now.
+    let (after, _) = server(|head| {
+        let (status, mut answer) = massive(head);
+        for row in answer["results"].as_array_mut().into_iter().flatten() {
+            if row.get("c").is_some() {
+                for (key, value) in [("o", 49.75), ("h", 50.375), ("l", 49.5625), ("c", 50.0)] {
+                    row[key] = json!(value);
+                }
+            } else {
+                row["split_adjusted_cash_amount"] = json!(0.375);
+            }
+        }
+        (status, answer)
+    })
+    .await;
+    let new = router(GONE, &place, Some(feed(&after, &place, QUICK)));
+    let (bars, instead, _) = load(&new, &place, "KO", from, 0).await;
+    let bars = bars.unwrap();
+    assert_eq!(closes(&bars), [dec!(50)]);
+    assert_eq!(instead.len(), 1);
+    let vault = new.backup().unwrap().vault_of(&place.1, true);
+    let saved = vault.read_bars(&id("KO"), D1, i64::MIN, i64::MAX).unwrap();
+    assert_eq!(
+        closes(&saved),
+        [dec!(50)],
+        "nothing in the old units is left"
+    );
+    let (paid, complete) = saved_dividends(vault, &id("KO"), D1, &bars).unwrap();
+    assert!(complete);
+    assert_eq!(paid.len(), 1);
+    assert_eq!(paid[0].amount, dec!(0.375));
+}
+
+#[tokio::test]
+async fn the_wait_is_told_only_when_something_is_asked_for() {
+    let place = Place::new("wait");
+    let (url, _) = server(massive).await;
+    let range = (Some(days_ago(90)), Some(days_ago(30)));
+    let quick = router(GONE, &place, Some(feed(&url, &place, QUICK)));
+    let notes = Notes::default();
+    let ko = id("KO");
+    load_with_lead(&quick, &place.1, &ko, D1, range, 0, &notes)
+        .await
+        .unwrap();
+
+    // Five requests just now, so another one has to wait for two seconds.
+    let now = chrono::Utc::now().timestamp_millis();
+    let taken = json!([now, now, now, now, now]).to_string();
+    std::fs::write(place.0.join("massive/requests.json"), taken).unwrap();
+    let busy = router(
+        GONE,
+        &place,
+        Some(feed(&url, &place, Duration::from_secs(2))),
+    );
+    load_with_lead(&busy, &place.1, &ko, D1, range, 0, &notes)
+        .await
+        .unwrap();
+    assert!(notes.said.lock().unwrap().is_empty(), "everything is saved");
+    let pep = id("PEP");
+    load_with_lead(&busy, &place.1, &pep, D1, range, 0, &notes)
+        .await
+        .unwrap();
+    assert_eq!(*notes.said.lock().unwrap(), ["waits"]);
 }
 
 #[test]

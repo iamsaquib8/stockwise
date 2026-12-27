@@ -1432,3 +1432,85 @@ async fn a_day_without_trading_is_known_by_a_rounded_price_too() {
         .unwrap();
     assert_eq!(ago(&loaded), [first + 1, first - 1, first - 2]);
 }
+
+/// An older version saved an Indian day as soon as normal trading had ended.
+#[tokio::test]
+async fn an_indian_day_saved_before_its_closing_auction_is_not_used_until_it_is_over() {
+    let v = TempVault::new("early-close");
+    let infy: InstrumentId = "INFY.NS".parse().unwrap();
+    let day = |ended_ns: i64| {
+        let price = Price::try_new(dec!(100)).unwrap();
+        Bar {
+            instrument: infy.clone(),
+            open_ts_ns: ended_ns - 25 * DAY_NS / 96,
+            close_ts_ns: ended_ns - 1,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: dec!(5),
+        }
+    };
+    let minute = DAY_NS / 1_440;
+    let kind = SegmentKind::Bars1d;
+    let (before, early) = (day(now_ns() - DAY_NS), day(now_ns() - 10 * minute));
+    v.1.write_bars(&infy, kind, &[before.clone(), early])
+        .unwrap();
+    let nowhere = router_to_nowhere();
+    let start = Some(before.open_ts_ns);
+    let used = load_bars(&nowhere, &v.1, &infy, kind, start, None).await;
+    assert_eq!(used.unwrap(), [before]);
+
+    // Later the price of the auction is there, and it takes the place of the early one for good.
+    let v = TempVault::new("early-close-replaced");
+    let ended = now_ns() - 40 * minute;
+    let (before, early) = (day(ended - DAY_NS), day(ended));
+    let mut official = early.clone();
+    official.close = Price::try_new(dec!(101)).unwrap();
+    official.high = official.close;
+    v.1.write_bars(&infy, kind, &[before.clone(), early.clone()])
+        .unwrap();
+    v.1.add_coverage(&infy, kind, before.open_ts_ns, early.open_ts_ns)
+        .unwrap();
+    let start = Some(before.open_ts_ns);
+    let want = [before, official];
+    let feed = Given(want.to_vec());
+    let used = load_bars(&feed, &v.1, &infy, kind, start, None).await;
+    assert_eq!(used.unwrap(), want);
+    let used = load_bars(&nowhere, &v.1, &infy, kind, start, None).await;
+    assert_eq!(used.unwrap(), want, "saved");
+}
+
+/// Answers with these bars.
+struct Given(Vec<Bar>);
+
+#[async_trait::async_trait]
+impl MarketFeed for Given {
+    fn id(&self) -> &'static str {
+        "given"
+    }
+
+    async fn fetch_quote(&self, _: &InstrumentId) -> Result<stockwise_types::Tick, VenueError> {
+        Err(VenueError::Disconnected("test".into()))
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        Ok(self.0.clone())
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let asked = |b: &&Bar| (from_ns..=to_ns).contains(&b.open_ts_ns);
+        Ok(self.0.iter().filter(asked).cloned().collect())
+    }
+}

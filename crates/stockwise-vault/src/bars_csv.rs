@@ -6,6 +6,7 @@
 use crate::{SegmentKind, series_key};
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use rust_decimal::Decimal;
+use stockwise_bus::hours;
 use stockwise_types::{Bar, InstrumentId, Price, QuoteUnit};
 
 const SEC_NS: i64 = 1_000_000_000;
@@ -100,6 +101,15 @@ fn time_of_day(text: &str) -> bool {
         || text
             .get(..5)
             .is_some_and(|t| chrono::NaiveTime::parse_from_str(t, "%H:%M").is_ok())
+}
+
+/// Last nanosecond of the daily bar of a date without times, which opens at `open_ts_ns`. It ends when its
+/// exchange closes, so that rules do not see what another market did later that day. The whole day
+/// counts for coins and where the hours are not known.
+fn day_end_ns(instrument: &InstrumentId, open_ts_ns: i64) -> i64 {
+    let session = hours::session_ns(instrument, open_ts_ns.div_euclid(DAY_NS));
+    let end = session.map_or(open_ts_ns.saturating_add(DAY_NS), |session| session.end);
+    end - 1
 }
 
 /// Opening time of a daily bar: midnight UTC of the day as it is written.
@@ -244,6 +254,8 @@ impl Reader<'_> {
         let span = if daily { DAY_NS } else { 60 * SEC_NS };
         let close_ts_ns = if self.has(Column::CloseNs) {
             nanos(Column::CloseNs, "close_ts_ns")?
+        } else if daily && self.has(Column::Time) {
+            day_end_ns(instrument, open_ts_ns)
         } else {
             open_ts_ns.saturating_add(span - 1)
         };
@@ -429,9 +441,28 @@ mod tests {
         let prices = [bar.open, bar.high, bar.low, bar.close].map(|p| p.as_decimal());
         assert_eq!(prices, [dec!(11), dec!(12.25), dec!(10), dec!(10.5)]);
         assert_eq!(bar.volume, dec!(7));
-        assert_eq!(bar.close_ts_ns - bar.open_ts_ns, DAY_NS - 1);
         // The day as written, whatever its time zone.
         assert_eq!(read.bars[1].open_ts_ns - bar.open_ts_ns, DAY_NS);
+    }
+
+    #[test]
+    fn a_day_without_times_ends_when_its_exchange_closes() {
+        const HOUR_NS: i64 = 3_600 * SEC_NS;
+        for (symbol, winter, summer) in [
+            ("AAPL", 21 * HOUR_NS, 20 * HOUR_NS),
+            ("INFY.NS", 10 * HOUR_NS, 10 * HOUR_NS),
+            ("7203.T", 13 * HOUR_NS / 2, 13 * HOUR_NS / 2),
+            ("BTC-USD", DAY_NS, DAY_NS),
+        ] {
+            let text = format!("{HEAD}2025-07-01,1,1,1,1,5\n2026-01-05,1,1,1,1,5\n");
+            let read = read_as(symbol, SegmentKind::Bars1d, None, &text).unwrap();
+            let lengths: Vec<i64> = read
+                .bars
+                .iter()
+                .map(|b| b.close_ts_ns + 1 - b.open_ts_ns)
+                .collect();
+            assert_eq!(lengths, [summer, winter], "{symbol}");
+        }
     }
 
     #[test]

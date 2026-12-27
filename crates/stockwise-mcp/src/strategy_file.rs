@@ -1,6 +1,7 @@
 //! Which files `run_backtest` may read. The caller is an AI app that may have no other way to
 //! read files, so this one must not show it any.
 
+use crate::ToolError;
 use std::path::Path;
 use stockwise_engine::{EngineError, resolve_strategy_spec};
 use stockwise_types::Qty;
@@ -15,14 +16,14 @@ const BUILT_IN: &[&str] = &[
 ];
 
 /// `strategy` if it is built in, else the real path of the strategy file it names.
-pub(crate) fn checked(strategy: &str) -> Result<String, String> {
+pub(crate) fn checked(strategy: &str) -> Result<String, ToolError> {
     if BUILT_IN.contains(&strategy) {
         return Ok(strategy.to_string());
     }
     let refused = || {
-        format!(
+        ToolError::invalid(format!(
             "`{strategy}` is neither a built-in strategy (sma-cross, rsi-reversion, breakout) nor a readable .toml strategy file"
-        )
+        ))
     };
     let is_toml = |path: &Path| path.extension().is_some_and(|e| e == "toml");
     if !is_toml(Path::new(strategy)) {
@@ -37,10 +38,15 @@ pub(crate) fn checked(strategy: &str) -> Result<String, String> {
     let path = path.ok_or_else(refused)?;
     match resolve_strategy_spec(path, Qty::ZERO) {
         Ok(_) => Ok(path.to_string()),
-        Err(EngineError::TomlParse { source, .. }) => Err(format!(
+        Err(EngineError::TomlParse { source, .. }) => Err(ToolError::invalid(format!(
             "`{strategy}` is not a strategy file: {}",
             describe(&source)
-        )),
+        ))),
+        Err(EngineError::NewerStrategyFile {
+            found, supported, ..
+        }) => Err(ToolError::invalid(format!(
+            "`{strategy}` has format {found}, but this version of StockWise reads up to {supported}; it has to be updated"
+        ))),
         Err(_) => Err(refused()),
     }
 }
