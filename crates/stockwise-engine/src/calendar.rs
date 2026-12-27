@@ -13,6 +13,90 @@ const DAY_NS: i64 = 24 * HOUR_NS;
 /// A bar that spans more than this is at least a day.
 pub(crate) const LONGEST_INTRADAY_BAR_NS: i64 = 2 * HOUR_NS;
 
+/// The size of the bars that a strategy sees, or of the larger ones that a rule looks at with `on`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BarSize {
+    minutes: i64,
+}
+
+impl BarSize {
+    /// The size without anything smaller.
+    pub(crate) const SMALLEST: Self = Self { minutes: 1 };
+    pub const DAY: Self = Self { minutes: 24 * 60 };
+    pub const WEEK: Self = Self {
+        minutes: 7 * 24 * 60,
+    };
+    /// Every size with its name, the smallest first.
+    const NAMES: [(&'static str, Self); 7] = [
+        ("1m", Self::SMALLEST),
+        ("5m", Self { minutes: 5 }),
+        ("15m", Self { minutes: 15 }),
+        ("30m", Self { minutes: 30 }),
+        ("1h", Self { minutes: 60 }),
+        ("1d", Self::DAY),
+        ("1w", Self::WEEK),
+    ];
+
+    /// The size for a name such as `1w`.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        let found = Self::NAMES.into_iter().find(|(known, _)| *known == name);
+        found.map(|(_, size)| size)
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        let found = Self::NAMES.into_iter().find(|(_, size)| *size == self);
+        found.map_or("1d", |(name, _)| name)
+    }
+
+    /// The names of the sizes above this one, such as "1d or 1w".
+    pub(crate) fn larger_names(self) -> String {
+        let larger = Self::NAMES.into_iter().filter(|(_, size)| *size > self);
+        let names: Vec<_> = larger.map(|(name, _)| format!("`{name}`")).collect();
+        match names.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, others)) => format!("{} or {last}", others.join(", ")),
+            None => String::new(),
+        }
+    }
+
+    /// Whether it is shorter than a session.
+    #[must_use]
+    pub const fn is_intraday(self) -> bool {
+        self.minutes < Self::DAY.minutes
+    }
+
+    pub(crate) const fn span_ns(self) -> i64 {
+        self.minutes * MINUTE_NS
+    }
+
+    /// At most how many bars of size `base` one of this size has, for the symbols in `ids`.
+    pub(crate) fn bars_of(self, base: Self, ids: &[InstrumentId]) -> usize {
+        /// The longest session where the hours are not known, as in London.
+        const LONG_SESSION_MIN: i64 = 510;
+        let count = |n: i64| usize::try_from(n).unwrap_or(1).max(1);
+        if self.is_intraday() {
+            return count(self.minutes / base.minutes);
+        }
+        let coins = ids.iter().any(InstrumentId::is_crypto_pair);
+        let days = match (self == Self::WEEK, coins) {
+            (false, _) => 1,
+            (true, false) => 5,
+            (true, true) => 7,
+        };
+        if !base.is_intraday() {
+            return days;
+        }
+        let each = ids.iter().map(|id| {
+            let unknown = count(LONG_SESSION_MIN / base.minutes);
+            Hours::of(id).map_or(unknown, |hours| hours.parts(base.span_ns()))
+        });
+        let each = each.max().unwrap_or(count(LONG_SESSION_MIN / base.minutes));
+        days.saturating_mul(each)
+    }
+}
+
 /// The date a daily bar trades on, counted from 1970-01-01. Sydney and Auckland open on the evening
 /// before in UTC, and some sources stamp Indian bars at midnight in India.
 #[must_use]

@@ -1,8 +1,9 @@
 //! A strategy file in plain words, as the program understood it.
 
 use super::{StrategyKind, TomlStrategySpec};
+use crate::calendar::BarSize;
 use crate::rebalance::Weights;
-use crate::rules::RuleCondition;
+use crate::rules::{self, RuleCondition};
 use serde::Serialize;
 
 /// What a strategy does. Every decision is made when a bar has finished.
@@ -16,6 +17,9 @@ pub struct Explained {
     pub size: String,
     /// What else ends a position.
     pub stops: Vec<String>,
+    /// What else to know: signals that are left out, and what larger bars mean.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
 }
 
 fn list(conditions: &Option<Vec<RuleCondition>>) -> Vec<String> {
@@ -95,6 +99,7 @@ impl TomlStrategySpec {
             sells,
             size,
             stops: self.explain_stops(),
+            also: self.explain_the_rest(),
         }
     }
 
@@ -191,11 +196,64 @@ impl TomlStrategySpec {
                 "{sells} when a bar closes more than {mult} times atr({period}) {highest}"
             ));
         }
+        let (lost, won, price) = if self.is_short() {
+            ("above", "below", "average price it was sold at")
+        } else {
+            ("below", "above", "average price paid")
+        };
+        for (pct, side) in [(&self.stop_loss_pct, lost), (&self.take_profit_pct, won)] {
+            if let Some(pct) = pct {
+                stops.push(format!(
+                    "{sells} when a bar closes {}% or more {side} the {price}",
+                    pct.trim()
+                ));
+            }
+        }
         if let Some(bars) = self.exit_after_bars {
             stops.push(format!(
                 "{sells} after {bars} bars, counting the one it was {bought} on"
             ));
         }
         stops
+    }
+    fn explain_the_rest(&self) -> Vec<String> {
+        let mut also = Vec::new();
+        let (opens, closed) = if self.is_short() {
+            ("sells nothing short", "it bought back")
+        } else {
+            ("buys nothing", "a sale")
+        };
+        if let Some(bars) = self.wait_after_exit {
+            also.push(format!(
+                "after {closed} it {opens} of that symbol for the signals of {bars} bars"
+            ));
+        }
+        if let Some(max) = self.max_positions {
+            let first = match &self.rank_by {
+                Some(rank) => format!("the highest {} comes first", rank.trim()),
+                None => "the order of the symbols decides".into(),
+            };
+            also.push(format!(
+                "it holds at most {max} symbols at once; when more give a signal on one bar, {first}"
+            ));
+        }
+        let mut sizes = rules::larger_sizes(&self.rule_text());
+        sizes.extend(rules::larger_sizes(&self.rank_text()));
+        sizes.sort_unstable();
+        sizes.dedup();
+        for size in sizes {
+            let name = size.name();
+            also.push(match size {
+                BarSize::WEEK => format!(
+                    "`on {name}` means the last week that is over: from its first to its last session, a week is not \
+                     known yet and the rule sees the week before"
+                ),
+                BarSize::DAY => format!(
+                    "`on {name}` means the last day that is over: during a session the rule sees the day before"
+                ),
+                _ => format!("`on {name}` means the last bar of that size that is over"),
+            });
+        }
+        also
     }
 }

@@ -125,11 +125,39 @@ conditions, or group them with `any_of`.
 | `return(n)` | Change of the close over `n` bars (0.10 is 10%) |
 | `stoch_k(n, k)`, `stoch_d(n, k, d)` | Stochastic oscillator, including the current bar: raw = 100 * (close - LL) / (HH - LL) over the last `n` bars, `stoch_k` is the `k`-bar simple average of raw, `stoch_d` is the `d`-bar simple average of `stoch_k`. Unknown when HH equals LL |
 | any of these, then `[m]` | The value `m` finished bars ago (`m` is 0 to 1000; `[0]` is the current bar). `highest(5)[1]` is what `highest(5)` was one bar ago. With another symbol, write `[m]` before `of`: `close[1] of ^NSEI` |
+| any of these, then `on 1w` | The same on [larger bars](#rules-that-look-at-larger-bars), such as weeks in a test on days |
 | any of these, then `of SYMBOL` | The same for [another symbol](#rules-that-look-at-another-symbol) |
 
 Conditions are judged on finished bars. While an indicator warms up, its condition is false. Exits
 win over entries on the same bar. After a stop, a level such as `close > sma(200)` can buy again on
 the next bar; use a cross to avoid that.
+
+### Rules that look at larger bars
+
+Put `on` and a bar size behind a price or an indicator. This buys a daily breakout only while the last weekly close is
+above its 30-week average:
+
+```toml
+entry = ["close > highest(20)"]
+filter = ["close on 1w > sma(30) on 1w"]
+```
+
+```bash
+stockwise backtest examples/strategies/weekly_trend.toml --symbols RELIANCE.NS
+```
+
+- **A larger bar counts only for bars that begin after it is over.** From Monday to the last session of the week the rule
+  sees the week before, also on Friday's close. So it never knows anything of the future, and `run` decides as a backtest
+  does. After a week that ended on a Thursday, the next session is the first that sees it.
+- The size must be larger than that of the test: `1w` in a test on days, and `5m`, `15m`, `30m`, `1h`, `1d` or `1w` in
+  one on smaller bars. A smaller one is refused.
+- Everything behind the name is counted in the larger bars: `close[1] on 1w` is the weekly close of one more week ago.
+- With another symbol, write `on` before `of`: `sma(40) on 1w of ^NSEI`.
+- Weeks are the same as with [`--resolution 1w`](#bar-sizes). The first one of the prices is left out, because its
+  beginning can be missing.
+- **It needs many earlier prices.** `sma(30) on 1w` needs 31 weeks from before the test, about seven months. StockWise
+  loads them by itself, so a test over one year downloads most of the year before as well.
+- It works wherever a rule can look at another symbol, so not in alerts.
 
 ### Rules that look at another symbol
 
