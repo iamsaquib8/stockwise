@@ -28,7 +28,8 @@ pub struct TestCommand {
     /// A built-in name or a strategy file.
     pub strategy: String,
     pub symbols: Vec<String>,
-    pub from: String,
+    /// None when no day says where the test began.
+    pub from: Option<String>,
     pub to: String,
     pub resolution: String,
     /// The exchange whose files were asked for.
@@ -54,7 +55,9 @@ impl TestCommand {
             self.strategy.clone(),
         ];
         words.extend(["--symbols".into(), self.symbols.join(",")]);
-        words.extend(["--from".into(), self.from.clone()]);
+        if let Some(from) = &self.from {
+            words.extend(["--from".into(), from.clone()]);
+        }
         words.extend(["--to".into(), self.to.clone()]);
         words.extend(["--resolution".into(), self.resolution.clone()]);
         if let Some(source) = &self.source {
@@ -630,7 +633,7 @@ mod tests {
         let command = TestCommand {
             strategy: "my $(rm x)'s.toml".into(),
             symbols: vec!["AAPL".into()],
-            from: "2024-01-02".into(),
+            from: Some("2024-01-02".into()),
             to: "2024-12-31".into(),
             resolution: "1h".into(),
             dividends: true,

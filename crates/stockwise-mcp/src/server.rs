@@ -1910,6 +1910,7 @@ async fn tool_run_backtest(
                 0
             },
             options: TestCommand {
+                from: optional_str(args, "from").map(str::to_string),
                 fill_timing: cfg.fill_timing,
                 fill_model,
                 dividends: count_dividends,

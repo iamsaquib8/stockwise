@@ -6,7 +6,7 @@ use crate::cli::history::{self, BarQuery};
 use crate::cli::quotes::utc_time;
 use crate::cli::{OutputFormat, csv_escape, report_html};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, NaiveDate};
+use chrono::{DateTime, Datelike};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -230,14 +230,8 @@ impl Run {
     /// its last day was asked for too.
     fn last_day(&self) -> String {
         let last = self.opens.values().max().zip(self.ids.first());
-        match last.filter(|_| self.frame == TimeFrame::W1) {
-            Some((open_ns, id)) => {
-                let day = self.frame.key(id, *open_ns) + 6;
-                let day = i32::try_from(day).ok().and_then(NaiveDate::from_epoch_days);
-                day.map_or_else(|| self.period().1, |day| day.to_string())
-            }
-            None => self.period().1,
-        }
+        let last = last.and_then(|(open_ns, id)| self.frame.last_day(id, *open_ns));
+        last.unwrap_or_else(|| self.period().1)
     }
 
     /// The year that the value at the close `ts_ns` belongs to. A week can begin in the year before.
@@ -294,10 +288,13 @@ impl Run {
     /// The command that repeats this run with `strategy` alone.
     pub(super) fn command_for(&self, strategy: String) -> String {
         let args = &self.args;
+        let first = self.opens.values().min().zip(self.ids.first());
+        let within_a_session = args.query.from.is_none()
+            && first.is_some_and(|(open_ns, id)| self.frame.is_within_a_session(id, *open_ns));
         TestCommand {
             strategy,
             symbols: self.symbols(),
-            from: self.period().0,
+            from: (!within_a_session).then(|| self.period().0),
             to: self.last_day(),
             resolution: self.frame.name().into(),
             source: args.query.source.map(|source| source.name().into()),
