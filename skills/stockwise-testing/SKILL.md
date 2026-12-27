@@ -44,7 +44,11 @@ stockwise backtest sma-cross breakout --symbols AAPL --cpcv
 - Built-in strategies: `sma-cross`, `rsi-reversion`, `breakout`. A TOML strategy
   file path works too.
 - `--from` and `--to` (`YYYY-MM-DD`) pick the range; bars the vault lacks are
-  downloaded first. `--resolution` is `1d` or `1m`.
+  downloaded first.
+- `--resolution` is `1m`, `5m`, `15m`, `30m`, `1h`, `1d` (default) or `1w`. Hours
+  begin with the exchange's session, and weeks end with their last trading day.
+  Free sources keep about a month of minutes, from which `5m` to `1h` are built. If
+  that is too little, the test is refused: say so, and offer `1d`.
 - `--report FILE` also writes an HTML report. `--size` sets the size of each buy.
 - A buy gets what the free cash pays for, charges included; the rest is refused as
   "not enough cash". If that happened often, say so: the test traded less than
@@ -108,6 +112,11 @@ than the plain backtest alone. Use an earlier `from` for more history.
   has the default limit of 10% and the cost that grows with the size of the order.
   A paper order placed by hand has that cost too when it is a market order and the
   volume is known, and the volume does not limit it.
+- `side = "short"` in a strategy file sells short, in backtests only, and needs
+  `borrow_rate`, the cost of borrowing for a year. Do not make a rate up: ask the
+  user for the one of their broker. Indian shares are refused. `short` in the JSON
+  has the cost and the forced purchases; name both when you report a result. Say
+  that a short sale can lose more than the account has.
 - Dividends are paid as cash on the ex-date to the shares held over the close
   before, in full and not reinvested; buy and hold gets the same. `dividends` in
   the JSON says how much they added or that none were available: say which when

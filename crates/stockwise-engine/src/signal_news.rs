@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS news (
 ";
 
 /// A program that sends for longer than this was stopped, so another one may send its messages.
-const CLAIM_NS: i64 = 3 * 60 * 1_000_000_000;
+pub(crate) const CLAIM_NS: i64 = 3 * 60 * 1_000_000_000;
 
 /// Something to tell about one share.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,13 +117,21 @@ impl SignalLog {
 
     /// What `target` was not told yet, oldest first. It is this program's to send: no other one gets it
     /// until [`Self::settle`], or for some minutes when this one is stopped.
-    pub fn claim(&self, target: &str, now_ns: i64) -> Result<Vec<Queued>, EngineError> {
+    ///
+    /// `clock` is read only when no other program can claim. A time from before this one had to wait would be
+    /// earlier than a claim made meanwhile.
+    pub fn claim(&self, target: &str, clock: impl Fn() -> i64) -> Result<Vec<Queued>, EngineError> {
         self.conn.execute_batch(SCHEMA)?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        // A claim from the future is from before the clock was set back.
+        let now_ns = clock();
+        // A claim from far in the future is from before the clock was set back. One of the next minutes counts:
+        // the clock can have been corrected by a little in between.
         let free = "target = ?1 AND told_ns IS NULL
                     AND (claimed_ns IS NULL OR claimed_ns NOT BETWEEN ?2 AND ?3)";
-        let limits = params![target, now_ns.saturating_sub(CLAIM_NS), now_ns];
+        let (from_ns, to_ns) = (
+            now_ns.saturating_sub(CLAIM_NS),
+            now_ns.saturating_add(CLAIM_NS),
+        );
         let mut queued = Vec::new();
         {
             let mut query = tx.prepare(&format!(
@@ -131,7 +139,7 @@ impl SignalLog {
                     queued_ns
                  FROM news WHERE {free} ORDER BY id"
             ))?;
-            let mut rows = query.query(limits)?;
+            let mut rows = query.query(params![target, from_ns, to_ns])?;
             while let Some(row) = rows.next()? {
                 let text = |column| row.get::<_, String>(column);
                 let reason: Option<String> = row.get(6)?;
@@ -156,8 +164,8 @@ impl SignalLog {
             }
         }
         tx.execute(
-            &format!("UPDATE news SET claimed_ns = ?3 WHERE {free}"),
-            limits,
+            &format!("UPDATE news SET claimed_ns = ?4 WHERE {free}"),
+            params![target, from_ns, to_ns, now_ns],
         )?;
         tx.commit()?;
         Ok(queued)
@@ -183,6 +191,8 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
 
     const SECOND: i64 = 1_000_000_000;
     const NOW: i64 = 1_772_712_000 * SECOND;
@@ -285,7 +295,7 @@ mod tests {
         (no_answer.day, no_answer.since) = (None, None);
         let both = [enter.clone(), no_answer.clone()];
         log.queue(&both, &["slack"], NOW).unwrap();
-        let claimed = log.claim("slack", NOW).unwrap();
+        let claimed = log.claim("slack", || NOW).unwrap();
         let told: Vec<News> = claimed.iter().map(|q| q.news.clone()).collect();
         assert_eq!(told, both);
         let ids: Vec<i64> = claimed.iter().map(|q| q.id).collect();
@@ -296,13 +306,13 @@ mod tests {
         again[0].instrument = "NSE:INFY".parse().unwrap();
         let other = folder.log();
         other.queue(&again, &["slack"], NOW + SECOND).unwrap();
-        assert_eq!(other.claim("slack", NOW + SECOND).unwrap(), []);
+        assert_eq!(other.claim("slack", || NOW + SECOND).unwrap(), []);
         // The next change of the share is news.
         let exit = news("INFY.NS", 9, Answer::Exit);
         other
             .queue(std::slice::from_ref(&exit), &["slack"], NOW)
             .unwrap();
-        assert_eq!(other.claim("slack", NOW).unwrap()[0].news, exit);
+        assert_eq!(other.claim("slack", || NOW).unwrap()[0].news, exit);
     }
 
     #[test]
@@ -312,7 +322,7 @@ mod tests {
         let enter = [news("INFY.NS", 5, Answer::Enter)];
         log.queue(&enter, &["slack", "telegram"], NOW).unwrap();
         let ids = |target: &str, ns| -> Vec<i64> {
-            log.claim(target, ns)
+            log.claim(target, || ns)
                 .unwrap()
                 .iter()
                 .map(|q| q.id)
@@ -330,15 +340,42 @@ mod tests {
         let (one, two) = (folder.log(), folder.log());
         one.queue(&[news("INFY.NS", 5, Answer::Enter)], &["slack"], NOW)
             .unwrap();
-        assert_eq!(one.claim("slack", NOW).unwrap().len(), 1);
-        assert_eq!(two.claim("slack", NOW + SECOND).unwrap(), []);
+        assert_eq!(one.claim("slack", || NOW).unwrap().len(), 1);
+        assert_eq!(two.claim("slack", || NOW + SECOND).unwrap(), []);
         // The first one was stopped before it could say what became of it.
         assert_eq!(
-            two.claim("slack", NOW + CLAIM_NS + SECOND).unwrap().len(),
+            two.claim("slack", || NOW + CLAIM_NS + SECOND)
+                .unwrap()
+                .len(),
             1
         );
-        // The clock was set back.
-        assert_eq!(one.claim("slack", NOW - SECOND).unwrap().len(), 1);
+        // The clock was corrected by a little, and then set back by more than a claim lasts.
+        assert_eq!(one.claim("slack", || NOW + SECOND).unwrap(), []);
+        assert_eq!(one.claim("slack", || NOW - SECOND).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_claim_made_while_a_program_waits_for_its_turn_counts() {
+        let folder = Folder::new("waits");
+        let one = folder.log();
+        one.queue(&[news("INFY.NS", 5, Answer::Enter)], &["slack"], NOW)
+            .unwrap();
+        let time = AtomicI64::new(NOW);
+        // More than the clock can be off, so that only the time after the wait is right.
+        let later = NOW + 2 * CLAIM_NS;
+        std::thread::scope(|scope| {
+            let tx = Transaction::new_unchecked(&one.conn, TransactionBehavior::Immediate).unwrap();
+            let waits = scope.spawn(|| {
+                let two = folder.log();
+                two.claim("slack", || time.load(Ordering::SeqCst)).unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            tx.execute("UPDATE news SET claimed_ns = ?1", [later])
+                .unwrap();
+            time.store(later + 1, Ordering::SeqCst);
+            tx.commit().unwrap();
+            assert_eq!(waits.join().unwrap(), []);
+        });
     }
 
     #[test]

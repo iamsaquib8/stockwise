@@ -2,7 +2,7 @@
 
 ## Where prices come from
 
-No API key is needed.
+No API key is needed. With one, there is a [second source](#a-second-source-for-daily-us-prices) for daily US prices.
 
 | Instrument | Source |
 |---|---|
@@ -20,7 +20,7 @@ polled, and indices are in effect polled. The desk marks each row live, polled, 
 closed. No live price means no order.
 
 `watch`, `statusbar` and `backtest` name the source and the time of their prices. With `--json` they are
-`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, or `own` for your own file) and
+`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, `massive` for the [second source](#a-second-source-for-daily-us-prices), or `own` for your own file) and
 `time`; a backtest has `last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
 with commas.
 
@@ -37,6 +37,53 @@ The last good prices are kept in `stockwise/` in your OS cache directory (`~/.ca
 `~/Library/Caches` on macOS), or in `cache/` in
 [your own folder](commands.md#one-folder-for-everything). You can delete them at any time.
 
+### A second source for daily US prices
+
+When Yahoo fails, `backtest` and `signal check` can take the daily prices of US shares and funds from
+[Massive](https://massive.com) (formerly Polygon) instead, with your own API key. Without a key nothing changes,
+and Massive is only asked after Yahoo has failed. It was built from Massive's public documentation and tested
+against a local imitation. **It has not been tried with a real key.**
+
+```bash
+stockwise venue login massive    # paste {"api_key": "..."}, then Ctrl+D
+stockwise venue test massive     # reads the last close of AAPL
+```
+
+- **When it takes over.** Yahoo cannot be reached, is too slow, refuses, or answers with an error. Not when Yahoo
+  says that it does not know a symbol.
+- **What you see.** The report names Massive, the reason and the newest day. With `--json`, `source` is
+  `massive`; a backtest also has `instead`, with the symbol, the reason and the day, and a signal has
+  `source_note`.
+- **Never mixed.** All prices of a share, and its dividends, then come from Massive. They are adjusted for splits
+  and not for dividends, like Yahoo's. In a test of several shares, one can be from Massive and another from
+  Yahoo; the report says which.
+- **Daily prices only.** Weekly bars are built from them and name Massive too. Bars shorter than a day never come
+  from Massive.
+- **Two years.** StockWise asks only for what the free plan has. A test that needs older prices, also by your saved
+  ones, is not shortened: it says so and names the earliest `--from`. `signal check` tests five years unless you
+  give `--from`. When you give no `--from` and have no saved prices, a backtest uses the two years and says so.
+- **Five requests a minute**, also on a larger plan. A share needs two, so ten shares take about four
+  minutes the first time. Your other programs with the same key count at Massive too.
+- **Results can differ.** A day at Massive can include trades before and after the regular session, and since
+  7 December 2026 also at night. So its open, high and low can be others than Yahoo's.
+- **Not used** for quotes, orders, `run`, `compare`, `vault pull`, `signal score`, the reports on your holdings, the market
+  index, or by the AI server.
+
+**You need your own Massive account, and you are responsible for following its
+[terms](https://massive.com/legal/market-data-terms-of-service).** Massive has not checked or approved StockWise, and has
+not confirmed how its terms apply to it. StockWise comes with no key and no prices of Massive. Read the terms yourself;
+among other things they say this:
+
+- **Personal use only.** You may not pass its prices on. A report that you save, as HTML or with `--json`, can contain
+  them, in fills and charts. Do not publish or share such a report.
+- **Delete the prices within 30 days after your plan ends.** StockWise saves them only on your computer, in the folder
+  `massive/` of the vault folder, so delete that folder. `stockwise folder` shows where the vault is. Reports that you
+  saved yourself are where you put them.
+- **Do not train AI models with them.**
+
+For the same reason a signal that Massive's prices gave is not saved in your [signal log](commands.md#saved-signals), and
+such a backtest is not kept for the dashboard. The output says so.
+
 ## The vault
 
 Bars and recorded quotes are stored on your machine in `stockwise/vault/` in your OS data
@@ -44,7 +91,7 @@ directory (`~/.local/share` on Linux, `~/Library/Application Support` on macOS).
 
 - `segments/`: binary `.swv` files, each with a CRC32 checksum.
 - `catalog.db`: a SQLite index of those files.
-- `set-aside/`: files that were damaged, or saved in another currency. StockWise does not read them.
+- `set-aside/`: files that were damaged, saved in another currency, or of a symbol that changed. StockWise does not read them.
 
 ```bash
 stockwise vault pull AAPL --from 2016-01-01
@@ -55,13 +102,30 @@ stockwise vault verify
 stockwise vault export AAPL --out aapl.csv
 ```
 
-`pull` takes `1d` or `1m`. It downloads the range, resumes, and later fetches only what is new.
+`pull` takes `1d` or `1m`. Other [bar sizes](backtesting.md#bar-sizes) are not saved: `backtest` and `run`
+build them from these. It downloads the range, resumes, and later fetches only what is new.
 Without `--from`, a first pull takes 5 years of daily bars or 7 days of minute bars. Yahoo keeps
 about 30 days of minute bars. Prices are split-adjusted. `record` saves every streamed price (10
 seconds by default). `export` writes daily bars.
 
 Yahoo lists some Indian holidays as a day with yesterday's price and no volume. For Indian shares such
 days are left out, also when yesterday itself [was left out](#days-with-impossible-prices).
+
+### Renamed shares
+
+Use the new symbol. In every case we tried, Yahoo gives the prices from before the change under it as well,
+adjusted for splits. `backtest`, `signal` and `run` then need nothing else. For what you hold, see
+[New symbols](paper.md#new-symbols).
+
+An old symbol can go to another company later. StockWise treats a symbol as such a case when three things come
+together: the feed has none of the last saved days, its first day is more than 60 days after them, and it answers
+a second question with the same first day. That is likely, not certain: a feed that gives the same short answer
+twice looks alike. Then StockWise says so and moves all that is saved of the symbol to `set-aside/`, also minute
+bars and recorded prices, so that two companies are not mixed. Nothing is deleted, but nothing there is used, and
+old minute bars and recorded prices cannot be downloaded again.
+
+`order rename` moves them at once if the feed has those days under the new symbol. If it does not, the saved
+prices stay under the old one, and the command says so.
 
 ### Damaged files
 
@@ -166,7 +230,8 @@ date,open,high,low,close,volume
   what had ended there by then. Where StockWise does not know the hours, and for coins, the day ends at
   midnight UTC.
 - **Minute bars.** Add `--resolution 1m` to both commands. Times need a time zone, such as
-  `2026-01-05T09:30:00-05:00`.
+  `2026-01-05T09:30:00-05:00`. `backtest --own-prices --resolution 1h` builds hours from them. That is the way
+  to test hours over more than the month that the free sources keep.
 - **Currency.** Most symbols settle it. For the others, such as `VOD.L`, add `--currency GBP` for pounds or
   `--currency GBp` for pence.
 - **Exported files.** A file from `vault export` loads without changes. Its prices are adjusted for splits
@@ -176,6 +241,8 @@ date,open,high,low,close,volume
   compares with is still downloaded.
 - **Loading again.** `--replace` uses the new file instead of the old one. Two files are never joined, and an
   interrupted load leaves the old prices.
+- **Renamed share.** Put the days from before and after the change in one file and load it for the new symbol.
+  If there was a split, the prices from before it have to be adjusted in the file.
 - `vault ls --own` and `vault verify --own` list and check them. Dividends are not counted.
 
 ## Official Indian prices

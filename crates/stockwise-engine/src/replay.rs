@@ -1,11 +1,13 @@
 //! Deterministic historical `ReplayBackplane` running the exact [`Strategy`] contract.
 
+use crate::calendar::bars_per_year;
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
 use crate::session::step;
+use crate::short::{ShortSummary, why_no_short};
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 use crate::stats::{deflated_sharpe, probabilistic_sharpe};
 use crate::strategy::Strategy;
@@ -17,6 +19,7 @@ use std::collections::BTreeMap;
 use stockwise_bus::{BusEvent, ReplayQueue, SimulatedClock};
 use stockwise_types::{Bar, Currency, Fill, InstrumentId, MarketEvent, Money, RiskLimits};
 
+/// Daily bars of a year. [`bars_per_year`] has the other sizes.
 pub(crate) const TRADING_DAYS_PER_YEAR: f64 = 252.0;
 
 /// Configuration for a deterministic historical replay simulation.
@@ -98,6 +101,20 @@ pub struct ReplayResult {
     /// What the volume of the bars did to the orders.
     #[serde(default)]
     pub volume: VolumeEffects,
+    /// What selling short did. `None` for a strategy that does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<ShortSummary>,
+}
+
+/// Dividends and the cost of borrowed shares in the order they were booked, for [`dividends::closed_results`].
+fn all_payments(
+    dividends: &[DividendPayment],
+    short: Option<&ShortSummary>,
+) -> Vec<DividendPayment> {
+    let borrowed = short.into_iter().flat_map(|short| &short.payments);
+    let mut all: Vec<_> = dividends.iter().chain(borrowed).cloned().collect();
+    all.sort_by_key(|payment| payment.fills_before);
+    all
 }
 
 /// Closed trades, worked out from the fills and dividends.
@@ -232,6 +249,21 @@ pub fn run_replay_on(
     )?
     .with_dividends(cfg.dividends.payable())
     .with_fill_model(fill_model, earlier);
+    if let Some(terms) = cfg.cost_model.short {
+        let mut traded = events.iter().map(MarketEvent::instrument);
+        if let Some(refused) = traded.find_map(why_no_short) {
+            return Err(EngineError::InvalidStrategySpec(refused));
+        }
+        // It takes one share after the other, so the account's value at a close would mix two days.
+        if cfg.fill_timing == FillTiming::SameClose {
+            return Err(EngineError::InvalidStrategySpec(
+                "a strategy with side = \"short\" cannot be tested with fills at the close of the signal \
+                 (`--fill close`); leave that out"
+                    .into(),
+            ));
+        }
+        broker = broker.with_short_terms(terms);
+    }
 
     let clock = SimulatedClock::new(events.iter().map(MarketEvent::ts_ns).min().unwrap_or(0));
     let mut queue = ReplayQueue::new();
@@ -265,6 +297,7 @@ pub fn run_replay_on(
     let reject_reasons = broker.rejections().clone();
     let volume = broker.volume_effects();
     let dividend_payments = broker.dividend_payments().to_vec();
+    let short = broker.short_summary()?;
     let total_dividends = dividends::total(&dividend_payments)?;
     let fills = broker.ledger.fills;
     let TradeStats {
@@ -273,7 +306,11 @@ pub fn run_replay_on(
         gross_profit,
         gross_loss,
         total_fees,
-    } = trade_stats(&fills, &dividend_payments, currency)?;
+    } = trade_stats(
+        &fills,
+        &all_payments(&dividend_payments, short.as_ref()),
+        currency,
+    )?;
 
     let final_equity = equity_curve
         .last()
@@ -291,8 +328,8 @@ pub fn run_replay_on(
     };
 
     let max_drawdown_pct = compute_max_drawdown(cfg.initial_cash.amount, &equity_curve);
-    let (sharpe, sortino, psr, dsr) =
-        compute_return_ratios(&period_returns(cfg.initial_cash.amount, &equity_curve));
+    let returns = period_returns(cfg.initial_cash.amount, &equity_curve);
+    let (sharpe, sortino, psr, dsr) = compute_return_ratios(&returns, bars_per_year(events).sqrt());
 
     let win_rate = (trades > 0).then(|| (winning_trades as f64 / trades as f64).clamp(0.0, 1.0));
     let profit_factor = if gross_loss > Decimal::ZERO {
@@ -327,6 +364,7 @@ pub fn run_replay_on(
         total_dividends,
         fill_model,
         volume,
+        short,
     })
 }
 
@@ -347,6 +385,12 @@ pub(crate) fn period_returns(initial_cash: Decimal, equity_curve: &[(i64, Decima
 }
 
 impl ReplayResult {
+    /// Dividends and the cost of borrowed shares in the order they were booked.
+    #[must_use]
+    pub fn payments(&self) -> Vec<DividendPayment> {
+        all_payments(&self.dividend_payments, self.short.as_ref())
+    }
+
     /// Portfolio return at each timestamp (not each event), starting from the initial cash.
     #[must_use]
     pub fn period_returns(&self) -> Vec<f64> {
@@ -416,7 +460,11 @@ pub(crate) fn return_moments(returns: &[f64]) -> Option<ReturnMoments> {
     })
 }
 
-fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+/// Sharpe and Sortino ratio, times `yearly`, then PSR and DSR.
+fn compute_return_ratios(
+    returns: &[f64],
+    yearly: f64,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
     let Some(ReturnMoments {
         mean,
         sharpe: per_period_sr,
@@ -428,7 +476,7 @@ fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f
     };
     let n = returns.len();
     let nf = n as f64;
-    let sharpe = Some(per_period_sr * TRADING_DAYS_PER_YEAR.sqrt());
+    let sharpe = Some(per_period_sr * yearly);
 
     let downside_var = returns
         .iter()
@@ -439,7 +487,7 @@ fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f
         .sum::<f64>()
         / nf;
     let sortino = (downside_var.is_finite() && downside_var > 0.0)
-        .then(|| (mean / downside_var.sqrt()) * TRADING_DAYS_PER_YEAR.sqrt());
+        .then(|| (mean / downside_var.sqrt()) * yearly);
 
     let psr = probabilistic_sharpe(per_period_sr, 0.0, n, skew, kurt);
     let dsr = deflated_sharpe(per_period_sr, 0.0, 1, n, skew, kurt);

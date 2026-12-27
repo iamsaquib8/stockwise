@@ -181,7 +181,7 @@ async fn market_price(
         anyhow::Error::new(error).context(format!("failed to fetch live reference price for {id}"));
     Err(if gone {
         error.context(format!(
-            "{id} has no market price any more; to close it at a price of your own, add --limit"
+            "{id} has no market price any more; to close it at a price of your own, add --limit. If it has a new symbol, `stockwise order rename` moves it there"
         ))
     } else {
         error
@@ -272,6 +272,7 @@ async fn submit(
         waiting::fetch_marks(feed, &held, currency, now_ns, &mut quotes, notes).await?;
     }
     quotes.date_in(paper);
+    paper.use_free_ids();
     let event = paper.execute_order_with_marks(
         intent,
         reference,

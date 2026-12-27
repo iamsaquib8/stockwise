@@ -129,6 +129,9 @@ fn human(comparison: &Comparison, run: &Run) -> String {
     for missing in &first.missing_days {
         out.push_str(&row("Missing", &missing.text()));
     }
+    for one in &first.instead {
+        out.push_str(&row("Other source", &one.text()));
+    }
     for bar in &first.unofficial_closes {
         out.push_str(&row("Last close", &unofficial_text(bar)));
     }

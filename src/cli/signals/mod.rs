@@ -32,7 +32,7 @@ use stockwise_engine::{
 };
 use stockwise_types::{Bar, InstrumentId, Qty};
 use stockwise_vault::Vault;
-use stockwise_venues::{KeylessRouter, MarketFeed};
+use stockwise_venues::{Backup, Instead, KeylessRouter, MarketFeed, route_venue};
 
 /// How far back a rule is tested: 5 years.
 const TESTED_DAYS: i64 = 1826;
@@ -112,6 +112,8 @@ pub(super) struct Row {
     pub signal: Result<ShareSignal, String>,
     /// Whether the last close is Yahoo's last price, because the official one is not out yet.
     pub unofficial: bool,
+    /// Set when the prices are from another source than usual.
+    pub instead: Option<Instead>,
     /// Whether the market has opened since the last finished day. `None` when its hours are not known.
     pub opened_since: Option<bool>,
     /// What became of the answer in the signal log, or why it was not saved. `None` without an answer.
@@ -119,6 +121,12 @@ pub(super) struct Row {
 }
 
 impl Row {
+    /// The source of the prices, for machines.
+    fn source(&self) -> &str {
+        let other = self.instead.as_ref().map(|instead| instead.source.as_str());
+        other.unwrap_or_else(|| route_venue(&self.id))
+    }
+
     /// The test behind an answer, or the reason for NO ANSWER.
     fn tested(&self) -> Result<&ShareSignal, &str> {
         match &self.signal {
@@ -258,7 +266,7 @@ async fn checked(
         from_ns,
     } = request(cfg, &args, began_ns)?;
     let vault = Vault::open(&paper::vault_dir())?;
-    let router = KeylessRouter::new()?;
+    let router = KeylessRouter::new()?.with_backup(Backup::new(vault.root()));
     let mut rows = check(
         &router,
         &vault,
@@ -400,13 +408,14 @@ pub(super) async fn check(
     let loaded_ns = clock();
     let mut rows = Vec::with_capacity(shares.len());
     for (id, loaded) in shares {
-        let (mut unofficial, mut opened) = (false, None);
+        let (mut unofficial, mut opened, mut instead) = (false, None, None);
         let signal = loaded.and_then(|share| {
             let index = market_index(from_ref(&share.id))
                 .and_then(|symbol| indices.get(&(symbol, share.dividends.is_total_return())))
                 .cloned()
                 .unwrap_or_else(|| Err(report::NO_INDEX.into()));
             unofficial = share.unofficial.is_some();
+            instead = share.instead;
             opened = share
                 .bars
                 .last()
@@ -425,6 +434,7 @@ pub(super) async fn check(
             id,
             signal,
             unofficial,
+            instead,
             opened_since: opened,
             saved: None,
         });

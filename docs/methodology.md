@@ -203,8 +203,8 @@ usual move of a bar x square root of (order size / usual volume of a bar)
   markets](https://arxiv.org/abs/1105.1694), Physical Review X 1, 021006 (2011). The law has a
   constant in front; setting it to 1 is our assumption, not a figure from the paper.
 - The usual volume is the average, and the usual move the root mean square of the change from close to
-  close, of the last 20 bars with trading. At the start of the data there can be fewer. Daily and minute
-  bars use the same formula.
+  close, of the last 20 bars with trading. At the start of the data there can be fewer. All
+  bar sizes use the same formula.
 - The size never costs more than half of the price. A limit order pays its limit or better, as before.
 
 **Quantity.** All orders on a bar together get at most 10% of its volume, in whole shares.
@@ -224,6 +224,36 @@ more than the market did, whatever they knew. The strategy hears of its fill onl
 - No bar so far had any, as for currencies: the volume is not known. Orders fill whole at the fixed
   slippage, and the report names the symbols.
 
+## Selling short
+
+A [short strategy](backtesting.md#selling-short) pays for borrowed shares at the open of each session, before any
+order fills:
+
+```text
+shares owed x close before x borrow_rate / 365 x nights since then
+```
+
+- On weekly bars the nights inside a week are charged at its close, on the price of that close.
+- A weekend is three nights. The day of the sale and that of the purchase cost nothing by themselves.
+- 100 shares at 50 with a rate of 3.65% cost 0.50 a night.
+- Dividends are charged on the ex-date for the shares owed over the close before.
+
+**Security.** With each sale, the shares owed at that day's open, slippage and charges paid, can be worth at most
+as much as the account. Brokers in the US ask for less at the start, half of the value on top of the proceeds
+([Regulation T](https://www.law.cornell.edu/cfr/text/12/220.12)). Here a
+short strategy uses no borrowed money, as a strategy that buys does not.
+
+**When it ends.** At each close:
+
+```text
+buy everything back from the next open on if  account value < 30% x value of the shares owed
+```
+
+The [volume limit](backtesting.md#large-orders) counts for these purchases too, so they can take several bars.
+
+30% is the least that [FINRA rule 4210](https://www.finra.org/rules-guidance/rulebooks/finra-rules/4210) lets a US
+broker ask for most shares. For shares under 16.67 it is more, which is not counted.
+
 ## Today's loss
 
 `max_daily_loss` is compared with the account's value now less its value when the UTC day began, in
@@ -232,7 +262,7 @@ the order's currency. Fees count. Deposits do not.
 - A holding is measured from its last price before the day began, so an overnight gap belongs to the
   new day. A position opened today is measured from what it cost.
 - Selling does not change the figure: only what the holding lost today counts.
-- A daily bar counts for the day it opened on.
+- A daily bar counts for the day it opened on. A weekly bar has no days, so its whole move counts.
 - A waiting order can be filled by a bar from yesterday that only arrives today. What it gained
   yesterday does not count today; a loss on it does.
 - For US and Indian shares paper trading takes the start from the venue's previous close, which comes
@@ -276,8 +306,18 @@ as on any other day:
   with crypto only, nobody can know the real day, and the loss is missing from today.
 ## Statistics
 
-- **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every
-  market and bar size. With minute bars the annual figure is therefore not comparable.
+- **Sharpe, Sortino**: from one return per bar, annualised with the number of bars in a year:
+
+  | Bar size | Bars in a year |
+  |---|---|
+  | Other `1d` and `1m`, every market | 252. With minute bars the annual figure is therefore not comparable |
+  | `1w`, and your own prices with one day a week | 52 |
+  | `5m` to `1h`, shares | 252 times the bars of a full session, the shorter one at its end included. A session has 6.5 hours in New York, 6.25 in Mumbai and 8.5 in London, so on `1h` that is 7, 7 and 9 bars, and on `5m` 78, 75 and 102 |
+  | `5m` to `1h`, coins | 365 times those of 24 hours |
+
+  The Sharpe ratios of `--walkforward` and `--cpcv` use the same numbers. PSR, the timing score, PBO and the deflated
+  Sharpe work with single bars and need no year. A test of a month says little about a year, whatever the bar
+  size.
 - **PSR**: the probability that the true Sharpe ratio is above zero (Bailey and López de Prado). It is
   in the JSON output only: on random prices that rise 15% a year, about 4 in 10 strategies without
   skill reach 0.95.

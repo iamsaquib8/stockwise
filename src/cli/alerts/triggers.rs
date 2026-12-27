@@ -83,6 +83,26 @@ pub(super) enum Need {
     Book,
 }
 
+/// The finished bars that `indicator` is judged on. What is in `told` was said before.
+pub(super) async fn bars(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    indicator: &Indicator,
+    told: &mut BTreeSet<String>,
+) -> Result<Vec<Bar>, VenueError> {
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let from = now - indicator.lookback_ns();
+    let history = feed
+        .fetch_history(id, indicator.resolution(), from, now)
+        .await?;
+    for text in odd_texts(id, &history.odd) {
+        if told.insert(text.clone()) {
+            notice::warn(format!("note: alert on {}: {text}", indicator.text));
+        }
+    }
+    Ok(indicator.bars(id, history))
+}
+
 /// Fetch what alert `index` needs, again and again, away from the drawing loop.
 pub(super) async fn follow(
     router: Arc<KeylessRouter>,
@@ -97,20 +117,8 @@ pub(super) async fn follow(
     loop {
         let (data, wait) = match &need {
             Need::Bars(indicator) => {
-                let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-                let from = now - indicator.lookback_ns();
-                let resolution = indicator.resolution();
-                let bars = router
-                    .fetch_history(&id, resolution, from, now)
+                let bars = bars(router.as_ref(), &id, indicator, &mut told)
                     .await
-                    .map(|history| {
-                        for text in odd_texts(&id, &history.odd) {
-                            if told.insert(text.clone()) {
-                                notice::warn(format!("note: alert on {}: {text}", indicator.text));
-                            }
-                        }
-                        indicator.bars(&id, history)
-                    })
                     .map_or_else(Data::Failed, Data::Bars);
                 let wait = if indicator.minute { 30 } else { 300 };
                 (bars, every.max(Duration::from_secs(wait)))

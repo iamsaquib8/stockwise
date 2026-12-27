@@ -24,6 +24,22 @@ fn every_change_has_a_sign_and_an_arrow() {
 }
 
 #[test]
+fn every_holding_shows_its_part_of_the_total() {
+    let mut view = ordinary();
+    let html = content(&view);
+    // As the warning says it: AAPL is 61% of the holdings.
+    assert!(html.contains("<span class=\"part\">61.4%</span>"), "{html}");
+    assert!(html.contains("The percents are parts of all your holdings."));
+    assert_eq!(html.matches("class=\"part\"").count(), 4);
+    let json = serde_json::to_value(&view).unwrap();
+    let bars = json["changes"]["groups"][0]["bars"].as_array().unwrap();
+    let apple = bars.iter().find(|b| b["symbol"] == "AAPL").unwrap();
+    assert_eq!(apple["pct_of_total"], "61.37");
+    view.changes.percents = "<b>".into();
+    assert!(content(&view).contains("<p class=\"percents\">&lt;b&gt;</p>"));
+}
+
+#[test]
 fn bars_share_one_zero_line() {
     let html = content(&ordinary());
     let zeros: Vec<&str> = html

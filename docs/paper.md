@@ -74,7 +74,11 @@ backtest](methodology.md#large-orders), from the volumes of the last 20 days wit
 - **An order of `run`** gets at most 10% of the volume, exactly as in a backtest. Its price is that of the first
   quote. It is booked with that price as soon as 10% of what was traded so far covers it, which for most
   shares is a minute or two after the open. Until then `order status` shows it as waiting with its price. A
-  larger one is settled when the day is over, or on minute bars at the end of that minute.
+  larger one is settled when the day is over. On other [bar sizes](backtesting.md#bar-sizes) it is the volume of that
+  bar that counts, and the order is settled when that minute, hour or week is over.
+- **On weekly bars** the volume of the whole week counts, so an order can wait until Friday and still gets the price of
+  Monday's open. A backtest does the same. For an order that is large next to the volume of a day, both are better than
+  real trading would be.
 - **The rest** of a cut order behaves as in a backtest: that of a buy is cancelled, and a sale goes on at the
   next open until everything is sold.
 - **For many shares** the volume is asked for five shares at a time, so that new quotes do not wait for it. An order
@@ -86,6 +90,33 @@ backtest](methodology.md#large-orders), from the volumes of the last 20 days wit
   the usual slippage, and the output says that its size was not checked.
 - Orders that already waited before you updated StockWise fill as they did before. Nothing that was filled
   changes.
+
+## What each trade earned
+
+```bash
+stockwise order trades
+stockwise order trades --strategy sma-cross --from 2027-01-04
+stockwise --csv order trades > trades.csv
+```
+
+One row for each paper trade ever made on the account, from the first buy to the sale after which nothing was held:
+who traded, both days, quantity, average prices, the charges of both sides, and the result after them in money and in
+percent of what the shares cost.
+
+- **A position that you still hold** is a row marked `still open`, without a result. If you sold a part of it, that part
+  has a row of its own with its result. What was bought first is sold first, as in the account.
+- **The results are those of the account.** Those of a share that you hold add up to `realized` in `order positions`.
+- **After a split** the quantities and prices are in the shares of today. The money stays the same.
+- **A short sale** begins with the sale, so `FIRST` is the day you sold and `AVG IN` the price you got.
+- **Who** is the name of the strategy, or `you` for `order`, the desk and an AI app. `shared` marks a trade in which more
+  than one had a part: the account has one position for everybody, so nobody knows whose shares were sold. With
+  `--strategy` such a trade is listed, but it is in no total.
+- **`--from` and `--to`** go by the last day of a trade, because that is when it earned something, and by the first
+  day of one that is still open. Days are those at the exchange.
+- **Each currency has its own total.** They are never added together.
+- **Dividends are not in it**, because the paper account does not book them.
+- **It only reads.** It asks for no price, fills no waiting order and changes nothing, also while `run` is on. An account
+  of an older version is shown without converting it.
 
 ## A test in its own folder
 
@@ -115,7 +146,7 @@ stockwise folder copy ~/stockwise-copy
 This saves a copy in a new folder, also while `run` or the desk is open. A test over some months is worth one
 now and then.
 
-- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals,
+- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals, which alerts were told,
   imported holdings and trades, reports, your settings, and prices from your own files.
 - **Not in it** are prices that StockWise can download again. Recorded prices and old minute bars are no longer
   available anywhere. The output names them if you have any, and `--recorded` adds them. Strategy files that you wrote and a
@@ -209,14 +240,49 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
 - **`run`** loads its prices again and starts the strategy anew, because its averages were made of old
   prices. It does so too when a share is split that the rules only look at. Positions and orders carry on.
 
+## New symbols
+
+When a company changes its symbol, Yahoo gives no price for the old one any more. The paper account and
+imported holdings still have it. StockWise does not find this out by itself, so name both symbols once:
+
+```bash
+stockwise order rename ZOMATO.NS ETERNAL.NS
+```
+
+- It shows what is booked under the old symbol and changes it after you agree. Quantities, costs, cash and
+  waiting orders stay as they are. A split on the same day is then found and counted as usual.
+- What you imported from a broker is renamed too, and later imports use the new symbol.
+- Stop a `run` that trades the share first, and start it again with the new symbol. The command is refused while
+  one with the old or the new symbol is on, and up to 20 minutes after one that ended without a word, as when the
+  computer was switched off.
+- `run --once` goes on with the next day: no day is decided on twice or left out. The strategy begins anew from
+  the prices and the account, as after a split, so a basket is brought to its target weights again.
+- `compare` and `report` find earlier runs under the new symbol. The list of saved signals keeps the old symbol
+  for old signals.
+- It is refused when you already have a position or a waiting order under the new symbol: two shares are never
+  joined into one. Sell it or cancel the order first. It is also refused when you traded the new symbol while you
+  held the old one, because that would change what the old shares cost.
+- It is refused, too, when the price feed does not know the new symbol, or quotes it in another currency than your
+  shares are booked in.
+- It cannot tell whether both are the same company. If the price differs a lot, or the old symbol still has a
+  price, it says so: check that before you agree.
+- Shares you imported from a broker are added to those that the same import has under the new symbol, and it says
+  so first.
+- A refusal changes nothing. If a file cannot be written on the way, the paper account stays as it was: run the
+  same command again, and it does the rest. The saved prices of the old symbol are moved last, when the rename is
+  done. If only that fails, it says so, and the same command does that as well.
+- Your settings file and your strategy files are not changed. If the settings have the old symbol, you are told
+  where. In a strategy file, change it in `[weights]` and in rules with `of` yourself.
+
 ## Run
 
 ```bash
 stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 ```
 
-`run` paper-trades a strategy on the same finished bars that `backtest` uses (`--resolution 1d` or
-`1m`) and fills on live quotes, within [the volume limit of a backtest](#the-size-of-an-order).
+`run` paper-trades a strategy on the same finished bars that `backtest` uses, of any
+[bar size](backtesting.md#bar-sizes), and fills on live quotes, within
+[the volume limit of a backtest](#the-size-of-an-order).
 
 - It says at once how many symbols it loads. A terminal then shows the place of each symbol. Without a
   terminal, a load that takes longer than a few seconds prints a line now and then. All of this goes to
@@ -228,6 +294,13 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
 - It decides when a bar ends, so a daily run must be on at the market's close, or be started
   [once a day](#once-a-day). In India it decides [at 16:00](#the-closing-price-in-india).
+- **Bars of 5 minutes to an hour** are over once their last minute is there, or a later one. When neither
+  comes, for example because nothing trades, `run` waits half an hour. Yahoo gives some exchanges 15 to 20 minutes
+  late, London and Sydney among them, so the decision comes that much later than in a backtest.
+- **A weekly run** must be on when Friday's closing price comes, soon after the close and in India at 16:00. Its
+  orders fill at the next open. When Friday is a holiday, the week counts as over on Saturday at 12:00 UTC, so
+  leave `run` on until then. That is for shares. A week of coins ends with Sunday, on Monday at 00:00 UTC.
+- **It does not start** when the free source has fewer bars of that size than the strategy needs.
 
 ### The closing price in India
 
@@ -241,6 +314,7 @@ the day before.
   waits until 16:00 and says so.
 - **A `run` that stays on decides at 16:00.** One that is stopped before has not decided on the day. Started again
   before 16:00 it still does.
+- **Bars shorter than a day** leave the auction out. The last one of a day ends at 15:30 and does not wait for it.
 - **An order that `run` decides on that day fills at the next open,** never at the price of the auction.
 - **If you used a build from before this rule,** the prices saved in the afternoon can have an early close for the
   newest day. The next download replaces it, so there is nothing to do. Trades of a paper account and saved
@@ -426,6 +500,8 @@ the paper account.
 - **Splits** are no difference: trades from before one are shown in new shares, and a note names it. A strategy
   that buys a fixed number of shares buys old ones in the backtest too until that day. If the price source
   cannot be asked, a note says that a split would show as a difference.
+- **Every [bar size](backtesting.md#bar-sizes)** of `run` can be compared. `--resolution` picks one when you ran the
+  strategy on several.
 - **Several currencies** give one result each, because each has its own cash. Symbols of one currency share its
   cash and pay their own charges, such as AAPL and BTC-USD.
 
@@ -453,7 +529,8 @@ The values above are the defaults. A refused order says why, and `order` exits w
 - Coins count per venue: `BTC-USD`, `COINBASE:BTC-USD` and `BINANCE:BTCUSDT` are three positions, each
   with its own limit. A coin under a stock exchange or broker, such as `NASDAQ:BTC-USD`, is refused.
 - A holding without a price stops orders that add risk in its currency. If its symbol no longer
-  exists, `order sell SYMBOL QTY --limit PRICE` closes it at the price you give. A price more than twice
+  exists, `order sell SYMBOL QTY --limit PRICE` closes it at the price you give. If it has another one now, see
+  [New symbols](#new-symbols). A price more than twice
   what it cost and its last known price is refused (for closing a short, less than half).
 - An order that only reduces a position passes the kill switch, the daily loss limit and
   `max_order_notional`.

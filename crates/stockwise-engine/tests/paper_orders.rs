@@ -1033,6 +1033,52 @@ fn orders_after_one_with_many_fills_get_numbers_of_their_own() {
     assert_eq!(seen, ["paper-1", "paper-2", "paper-3", "paper-4"]);
 }
 
+/// A repeated request must not trade twice. Only a program that made the id itself gets another one.
+#[test]
+fn a_known_id_is_refused_unless_the_sender_made_it_from_the_clock() {
+    let db = TempDb::new("free-ids");
+    let mut paper = db.open();
+    funded(&mut paper);
+    let buy = |id: &str, kind| order("ALPACA:AAPL", id, Buy, dec!(1), kind, Gtc);
+    let filled = |event: ExecutionEvent| match event {
+        ExecutionEvent::Filled(fill) => fill.client_order_id,
+        other => panic!("{other:?}"),
+    };
+    for id in ["cli-7", "cli-8", "mine"] {
+        assert_eq!(
+            filled(send(&mut paper, &buy(id, OrderType::Market), dec!(100))),
+            id
+        );
+    }
+    let again = send(&mut paper, &buy("cli-7", OrderType::Market), dec!(100));
+    assert!(
+        matches!(&again, ExecutionEvent::Rejected { client_order_id, reason }
+            if client_order_id == "cli-7" && reason.contains("already exists")),
+        "{again:?}"
+    );
+    paper.use_free_ids();
+    for (wanted, got) in [("cli-7", "cli-9"), ("cli-20", "cli-20"), ("mine", "mine-2")] {
+        assert_eq!(
+            filled(send(&mut paper, &buy(wanted, OrderType::Market), dec!(100))),
+            got
+        );
+    }
+    // One that waits is stored, shown and cancelled under its new id.
+    let waits = send(&mut paper, &buy("cli-7", limit(dec!(50))), dec!(100));
+    assert!(
+        matches!(waits, ExecutionEvent::Accepted { .. }),
+        "{waits:?}"
+    );
+    assert_eq!(waits.client_order_id(), "cli-10");
+    assert_eq!(open_ids(&paper), ["cli-10"]);
+    let ended = paper.cancel_order("cli-10").unwrap();
+    assert!(
+        matches!(ended, ExecutionEvent::Cancelled { .. }),
+        "{ended:?}"
+    );
+    assert_eq!(paper.recent_fills(100).unwrap().len(), 6);
+}
+
 #[test]
 fn a_day_order_lasts_for_a_session_that_runs_through_midnight_utc() {
     const HOUR_NS: i64 = DAY_NS / 24;

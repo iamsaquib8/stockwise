@@ -7,9 +7,13 @@
 //! the ex-date and amount are announced ahead of it. The real payment comes days or weeks later.
 //! A short position pays. Tax is not taken off, and nothing is reinvested.
 //!
+//! A weekly bar can have the ex-date inside. Then its close brings the cash, for what was held since its
+//! open.
+//!
 //! Paper trading does not count dividends.
 
 use crate::benchmark::display_money;
+use crate::calendar::{LONGEST_INTRADAY_BAR_NS, is_long};
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
@@ -19,9 +23,6 @@ use rust_decimal::prelude::{Signed, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use stockwise_types::{Currency, Dividend, Fill, InstrumentId, MarketEvent, Money};
-
-/// A bar longer than this is a daily one.
-const LONGEST_MINUTE_BAR_NS: i64 = 2 * 60 * 1_000_000_000;
 
 /// The dividends a backtest counts. The default counts none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +95,22 @@ impl DividendBook {
         }
         due
     }
+
+    /// Take out the dividends whose ex-date is inside `event`, a bar of several days. Whoever held the
+    /// share since the open of that bar gets them, and they are there with its close, which has their
+    /// price drop in it.
+    pub(crate) fn take_within(&mut self, event: &MarketEvent) -> Vec<Dividend> {
+        let mut due = Vec::new();
+        if let MarketEvent::Bar(bar) = event
+            && is_long(bar)
+            && let Some(waiting) = self.0.get_mut(&bar.instrument)
+        {
+            while waiting.front().is_some_and(|d| d.ex_ns <= bar.close_ts_ns) {
+                due.extend(waiting.pop_front());
+            }
+        }
+        due
+    }
 }
 
 /// Whether the first price of `event` is one without the dividend.
@@ -101,7 +118,7 @@ fn reached(ex_ns: i64, event: &MarketEvent) -> bool {
     let first = first_price_ts_ns(event);
     // Sources stamp a daily bar at midnight or at the open, so daily bars go by the day.
     let same_day = matches!(event, MarketEvent::Bar(bar)
-        if bar.close_ts_ns - bar.open_ts_ns > LONGEST_MINUTE_BAR_NS
+        if bar.close_ts_ns - bar.open_ts_ns > LONGEST_INTRADAY_BAR_NS
             && utc_day_index(first) >= utc_day_index(ex_ns));
     first >= ex_ns || same_day
 }
@@ -111,7 +128,8 @@ fn reached(ex_ns: i64, event: &MarketEvent) -> bool {
 pub struct DividendPayment {
     /// The share that paid.
     pub instrument: InstrumentId,
-    /// When it was booked: the first price of the ex-date, in UTC nanoseconds.
+    /// When it was booked: the first price of the ex-date, in UTC nanoseconds. Inside a weekly bar it is
+    /// the ex-date.
     pub ts_ns: i64,
     /// Units held over the close before, negative for a short position.
     pub qty: Decimal,
@@ -248,6 +266,7 @@ pub(crate) fn summarize(
     received: Decimal,
     held: Decimal,
     initial_cash: Money,
+    short: bool,
 ) -> DividendSummary {
     let return_pct = received
         .checked_div(initial_cash.amount)
@@ -258,9 +277,14 @@ pub(crate) fn summarize(
     let mut note = if !set.counted {
         "Not counted: they were switched off, so holding shares is understated.".to_string()
     } else if !received.is_zero() || !held.is_zero() {
+        let (what, amount) = if received < Decimal::ZERO {
+            ("paid to the lenders of the shares", received.abs())
+        } else {
+            ("received before tax", received)
+        };
         format!(
-            "{} received before tax, {return_pct:.2} points of the return. Buy and hold received {}.",
-            money(received),
+            "{} {what}, {return_pct:.2} points of the return. Buy and hold received {}.",
+            money(amount),
             money(held)
         )
     } else if set.dividends.is_empty() && !set.missing.is_empty() {
@@ -275,8 +299,10 @@ pub(crate) fn summarize(
             .map(|id| id.to_string().trim_start_matches("AUTO:").to_string())
             .collect();
         note.push_str(&format!(
-            " Dividends of {} are not available for all of these dates, so the returns can be understated.",
-            names.join(", ")
+            " Dividends of {} are not available for all of these dates, so the returns can be {}.",
+            names.join(", "),
+            // The owner gets them, and who sold short pays them.
+            if short { "overstated" } else { "understated" }
         ));
     }
     DividendSummary {

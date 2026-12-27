@@ -391,6 +391,7 @@ mod unix {
             ("paper_account", "paper.db"),
             ("saved_prices", "vault"),
             ("signal_log", "signals.db"),
+            ("alert_notes", "alerts.db"),
             ("holdings", "holdings"),
             ("cache", "cache"),
         ] {

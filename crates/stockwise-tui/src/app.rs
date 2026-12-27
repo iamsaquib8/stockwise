@@ -1,5 +1,7 @@
 //! Pure application state, sorting, exact `Decimal` P&L helpers, and key handling for the TUI desk.
 
+use crate::marks::ChartTrade;
+use crate::search::SearchLine;
 use crate::totals::{FxRates, Totals, comparable_values};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rust_decimal::Decimal;
@@ -10,7 +12,7 @@ use std::str::FromStr;
 use stockwise_engine::{OpenOrder, OrderSize, QuoteDate, StartPrice};
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, Qty, RiskLimits,
-    SessionState, Side, SplitRatio, Tick,
+    SessionState, Side, Split, SplitRatio, Tick,
 };
 use stockwise_venues::{SymbolState, SymbolStatus, close_for, route_venue};
 
@@ -445,6 +447,8 @@ pub enum DeskCommand {
     SelectInstrument(InstrumentId),
     /// Force an immediate refresh of quotes, bars, and order book.
     RefreshNow,
+    /// Ask whether this share exists. The answer goes to [`DeskState::looked_up`].
+    LookUp(InstrumentId),
 }
 
 /// Complete state snapshot rendered by `crate::ui::draw`.
@@ -509,6 +513,17 @@ pub struct DeskState {
     pub(crate) broker: Option<BrokerGroup>,
     /// Most recent persisted paper fills (newest first).
     pub recent_fills: Vec<Fill>,
+    /// Every trade of the paper account, in the shares that trade now.
+    pub(crate) paper_trades: Vec<ChartTrade>,
+    /// The trades that the user imported, as they were made.
+    pub own_trades: Vec<ChartTrade>,
+    /// The splits of the shares in `own_trades` that were on the chart, or why they are not known.
+    pub(crate) own_splits: BTreeMap<InstrumentId, Result<Vec<Split>, String>>,
+    /// Names of the strategies that traded on the paper account.
+    pub strategies: BTreeSet<String>,
+    /// The chart marks `own_trades`, not those of the paper account.
+    pub own_marks: bool,
+    pub hide_marks: bool,
     /// Active modal order ticket, if opened.
     pub order_ticket: Option<OrderTicket>,
     /// What the size of a market order costs, by share, or why that is not known. The runner looks it up
@@ -518,6 +533,14 @@ pub struct DeskState {
     pub fx: FxRates,
     /// Wall-clock time of this frame, from which ages are measured.
     pub now_ns: i64,
+    /// The line to find a share, while it is open. Then every letter goes into it.
+    pub search: Option<SearchLine>,
+    /// What was searched for last, for the next match.
+    pub(crate) last_search: String,
+    /// The share that was asked for with Enter, until another key is pressed.
+    pub(crate) looking_for: Option<InstrumentId>,
+    /// The group with the shares that were looked up.
+    pub(crate) found_group: Option<usize>,
     /// Signal for the runner event loop to exit cleanly.
     pub should_quit: bool,
 }
@@ -556,10 +579,20 @@ impl DeskState {
             holdings_group: None,
             broker: None,
             recent_fills: Vec::new(),
+            paper_trades: Vec::new(),
+            own_trades: Vec::new(),
+            own_splits: BTreeMap::new(),
+            strategies: BTreeSet::new(),
+            own_marks: false,
+            hide_marks: false,
             order_ticket: None,
             order_sizes: BTreeMap::new(),
             fx: FxRates::default(),
             now_ns: 0,
+            search: None,
+            last_search: String::new(),
+            looking_for: None,
+            found_group: None,
             should_quit: false,
         }
     }
@@ -1097,6 +1130,11 @@ impl DeskState {
         if self.order_ticket.is_some() {
             return self.handle_ticket_key(key);
         }
+        // Whoever goes on is not moved to the share when the answer comes.
+        self.looking_for = None;
+        if self.search.is_some() {
+            return self.handle_search_key(key);
+        }
         // What was said about the last key does not belong to this one.
         self.status_line.clear();
 
@@ -1166,9 +1204,21 @@ impl DeskState {
                 self.status_line = format!("Sorted by {}", self.sort.label());
                 None
             }
+            KeyCode::Char('a') | KeyCode::Char('A') if self.tab == DeskTab::Chart => {
+                self.switch_marks();
+                None
+            }
             KeyCode::Char('a') | KeyCode::Char('A') => self.toggle_account(),
+            KeyCode::Char('m') | KeyCode::Char('M') if self.tab == DeskTab::Chart => {
+                self.toggle_marks();
+                None
+            }
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 self.open_order_ticket();
+                None
+            }
+            KeyCode::Char('/') => {
+                self.open_search();
                 None
             }
             KeyCode::Char('!') => {

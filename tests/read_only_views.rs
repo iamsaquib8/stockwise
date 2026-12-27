@@ -50,9 +50,10 @@ impl Drop for Home {
     }
 }
 
-const VIEWS: [&[&str]; 2] = [
+const VIEWS: [&[&str]; 3] = [
     &["watch", "--portfolio", "--paper"],
     &["statusbar", "--portfolio", "--paper"],
+    &["order", "trades"],
 ];
 
 /// The accounts and copies of accounts in `folder`.
