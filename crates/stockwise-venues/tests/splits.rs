@@ -311,7 +311,7 @@ impl MarketFeed for Slow {
     }
 
     async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
-        Ok(tick(id, dec!(400), MONDAY + 1))
+        Ok(tick(id, dec!(480), MONDAY + 1))
     }
 
     async fn fetch_bars(
@@ -356,10 +356,10 @@ impl MarketFeed for Slow {
     }
 }
 
-/// Many holdings and a slow venue: the waiting order still meets its price, and each look goes on where
-/// the one before stopped, also when it comes hours later.
+/// Many holdings and a slow venue: each look goes on where the one before stopped, also when it comes hours
+/// later. The buy waits until each holding is known whose price can be that of a new share.
 #[tokio::test(start_paused = true)]
-async fn many_holdings_hold_up_neither_the_orders_nor_the_splits() {
+async fn many_holdings_are_looked_up_in_turns_and_then_the_order_fills() {
     // The order is for the last share by name.
     let ids: Vec<InstrumentId> = (0..25)
         .map(|n| format!("S{}", char::from(b'A' + n)).parse().unwrap())
@@ -370,7 +370,7 @@ async fn many_holdings_hold_up_neither_the_orders_nor_the_splits() {
     let price = Price::try_new(dec!(1000)).unwrap();
     let marks: BTreeMap<_, _> = ids.iter().map(|id| (id.clone(), price)).collect();
     let limit = OrderType::Limit {
-        price: Price::try_new(dec!(900)).unwrap(),
+        price: Price::try_new(dec!(990)).unwrap(),
     };
     let held = ids.iter().map(|id| (id, "held", OrderType::Market));
     for (id, name, order_type) in held.chain([(&ids[24], "waits", limit)]) {
@@ -402,13 +402,16 @@ async fn many_holdings_hold_up_neither_the_orders_nor_the_splits() {
             .await
             .unwrap();
         assert!(began.elapsed().as_secs() <= 15, "{:?}", began.elapsed());
-        if look_no == 0 {
-            // 2 at 900 became 4 at 450, and 400 reaches that.
+        if look_no < 2 {
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(paper.open_orders().unwrap().len(), 1);
+            assert!(notes.iter().any(|n| n.contains("no time")), "{notes:?}");
+        } else if look_no == 2 {
+            // 2 at 990 became 4 at 495, and 480 reaches that.
             let [ExecutionEvent::Filled(fill)] = &events[..] else {
                 panic!("{events:?} {notes:?}");
             };
             assert_eq!(fill.fill_qty.as_decimal(), dec!(4));
-            assert!(notes.iter().any(|n| n.contains("no time")), "{notes:?}");
         }
     }
     for position in paper.positions().unwrap() {
@@ -687,6 +690,7 @@ async fn a_restatement_is_noticed_where_the_session_begins_on_the_day_before_in_
         instrument: "BHP.AX".parse().unwrap(),
         since_ns: THURSDAY_OPEN,
         seen: Some((Price::try_new(dec!(1000)).unwrap(), seen_ns)),
+        looked: None,
     };
     // During the session, and in the closing auction ten minutes after it.
     for seen_ns in [
@@ -715,4 +719,185 @@ async fn a_restatement_is_noticed_where_the_session_begins_on_the_day_before_in_
         assert!(found.restated.is_empty(), "{notes:?}");
         assert!(notes[0].contains("could not be compared"), "{notes:?}");
     }
+}
+
+/// AAPL was split 10 for 1 and costs 100 now, but nobody answers whether it was. 10 of them bought at 1,000
+/// are no loss of 9,000, for which a buy of MSFT that waits would be ended.
+#[tokio::test]
+async fn an_unknown_split_of_one_share_does_not_end_the_order_of_another() {
+    struct Two(Venue);
+
+    #[async_trait]
+    impl MarketFeed for Two {
+        fn id(&self) -> &str {
+            "two"
+        }
+
+        async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+            if *id == self.0.id {
+                return self.0.fetch_quote(id).await;
+            }
+            Ok(tick(id, dec!(49), MONDAY + 1))
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_history(
+            &self,
+            id: &InstrumentId,
+            resolution: &str,
+            from_ns: i64,
+            to_ns: i64,
+        ) -> Result<History, VenueError> {
+            if *id == self.0.id {
+                return self.0.fetch_history(id, resolution, from_ns, to_ns).await;
+            }
+            Ok(History::default())
+        }
+    }
+
+    let tight = RiskLimits {
+        max_daily_loss: dec!(5000),
+        ..LIMITS
+    };
+    let (aapl, msft): (InstrumentId, InstrumentId) =
+        ("AAPL".parse().unwrap(), "MSFT".parse().unwrap());
+    let buy = |order_type| OrderIntent::Submit {
+        client_order_id: "waits".into(),
+        instrument: msft.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type,
+        tif: TimeInForce::Gtc,
+    };
+    let limit = OrderType::Limit {
+        price: Price::try_new(dec!(50)).unwrap(),
+    };
+    let (usd, free) = (Currency::USD, CostModel::none());
+    let price = |p| Price::try_new(p).unwrap();
+    let marks = BTreeMap::from([(aapl.clone(), price(dec!(1000)))]);
+    let at_ns = FRIDAY + HOUR_NS;
+    let send = |paper: &mut PaperBackplane, order_type, at_ns| {
+        let order = buy(order_type);
+        paper
+            .submit_for_next_price(&order, price(dec!(60)), usd, &free, &tight, &marks, at_ns)
+            .unwrap();
+    };
+    let mut venue = Two(Venue::new("AAPL", Some((10, 1))));
+    for (no_history, now, filled, order_type) in [
+        (true, dec!(100), 0, limit),
+        // One for the next price has not had it yet.
+        (true, dec!(100), 0, OrderType::Market),
+        // One that is suspended keeps its old price, and values the holding as before.
+        (true, dec!(1000), 1, limit),
+        (false, dec!(100), 1, limit),
+        (false, dec!(100), 1, OrderType::Market),
+    ] {
+        let mut paper = account(&aapl, None);
+        send(&mut paper, order_type, at_ns);
+        venue.0.no_history = no_history;
+        venue.0.quoted.0 = now;
+        let mut notes = Vec::new();
+        let events = catch_up(
+            &venue,
+            &mut paper,
+            |_| (&tight).into(),
+            MONDAY + 2,
+            &mut notes,
+        );
+        let events = events.await.unwrap();
+        // Until there is an answer it goes on waiting, and then it fills.
+        assert_eq!(events.len(), filled, "{events:?} {notes:?}");
+        assert_eq!(paper.open_orders().unwrap().len(), 1 - filled);
+        let of =
+            |e: &ExecutionEvent| matches!(e, ExecutionEvent::Filled(f) if f.instrument == msft);
+        assert!(events.iter().all(of), "{events:?}");
+    }
+
+    // Bought at 1,000, and 1,150 at the close. That was seen when the last look had an answer, so without one
+    // today 1,310 is no split, and 131 can be one.
+    for (now, filled) in [(dec!(1310), 1), (dec!(131), 0)] {
+        let mut paper = account(&aapl, None);
+        let mut venue = Two(Venue::new("AAPL", None));
+        venue.0.friday = dec!(1150);
+        let limits = |_: &mut Vec<String>| (&tight).into();
+        let saturday = FRIDAY + DAY_NS;
+        let mut notes = Vec::new();
+        catch_up(&venue, &mut paper, limits, saturday, &mut notes)
+            .await
+            .unwrap();
+        send(&mut paper, OrderType::Market, saturday);
+        venue.0.no_history = true;
+        venue.0.quoted.0 = now;
+        let events = catch_up(&venue, &mut paper, limits, MONDAY + 2, &mut notes);
+        let events = events.await.unwrap();
+        assert_eq!(events.len(), filled, "{now}: {events:?} {notes:?}");
+        assert_eq!(paper.open_orders().unwrap().len(), 1 - filled, "{now}");
+    }
+}
+
+/// The price of a look is no yardstick when it can be one of new shares while the holding is still in old ones.
+#[tokio::test]
+async fn a_look_that_may_have_seen_new_shares_leaves_the_last_price_known() {
+    let aapl: InstrumentId = "AAPL".parse().unwrap();
+    let limits = |_: &mut Vec<String>| (&LIMITS).into();
+    let doubted = |paper: &mut PaperBackplane, price: Decimal| {
+        paper.set_split_unknown(aapl.clone());
+        paper.set_quote_time(aapl.clone(), MONDAY + 2);
+        let marks = BTreeMap::from([(aapl.clone(), Price::try_new(price).unwrap())]);
+        !paper.doubts(&marks, MONDAY + 2).unwrap().is_empty()
+    };
+    let saturday = FRIDAY + DAY_NS;
+    let old = async || {
+        let mut paper = account(&aapl, None);
+        let mut venue = Venue::new("AAPL", None);
+        venue.friday = dec!(1150);
+        catch_up(&venue, &mut paper, limits, saturday, &mut Vec::new())
+            .await
+            .unwrap();
+        paper
+    };
+    // Friday's price is divided by 10 now, and no split is named, or one without a ratio.
+    for nameless in [false, true] {
+        let mut paper = old().await;
+        let mut venue = Venue::new("AAPL", None);
+        venue.friday = dec!(115);
+        if nameless {
+            venue.splits.push(Split {
+                instrument: aapl.clone(),
+                ex_ns: MONDAY,
+                ratio: None,
+            });
+        }
+        let mut notes = Vec::new();
+        catch_up(&venue, &mut paper, limits, MONDAY + 1, &mut notes)
+            .await
+            .unwrap();
+        assert!(doubted(&mut paper, dec!(130)), "{nameless}: {notes:?}");
+        assert!(!doubted(&mut paper, dec!(1300)), "{nameless}: {notes:?}");
+    }
+
+    // One program asked before the open, and another one booked the split meanwhile.
+    let mut paper = old().await;
+    let checks = paper.split_checks(MONDAY - 1).unwrap();
+    let mut before = Venue::new("AAPL", None);
+    before.friday = dec!(1150);
+    let mut notes = Vec::new();
+    let found =
+        stockwise_venues::splits::find(&before, &checks, |_| None, MONDAY - 1, &mut notes).await;
+    let mut after = Venue::new("AAPL", Some((10, 1)));
+    after.friday = dec!(115);
+    after.quoted.0 = dec!(131);
+    let booked = catch_up(&after, &mut paper, limits, MONDAY + 2, &mut notes).await;
+    booked.unwrap();
+    assert_eq!(held(&paper).0, dec!(100), "{notes:?}");
+    found.book(&mut paper, MONDAY + 3).unwrap();
+    assert!(!doubted(&mut paper, dec!(131)) && doubted(&mut paper, dec!(1310)));
 }

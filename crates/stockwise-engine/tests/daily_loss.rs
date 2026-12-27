@@ -966,9 +966,23 @@ fn a_known_start_can_be_given() {
     let mut b = PaperBroker::new(&mut paper, limits(), Currency::USD);
     assert_eq!(refused_at(&mut b, at(25, 14), 700), loss(3000));
     let price = px(dec!(710));
-    b.set_start(inst(AAPL), StartPrice { price, day: 24 });
+    b.set_start(
+        inst(AAPL),
+        StartPrice {
+            price,
+            day: 24,
+            made_ns: 0,
+        },
+    );
     assert_eq!(refused_at(&mut b, at(25, 15), 700), loss(3000));
-    b.set_start(inst(AAPL), StartPrice { price, day: 25 });
+    b.set_start(
+        inst(AAPL),
+        StartPrice {
+            price,
+            day: 25,
+            made_ns: 0,
+        },
+    );
     assert_eq!(refused_at(&mut b, at(25, 16), 700), None);
     assert_eq!(refused_at(&mut b, at(25, 17), 660), loss(500));
 }

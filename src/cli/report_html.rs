@@ -69,7 +69,7 @@ body{font-size:12px}main{max-width:none;padding:0}.scroll{overflow:visible}svg{m
 ";
 
 /// Make `raw` safe in HTML text and in quoted attributes.
-fn esc(raw: &str) -> String {
+pub(super) fn esc(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {
@@ -470,6 +470,12 @@ fn costs_text(run: &Run) -> String {
         (None, Some(pct)) => parts.push(format!("fee {pct}%")),
         (None, None) => parts.push("no commission".into()),
     }
+    if let Some(least) = c.brokerage.least {
+        parts.push(format!(
+            "at least {} or {}% of a smaller order",
+            least.flat, least.pct
+        ));
+    }
     for (name, pct) in [
         ("STT on buys", c.stt_buy_pct),
         ("STT on sells", c.stt_sell_pct),
@@ -484,6 +490,9 @@ fn costs_text(run: &Run) -> String {
     }
     if !c.dp_per_sell.is_zero() {
         parts.push(format!("depository charge {} a sale", c.dp_per_sell));
+        if let Some(small) = c.dp_small_sale {
+            parts.push(format!("or {} under {}", small.dp, small.under));
+        }
     }
     format!("{}: {}", c.name, parts.join(", "))
 }

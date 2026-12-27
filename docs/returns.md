@@ -18,7 +18,8 @@ noticed. Shares in India only, in rupees.
 - **Profit** is what the shares are worth now, plus what you sold for, plus dividends, less what you put in.
   Charges are taken off.
 - **Charges** come from your broker's file. When the file has none, StockWise estimates them with the
-  [usual delivery charges](methodology.md#costs) and says for how many trades.
+  [delivery charges of that broker](methodology.md#what-is-assumed-for-groww) and says for how many trades. It
+  uses today's price list for old trades too.
 - **The yearly return is money-weighted**, like `XIRR` in a spreadsheet: money that was in for longer counts
   for more. A year has 365 days.
 - **There is no yearly return for less than a year.** Only days on which you held shares count: ten days this
@@ -64,6 +65,28 @@ The rule is strict on purpose. We tried it on 2,000 made-up accounts that were n
 index, and looked every month for ten years. About 9 in 100 still got a verdict. With 12 months and a score of 2
 it was about 31 in 100. The price of a strict rule is time: a small but real difference can stay "too
 early to tell" for many years.
+
+## Paper strategies in the monthly report
+
+[`stockwise report`](commands.md#report) puts your shares and your paper strategies on one page. They are never added
+together, and a strategy is measured in another way:
+
+- **It has its own money from its first day:** the most that its trades had in at one time. The index gets the same
+  money that day and keeps it. Your real shares are compared on the days of your trades, because only you know
+  what else you did with your money. A strategy also decides when to be out of the market, so that time counts.
+- **Its index** is the fund above for shares in India, and the S&P 500 with dividends (`^SP500TR`, without costs) for
+  shares in the United States. Other markets and crypto have none, and the report says so.
+- **Each currency is a part of its own** when a strategy trades in two.
+- **Dividends are added,** because the index has them. The paper account itself does not book them.
+- **Days on which it was off are named.** A day counts as on when the strategy could trade on at least one bar of it, for
+  each share it ran with.
+- **A share that somebody else sold is left out.** The paper account keeps one position for all strategies and for your own
+  paper orders. When two of them trade the same share, nobody knows whose it was.
+- **More money later counts from the first day.** If you raise its size after a year, the index gets the larger amount for
+  that year too. Give a strategy with new settings a new name.
+
+A strategy gets no verdict when it was off on more than 10 in 100 market days since it began, when nobody knows how often it
+was off, or when its settings changed. This comes on top of the four rules above.
 
 ## What is missing or unsure
 

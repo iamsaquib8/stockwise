@@ -603,3 +603,136 @@ fn a_share_that_was_left_out_before_also_stops_a_verdict() {
     assert_eq!(r.left_out, [unmatched]);
     assert_eq!(r.verdict.why, "Not known: what MADE UP LIMITED earned.");
 }
+
+fn account(
+    trades: &[DatedTrade],
+    shares: &[(&str, ShareHistory)],
+    index: &ShareHistory,
+    begun: &str,
+    as_of: &str,
+) -> Returns {
+    let shares = shares.iter().map(|(s, h)| (id(s), h.clone())).collect();
+    let (begun, as_of) = (day(begun), day(as_of));
+    measure_set_aside(trades, &shares, Some(index), Vec::new(), begun, as_of).unwrap()
+}
+
+#[test]
+fn a_strategy_is_judged_on_its_money_also_while_it_waits() {
+    // 1,000 is bought and sold for 1,100, then 550 is bought. The index rises by a fifth meanwhile.
+    let trades = [
+        buy("TCS.NS", "2024-02-01", dec!(10), dec!(100)),
+        sell("TCS.NS", "2024-03-01", dec!(10), dec!(110)),
+        buy("TCS.NS", "2024-12-02", dec!(5), dec!(110)),
+    ];
+    let mut share = flat(dec!(110));
+    for (on, price) in share.prices.range_mut(..day("2024-03-01")) {
+        assert!(*on < day("2024-03-01"));
+        *price = DayPrice {
+            low: dec!(100),
+            high: dec!(100),
+            close: dec!(100),
+        };
+    }
+    let index = line(("2024-01-01", dec!(50)), ("2025-01-01", dec!(60)));
+    let r = account(
+        &trades,
+        &[("TCS.NS", share)],
+        &index,
+        "2024-01-01",
+        "2025-01-01",
+    );
+    // The most that was in at one time.
+    assert_eq!(r.set_aside, Some(dec!(1000)));
+    assert_eq!(
+        (r.first_day, r.profit),
+        (Some(day("2024-01-01")), dec!(100))
+    );
+    close_to(&r.yearly, 1.1_f64.powf(365.0 / 366.0) - 1.0);
+    let of_index = r.index.unwrap();
+    assert_eq!((of_index.value, of_index.profit), (dec!(1200), dec!(200)));
+    // Every month counts, also those without shares: it chose to be out.
+    assert_eq!(r.months.len(), 11);
+}
+
+#[test]
+fn a_strategy_that_never_bought_has_no_result() {
+    let r = account(&[], &[], &flat(dec!(50)), "2024-01-01", "2025-01-01");
+    assert_eq!((r.set_aside, r.trades, r.profit), (None, 0, dec!(0)));
+    assert_eq!(r.index, None);
+    assert_eq!(r.verdict.verdict, Verdict::TooEarly);
+}
+
+#[test]
+fn the_last_month_is_told_apart_from_the_whole_time() {
+    let trades = [
+        buy("TCS.NS", "2024-01-10", dec!(10), dec!(100)),
+        buy("TCS.NS", "2024-03-15", dec!(10), dec!(100)),
+    ];
+    let mut share = flat(dec!(100));
+    for price in share.prices.range_mut(day("2024-03-20")..).map(|p| p.1) {
+        price.close = dec!(105);
+    }
+    let fund = line(("2024-01-01", dec!(50)), ("2024-12-31", dec!(50)));
+    let r = run(&trades, &[("TCS.NS", share.clone())], &fund, "2024-03-31");
+    let month = r.month.unwrap();
+    assert_eq!(
+        (month.from, month.to),
+        (day("2024-03-01"), day("2024-03-31"))
+    );
+    assert_eq!(month.profit, dec!(100));
+    assert!((month.change - 0.05).abs() < 1e-9, "{month:?}");
+    assert_eq!(month.index, Some(0.0));
+    // A month without shares has no result.
+    let r = run(
+        &trades[..1],
+        &[("TCS.NS", share.clone())],
+        &fund,
+        "2023-12-31",
+    );
+    assert_eq!(r.month, None);
+    // For a strategy it is a change of all its money.
+    let r = account(
+        &trades,
+        &[("TCS.NS", share)],
+        &fund,
+        "2024-01-01",
+        "2024-03-31",
+    );
+    assert_eq!(r.set_aside, Some(dec!(2000)));
+    let month = r.month.unwrap();
+    assert_eq!(month.profit, dec!(100));
+    assert!((month.change - 0.05).abs() < 1e-9, "{month:?}");
+}
+
+#[test]
+fn a_strategy_without_an_index_is_still_measured() {
+    let trades = [buy("VOD.L", "2024-02-01", dec!(10), dec!(100))];
+    let shares = [(id("VOD.L"), flat(dec!(100)))].into();
+    let (begun, as_of) = (day("2024-01-01"), day("2024-12-31"));
+    let r = measure_set_aside(&trades, &shares, None, Vec::new(), begun, as_of).unwrap();
+    assert_eq!((r.value, r.index.is_none()), (dec!(1000), true));
+    assert_eq!(r.month.unwrap().index, None);
+}
+
+#[test]
+fn money_that_goes_round_in_one_day_is_set_aside_once() {
+    // Ten round trips on one day, and then a change from one share to another at the same open.
+    let mut trades = Vec::new();
+    for _ in 0..10 {
+        trades.push(buy("TCS.NS", "2024-02-01", dec!(10), dec!(100)));
+        trades.push(sell("TCS.NS", "2024-02-01", dec!(10), dec!(100)));
+    }
+    trades.push(buy("TCS.NS", "2024-02-02", dec!(10), dec!(100)));
+    trades.push(sell("TCS.NS", "2024-02-05", dec!(10), dec!(100)));
+    trades.push(buy("INFY.NS", "2024-02-05", dec!(10), dec!(100)));
+    let shares = [("TCS.NS", flat(dec!(100))), ("INFY.NS", flat(dec!(100)))];
+    let r = account(
+        &trades,
+        &shares,
+        &flat(dec!(50)),
+        "2024-01-01",
+        "2024-12-31",
+    );
+    assert_eq!(r.set_aside, Some(dec!(1000)));
+    assert_eq!((r.value, r.profit), (dec!(1000), dec!(0)));
+}

@@ -402,10 +402,11 @@ pub async fn order(
     order_on(
         feed, path, cfg, side, symbol_raw, qty_raw, limit_raw, dry_run, intraday, format,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
-/// [`order`] with the prices of `feed` and the account at `path`.
+/// [`order`] with the prices of `feed` and the account at `path`. Returns what a dry run has printed.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn order_on(
     feed: KeylessRouter,
@@ -418,7 +419,7 @@ pub(super) async fn order_on(
     dry_run: bool,
     intraday: bool,
     format: OutputFormat,
-) -> Result<()> {
+) -> Result<Option<OrderPreview>> {
     symbols::refuse_for_order(symbol_raw)?;
     // Nobody is asked: an order takes only what was typed.
     symbols::settle(&[symbol_raw.to_string()], None).await?;
@@ -498,7 +499,7 @@ pub(super) async fn order_on(
         if let Some(note) = short_note(When::DryRun, side, qty_dec, had, selling, &id) {
             eprintln!("{note}");
         }
-        return Ok(());
+        return Ok(Some(preview));
     }
 
     let mut notes = Vec::new();
@@ -557,7 +558,7 @@ pub(super) async fn order_on(
     {
         bail_rejected!("order {client_order_id} rejected: {reason}");
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Execute `stockwise order cancel`.
