@@ -5,7 +5,9 @@ use crate::cli::report::{self, BacktestOutput, Line, Run};
 use anyhow::Result;
 use serde::Serialize;
 use stockwise_engine::benchmark::display_money;
-use stockwise_engine::{Candidate, Choice, CpcvReport, Highest, Together, compare_candidates};
+use stockwise_engine::{
+    Candidate, Choice, CpcvReport, Highest, TestedBefore, Together, compare_candidates,
+};
 use stockwise_venues::history::unofficial_text;
 
 /// The report over all strategies. Each check for luck counts all of them.
@@ -24,6 +26,9 @@ pub struct Comparison {
     /// With `--cpcv`: the settings around every strategy, as one choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpcv: Option<CpcvReport>,
+    /// How much was tested before on the same symbols. `None` when that is not logged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tested_before: Option<TestedBefore>,
 }
 
 impl Comparison {
@@ -49,6 +54,7 @@ impl Comparison {
             walk_forward_choice,
             monte_carlo_first_pct,
             cpcv,
+            tested_before: None,
             strategies,
         }
     }
@@ -76,14 +82,20 @@ fn csv(comparison: &Comparison) -> String {
     let mut out = format!("{}\n", report::CSV_HEADER);
     for one in &comparison.strategies {
         let highest = comparison.highest_sharpe.as_ref();
+        let is_highest = highest.is_some_and(|h| h.strategy == one.result.strategy);
         let deflated = highest
-            .filter(|h| h.strategy == one.result.strategy)
+            .filter(|_| is_highest)
             .and_then(|h| h.deflated_sharpe);
+        let before = comparison.tested_before.map(|before| TestedBefore {
+            deflated_sharpe: before.deflated_sharpe.filter(|_| is_highest),
+            ..before
+        });
         out.push_str(&report::csv_row(
             one,
             comparison.cpcv.as_ref(),
             count,
             deflated,
+            before.as_ref(),
         ));
         out.push('\n');
     }
@@ -184,6 +196,12 @@ fn human(comparison: &Comparison, run: &Run) -> String {
         }
         None => row("Highest", "none, because no strategy traded."),
     });
+    if let Some(text) = (comparison.tested_before.as_ref()).and_then(report::tested_text) {
+        out.push_str(&row(
+            "Tested before",
+            &format!("{text} {}", report::LIST_TESTS),
+        ));
+    }
     let notes: Vec<Vec<String>> = all.iter().map(notes).collect();
     let shared = |note: &&String| notes.iter().all(|own| own.contains(note));
     for note in notes[0].iter().filter(shared) {

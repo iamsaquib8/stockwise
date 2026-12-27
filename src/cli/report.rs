@@ -6,7 +6,7 @@ use crate::cli::history::{self, BarQuery, Loaded};
 use crate::cli::quotes::utc_time;
 use crate::cli::{OutputFormat, csv_escape, report_html};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, NaiveDate};
+use chrono::{DateTime, Datelike};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -18,12 +18,12 @@ use stockwise_engine::benchmark::{
     total_return_index,
 };
 use stockwise_engine::{
-    Breakdown, CpcvReport, CpcvTrial, DEFAULT_MAX_VOLUME_PCT, FillModel, FillTiming,
-    LossLimitEffect, MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec,
+    Breakdown, CpcvReport, CpcvTrial, FillModel, FillTiming, LossLimitEffect, MonteCarloSummary,
+    ReplayConfig, ReplayResult, StrategyKind, TestCommand, TestedBefore, TomlStrategySpec,
     WalkForwardReport,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, StartingCash};
-use stockwise_vault::{SegmentKind, Vault};
+use stockwise_vault::Vault;
 use stockwise_venues::history::{day_of, session_date, unofficial_text};
 use stockwise_venues::{Instead, MarketFeed, TimeFrame, quote_currency_known, route_venue};
 
@@ -104,6 +104,10 @@ pub struct BacktestOutput {
     pub monte_carlo: Option<MonteCarloSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpcv: Option<CpcvReport>,
+    /// How much was tested before on the same symbols. `None` when that is not logged, and for one of
+    /// several strategies, which are counted together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tested_before: Option<TestedBefore>,
     /// Months, shares and falls.
     pub breakdown: Breakdown,
     /// What `max_drawdown_pct` did. `None` without such a limit.
@@ -262,14 +266,8 @@ impl Run {
     /// its last day was asked for too.
     fn last_day(&self) -> String {
         let last = self.opens.values().max().zip(self.ids.first());
-        match last.filter(|_| self.frame == TimeFrame::W1) {
-            Some((open_ns, id)) => {
-                let day = self.frame.key(id, *open_ns) + 6;
-                let day = i32::try_from(day).ok().and_then(NaiveDate::from_epoch_days);
-                day.map_or_else(|| self.period().1, |day| day.to_string())
-            }
-            None => self.period().1,
-        }
+        let last = last.and_then(|(open_ns, id)| self.frame.last_day(id, *open_ns));
+        last.unwrap_or_else(|| self.period().1)
     }
 
     /// The year that the value at the close `ts_ns` belongs to. A week can begin in the year before.
@@ -321,84 +319,41 @@ impl Run {
         })
     }
 
-    /// Whether a test that was given no first day began after the open of a session, because the bars before
-    /// got the averages ready. No date says that: `--from` would begin with the session.
-    fn begins_within_a_session(&self) -> bool {
-        let first =
-            self.opens.values().min().filter(|_| {
-                self.args.query.from.is_none() && self.frame.base() == SegmentKind::Bars1m
-            });
-        let open = self.ids.first().zip(first).and_then(|(id, first)| {
-            let hours = hours::Hours::of(id)?;
-            Some(hours.on_day(hours.day(*first))?.0 < *first)
-        });
-        open.unwrap_or(false)
-    }
-
-    /// The command that repeats this run.
+    /// The command that repeats this run. A strategy file is named without its folder, because the
+    /// command is on a page that can be passed on.
     pub(super) fn command(&self) -> String {
         let name = Path::new(self.args.strategy.trim())
             .file_name()
             .map_or_else(|| self.spec.name.clone(), |n| n.to_string_lossy().into());
-        let (from, _) = self.period();
-        let to = self.last_day();
-        let mut words = vec!["stockwise".to_string(), "backtest".into(), name];
-        words.extend(["--symbols".into(), self.symbols().join(",")]);
-        if !self.begins_within_a_session() {
-            words.extend(["--from".into(), from]);
-        }
-        words.extend(["--to".into(), to]);
-        words.extend(["--resolution".into(), self.frame.name().into()]);
-        if let Some(source) = self.args.query.source {
-            words.extend(["--source".into(), source.name().into()]);
-        }
-        if self.args.query.own {
-            words.push("--own-prices".into());
-        }
-        if self.args.fill_timing == FillTiming::SameClose {
-            words.extend(["--fill".into(), "close".into()]);
-        } else {
-            match self.args.fill_model {
-                FillModel::Fixed => words.extend(["--slippage".into(), "fixed".into()]),
-                FillModel::SquareRoot { max_volume_pct }
-                    if max_volume_pct != DEFAULT_MAX_VOLUME_PCT =>
-                {
-                    words.extend(["--max-volume".into(), format!("{max_volume_pct}%")]);
-                }
-                FillModel::SquareRoot { .. } => {}
-            }
-        }
-        if !self.args.dividends {
-            words.extend(["--dividends".into(), "off".into()]);
-        }
-        if let Some(size) = &self.args.size {
-            words.extend(["--size".into(), size.clone()]);
-        }
-        // Also when it is from the settings, which may be others where the command is repeated.
-        let cash = self.config.initial_cash.amount;
-        if self.args.cash.is_some() || cash != StartingCash::DEFAULT {
-            words.extend(["--cash".into(), cash.normalize().to_string()]);
-        }
-        if self.args.walkforward {
-            words.push("--walkforward".into());
-        }
-        if self.args.cpcv {
-            words.push("--cpcv".into());
-        }
-        if let Some(runs) = self.args.monte_carlo {
-            words.extend(["--monte-carlo".into(), runs.to_string()]);
-        }
-        let quoted: Vec<String> = words.iter().map(|w| shell_quote(w)).collect();
-        quoted.join(" ")
+        self.command_for(name)
     }
-}
 
-pub(super) fn shell_quote(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./,:%".contains(c);
-    if !word.is_empty() && word.chars().all(plain) {
-        word.to_string()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
+    /// The command that repeats this run with `strategy` alone.
+    pub(super) fn command_for(&self, strategy: String) -> String {
+        let args = &self.args;
+        let first = self.opens.values().min().zip(self.ids.first());
+        let cash = self.config.initial_cash.amount;
+        let within_a_session = args.query.from.is_none()
+            && first.is_some_and(|(open_ns, id)| self.frame.is_within_a_session(id, *open_ns));
+        TestCommand {
+            strategy,
+            symbols: self.symbols(),
+            from: (!within_a_session).then(|| self.period().0),
+            to: self.last_day(),
+            resolution: self.frame.name().into(),
+            source: args.query.source.map(|source| source.name().into()),
+            own_prices: args.query.own,
+            fill_timing: args.fill_timing,
+            fill_model: args.fill_model,
+            dividends: args.dividends,
+            size: args.size.clone(),
+            // Also when it is from the settings, which may be others where the command is repeated.
+            cash: Some(cash).filter(|cash| args.cash.is_some() || *cash != StartingCash::DEFAULT),
+            walkforward: args.walkforward,
+            cpcv: args.cpcv,
+            monte_carlo: args.monte_carlo,
+        }
+        .text()
     }
 }
 
@@ -597,12 +552,15 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-pub(super) const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct,strategies_compared,highest_sharpe_dsr,source,last_bar,max_drawdown_limit_pct,limit_reached_on,return_without_limit_pct";
+pub(super) const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct,strategies_compared,highest_sharpe_dsr,source,last_bar,settings_tested_before,all_tries_dsr,max_drawdown_limit_pct,limit_reached_on,return_without_limit_pct";
 
 /// One summary row, then one row per cross-validated parameter set.
 fn csv(report: &BacktestOutput) -> String {
     let cv = report.cpcv.as_ref();
-    let mut out = format!("{CSV_HEADER}\n{}\n", csv_row(report, cv, 1, None));
+    let mut out = format!(
+        "{CSV_HEADER}\n{}\n",
+        csv_row(report, cv, 1, None, report.tested_before.as_ref())
+    );
     for trial in cv.iter().flat_map(|c| &c.trials) {
         out.push_str(&trial_csv_row(
             &report.symbol,
@@ -615,12 +573,13 @@ fn csv(report: &BacktestOutput) -> String {
 }
 
 /// The summary row of one of `compared` strategies. `deflated` is for the one with the highest Sharpe
-/// ratio of several. New columns go at the end.
+/// ratio of several, and `before` counts the tests of earlier commands. New columns go at the end.
 pub(super) fn csv_row(
     report: &BacktestOutput,
     cv: Option<&CpcvReport>,
     compared: usize,
     deflated: Option<f64>,
+    before: Option<&TestedBefore>,
 ) -> String {
     let ratio = |v: Option<f64>| v.map(|v| format!("{v:.4}")).unwrap_or_default();
     let r = &report.result;
@@ -700,6 +659,8 @@ pub(super) fn csv_row(
         ratio(deflated),
         csv_escape(&report.source),
         report.last_bar.clone(),
+        before.map(|b| b.settings.to_string()).unwrap_or_default(),
+        ratio(before.and_then(|b| b.deflated_sharpe)),
         limit
             .map(|l| l.max_drawdown_pct.to_string())
             .unwrap_or_default(),
@@ -721,7 +682,7 @@ pub(super) fn trial_csv_row(symbol: &str, strategy: &str, trial: &CpcvTrial) -> 
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(28),
+        ",".repeat(30),
     )
 }
 
@@ -1063,9 +1024,35 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
         out.push_str(&row("No index", note));
     }
     out.push_str(&sparklines(&lines));
+    if let Some(text) = report.tested_before.as_ref().and_then(tested_text) {
+        out.push_str(&row("Tested before", &format!("{text} {LIST_TESTS}")));
+    }
     out.push_str(&validation(report));
     out.push_str(&row("Note", PAST_RESULTS));
     out
+}
+
+/// Where the reader finds the earlier tests.
+pub(super) const LIST_TESTS: &str = "`stockwise tested` lists yours.";
+
+/// What the tests before this one mean for it. `None` when there were none.
+pub(super) fn tested_text(before: &TestedBefore) -> Option<String> {
+    let settings = match before.settings {
+        0 => return None,
+        1 => "1 other setting".to_string(),
+        n => format!("{n} other settings"),
+    };
+    let sure = before.deflated_sharpe.map_or(String::new(), |v| {
+        format!(
+            " Counting all {} tries, the deflated Sharpe is {v:.2}: the chance that this is better than \
+             the luckiest of them without skill. Below 0.95 is no proof.",
+            before.tries
+        )
+    });
+    Some(format!(
+        "{settings} on the same symbols and an overlapping period.{sure} {}",
+        before.note
+    ))
 }
 
 /// The overfitting checks that were asked for.

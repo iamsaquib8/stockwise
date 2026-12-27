@@ -7,36 +7,66 @@ use stockwise_engine::TomlStrategySpec;
 use stockwise_types::{Bar, InstrumentId, MarketEvent};
 use stockwise_vault::Vault;
 use stockwise_venues::references::{Needed, name, no_prices_text};
-use stockwise_venues::{MarketFeed, TimeFrame};
+use stockwise_venues::{Instead, MarketFeed, TimeFrame};
+
+/// A strategy with the prices that its rules look at.
+#[derive(Debug)]
+pub(super) struct Ready {
+    pub(super) spec: TomlStrategySpec,
+    /// The last bars that have no official close yet.
+    pub(super) unofficial: Vec<Bar>,
+    /// What the user should know.
+    pub(super) warnings: Vec<String>,
+    /// Prices that came from the second source. `warnings` names them too.
+    pub(super) instead: Vec<Instead>,
+}
+
+impl Ready {
+    /// Whether results with these prices may be kept outside the folder of the second source. `traded` are the
+    /// prices of the tested symbols that came from it.
+    pub(super) fn may_be_saved(&self, traded: &[Instead]) -> bool {
+        traded.is_empty() && self.instead.is_empty()
+    }
+}
 
 /// Load what the rules of `spec` look at for a test over `events`, with enough earlier bars to get
-/// their indicators ready. Returns the last bars that have no official close yet, and what the user
-/// should know. The prices always come from the feed of the symbol, not from exchange files.
+/// their indicators ready. The prices always come from the feed of the symbol, not from exchange files.
 pub(super) async fn load(
     spec: TomlStrategySpec,
     feed: &dyn MarketFeed,
     vault: &Vault,
     frame: TimeFrame,
     events: &[MarketEvent],
-) -> Result<(TomlStrategySpec, Vec<Bar>, Vec<String>)> {
+) -> Result<Ready> {
     let looked_at = spec.reference_symbols()?;
-    let (mut all, mut unofficial, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
-    let Some(needed) = Needed::new(&spec, frame, events).filter(|_| !looked_at.is_empty()) else {
-        return Ok((spec, unofficial, warnings));
+    let mut ready = Ready {
+        spec,
+        unofficial: Vec::new(),
+        warnings: Vec::new(),
+        instead: Vec::new(),
+    };
+    let needed = Needed::new(&ready.spec, frame, events).filter(|_| !looked_at.is_empty());
+    let Some(needed) = needed else {
+        return Ok(ready);
     };
     let (from, end) = (Some(needed.from), Some(needed.end));
+    let mut all = Vec::new();
     for id in &looked_at {
         let lead_ns = needed.lead_ns;
         let loaded = history::load_frame(None, None, feed, vault, id, frame, from, end, lead_ns)
             .await
             .with_context(|| no_prices_text(id));
         let loaded = symbols::suggest(id, loaded).await?;
-        warnings.extend(needed.check(id, &loaded.bars)?);
-        warnings.extend(loaded.instead.map(|instead| instead.text()));
-        unofficial.extend(loaded.unofficial);
+        ready.warnings.extend(needed.check(id, &loaded.bars)?);
+        ready
+            .warnings
+            .extend(loaded.instead.as_ref().map(Instead::text));
+        ready.instead.extend(loaded.instead);
+        ready.unofficial.extend(loaded.unofficial);
         all.extend(loaded.bars);
     }
-    Ok((spec.with_references(all), unofficial, warnings))
+    ready.spec = ready.spec.with_references(all);
+    Ok(ready)
 }
 
 /// Refuse a symbol whose bars `run` cannot follow.

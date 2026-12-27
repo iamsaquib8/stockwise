@@ -39,6 +39,7 @@ fn server(dir: &TempDir) -> StockWiseMcpServer {
             kill_switch_armed: false,
         },
         risk_source: None,
+        test_log: None,
         allow_short: false,
         max_drawdown_pct: None,
         router: None,

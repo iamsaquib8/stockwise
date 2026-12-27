@@ -18,6 +18,7 @@ pub mod staged;
 mod strategy_file;
 mod strategy_text;
 mod streams;
+mod tested;
 mod tool_error;
 
 pub use connect::{

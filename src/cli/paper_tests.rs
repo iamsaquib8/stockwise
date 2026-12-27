@@ -669,6 +669,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
             kill_switch_armed: false,
         },
         risk_source: None,
+        test_log: None,
         allow_short: false,
         max_drawdown_pct: None,
         router: Some(KeylessRouter::from_feeds(

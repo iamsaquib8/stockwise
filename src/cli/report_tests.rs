@@ -82,6 +82,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         unofficial_closes: Vec::new(),
         instead: Vec::new(),
         cpcv: run_cpcv(&spec, &[], &events, &config).ok(),
+        tested_before: None,
         loss_limit: None,
         result,
         walk_forward: None,
@@ -547,10 +548,10 @@ fn every_format_says_the_source_and_the_last_bar() {
     let csv = csv(&output);
     let mut rows = csv.lines();
     assert!(rows.next().unwrap().ends_with(
-        ",source,last_bar,max_drawdown_limit_pct,limit_reached_on,return_without_limit_pct"
+        ",settings_tested_before,all_tries_dsr,max_drawdown_limit_pct,limit_reached_on,return_without_limit_pct"
     ));
     assert!(
-        rows.next().unwrap().ends_with(",yahoo,2024-10-26,,,"),
+        rows.next().unwrap().ends_with(",yahoo,2024-10-26,,,,,"),
         "{csv}"
     );
 }
@@ -645,6 +646,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         charges: stockwise_engine::PriceList::default(),
         risk_limits: limits,
         risk_source: None,
+        test_log: None,
         allow_short: false,
         max_drawdown_pct: None,
         router: None,
@@ -701,7 +703,7 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
     let folder = std::env::temp_dir().join(format!("sw-kept-{}", std::process::id()));
     let path = folder.join("last-backtest.json");
-    save(&path, &output, &run, 5);
+    save(&path, &output, true, &run, 5);
     let kept = read(&path).unwrap();
     assert_eq!(kept.symbols, ["AAPL"]);
     assert_eq!(kept.tested_at, 5);
@@ -725,19 +727,10 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     assert_eq!(kept.note, None);
 
     // One with prices of Massive neither replaces it nor makes a file.
-    let mut other = output.clone();
-    other.instead = vec![Instead {
-        symbol: "AUTO:AAPL".into(),
-        source: "massive".into(),
-        instead_of: "yahoo".into(),
-        reason: String::new(),
-        last_day: String::new(),
-        starts: None,
-    }];
-    save(&path, &other, &run, 6);
+    save(&path, &output, false, &run, 6);
     assert_eq!(read(&path).unwrap().tested_at, 5);
     let fresh = folder.join("fresh.json");
-    save(&fresh, &other, &run, 6);
+    save(&fresh, &output, false, &run, 6);
     assert!(!fresh.exists());
 
     let missing = |symbol: &str| MissingDays {
@@ -751,7 +744,7 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
         "AUTO:INFY.NS: too small for one share".into(),
     ];
     warned.assessment.no_trades_reason = Some("AUTO:TCS.NS: nothing bought".into());
-    save(&path, &warned, &run, 5);
+    save(&path, &warned, true, &run, 5);
     let kept = read(&path).unwrap();
     assert_eq!(kept.no_trades.as_deref(), Some("TCS.NS: nothing bought"));
     let note = kept.note.unwrap();
@@ -767,8 +760,26 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     // A folder in the way: the backtest goes on, and nothing half-written is left.
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    save(&path, &output, &run, 6);
+    save(&path, &output, true, &run, 6);
     assert_eq!(read(&path), None);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_test_with_prices_of_massive_is_listed_without_results() {
+    let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let folder = std::env::temp_dir().join(format!("sw-listed-{}", std::process::id()));
+    let log = stockwise_engine::TestLog::beside(&folder.join("paper.db"));
+    let (specs, outputs) = ([run.spec.clone()], [output]);
+    for (now, kept) in [(1, true), (2, false)] {
+        let before =
+            crate::cli::tested::note(&log, &specs, &outputs, &[kept], &run, (0, 16.0), now);
+        assert!(before.is_some());
+    }
+    let saved = log.read().unwrap().entries;
+    let has: Vec<_> = saved.iter().map(|e| e.results.is_some()).collect();
+    assert_eq!(has, [true, false]);
+    assert_eq!(saved[0].settings_hash, saved[1].settings_hash);
     let _ = std::fs::remove_dir_all(&folder);
 }
 

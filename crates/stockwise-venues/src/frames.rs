@@ -11,6 +11,7 @@
 use crate::history::{DAY_NS, Note, Reporter, day_of, load_with_lead, now_ns, warmup_lead_ns};
 use crate::{MarketFeed, VenueError};
 use anyhow::{Result, anyhow};
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -337,6 +338,24 @@ impl TimeFrame {
         }
         let end = (self.key(&bar.instrument, bar.open_ts_ns) + 7) * DAY_NS;
         last_moment(&bar.instrument, end).max(bar.close_ts_ns)
+    }
+
+    /// The last day of the week that begins with `open_ns`, as `--to` names it, also when there was no trading on
+    /// it. None for other sizes.
+    #[must_use]
+    pub fn last_day(self, id: &InstrumentId, open_ns: i64) -> Option<String> {
+        let day = (self == Self::W1).then(|| self.key(id, open_ns) + 6)?;
+        let day = NaiveDate::from_epoch_days(i32::try_from(day).ok()?)?;
+        Some(day.to_string())
+    }
+
+    /// Whether a bar of minutes begins after the open of its session. A test without a first day can begin with
+    /// one, because the bars before got the averages ready. No date says that: `--from` begins with the session.
+    #[must_use]
+    pub fn is_within_a_session(self, id: &InstrumentId, open_ns: i64) -> bool {
+        let session = Hours::of(id).filter(|_| self.base() == SegmentKind::Bars1m);
+        let session = session.and_then(|hours| hours.on_day(hours.day(open_ns)));
+        session.is_some_and(|(open, _)| open < open_ns)
     }
 
     /// The latest [`Self::last_moment`] of the bars in `events`.
