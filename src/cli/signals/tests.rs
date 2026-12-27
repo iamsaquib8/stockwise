@@ -22,6 +22,7 @@ use stockwise_venues::history::warmup_lead_ns;
 use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 mod saved;
+mod scored;
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const WARMUP: usize = 10;

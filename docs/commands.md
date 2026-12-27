@@ -418,11 +418,13 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 stockwise signal check sma-cross --symbols INFY.NS
 stockwise signal check ./my-sma.toml --group india
 stockwise signal list
+stockwise signal score
 ```
 
 `signal check` shows what the rule you choose says about each share after its last finished day, and how good that rule has been
 on it. One share prints a card, more print a table. It places no order. Every answer is saved, and
-`signal list` shows [the saved signals](#saved-signals).
+`signal list` shows [the saved signals](#saved-signals). `signal score` shows
+[how they turned out](#how-saved-signals-turned-out).
 
 `<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file. There is no default.
 Name the shares in one of three ways, at most 100 in one check:
@@ -511,7 +513,8 @@ newest first. It downloads nothing.
   its source and whether it was official, the rule's name and settings with their fingerprint, and the version of
   StockWise.
 - **What is not saved:** NO ANSWER, because it is no signal, and a check with `--from`, because another period can change the answer. Days on which you made no check are not filled in later.
-- When the log cannot be written, the answers are still shown, with a warning on stderr.
+- When the log cannot be written, the answers are still shown, with a warning on stderr. That day is then missing in your
+  record, unless you check again before the next trading day ends. In JSON, `saved` is `null` and `not_saved` says why.
 
 To have a record of every trading day, let your computer make the check. With cron, on weekdays after the close in
 India on a computer that is set to Indian time:
@@ -520,12 +523,57 @@ India on a computer that is set to Indian time:
 30 16 * * 1-5  stockwise signal check /home/you/my-sma.toml --symbols INFY.NS,TCS.NS
 ```
 
-The log is the file `signals.db` beside `paper.db`; `stockwise folder` shows where. Only you can read it.
+cron sends what the command prints to your mailbox on that computer, if it has one. Look there for `not saved`.
+
+The log is the file `signals.db` beside `paper.db`; `stockwise folder` shows where. On Linux and macOS only you can read
+it. On Windows it has the permissions of its folder.
 
 `--json` has `signals` and `not_shown`, the number of HOLD and OUT that were left out. Each signal has `day`, `symbol`,
 `signal`, `since`, `close`, `currency`, `official_close`, `source`, `made_at` (UTC), `strategy`, `settings`,
 `settings_hash` and `version`. An ENTER or EXIT whose `since` is before `day` was still waiting, because too little was traded.
 `--csv` has the same names as columns.
+
+### How saved signals turned out
+
+```bash
+stockwise signal score
+stockwise signal score --strategy ./my-sma.toml --json
+```
+
+For each rule, the average change of the shares over the 20 trading days after its signals, next to ordinary days of
+the same shares:
+
+```text
+my-sma fast=10 slow=30, checked on 240 days for 40 shares      (made-up numbers)
+
+  20 trading days later  COUNT  AVERAGE  AGAINST THE INDEX
+  After ENTER              160     1.3%  +0.1 points, ahead 78 of 160 times
+  Ordinary days           8640     1.1%  -0.1 points
+  After EXIT               158     0.9%  -0.3 points
+
+  Still waiting: 6 ENTER and 4 EXIT. They count when their 20 trading days are over; the oldest
+                 is at day 17.
+  Against the index, ENTER did 0.2 points better than ordinary days of the same shares. Buying
+  and selling costs 0.4 points, so it was not worth trading.
+```
+
+- **Signals younger than 20 trading days are waiting.** They are counted, and are in no average.
+- **"Too few to judge"** stands there until 30 ENTER signals are finished that began on at least 10 different days.
+- **Shares without a price**, such as one that left the market, are named and counted, and are in no average. The score
+  then looks better than it was, because such shares often lost a lot.
+- **No index, no verdict.** Shares outside the US and India and coins have no index here. In a rising market every rule would look good.
+- When prices cannot be updated, the score uses the saved ones, with a warning on stderr.
+- `--strategy` shows only the rule with the settings it has now. Each changed version of a rule has a block of its own.
+
+[What the score compares](methodology.md#how-saved-signals-are-scored) explains the numbers.
+
+`--json` has `trading_days` (20), `rules` and `not_updated`, the symbols whose prices could not be updated. A rule has
+`strategy`, `settings`, `settings_hash`, `days`, `shares`, `enter`, `exit`, `ordinary`, `waiting`, `no_price`,
+`verdict` (`too_few`, `no_index`, `not_worth_trading` or `better`), `points`, `cost_points`, `compared` (the ENTER
+signals that the verdict is about) and `signals`. Each of `enter`, `exit` and `ordinary` is `null` or has `count`, `average_pct`,
+`against_index`, `with_index` and `ahead`. A signal has `day`, `symbol`, `signal`, `made_at`, `status` (`done`,
+`waiting` or `no_price`), `trading_days`, `from`, `to`, `return_pct` and `against_index`. `--csv` prints one row for
+each ENTER and EXIT with these names, after `strategy`, `settings` and `settings_hash`.
 
 ## run
 
