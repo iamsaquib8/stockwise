@@ -343,9 +343,12 @@ async fn a_text_is_limited_in_size_and_reads_no_file() {
     let named = |value: &str| DIP.replace("rsi(3) > 60", value);
     for (text, says) in [
         (long, "at most 16384 bytes"),
-        // There is no setting that includes another file.
-        (format!("include = \"{secret}\"\n{DIP}"), "unknown field"),
-        (named(&format!("close of {secret} > 1")), "line 6"),
+        // There is no setting that includes another file. In single quotes, because a path on Windows has backslashes.
+        (format!("include = '{secret}'\n{DIP}"), "unknown field"),
+        (
+            named(&format!("close of {} > 1", secret.replace('\\', "/"))),
+            "line 6",
+        ),
         (named("close of ../../secret.toml > 1"), "line 6"),
         (named("close of https://example.com/x > 1"), "line 6"),
         (format!("{secret}\n{secret}\n# ="), "line 1"),
