@@ -1,7 +1,7 @@
 # Quickstart
 
 From a build to a backtest and a paper trade. No account or API key is needed. Prices come from
-the network. Nothing here places a real order.
+the network. Nothing here trades with real money or sends an order to a broker.
 
 ## 1. Install
 

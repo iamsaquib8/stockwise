@@ -14,75 +14,21 @@ use crate::cli::symbol_file::SymbolFile;
 use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, own, paper, statusbar};
 use anyhow::{Context, Result, bail};
-use async_trait::async_trait;
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
-    CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, FillTiming, LiveOrderRouter,
-    ReplayConfig, TomlStrategySpec, benchmark::assess, benchmark::is_crypto, cold_symbols,
-    lead_bars, monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all,
-    run_replay_after, run_walk_forward, split_warmup,
+    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillTiming, ReplayConfig, TomlStrategySpec,
+    benchmark::assess, benchmark::is_crypto, cold_symbols, lead_bars, monte_carlo_bootstrap,
+    period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all, run_replay_after,
+    run_walk_forward, split_warmup,
 };
-use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
-    RiskLimits,
-};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
 use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::{saved_dividends, unofficial_text};
 use stockwise_venues::{
-    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, VenueError,
-    build_venue_catalog, ensure_supported, open_execution_venue, session, venue_account_key,
+    KeylessRouter, MarketFeed, OsKeyring, SecretBackend, VenueError, build_venue_catalog,
+    ensure_supported, open_execution_venue, session, venue_account_key,
 };
-
-/// Bridge any `stockwise_venues::ExecutionVenue` into `stockwise_engine::LiveOrderRouter`.
-pub struct VenueRouterAdapter {
-    inner: Box<dyn ExecutionVenue>,
-}
-
-impl VenueRouterAdapter {
-    pub fn new(inner: Box<dyn ExecutionVenue>) -> Self {
-        Self { inner }
-    }
-}
-
-#[async_trait]
-impl LiveOrderRouter for VenueRouterAdapter {
-    fn venue_id(&self) -> &str {
-        self.inner.id()
-    }
-
-    async fn submit(&self, intent: &OrderIntent) -> Result<ExecutionEvent, EngineError> {
-        self.inner
-            .submit(intent)
-            .await
-            .map_err(|e| EngineError::VenueError(e.to_string()))
-    }
-
-    async fn cancel(
-        &self,
-        client_order_id: &str,
-        _instrument: &InstrumentId,
-    ) -> Result<ExecutionEvent, EngineError> {
-        self.inner
-            .cancel(client_order_id)
-            .await
-            .map_err(|e| EngineError::VenueError(e.to_string()))
-    }
-
-    async fn positions(&self) -> Result<Vec<Position>, EngineError> {
-        self.inner
-            .positions()
-            .await
-            .map_err(|e| EngineError::VenueError(e.to_string()))
-    }
-
-    async fn balances(&self) -> Result<Vec<Money>, EngineError> {
-        self.inner
-            .balances()
-            .await
-            .map_err(|e| EngineError::VenueError(e.to_string()))
-    }
-}
 
 pub(super) fn default_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
     if symbols.is_empty() {
@@ -970,12 +916,15 @@ pub async fn run_mcp(
             compared.map_err(|e| format!("{e:#}"))
         })
     };
-    let server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))
+    let mut server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))
         .comparing_runs(std::sync::Arc::new(compare))
         .streaming(stockwise_mcp::StreamSettings {
             watch: parse_ids(&default_symbols_or_fallback(watch))?,
             ..Default::default()
         });
+    if cfg.practice_orders.alpaca && transport == "stdio" {
+        server = server.staging();
+    }
     match transport {
         "stdio" => stockwise_mcp::serve_stdio(server).await,
         "http" => stockwise_mcp::serve_http(server, port.unwrap_or(8787)).await,
