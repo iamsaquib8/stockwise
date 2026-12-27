@@ -264,14 +264,11 @@ impl Position {
         let mut weighted_cost = Decimal::ZERO;
         for lot in &self.lots {
             let abs_q = lot.qty.as_decimal().abs();
-            total_abs_qty += abs_q;
-            weighted_cost += abs_q * lot.unit_cost.as_decimal();
+            total_abs_qty = total_abs_qty.checked_add(abs_q)?;
+            let cost = abs_q.checked_mul(lot.unit_cost.as_decimal())?;
+            weighted_cost = weighted_cost.checked_add(cost)?;
         }
-        if total_abs_qty.is_zero() {
-            None
-        } else {
-            Some(weighted_cost / total_abs_qty)
-        }
+        weighted_cost.checked_div(total_abs_qty)
     }
 
     /// Fallible signed mark-to-market notional value (`net_qty * mark * multiplier`).
@@ -734,5 +731,17 @@ mod tests {
         assert_eq!(a + b, dec!(0.10));
         assert_eq!(a, dec!(0.05));
         assert_eq!(b, dec!(0.05));
+    }
+
+    #[test]
+    fn an_average_that_is_out_of_range_is_not_known() {
+        let mut pos = Position::new("AAPL".parse().unwrap(), Currency::USD, Decimal::ONE);
+        pos.lots.push(Lot {
+            qty: Qty::new(dec!(100000000000000000000000000)),
+            unit_cost: Price::try_new(dec!(100000000000000000000)).unwrap(),
+            fee: Decimal::ZERO,
+            opened_ts_ns: 0,
+        });
+        assert_eq!(pos.avg_unit_cost(), None);
     }
 }
