@@ -256,6 +256,27 @@ async fn days_that_are_not_all_saved_come_from_the_venue_and_are_not_saved() {
         old["note"].as_str().unwrap().contains("can be missing"),
         "{old}"
     );
+    // Saved minutes of a period that no venue is asked for.
+    let year =
+        json!({ "symbol": "AAPL", "resolution": "1m", "from": "2024-01-01", "to": "2024-12-31" });
+    let why = call(&server, "get_bars", year.clone()).await.unwrap_err();
+    assert!(why.contains("too many 1m bars"), "{why}");
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let vault = Vault::open(&dir.0.join("vault")).unwrap();
+    vault
+        .write_bars(&id, SegmentKind::Bars1m, &[bar(3), bar(4)])
+        .unwrap();
+    drop(vault);
+    let minutes = ask(&server, "get_bars", year).await;
+    assert_eq!(
+        (&minutes["total"], &minutes["source"]),
+        (&json!(2), &json!("vault"))
+    );
+    let note = minutes["note"].as_str().unwrap();
+    assert!(
+        note.contains("can be missing") && note.contains("too long"),
+        "{note}"
+    );
     let none = json!({ "symbol": "AAPL", "from": "2025-01-01", "to": "2025-01-31" });
     let why = call(&server, "get_bars", none).await.unwrap_err();
     assert!(

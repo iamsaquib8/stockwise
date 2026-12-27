@@ -136,6 +136,63 @@ async fn a_text_gives_the_result_of_the_same_file() {
     }
 }
 
+/// The size of a test counts for a text as for a file, also when the text has none.
+#[tokio::test]
+async fn a_text_without_a_size_takes_the_one_of_the_test() {
+    let dir = TempDir::new();
+    let server = StockWiseMcpServer::new(with_prices(&dir));
+    let text = DIP.replace("size = \"20%\"\n", "");
+    assert_ne!(text, DIP);
+    let path = file(&dir, "same.toml", &text);
+    let run = async |strategy: &str, others: &str| {
+        let args = json!({ "strategy": strategy, "compare_with": others, "symbol": "AAPL", "size": "10%" });
+        call(&server, "run_backtest", args).await.unwrap()["strategies"].take()
+    };
+    let (by_file, by_text) = (run(&path, "breakout").await, run(&text, "breakout").await);
+    assert!(by_file[0]["fill_count"].as_u64().unwrap() > 2, "{by_file}");
+    assert_eq!(by_text[0]["final_equity"], by_file[0]["final_equity"]);
+    let second = run("breakout", &format!("---\n{text}\n---")).await;
+    assert_eq!(second[1]["final_equity"], by_file[0]["final_equity"]);
+    // Alone it is no whole strategy.
+    for (tool, args) in [
+        ("check_strategy", json!({ "strategy": text })),
+        (
+            "run_backtest",
+            json!({ "strategy": text, "symbol": "AAPL" }),
+        ),
+    ] {
+        let why = call(&server, tool, args).await.unwrap_err();
+        assert!(why.contains("size"), "{tool}: {why}");
+    }
+}
+
+/// The line of the setting that is wrong, not of a comment or of a longer condition with the same words.
+#[tokio::test]
+async fn an_error_names_the_line_of_the_setting_and_not_of_a_comment() {
+    let dir = TempDir::new();
+    let server = StockWiseMcpServer::new(offline(&dir));
+    let head = "# exit = ['rsi(3 > 60']\nname = 'a#b' # rsi(3 > 60\nkind = 'rules'\nsize = '20%'\n";
+    for (rules, line) in [
+        ("entry = ['close > 5']\nexit = ['rsi(3 > 60']", "line 6"),
+        (
+            "entry = [\n  'close > 5', # close >\n  'close >',\n]\nexit = ['close < 5']",
+            "line 7",
+        ),
+        (
+            "exit = ['close >'] # first in the text\nentry = ['close > 5']",
+            "line 5",
+        ),
+    ] {
+        let text = format!("{head}{rules}");
+        let why = call(&server, "check_strategy", json!({ "strategy": text })).await;
+        let why = why.unwrap_err();
+        assert!(
+            why.contains(&format!("not valid, {line}:")),
+            "{rules}: {why}"
+        );
+    }
+}
+
 /// As the command refuses the same file.
 #[tokio::test]
 async fn a_text_that_sells_short_is_refused_where_a_file_is() {
@@ -349,9 +406,9 @@ async fn the_check_says_what_was_understood_and_opens_nothing() {
     );
     let other = check(&DIP.replace("close > sma(20)", "close of ^NSEI > sma(200) of ^NSEI")).await;
     assert_eq!(other["looks_at"].as_array().unwrap().len(), 1, "{other}");
-    let short = check(&short()).await;
+    let turned = check(&short()).await;
     assert_eq!(
-        short["understood"],
+        turned["understood"],
         json!({
             "buys": "back, when rsi(3) > 60",
             "sells": "short, when rsi(3) < 40 AND (close > sma(20) OR close > 50), and `exit` does not hold",
@@ -362,6 +419,22 @@ async fn the_check_says_what_was_understood_and_opens_nothing() {
     let basket = check(BASKET).await;
     let buys = basket["understood"]["buys"].as_str().unwrap();
     assert!(buys.contains("first trading day of each month"), "{basket}");
+    // Either of them is enough.
+    let drift = check(&format!("{BASKET}drift = \"5%\"\n")).await;
+    let buys = drift["understood"]["buys"].as_str().unwrap();
+    let both = "on the first trading day of each month, or when a holding is more than 5 points";
+    assert!(buys.starts_with(both), "{drift}");
+    for (text, never) in [
+        (DIP.to_string(), "never goes down"),
+        (short(), "never goes up"),
+    ] {
+        let atr = text.replace("trailing_stop_pct = \"8\"", "atr_stop_mult = 2.5");
+        let stop = check(&atr).await["understood"]["stops"][0].to_string();
+        assert!(
+            stop.contains("2.5 times atr(14)") && stop.contains(never),
+            "{stop}"
+        );
+    }
     assert_eq!(files(&dir), [] as [String; 0]);
 
     let examples =

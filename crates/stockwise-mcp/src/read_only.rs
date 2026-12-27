@@ -101,6 +101,8 @@ pub(crate) fn positions(ctx: &McpContext) -> Result<Value, ToolError> {
 
 /// When something was last written to the account at `path`.
 fn last_change(path: &Path) -> Option<i64> {
+    // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
+    let path = &path.canonicalize().ok()?;
     let mut newest = path.as_os_str().to_owned();
     newest.push("-wal");
     let changed = |path: &Path| {

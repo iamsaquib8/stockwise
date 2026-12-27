@@ -144,6 +144,27 @@ async fn an_account_after_a_crash_or_of_an_earlier_version_stays_as_it_is() {
     }
 }
 
+/// SQLite keeps what is not in the account yet beside the file itself, not beside a link to it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_age_of_an_account_behind_a_link_is_that_of_its_last_change() {
+    let (real, dir) = (TempDir::new(), TempDir::new());
+    let file = real.0.join("actual.db");
+    let db = Connection::open(&file).unwrap();
+    let wal = "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;";
+    db.execute_batch(&format!("{wal} {OLD}")).unwrap();
+    let old = std::fs::File::options().write(true).open(&file).unwrap();
+    old.set_modified(SystemTime::now() - Duration::from_secs(10 * 86_400))
+        .unwrap();
+    std::os::unix::fs::symlink(&file, dir.0.join("paper.db")).unwrap();
+    let server = reading_only(offline(&dir));
+    let told = call(&server, "get_paper_positions", json!({}))
+        .await
+        .unwrap();
+    let note = told["note"].as_str().unwrap();
+    assert!(note.contains("less than a minute ago"), "{note}");
+}
+
 /// Whatever a tool keeps of its work, such as a list of finished backtests, is a change too.
 #[tokio::test]
 async fn a_finished_backtest_leaves_no_file_but_prices() {

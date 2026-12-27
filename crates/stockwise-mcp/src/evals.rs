@@ -228,11 +228,23 @@ fn arg_matches(key: &str, expected: &Value, actual: &Value) -> bool {
     }
 }
 
-/// What the text of a strategy file does, and how much it buys.
-fn settings(text: &str) -> Result<[Option<String>; 4]> {
+/// What the text of a strategy file does, and how much it buys. An error for one that the server refuses.
+fn settings(text: &str) -> Result<[Option<String>; 5]> {
     let spec = TomlStrategySpec::from_toml(text)?;
+    crate::strategy_text::check(&spec, None)?;
     let (_, hash) = spec.signal_settings();
-    Ok([Some(hash), spec.size, spec.order_qty, spec.risk_per_trade])
+    // The hash of a basket has not all of it.
+    let basket = format!(
+        "{:?} {:?} {:?} {:?}",
+        spec.weights, spec.min_trade, spec.hold_if, spec.rank_by
+    );
+    Ok([
+        Some(hash),
+        Some(basket),
+        spec.size,
+        spec.order_qty,
+        spec.risk_per_trade,
+    ])
 }
 
 /// Everything a model was told for this case.
@@ -666,6 +678,20 @@ mod tests {
             &json!("sma-cross"),
             &json!("sma-cross")
         ));
+        // The server refuses to sell short without a rate.
+        assert!(!same(&format!("{rules}\nside = 'short'")));
+
+        let basket = "name = 'a'\nkind = 'rebalance'\nevery = 'month'\nhold_if = ['close > sma(200)']\n\
+                      [weights]\nAAPL = '25%'\nMSFT = '25%'";
+        let same = |other: &str| arg_matches("strategy", &json!(basket), &json!(other));
+        assert!(same(&basket.replace("'a'", "'b' # mine")));
+        for (from, to) in [
+            ("MSFT = '25%'", "MSFT = '20%'"),
+            ("close > sma", "close < sma"),
+            ("[weights]", "min_trade = '2%'\n[weights]"),
+        ] {
+            assert!(!same(&basket.replace(from, to)), "{to}");
+        }
     }
 
     #[test]

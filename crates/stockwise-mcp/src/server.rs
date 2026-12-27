@@ -1706,13 +1706,13 @@ fn backtest_symbols(args: &Map<String, Value>) -> Result<(Vec<InstrumentId>, boo
 
 /// `strategy`, then those of `compare_with`, and whether there are any.
 fn backtest_strategies(args: &Map<String, Value>) -> Result<(Vec<Source>, bool), ToolError> {
-    let mut all = vec![crate::strategy_text::one(crate::strategy_text::given(
-        args,
-    )?)?];
+    let size = optional_str(args, "size");
+    let given = crate::strategy_text::given(args)?;
+    let mut all = vec![crate::strategy_text::one(given, size)?];
     let Some(others) = optional_str(args, "compare_with") else {
         return Ok((all, false));
     };
-    all.extend(crate::strategy_text::several(others)?);
+    all.extend(crate::strategy_text::several(others, size)?);
     if all.len() == 1 {
         return Err(ToolError::invalid("no strategies in `compare_with`"));
     }

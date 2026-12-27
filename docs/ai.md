@@ -97,8 +97,10 @@ first and last close, the highest and lowest price and the number of days in pla
 what is saved in your price history, as JSON or CSV, also the prices that `vault record` saved.
 
 An answer has 100 bars (`get_bars`) or 200 records (`vault_export`) unless the app asks for more with `limit`, at most
-5,000. Many apps cannot show more than about 200 in a chat. An answer that does not have all of them says so in `cut`,
-with how many are left and the `skip` for the next part. `get_bars` saves nothing: days that are not in your price
+5,000. Many apps cannot show more than about 200 in a chat. An answer that does not have all of them says so in `cut`:
+with `from`, and for `vault_export`, it has how many are left and the `skip` for the next part. Without `from`, `get_bars` gives
+the newest bars, and `from` and `to` give older ones. If prices are added between two parts, the rows can move, so ask again
+from the first part then. `get_bars` saves nothing: days that are not in your price
 history come from the price feed each time.
 
 `run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
