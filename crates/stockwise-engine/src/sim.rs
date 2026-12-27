@@ -21,7 +21,7 @@ use crate::volume::{CutOrder, FillModel, Volume, VolumeEffects};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
     OrderType, Price, Qty, RiskLimits, SessionState, Side, TimeInForce,
@@ -242,6 +242,8 @@ impl OrderTerms {
 pub struct SimBroker {
     pub(crate) ledger: PortfolioLedger,
     pub(crate) last_prices: BTreeMap<InstrumentId, Price>,
+    /// Holdings that have no price only until it is known whether they were split.
+    pub(crate) in_doubt: BTreeSet<InstrumentId>,
     /// In the order they were placed, which is the order they fill in.
     pub(crate) waiting: Vec<WaitingOrder>,
     /// The event orders are being decided on, less the book levels already taken.
@@ -279,6 +281,7 @@ impl SimBroker {
         Ok(Self {
             ledger,
             last_prices: BTreeMap::new(),
+            in_doubt: BTreeSet::new(),
             waiting: Vec::new(),
             current: None,
             venue_prefix: "sim",
@@ -931,7 +934,10 @@ impl SimBroker {
     ) -> bool {
         let id = &order.order.client_order_id;
         match why {
-            Blocked::NoPrice if !order.is_one_shot() => return true,
+            // One that takes the next price has not had one yet: it cannot be told what the account is worth.
+            Blocked::NoPrice if !order.is_one_shot() || self.waits_for_split(order.currency) => {
+                return true;
+            }
             Blocked::NoPrice | Blocked::Halted(_) => {
                 if let Blocked::Halted(reason) = why {
                     *self.rejections.entry(reason.rule()).or_default() += 1;
@@ -1328,6 +1334,14 @@ impl SimBroker {
             .checked_add(arriving)
             .ok_or(EngineError::Overflow("position quantity"))?;
         Ok(available < order.qty.as_decimal())
+    }
+
+    /// Whether a holding in `currency` has no price only until it is known whether it was split.
+    fn waits_for_split(&self, currency: Currency) -> bool {
+        self.in_doubt.iter().any(|id| {
+            let position = self.ledger.position(id);
+            position.is_some_and(|p| p.currency == currency && !p.net_qty().is_zero())
+        })
     }
 
     /// A position in `currency` that has no price, so that equity is unknown.

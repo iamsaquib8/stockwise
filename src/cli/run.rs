@@ -22,7 +22,7 @@ use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::{
     Broker, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation, NewPrice,
     PaperBackplane, PortfolioLedger, PriceList, SplitCheck, Strategy, StrategyKind,
-    fill::is_one_shot, resolve_strategy_source, step,
+    fill::is_one_shot, price_jumped, resolve_strategy_source, step,
 };
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
@@ -844,6 +844,8 @@ impl RunBroker {
             MarketEvent::Tick(tick) => tick.last,
             MarketEvent::BookSnapshot(_) => return Ok(()),
         };
+        self.paper
+            .set_quote_time(event.instrument().clone(), event.ts_ns());
         self.take_price(event.instrument().clone(), last)
     }
 
@@ -856,6 +858,8 @@ impl RunBroker {
         let prices = ticks.iter().map(price).collect();
         self.meet(prices, &self.prices.clone(), now_ns)?;
         for tick in ticks {
+            self.paper
+                .set_quote_time(tick.instrument.clone(), tick.ts_ns);
             self.take_price(tick.instrument.clone(), tick.last)?;
         }
         Ok(())
@@ -1555,7 +1559,14 @@ impl Runner<'_> {
             *held = limits.exits_only;
             limits
         };
+        let known = paper.last_splits()?;
         let events = waiting::catch_up(&*self.feed, paper, limits, now_ns, &mut notes).await?;
+        // The prices here are of old shares until the next one comes.
+        for (id, last) in paper.last_splits()? {
+            if known.get(&id) != Some(&last) {
+                self.broker.prices.remove(&id);
+            }
+        }
         for note in notes {
             self.note(format!("warning: {note}"));
         }
@@ -1842,6 +1853,50 @@ impl Runner<'_> {
         out
     }
 
+    /// End the buys of this strategy that were to fill in `bar` and did not, because a holding is in doubt. The
+    /// strategy decides anew now: an old buy that fills later could miss the signal that sells it.
+    fn end_held_up(&mut self, bar: &Bar) -> Result<()> {
+        let name = self.strategy.name();
+        let mut held_up = self.broker.paper.open_orders()?;
+        held_up.retain(|order| {
+            order.instrument == bar.instrument
+                && order.side == Side::Buy
+                && order.placed_ns < bar.open_ts_ns
+                && is_one_shot(order.order_type, order.tif)
+                && once::is_order_of(name, &order.client_order_id)
+        });
+        if held_up.is_empty() {
+            return Ok(());
+        }
+        let doubts = self.in_doubt(&bar.instrument)?;
+        let Some(doubt) = doubts.first() else {
+            return Ok(());
+        };
+        let about = ordered(&self.broker.paper)?;
+        for order in held_up {
+            let ended = self.broker.paper.cancel_order(&order.client_order_id)?;
+            self.broker.record(&about, vec![ended]);
+            self.note(format!(
+                "warning: the last buy of {} ended without a fill, because it is not known whether {doubt} was split",
+                order.instrument
+            ));
+        }
+        self.report_executions();
+        Ok(())
+    }
+
+    /// Holdings in the currency of `instrument` whose price does not count, because it is not known whether they were
+    /// split. The account refuses every buy in that currency then.
+    fn in_doubt(&self, instrument: &InstrumentId) -> Result<Vec<InstrumentId>> {
+        let currency = instrument.infer_currency(self.settings.fallback);
+        let (broker, now_ns) = (&self.broker, self.clock.now_ns());
+        let doubts = broker.paper.doubts(&broker.prices, now_ns)?.into_iter();
+        Ok(doubts
+            .filter(|(_, own)| *own == currency)
+            .map(|(id, _)| id)
+            .collect())
+    }
+
     fn on_bars(&mut self, fetched: Vec<Fetched>) {
         let first_pause = if self.settings.kind == SegmentKind::Bars1m {
             5 * SECOND_NS
@@ -1916,6 +1971,12 @@ impl Runner<'_> {
                 if daily {
                     let id = bar.instrument.clone();
                     self.note_missing_days(&id, self.tracks[i].last_open_ns, open_ns);
+                }
+                if let Err(e) = self.end_held_up(&bar) {
+                    self.note(format!(
+                        "warning: the paper account is not available: {e:#}"
+                    ));
+                    break 'all;
                 }
                 if let Err(e) = self.on_bar(bar, trade) {
                     // Nothing was changed: this bar and the later ones are asked for again.
@@ -2038,6 +2099,11 @@ impl Runner<'_> {
     fn on_quote(&mut self, event: MarketEvent) {
         if let MarketEvent::Tick(tick) = event {
             let id = tick.instrument.clone();
+            // Before the open nobody can say yet whether that is a split. The first price of the session is near.
+            let known = self.broker.prices.get(&id);
+            if !in_session(&tick) && known.is_some_and(|known| price_jumped(*known, tick.last)) {
+                return;
+            }
             self.unsaved.entry(id).or_default().push(tick);
             self.show_quotes();
         }
@@ -2151,6 +2217,7 @@ impl Runner<'_> {
                     instrument: id.clone(),
                     since_ns: loaded_ns,
                     seen: None,
+                    looked: None,
                 });
                 check.since_ns = check.since_ns.min(loaded_ns);
             }
@@ -2179,6 +2246,14 @@ impl Runner<'_> {
                 for note in notes {
                     self.note(format!("warning: {note}"));
                 }
+            }
+            // What the day began with is not known yet, or was read at the start as the price of an old share.
+            if self.broker.paper.needs_quote_date(&id)?
+                && let Ok((tick, date)) = waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await
+            {
+                // The price with its time: the one here can be of an old share.
+                self.broker.paper.set_quote_date(id.clone(), date);
+                self.broker.take_price(tick.instrument, tick.last)?;
             }
             self.split_retry.remove(&id);
             self.price_checked(&id, ts_ns);

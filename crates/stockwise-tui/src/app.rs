@@ -830,7 +830,7 @@ impl DeskState {
         }
     }
 
-    fn rows(&self) -> impl Iterator<Item = &WatchRow> {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &WatchRow> {
         self.groups
             .iter()
             .flat_map(|g| &g.rows)
