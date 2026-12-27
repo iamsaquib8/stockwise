@@ -19,8 +19,6 @@ issue. No other product was installed or run.
    follow the price.
 4. **Streak closed on 10 December.** Its users miss tests without code and, above all, its alerts. Rules that are files
    on your own computer answer both the loss of their strategies and the closing.
-5. **One question for the owner is open:** whether NSE's data terms reach a local paper trading program. See
-   [Open question](#open-question-nses-terms-and-paper-trading).
 
 ## Comparison
 
@@ -59,7 +57,7 @@ issue. No other product was installed or run.
 | Buys and sells on the chart | Wealthfolio 3.5, freqtrade | [Wealthfolio 982](https://github.com/wealthfolio/wealthfolio/issues/982) +5, [Nautilus 245](https://github.com/nautechsystems/nautilus_trader/discussions/245) +10 V | No | Yes | 624, 636 |
 | General CSV import | Wealthfolio, Ghostfolio | [Wealthfolio 40](https://github.com/wealthfolio/wealthfolio/issues/40) +10 V | Groww and Zerodha | Yes | 611 |
 | AI app asks what a rule says | Robinhood, TradingView | [Robinhood's tools](https://robinhood.com/us/en/support/articles/trading-with-your-agent/) V | Terminal only | Yes | 614 |
-| AI app reads real returns | Robinhood | [Kite 114](https://github.com/zerodha/kite-mcp-server/issues/114) V, open there | No | Yes, if it is off by default | 615 |
+| AI app reads real returns | Robinhood | [Kite 114](https://github.com/zerodha/kite-mcp-server/issues/114) V, open there | No | Only if the maintainer decides so | 615 |
 | AI app finds a symbol by name | Kite, TradingView, Robinhood | [Vibe-Trading 1589](https://github.com/HKUDS/Vibe-Trading/issues/1589) V | Terminal only | Yes | 617 |
 | Dividends counted in returns | Wealthfolio since June | [Ghostfolio 7468](https://github.com/ghostfolio/ghostfolio/issues/7468) +6 V | **Yes** | Say it louder | |
 | Data in a folder you choose | | [Wealthfolio 344](https://github.com/wealthfolio/wealthfolio/issues/344) +8 V | **Yes** | Say it louder | |
@@ -68,8 +66,8 @@ issue. No other product was installed or run.
 ## The issues in one order
 
 What helps a person who tests a rule on paper for months with Indian shares comes first. "Run" says whether the issue
-changes how `run`, orders or the paper account work. All of them are in milestone 0.9 by decision of the owner on 27
-December.
+changes how `run`, orders or the paper account work. The milestones on GitHub show which version an issue is
+planned for.
 
 **First:** small, and possible in a few hours each.
 
@@ -112,7 +110,7 @@ December.
 | 30 | 636 buys and sells in the backtest page | M | No | `report_html.rs` |
 | 31 | 611 any broker from a CSV file | M | No | `holdings/` |
 | 32 | 617 AI app: find a symbol | S | No | `stockwise-mcp` |
-| 33 | 615 AI app: real returns, off by default | M | No | `stockwise-mcp`, `returns/` |
+| 33 | 615 AI app: real returns. Only if the maintainer decides so | M | No | `stockwise-mcp`, `returns/` |
 
 ## Changes in India that a simulator has to follow
 
@@ -131,14 +129,6 @@ December.
 `RELIANCE.NS` and `SUZLON.NS` the session ends at 15:30, but the last price was made at 15:38. For `INFY.NS` it was 0.3% above
 the last minute of normal trading. On 18 December the close differed from the last minute by 0.7%. What Yahoo answers
 between 15:31 and 15:55 on a trading day was not watched.
-
-## Open question: NSE's terms and paper trading
-
-TradingView does not offer paper trading in Indian shares. Its [help page](https://www.tradingview.com/support/solutions/43000719856-what-is-a-non-tradable-symbol-notification/)
-gives NSE's data policy as the reason, which is said to bar the use of its data for virtual trading (V for the page; we
-have not read NSE's policy). TradingView has a contract with the exchange, and StockWise has none: it reads Yahoo's
-public prices on the user's own computer. Whether the policy matters here is a question for the owner or a lawyer. It is
-separate from the downloads of exchange files, which are switched off in 0.9.0.
 
 ## What does not fit now, and why
 
