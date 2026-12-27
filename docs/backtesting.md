@@ -316,8 +316,8 @@ differences between `run` and a backtest did to your own strategy, use
 - **When the bars of one day end at different times**, an order decided when the first one ends can already
   know how much of another share was bought that morning. That quantity depends on the other share's volume
   for the whole day. Bars that end together have no such gap.
-- **BSE prices are as traded**, so a split in them also looks like a large move, and larger orders cost too much for
-  20 days after it. Yahoo and NSE prices and volumes are both restated.
+- **A split that is not known looks like a large move**, and larger orders cost too much for 20 days after it. That
+  can happen with a share that is only on BSE: its ratios are not published where StockWise reads them. You get a warning.
 - **Buy and hold ignores volume too**: it buys whole on the first day, at the fixed slippage.
 - **The volume of coins from Yahoo is in money, not in coins**, so the volume limit is wrong for them. It is
   right for Binance and Coinbase.
