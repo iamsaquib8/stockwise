@@ -19,7 +19,7 @@ use stockwise_types::{Bar, InstrumentId, Price, Qty, Side, SplitRatio};
 pub const DEFAULT_MAX_VOLUME_PCT: Decimal = dec!(10);
 
 /// Traded bars that the usual volume and the usual move are measured over.
-const WINDOW: usize = 20;
+pub(crate) const WINDOW: usize = 20;
 
 /// The size of an order never costs more than this share of the price.
 const MAX_IMPACT: f64 = 0.5;
@@ -265,30 +265,17 @@ pub(crate) struct Priced {
     pub(crate) got_ns: i64,
     /// See [`crate::NewPrice::opened_ns`].
     pub(crate) opened_ns: Option<i64>,
-    /// What the finished minutes of its day add up to so far, and the open of the last one.
-    volume: Decimal,
-    counted_ns: Option<i64>,
 }
 
-impl Priced {
-    pub(crate) const fn new(price: Price, ts_ns: i64, got_ns: i64, opened_ns: Option<i64>) -> Self {
-        Self {
-            price,
-            ts_ns,
-            got_ns,
-            opened_ns,
-            volume: Decimal::ZERO,
-            counted_ns: None,
-        }
-    }
-
-    /// Add a finished minute. One that was counted before does not count again.
-    pub(crate) fn count(&mut self, minute: &Bar) {
-        if self.counted_ns.is_none_or(|last| minute.open_ts_ns > last) {
-            self.counted_ns = Some(minute.open_ts_ns);
-            self.volume += minute.volume;
-        }
-    }
+/// What the finished minutes of one day add up to so far. It belongs to the day and not to the price: an
+/// order that is amended gets a new price, and the volume stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Counted {
+    /// Which day, as in [`OrderSize::take`].
+    of: i64,
+    volume: Decimal,
+    /// The open of the last minute counted.
+    last_ns: i64,
 }
 
 /// What the size of a paper order costs, and for one of `run` also how much of it a bar lets through:
@@ -301,6 +288,8 @@ pub struct OrderSize {
     limit: Option<Limit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) priced: Option<Priced>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counted: Option<Counted>,
     /// What other orders took of the volume, and of which day or bar, see [`Self::take`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     taken: Option<(i64, Decimal)>,
@@ -365,8 +354,7 @@ impl OrderSize {
     /// Learn from that bar, for what is left of the order.
     pub(crate) fn end(&mut self, bar: &Bar) {
         self.traded.end(bar);
-        self.priced = None;
-        self.taken = None;
+        (self.priced, self.counted, self.taken) = (None, None, None);
     }
 
     /// Note that another order got `qty` of the day or bar `of`. All orders together get no more than the
@@ -382,10 +370,26 @@ impl OrderSize {
         taken.map_or(Decimal::ZERO, |(_, qty)| qty)
     }
 
-    /// What orders may take of the volume counted so far.
-    pub(crate) fn allowed_so_far(&self, instrument: &InstrumentId) -> Decimal {
-        match (self.limit, &self.priced) {
-            (Some(limit), Some(priced)) => allowed(instrument, priced.volume, limit.max_volume_pct),
+    /// Add a finished minute of the day `of`. One that was counted before does not count again.
+    pub(crate) fn count(&mut self, of: i64, minute: &Bar) {
+        let before = self.counted.filter(|counted| counted.of == of);
+        let fresh = |counted: &Counted| minute.open_ts_ns > counted.last_ns;
+        if before.as_ref().is_none_or(fresh) {
+            self.counted = Some(Counted {
+                of,
+                volume: before.map_or(Decimal::ZERO, |counted| counted.volume) + minute.volume,
+                last_ns: minute.open_ts_ns,
+            });
+        }
+    }
+
+    /// What this order may still take of the volume of the day `of` that was counted so far.
+    pub(crate) fn allowed_so_far(&self, instrument: &InstrumentId, of: i64) -> Decimal {
+        let counted = self.counted.filter(|counted| counted.of == of);
+        match (self.limit, counted) {
+            (Some(limit), Some(counted)) => {
+                allowed(instrument, counted.volume, limit.max_volume_pct) - self.taken_of(of)
+            }
             _ => Decimal::ZERO,
         }
     }
@@ -393,7 +397,7 @@ impl OrderSize {
     /// Count in new shares after a split. A price of an old share counts no more. `None` on overflow.
     pub(crate) fn after_split(&self, ratio: SplitRatio) -> Option<Self> {
         let mut new = self.clone();
-        (new.priced, new.taken) = (None, None);
+        (new.priced, new.counted, new.taken) = (None, None, None);
         new.traded.last_close = match new.traded.last_close {
             Some(close) => Some(ratio.price(close)?),
             None => None,

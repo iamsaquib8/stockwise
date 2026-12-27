@@ -4,7 +4,7 @@
 mod common;
 
 use common::{TempDir, call, online};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -74,19 +74,19 @@ async fn each_exchange_is_traded_on_paper_in_its_own_currency() {
         let fill = &placed["event"]["Filled"];
         assert_eq!(fill["fee"]["currency"], currency, "{placed}");
         // 10 shares with 0.1% slippage, and 0.25% charges. London adds 0.5% stamp duty.
-        let paid = dec_of(&fill["fill_price"]) * dec!(10) + dec_of(&fill["fee"]["amount"]);
-        // What the size of ten shares adds is small, and the preview has named it.
-        assert!(
-            paid.round_dp(2) >= cost && paid < cost * dec!(1.001),
-            "{symbol}: {paid}"
-        );
-        assert_eq!(
-            dec_of(&fill["fill_price"]),
-            dec_of(&preview["costs"]["fill_price"]),
-            "{symbol}"
-        );
-        // It could be a fund, which pays none, and nothing here tells.
         let london = matches!(symbol, "LON:VOD" | "VWRL.L" | "CSPX.L");
+        let rate = if london { dec!(0.0075) } else { dec!(0.0025) };
+        let cents = |amount: Decimal| {
+            amount.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+        };
+        let usual = last * dec!(10.01);
+        assert_eq!((usual + cents(usual * rate)).round_dp(2), cost, "{symbol}");
+        // The size adds what the preview has named, and the charges are on all of it.
+        let turnover = usual + dec_of(&preview["costs"]["size_cost"]);
+        assert_eq!(dec_of(&fill["fill_price"]) * dec!(10), turnover, "{symbol}");
+        let fee = dec_of(&fill["fee"]["amount"]);
+        assert_eq!(fee, cents(turnover * rate), "{symbol}");
+        // It could be a fund, which pays none, and nothing here tells.
         assert_eq!(preview["costs"]["note"].is_string(), london, "{preview}");
         let told = placed["notes"].to_string().contains("ETFs");
         assert_eq!(told, london, "{placed}");

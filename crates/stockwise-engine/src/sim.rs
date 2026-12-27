@@ -875,20 +875,24 @@ impl SimBroker {
                 now_ns
             };
             if let Some(size) = &mut order.cost_model.size {
-                size.priced = Some(Priced::new(price, first_ts_ns, got_ns, opened_ns));
+                size.priced = Some(Priced {
+                    price,
+                    ts_ns: first_ts_ns,
+                    got_ns,
+                    opened_ns,
+                });
             }
         }
-        let Some(minute) = minute.filter(|_| priced_day(order) == Some(day)) else {
+        // After an amendment the minutes go on counting while there is no new price.
+        let counts = |_: &&Bar| priced_day(order).is_none_or(|priced| priced == day);
+        let Some(minute) = minute.filter(counts) else {
             return true;
         };
         let Some(size) = &mut order.cost_model.size else {
             return true;
         };
-        if let Some(priced) = &mut size.priced {
-            priced.count(minute);
-        }
-        let taken = size.taken_of(volume_key(LimitedBy::Day, event));
-        let allowed = size.allowed_so_far(&instrument) - taken;
+        size.count(day, minute);
+        let allowed = size.allowed_so_far(&instrument, day);
         self.fill_so_far(order, allowed, now_ns, out)
     }
 
@@ -977,6 +981,8 @@ impl SimBroker {
                 opened_ns = priced.opened_ns;
             }
             None if open_ns < order.eligible_ns => return true,
+            // It has no price yet, or one of a day whose bar the venue does not have. A backtest never sees
+            // such a day, so there the order fills at this open too.
             None => {}
         }
         let instrument = order.order.instrument.clone();
@@ -1902,6 +1908,10 @@ impl SimBroker {
         waiting.limits_checked = limits_checked;
         // The new terms did not exist before now, so an earlier price cannot fill them.
         waiting.eligible_ns = waiting.eligible_ns.max(now_ns);
+        // Neither can the one it got already. What was traded since stays counted.
+        if let Some(size) = &mut waiting.cost_model.size {
+            size.priced = None;
+        }
         out.push(ExecutionEvent::Accepted {
             client_order_id: id,
             venue_order_id: waiting.venue_order_id.clone(),

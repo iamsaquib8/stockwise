@@ -2,7 +2,7 @@
 
 use stockwise_types::Bar;
 use stockwise_vault::SegmentKind;
-use stockwise_venues::history::{day_of, days_between};
+use stockwise_venues::history::{days_between, session_date};
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
 const HOUR_NS: i64 = 60 * MINUTE_NS;
@@ -31,7 +31,7 @@ pub(crate) fn old_bars_note(last: &Bar, now: i64, why: &str) -> String {
     let days = (now - last.close_ts_ns).max(0) / DAY_NS;
     format!(
         "these are saved bars, not the latest: the last one is of {}, {days} days old. Newer ones could not be had: {why}",
-        day_of(last.open_ts_ns)
+        session_date(&last.instrument, last.open_ts_ns)
     )
 }
 
@@ -39,7 +39,7 @@ pub(crate) fn old_bars_note(last: &Bar, now: i64, why: &str) -> String {
 pub(crate) fn late_venue_note(last: &Bar) -> String {
     format!(
         "the last bar is of {}: the venue has no closing price for a later day yet, or the market was closed",
-        day_of(last.open_ts_ns)
+        session_date(&last.instrument, last.open_ts_ns)
     )
 }
 

@@ -104,9 +104,10 @@ than the plain backtest alone. Use an earlier `from` for more history.
   much did not fill, say so: the order is large for that share, and a smaller
   size is the honest fix. A basket orders the rest again the next day, so there
   the same shares can be in the list more than once. `--slippage fixed` fills everything at one
-  cost; do not switch to it to make a result look better. `stockwise run` has the
-  same limit and cost. A paper order placed by hand pays for its size too, but
-  fills whole.
+  cost; do not switch to it to make a result look better. `stockwise run` always
+  has the default limit of 10% and the cost that grows with the size of the order.
+  A paper order placed by hand has that cost too when it is a market order and the
+  volume is known, and the volume does not limit it.
 - `side = "short"` in a strategy file sells short, in backtests only, and needs
   `borrow_rate`, the cost of borrowing for a year. Do not make a rate up: ask the
   user for the one of their broker. Indian shares are refused. `short` in the JSON

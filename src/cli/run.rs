@@ -84,6 +84,11 @@ const SLEPT_NS: i64 = 5 * MINUTE_NS;
 /// After a minute has ended, its volume can still change for so long.
 const VOLUME_SETTLED_NS: i64 = 10 * SECOND_NS;
 
+/// Shares whose volume is asked for one after the other before quotes are looked at again.
+const VOLUMES_AT_ONCE: usize = 5;
+/// Longest the loop waits for one of those answers.
+const VOLUME_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// `run --live`: refused until the live order loop exists.
 pub(super) fn live(cfg: &WorkspaceConfig, strategy_spec: &str, yes_live: bool) -> Result<()> {
     if !yes_live {
@@ -1462,6 +1467,15 @@ fn bar_time(kind: SegmentKind, ts_ns: i64) -> String {
     }
 }
 
+/// [`bar_time`] of a bar of `id` that opened at `open_ns`: a day is that of its exchange.
+fn bar_name(id: &InstrumentId, kind: SegmentKind, open_ns: i64) -> String {
+    if kind == SegmentKind::Bars1d {
+        history::session_date(id, open_ns)
+    } else {
+        bar_time(kind, open_ns)
+    }
+}
+
 fn describe((intent, answer): &Signal) -> String {
     let what = match intent {
         OrderIntent::Submit {
@@ -1750,7 +1764,7 @@ impl Runner<'_> {
                 self.note(format!(
                     "warning: the strategy would have closed {id} on {}, before this start, and the account still \
                      holds {held}. `run` does not trade on past bars; close it yourself or wait for the next signal",
-                    bar_time(kind, asked_ns)
+                    bar_name(&id, kind, asked_ns)
                 ));
             }
         }
@@ -2115,7 +2129,7 @@ impl Runner<'_> {
         let kind = self.settings.kind;
         let head = format!(
             "{} {} close {}",
-            bar_time(kind, bar.open_ts_ns),
+            bar_name(&bar.instrument, kind, bar.open_ts_ns),
             bar.instrument,
             bar.close.as_decimal().round_dp(4).normalize()
         );
@@ -2363,7 +2377,12 @@ impl Runner<'_> {
         }
         self.volume_due.retain(|id, _| waits.contains_key(id));
         let mut look_back = false;
+        let mut asked = 0;
         for (id, priced_ns) in waits {
+            // The others are due as well and come in the next round.
+            if asked == VOLUMES_AT_ONCE {
+                break;
+            }
             let now_ns = self.clock.now_ns();
             let minute_ns = priced_ns.div_euclid(MINUTE_NS) * MINUTE_NS;
             let first = (minute_ns + MINUTE_NS + VOLUME_SETTLED_NS, 0);
@@ -2383,9 +2402,15 @@ impl Runner<'_> {
             }
             let opened_ns = self.broker.bar_open(&id, false, priced_ns);
             let from_ns = opened_ns.unwrap_or(minute_ns).min(minute_ns);
-            // Without an answer it is asked for again.
-            let Ok(history) = self.feed.fetch_history(&id, "1m", from_ns, now_ns).await else {
-                continue;
+            asked += 1;
+            let asking = self.feed.fetch_history(&id, "1m", from_ns, now_ns);
+            let Ok(Ok(history)) = tokio::time::timeout(VOLUME_TIMEOUT, asking).await else {
+                // The venue is slow, down, or was asked too often. Leave it alone for a while.
+                let later_ns = self.clock.now_ns() + MINUTE_NS;
+                for (due_ns, _) in self.volume_due.values_mut() {
+                    *due_ns = later_ns.max(*due_ns);
+                }
+                break;
             };
             let mut minutes = history.bars;
             minutes.sort_by_key(|bar| bar.open_ts_ns);
@@ -2462,7 +2487,9 @@ impl Runner<'_> {
         for track in self.tracks.iter().filter(|t| t.next_try_ns > now_ns) {
             until = until.min(track.next_try_ns);
         }
-        for (due_ns, _) in self.volume_due.values() {
+        // One that waits for the look for splits is not counted before that.
+        let blocked = |id: &InstrumentId| self.split_retry.contains_key(id);
+        for (_, (due_ns, _)) in self.volume_due.iter().filter(|(id, _)| !blocked(id)) {
             until = until.min(*due_ns);
         }
         (until - now_ns).max(SECOND_NS / 20)

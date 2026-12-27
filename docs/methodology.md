@@ -137,8 +137,9 @@ today's rules for all years. The 1.5% rate for moving shares into depositary rec
 ## Large orders
 
 A large order moves the price against itself, and it cannot get more than the market trades. A backtest
-counts both, unless you choose `--slippage fixed`, and so does `run`. A paper order that you place yourself
-counts only the price: it [always fills whole](paper.md#the-size-of-an-order).
+counts both, unless you choose `--slippage fixed`, and so does `run`. For a market
+order that you place yourself on paper only the price counts: [the volume does not limit
+it](paper.md#the-size-of-an-order).
 
 **Price.** A market or stop order pays the slippage in the table above and, on top of it:
 

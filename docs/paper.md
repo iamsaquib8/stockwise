@@ -69,7 +69,7 @@ Orders from after the date of the copy are not in it.
 A large order moves the price against itself. Market orders on paper pay for that by [the rule of a
 backtest](methodology.md#large-orders), from the volumes of the last 20 days with trading.
 
-- **An order you place yourself** always fills whole. Before it is sent, `order`, its `--dry-run` and the
+- **An order you place yourself** is not limited by the volume. Before it is sent, `order`, its `--dry-run` and the
   ticket of the desk say what its size costs. Limit orders pay their limit or better, as before.
 - **An order of `run`** gets at most 10% of the volume, exactly as in a backtest. Its price is that of the first
   quote. It is booked with that price as soon as 10% of what was traded so far covers it, which for most
@@ -77,6 +77,11 @@ backtest](methodology.md#large-orders), from the volumes of the last 20 days wit
   larger one is settled when the day is over, or on minute bars at the end of that minute.
 - **The rest** of a cut order behaves as in a backtest: that of a buy is cancelled, and a sale goes on at the
   next open until everything is sold.
+- **For many shares** the volume is asked for five shares at a time, so that new quotes do not wait for it. An order
+  keeps the first price that came for it, also when that was looked at some seconds later. When the price
+  source does not answer or was asked too often, it is left alone for a minute.
+- **A day that the price source leaves out** settles no order. It then gets the open of the next day that the source
+  has, as in a backtest, which never sees the missing day.
 - **When the volume is not known**, as for currencies and some indices, or cannot be read, the order fills whole at
   the usual slippage, and the output says that its size was not checked.
 - Orders that already waited before you updated StockWise fill as they did before. Nothing that was filled

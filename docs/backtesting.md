@@ -354,7 +354,7 @@ differences between `run` and a backtest did to your own strategy, use
   outside the US saves every day as if it ended early. This matters only in a test with several symbols.
   Move the `vault` folder away and download again on a full trading day.
 - **An order that you place yourself on paper is not cut for the volume.** It costs more the larger it is, by the
-  rule of a backtest, but it always fills whole.
+  rule of a backtest, but only the cash can cut it.
 - **`run` can fill an order of a coin or a thinly traded share a little differently than a backtest.** It adds up
   the volume of the minutes until an order is covered. When a venue later lowers the volume of that day, the
   backtest can cut an order that `run` filled.

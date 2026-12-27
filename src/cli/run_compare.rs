@@ -29,7 +29,7 @@ use stockwise_types::{
     Price, Qty, RiskLimits, Side, Split,
 };
 use stockwise_vault::{SegmentKind, Vault, series_key};
-use stockwise_venues::history::{Reporter, day_of, load_with_lead, saved_dividends};
+use stockwise_venues::history::{Reporter, day_of, load_with_lead, saved_dividends, session_date};
 use stockwise_venues::{KeylessRouter, MarketFeed, waiting};
 
 /// Below this many trades on either side the output says that they prove nothing.
@@ -647,14 +647,16 @@ impl Strategy for Noted<'_> {
     }
 }
 
-fn bar_time(kind: SegmentKind, open_ns: i64) -> String {
-    let time = DateTime::from_timestamp_nanos(open_ns);
-    let format = if kind == SegmentKind::Bars1d {
-        "%Y-%m-%d"
-    } else {
-        "%Y-%m-%d %H:%M"
-    };
-    time.format(format).to_string()
+fn bar_time(id: &InstrumentId, kind: SegmentKind, open_ns: i64) -> String {
+    if kind == SegmentKind::Bars1d {
+        return session_date(id, open_ns);
+    }
+    minute(open_ns)
+}
+
+fn minute(ts_ns: i64) -> String {
+    let time = DateTime::from_timestamp_nanos(ts_ns);
+    time.format("%Y-%m-%d %H:%M").to_string()
 }
 
 /// The orders of `asked` that `fills` filled up to `until_ns`.
@@ -683,7 +685,7 @@ fn trades(
         out.push(Trade {
             symbol: instrument.to_string(),
             side: decision.side,
-            signal: bar_time(kind, decision.open_ns),
+            signal: bar_time(&decision.on, kind, decision.open_ns),
             signal_open_ns: decision.open_ns,
             filled_ns: fills.iter().map(|f| f.ts_ns).min().unwrap_or_default(),
             qty,
@@ -855,14 +857,14 @@ impl Pair<'_> {
             let cut = &self.backtest.volume.cut;
             return match self.noted.ended.get(&asked.id) {
                 Some(Some(reason)) => Some(format!("the backtest refused it: {reason}")),
-                _ if cut.iter().any(|c| c.client_order_id == asked.id) => {
-                    Some(if self.starts.iter().all(|past| past.settings.by_volume) {
+                _ if cut.iter().any(|c| c.client_order_id == asked.id) => Some(
+                    if started_by(self.starts, &d.id).is_some_and(|p| p.settings.by_volume) {
                         "too little was traded for the volume limit of the backtest".into()
                     } else {
                         "too little was traded for the volume limit of a backtest, which `run` did not have then"
                             .into()
-                    })
-                }
+                    },
+                ),
                 _ => None,
             };
         }
@@ -1005,15 +1007,16 @@ pub(super) fn compare(
         .filter(compared)
         .collect();
     let (Some(first), Some(last)) = (
-        all.iter().map(|b| b.open_ts_ns).min(),
-        all.iter().map(|b| b.open_ts_ns).max(),
+        all.iter().min_by_key(|b| b.open_ts_ns),
+        all.iter().max_by_key(|b| b.open_ts_ns),
     ) else {
         bail_invalid!(
             "no bar has ended while `run` traded `{}` since {}, so there is nothing to compare yet",
             settings.name,
-            bar_time(SegmentKind::Bars1m, start_ns)
+            minute(start_ns)
         );
     };
+    let [from, to] = [first, last].map(|b| bar_time(&b.instrument, kind, b.open_ts_ns));
     let in_time: BTreeSet<(String, i64)> = (chosen.starts.iter())
         .flat_map(|p| p.bars.iter().filter(|b| b.traded))
         .map(|b| (b.symbol.clone(), series_key(kind, b.open_ns)))
@@ -1049,8 +1052,8 @@ pub(super) fn compare(
         size: settings.size.clone(),
         resolution: settings.resolution.clone(),
         symbols: settings.symbols.clone(),
-        from: bar_time(kind, first),
-        to: bar_time(kind, last),
+        from,
+        to,
         starts: chosen.starts.len(),
         bars,
         bars_traded,
@@ -1240,10 +1243,10 @@ impl Test<'_> {
                 "{} order(s) of the backtest got less than they wanted, because it fills only a part of a bar's \
                  volume. `run` {}.",
                 backtest.volume.cut.len(),
-                if self.chosen.starts.iter().all(|past| past.settings.by_volume) {
-                    "has the same limit"
-                } else {
-                    "had no such limit in the version that ran then"
+                match self.chosen.starts.iter().filter(|p| p.settings.by_volume).count() {
+                    0 => "had no such limit in the version that ran then",
+                    n if n == self.chosen.starts.len() => "has the same limit",
+                    _ => "has the same limit since an update, and its first starts had none",
                 }
             ));
         }
@@ -1270,6 +1273,14 @@ impl Test<'_> {
             too_few_trades: too_few,
         }))
     }
+}
+
+/// The start of `run` that sent the order `id`, which is named after the time it loaded its prices.
+fn started_by<'a>(starts: &'a [Past], id: &str) -> Option<&'a Past> {
+    let (time, _) = id.strip_prefix("run-")?.split_once('-')?;
+    let loaded_ns: i64 = time.parse().ok()?;
+    let before = starts.iter().filter(|p| p.settings.started_ns <= loaded_ns);
+    before.max_by_key(|p| p.settings.started_ns)
 }
 
 /// The orders of `run` in `ids`, with the bars they were decided on.
