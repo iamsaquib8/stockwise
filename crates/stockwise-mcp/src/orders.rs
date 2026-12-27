@@ -98,6 +98,13 @@ pub(crate) fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
     Ok(paper)
 }
 
+/// The paper account for a tool that only reads: nothing is created or changed, also when the account
+/// is in the format of an earlier version. `None` when there is none yet.
+pub(crate) fn look(ctx: &McpContext) -> Result<Option<PaperBackplane>, String> {
+    PaperBackplane::look(&ctx.paper_db_path)
+        .map_err(|e| format!("failed to read paper ledger: {e}"))
+}
+
 /// Add the current price of `position` to `quotes`, or say why there is none.
 async fn quote_holding(
     ctx: &McpContext,
