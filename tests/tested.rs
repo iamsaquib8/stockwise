@@ -206,6 +206,7 @@ fn the_list_has_no_prices_and_repeats_each_test() {
     let home = Home::new("list");
     assert!(home.run(&["tested"]).contains("No backtest is saved yet"));
     let options = [home.rule(5), "--slippage", "fixed", "--dividends", "off"];
+    let options = [&options[..], &["--cash", "50000"]].concat();
     let made = home.backtest(YEAR, "AAPL,MSFT", &options);
     home.backtest(YEAR, "MSFT", &["breakout"]);
 

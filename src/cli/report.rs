@@ -7,6 +7,7 @@ use crate::cli::quotes::utc_time;
 use crate::cli::{OutputFormat, csv_escape, report_html};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike};
+use rust_decimal::Decimal;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -20,7 +21,7 @@ use stockwise_engine::{
     CpcvReport, CpcvTrial, FillModel, FillTiming, MonteCarloSummary, ReplayConfig, ReplayResult,
     StrategyKind, TestCommand, TestedBefore, TomlStrategySpec, WalkForwardReport,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, StartingCash};
 use stockwise_vault::Vault;
 use stockwise_venues::history::{day_of, session_date, unofficial_text};
 use stockwise_venues::{Instead, MarketFeed, TimeFrame, quote_currency_known, route_venue};
@@ -55,6 +56,8 @@ pub struct BacktestArgs {
     pub dividends: bool,
     /// Size of each buy, instead of the strategy's own.
     pub size: Option<String>,
+    /// Starting cash, instead of the one in the settings.
+    pub cash: Option<Decimal>,
     /// Symbols, dates and bar size.
     pub query: BarQuery,
     /// Where to save the HTML page.
@@ -296,6 +299,7 @@ impl Run {
     pub(super) fn command_for(&self, strategy: String) -> String {
         let args = &self.args;
         let first = self.opens.values().min().zip(self.ids.first());
+        let cash = self.config.initial_cash.amount;
         let within_a_session = args.query.from.is_none()
             && first.is_some_and(|(open_ns, id)| self.frame.is_within_a_session(id, *open_ns));
         TestCommand {
@@ -310,6 +314,8 @@ impl Run {
             fill_model: args.fill_model,
             dividends: args.dividends,
             size: args.size.clone(),
+            // Also when it is from the settings, which may be others where the command is repeated.
+            cash: Some(cash).filter(|cash| args.cash.is_some() || *cash != StartingCash::DEFAULT),
             walkforward: args.walkforward,
             cpcv: args.cpcv,
             monte_carlo: args.monte_carlo,

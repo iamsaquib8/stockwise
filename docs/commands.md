@@ -420,7 +420,18 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
   nothing else. An older one is refused, and so is one without a date if the saved shares have one.
 - **Typed `[[lots]]` stay.** If you typed the same shares before, both are counted. The import tells you
   which ones.
-- **Splits and bonus issues** after the date of the file are not applied. Download a new file.
+- **Splits and bonus issues** after the date of the file are applied when your holdings are shown: on the desk, in
+  `watch --portfolio`, `statusbar --portfolio` and `dashboard`. The number of shares and the average cost change, and
+  what you paid in all stays the same. A note says so. The ratios are Yahoo's, asked for once a day for each share.
+  - The saved file is not changed, so a newer import is never corrected a second time.
+  - The new number counts from the first price of the new shares.
+  - A broker can add bonus shares some days after that day. For a file from the first four days, StockWise changes
+    nothing and asks you to compare the number.
+  - Nothing is guessed. After a demerger or a split without a clear ratio, and for a file without a date, the
+    share is named and stays as it is. Import a new file then.
+  - Typed `[[lots]]` have no date either. For 90 days after a split a note names the share and the ratio, also when you have
+    changed the lot already.
+  - A fraction of a share stays visible. Your broker pays it out in cash, so its next file has fewer.
 - A row that cannot be read is named by its number, and then nothing is imported. A file in which a needed
   column is missing or there twice is refused too: neither Groww nor Zerodha documents its files, so StockWise
   reads only the names it knows. For Zerodha they come from public programs that read the same files, and nobody
@@ -506,6 +517,7 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--from`, `--to` | First and last day (`YYYY-MM-DD`) |
 | `--resolution` | [Bar size](backtesting.md#bar-sizes): `1m`, `5m`, `15m`, `30m`, `1h`, `1d` (default) or `1w` |
 | `--size` | `25%` of the account, or a quantity |
+| `--cash <AMOUNT>` | Starting cash in the currency of the symbols. Else [your settings](paper.md#choose-the-starting-cash), then 100000 |
 | `--fill` | `next-open` (default) or `close` |
 | `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
 | `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
@@ -975,6 +987,9 @@ max_order_notional = "100000"
 max_position_weight_pct = "25"
 max_daily_loss = "5000"
 kill_switch_armed = false
+
+[paper]                       # what a new paper account and a backtest begin with; else 100000
+cash = { INR = "500000", USD = "10000" }
 
 # [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
 # url = "http://127.0.0.1:5000"

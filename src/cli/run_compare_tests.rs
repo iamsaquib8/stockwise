@@ -51,6 +51,7 @@ fn account(fills: &[Fill]) -> Account {
         ledger,
         made: fills.to_vec(),
         waiting: BTreeSet::new(),
+        starting_cash: Default::default(),
     }
 }
 

@@ -15,7 +15,30 @@ stockwise order status
 
 It is a SQLite file, `stockwise/paper.db`, in your OS data directory (`~/.local/share` on Linux,
 `~/Library/Application Support` on macOS). Each currency starts with 100,000 the first time you
-trade in it. There is no reset command; remove the file to start again.
+trade in it, or with [the amount you choose](#choose-the-starting-cash). There is no reset command;
+remove the file to start again.
+
+### Choose the starting cash
+
+100,000 is a lot in dollars and little in rupees. Set the size of the account you have in mind in your
+[settings file](commands.md#configuration), for each currency:
+
+```toml
+[paper]
+cash = { INR = "500000", USD = "10000" }
+```
+
+- `order`, `run`, the desk and the AI server all use it. `backtest` does too, unless you give `--cash`.
+- **It counts only when a currency is used for the first time in an account.** Cash that is there already
+  never changes. If the account began with another amount, `order`, `run` and the desk say that the
+  setting has no effect.
+- A new account begins at once with your main currency, `currency` in the settings, and with every other
+  one at the first order in it.
+- For another amount you need a new account: move `paper.db` away, with `paper.db-wal` and `paper.db-shm`
+  if they are there, or set `STOCKWISE_DATA_DIR` to a folder of its own.
+- [`compare`](#compare-run-with-its-backtest) begins its backtest with what the account really had.
+- [Risk limits](#risk-limits) do not grow with the account. `max_order_notional` stays at 100,000,
+  which is 20% of an account of 500,000.
 
 ## Going back to an older version
 
@@ -41,6 +64,9 @@ To go back, stop `run`, close the desk and quit your AI apps first. Then, in the
 3. Install and start the older version.
 
 Orders from after the date of the copy are not in it.
+
+An older version also refuses a settings file with `[paper]`, because it does not know that key. Take
+[`[paper]`](#choose-the-starting-cash) out first.
 
 ## Orders and fills
 
@@ -257,6 +283,7 @@ stockwise order rename ZOMATO.NS ETERNAL.NS
   computer was switched off.
 - `run --once` goes on with the next day: no day is decided on twice or left out. The strategy begins anew from
   the prices and the account, as after a split, so a basket is brought to its target weights again.
+- A desk or a `run` on other shares can stay on. Its waiting orders are not affected.
 - `compare` and `report` find earlier runs under the new symbol. The list of saved signals keeps the old symbol
   for old signals.
 - It is refused when you already have a position or a waiting order under the new symbol: two shares are never

@@ -58,6 +58,7 @@ use config::WorkspaceConfig;
 use error::{bail_invalid, bail_rejected};
 use rust_decimal::Decimal;
 use serde::Serialize;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use stockwise_engine::{CostEstimate, FillModel, FillTiming};
@@ -285,6 +286,17 @@ fn parse_tui_size(raw: &str) -> std::result::Result<(u16, u16), String> {
     parse_size(raw).map_err(|e| e.to_string())
 }
 
+/// `backtest --cash`.
+fn parse_cash(raw: &str) -> std::result::Result<Decimal, String> {
+    let amount = Decimal::from_str(raw.trim()).map_err(|_| {
+        "give an amount such as 500000, without separators or a currency".to_string()
+    })?;
+    if amount <= Decimal::ZERO {
+        return Err("it must be more than zero".into());
+    }
+    Ok(amount)
+}
+
 /// `backtest --fill` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum FillPrice {
@@ -440,6 +452,9 @@ pub enum Command {
         /// Size of each buy, instead of the strategy's own: a share of the account (`25%`) or a quantity (`10`).
         #[arg(long)]
         size: Option<String>,
+        /// Starting cash in the currency of the symbols, such as `500000`. Default: `[paper] cash` of your settings, else 100000.
+        #[arg(long, value_name = "AMOUNT", value_parser = parse_cash)]
+        cash: Option<Decimal>,
         /// Symbols to test, comma separated.
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
@@ -1027,8 +1042,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         None | Some(Command::Tui { .. }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             if format == OutputFormat::Human {
-                let cfg = holdings::with_imported(&cfg)?;
-                runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols).await
+                let (cfg, _, notes) = holdings::imported(&cfg, false).await?;
+                runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols, notes).await
             } else {
                 runtime::run_watch(&cfg, &effective_symbols, false, format, None).await
             }
@@ -1042,9 +1057,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *paper {
                 return portfolio::run_watch(&cfg, true, format).await;
             }
-            let (cfg, notes) = holdings::imported(&cfg)?;
+            let (cfg, dates, changes) = holdings::imported(&cfg, false).await?;
             portfolio::run_watch(&cfg, false, format).await?;
-            for note in notes {
+            for note in dates.into_iter().chain(changes) {
                 eprintln!("note: {note}");
             }
             Ok(())
@@ -1059,7 +1074,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let cfg = if *paper {
                 cfg
             } else {
-                holdings::with_imported(&cfg)?
+                let (cfg, _, notes) = holdings::imported(&cfg, false).await?;
+                // A bar shows one line, and somebody who types the command sees why it changed.
+                if std::io::stderr().is_terminal() {
+                    notes.iter().for_each(|note| eprintln!("note: {note}"));
+                }
+                cfg
             };
             statusbar::run_portfolio(&cfg, *paper, *bar, *pct_only, format).await
         }
@@ -1106,6 +1126,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             max_volume,
             dividends,
             size,
+            cash,
             symbols,
             file,
             from,
@@ -1146,6 +1167,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 )?,
                 dividends: *dividends == Switch::On,
                 size: size.clone(),
+                cash: *cash,
                 query: history::BarQuery {
                     symbols: watch_list,
                     file,
@@ -1298,7 +1320,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 paper_trades::show(&filter, format)
             }
             OrderCommand::Currency { symbol, code } => {
-                listed::accept(cfg.currency, symbol, code, format).await
+                listed::accept(&cfg, symbol, code, format).await
             }
             OrderCommand::Rename { old, new, yes } => {
                 rename::run(&cfg, old, new, *yes, format).await

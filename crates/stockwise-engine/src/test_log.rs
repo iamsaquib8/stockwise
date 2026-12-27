@@ -9,6 +9,7 @@ use crate::sim::FillTiming;
 use crate::stats::deflated_sharpe;
 use crate::toml_strategy::TomlStrategySpec;
 use crate::volume::{DEFAULT_MAX_VOLUME_PCT, FillModel};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -40,6 +41,8 @@ pub struct TestCommand {
     /// Whether dividends were asked for.
     pub dividends: bool,
     pub size: Option<String>,
+    /// The starting cash, when it has to be named.
+    pub cash: Option<Decimal>,
     pub walkforward: bool,
     pub cpcv: bool,
     pub monte_carlo: Option<u32>,
@@ -84,6 +87,9 @@ impl TestCommand {
         }
         if let Some(size) = &self.size {
             words.extend(["--size".into(), size.clone()]);
+        }
+        if let Some(cash) = &self.cash {
+            words.extend(["--cash".into(), cash.normalize().to_string()]);
         }
         if self.walkforward {
             words.push("--walkforward".into());
@@ -638,12 +644,13 @@ mod tests {
             resolution: "1h".into(),
             dividends: true,
             size: Some("5%".into()),
+            cash: Some(Decimal::from(50_000)),
             ..TestCommand::default()
         };
         assert_eq!(
             command.text(),
             "stockwise backtest 'my $(rm x)'\\''s.toml' --symbols AAPL --from 2024-01-02 \
-             --to 2024-12-31 --resolution 1h --size 5%"
+             --to 2024-12-31 --resolution 1h --size 5% --cash 50000"
         );
     }
 }

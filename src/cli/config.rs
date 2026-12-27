@@ -3,11 +3,14 @@
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use stockwise_engine::{FormatVersion, PriceList, SETTINGS_FILE_FORMAT, newer_format};
-use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError};
+use stockwise_types::{
+    Currency, InstrumentId, Lot, Money, Price, Qty, RiskLimits, StartingCash, TypesError,
+};
 use thiserror::Error;
 
 /// Default market refresh interval in milliseconds.
@@ -268,6 +271,8 @@ pub struct WorkspaceConfig {
     pub lots: Vec<ConfigLot>,
     /// Pre-trade and intraday risk limits.
     pub risk: RiskLimits,
+    /// `[paper] cash`: what each currency of a new paper account, and a backtest, begins with.
+    pub starting_cash: StartingCash,
     /// Price alerts for `watch --stream`, declared via `[[alerts]]`.
     pub alerts: Vec<AlertSpec>,
     /// Where `notify = ["webhook"]` posts to, unless the environment says otherwise.
@@ -346,6 +351,7 @@ impl Default for WorkspaceConfig {
                 max_daily_loss: DEFAULT_MAX_DAILY_LOSS,
                 kill_switch_armed: false,
             },
+            starting_cash: StartingCash::default(),
         }
     }
 }
@@ -521,6 +527,21 @@ impl WorkspaceConfig {
         };
         risk.validate()?;
 
+        let mut starting_cash = StartingCash::default();
+        for (code, amount) in raw.paper.unwrap_or_default().cash {
+            let field = format!("paper.cash.{code}");
+            let currency =
+                code.parse::<Currency>()
+                    .map_err(|source| ConfigError::InvalidCurrency {
+                        raw: code.clone(),
+                        source,
+                    })?;
+            let amount = parse_exact_decimal(&field, &amount)?;
+            starting_cash
+                .choose(Money::new(amount, currency))
+                .map_err(|raw| ConfigError::InvalidDecimal { field, raw })?;
+        }
+
         Ok(Self {
             refresh_ms,
             currency,
@@ -531,6 +552,7 @@ impl WorkspaceConfig {
             groups,
             lots,
             risk,
+            starting_cash,
             alerts: raw.alerts,
             webhook: raw.alert_webhook,
             notify: raw.notify,
@@ -660,6 +682,7 @@ struct RawWorkspaceConfig {
     #[serde(default)]
     lots: Vec<RawConfigLot>,
     risk: Option<RawRiskLimits>,
+    paper: Option<RawPaper>,
     #[serde(default)]
     alerts: Vec<AlertSpec>,
     alert_webhook: Option<WebhookUrl>,
@@ -709,6 +732,13 @@ struct RawConfigLot {
     qty: ExactDecimalInput,
     unit_cost: ExactDecimalInput,
     fee: Option<ExactDecimalInput>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPaper {
+    #[serde(default)]
+    cash: BTreeMap<String, ExactDecimalInput>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1127,5 +1157,32 @@ max_daily_loss = "500.00"
         assert!(err.is_err());
         let err_unknown = serde_json::from_str::<WorkspaceConfig>(r#"{"unknown_key":123}"#);
         assert!(err_unknown.is_err());
+    }
+
+    #[test]
+    fn the_starting_cash_is_read_and_wrong_amounts_are_refused() {
+        let read = |cash: &str| WorkspaceConfig::load_from_str(&format!("[paper]\ncash = {cash}"));
+        let cfg = read("{ inr = \"500000\", USD = 10000 }").unwrap();
+        assert_eq!(cfg.starting_cash.of(Currency::INR).amount, dec!(500000));
+        assert_eq!(cfg.starting_cash.of(Currency::USD).amount, dec!(10000));
+        assert_eq!(cfg.starting_cash.of(Currency::EUR).amount, dec!(100000));
+        assert_eq!(
+            WorkspaceConfig::load_from_str("[paper]")
+                .unwrap()
+                .starting_cash,
+            StartingCash::default()
+        );
+        for (cash, why) in [
+            ("{ INR = \"0\" }", "more than zero"),
+            ("{ INR = \"-5\" }", "more than zero"),
+            ("{ INR = \"5,00,000\" }", "paper.cash.INR"),
+            ("{ INR = \"1\", inr = \"2\" }", "twice"),
+            ("{ GBX = \"1\" }", "GBX"),
+        ] {
+            let err = read(cash).unwrap_err().to_string();
+            assert!(err.contains(why), "{cash}: {err}");
+        }
+        // Never a binary float.
+        assert!(read("{ INR = 1.5 }").is_err());
     }
 }

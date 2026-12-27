@@ -5,9 +5,12 @@
 
 mod groww;
 pub(super) mod isin;
+mod splits;
 mod table;
 pub(super) mod trades;
 mod zerodha;
+
+pub(super) use splits::{imported, imported_so_far};
 
 use super::config::{ConfigLot, WorkspaceConfig};
 use super::error::bail_invalid;
@@ -336,34 +339,6 @@ pub(super) fn differences(
 ) -> Result<Option<Vec<trades::Difference>>> {
     let holdings = load(folder, broker)?;
     Ok(holdings.map(|h| trades::compare(trades, splits, &h, today)))
-}
-
-/// The settings with every imported share added to the typed `[[lots]]`.
-pub(super) fn with_imported(cfg: &WorkspaceConfig) -> Result<WorkspaceConfig> {
-    Ok(imported(cfg)?.0)
-}
-
-/// [`with_imported`], and one line for each import: how old it is and what no total counts. Both are
-/// from one read of the files, so that the notes belong to the shares.
-pub(super) fn imported(cfg: &WorkspaceConfig) -> Result<(WorkspaceConfig, Vec<String>)> {
-    imported_from(&folder()?, cfg)
-}
-
-fn imported_from(folder: &Path, cfg: &WorkspaceConfig) -> Result<(WorkspaceConfig, Vec<String>)> {
-    let (mut cfg, mut notes) = (cfg.clone(), Vec::new());
-    for &broker in Broker::value_variants() {
-        let Some(snapshot) = load(folder, broker)? else {
-            continue;
-        };
-        notes.push(note(&snapshot));
-        for held in snapshot.holdings {
-            let lot = lot(&held).with_context(|| {
-                format!("`{}` is damaged", snapshot_path(folder, broker).display())
-            })?;
-            cfg.lots.push(lot);
-        }
-    }
-    Ok((cfg, notes))
 }
 
 fn note(s: &Snapshot) -> String {

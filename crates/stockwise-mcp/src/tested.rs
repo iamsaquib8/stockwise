@@ -8,7 +8,7 @@ use stockwise_engine::{
     ReplayConfig, ReplayResult, TestCommand, TestEntry, TestLog, TestedAs, TestedBefore,
     TomlStrategySpec, tested_before,
 };
-use stockwise_types::{InstrumentId, MarketEvent};
+use stockwise_types::{InstrumentId, MarketEvent, StartingCash};
 use stockwise_venues::references::name;
 use stockwise_venues::{TimeFrame, history, route_venue};
 
@@ -43,6 +43,9 @@ pub(crate) fn note(
     let now = WallClock::new().now_ns() / 1_000_000_000;
     let period = period(finished);
     let source = source(finished.ids);
+    // Also when it is from the settings, which may be others where the command is repeated.
+    let cash =
+        Some(finished.config.initial_cash.amount).filter(|cash| *cash != StartingCash::DEFAULT);
     let given = finished.options.from.as_deref();
     let (from, to) = asked_for(finished.frame, finished.events, given, &period);
     let entries: Vec<TestEntry> = tests
@@ -58,6 +61,7 @@ pub(crate) fn note(
                 to: to.clone(),
                 resolution: finished.frame.name().into(),
                 size: options.size.clone().or(qty),
+                cash: options.cash.or(cash),
                 ..options
             };
             let tested = TestedAs {

@@ -11,6 +11,7 @@ use stockwise_engine::{
     FillModel, FillTiming, ONLY_THIS_LOG, SavedTests, TestEntry, TestLog, TestResults, TestedAs,
     TestedBefore, TomlStrategySpec, different, share, tested_before,
 };
+use stockwise_types::StartingCash;
 use stockwise_venues::backup::NOT_KEPT;
 
 /// How many tests the text shows without `--all`.
@@ -231,13 +232,11 @@ fn costs(test: &TestEntry) -> String {
     }
     let start = stockwise_engine::benchmark::display_money;
     let cash = test.initial_cash.parse().ok();
-    if let Some(cash) = cash.filter(|cash| *cash != paper::DEFAULT_PAPER_CASH) {
+    if let Some(cash) = cash.filter(|cash| *cash != StartingCash::DEFAULT) {
         let currency = &test.currency;
         let cash = currency.parse().map(|code| start(cash, code));
         let cash = cash.unwrap_or_else(|_| test.initial_cash.clone());
-        text.push_str(&format!(
-            "; started with {cash} {currency}, which the command below does not"
-        ));
+        text.push_str(&format!("; started with {cash} {currency}"));
     }
     text
 }
