@@ -43,7 +43,8 @@ pub(in crate::cli) fn tell_failure(strategy: &str, error: &anyhow::Error) {
     let name = std::path::Path::new(strategy).file_stem();
     let name = name.map_or(strategy.into(), |name| name.to_string_lossy());
     let mut text = format!("`run --once` of {name} failed: {error:#}");
-    if let Some(home) = dirs::home_dir().filter(|home| home.parent().is_some()) {
+    if let Some(home) = stockwise_types::folders::user_home().filter(|home| home.parent().is_some())
+    {
         text = text.replace(&*home.to_string_lossy(), "~");
     }
     notice::send(Notice::new(Kind::RunFailed, name, text));
