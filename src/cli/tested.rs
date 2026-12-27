@@ -8,8 +8,8 @@ use chrono::{DateTime, SecondsFormat};
 use clap::Args;
 use serde_json::{Value, json};
 use stockwise_engine::{
-    FillModel, FillTiming, ONLY_THIS_LOG, SavedTests, TestEntry, TestLog, TestedAs, TestedBefore,
-    TomlStrategySpec, different, share, tested_before,
+    FillModel, FillTiming, ONLY_THIS_LOG, SavedTests, TestEntry, TestLog, TestResults, TestedAs,
+    TestedBefore, TomlStrategySpec, different, share, tested_before,
 };
 
 /// How many tests the text shows without `--all`.
@@ -176,17 +176,7 @@ fn block(test: &TestEntry) -> String {
             test.strategy
         ),
     );
-    let hold = test.hold_pct;
-    let hold = hold.map_or(String::new(), |pct| format!(", buy and hold {pct:.2}%"));
-    let sharpe = test.sharpe;
-    let sharpe = sharpe.map_or(String::new(), |ratio| format!(", Sharpe {ratio:.2}"));
-    out.push_str(&wrapped(
-        "  Result   : ",
-        &format!(
-            "return {:.2}%{hold}{sharpe}, {} trades closed",
-            test.return_pct, test.trades
-        ),
-    ));
+    out.push_str(&wrapped("  Result   : ", &result_text(test.results)));
     out.push_str(&wrapped(
         "  Period   : ",
         &format!("{} to {}, {} bars", test.from, test.to, test.resolution),
@@ -202,6 +192,21 @@ fn block(test: &TestEntry) -> String {
     // On one line, so that it can be copied.
     out.push_str(&format!("  Again    : {}\n", one_line(&test.command)));
     out
+}
+
+fn result_text(results: Option<TestResults>) -> String {
+    let Some(results) = results else {
+        return "not saved, because the source of the prices does not allow it. It counts as a try"
+            .into();
+    };
+    let hold = results.hold_pct;
+    let hold = hold.map_or(String::new(), |pct| format!(", buy and hold {pct:.2}%"));
+    let sharpe = results.sharpe;
+    let sharpe = sharpe.map_or(String::new(), |ratio| format!(", Sharpe {ratio:.2}"));
+    format!(
+        "return {:.2}%{hold}{sharpe}, {} trades closed",
+        results.return_pct, results.trades
+    )
 }
 
 fn costs(test: &TestEntry) -> String {
@@ -290,10 +295,10 @@ fn values(test: &TestEntry) -> [Value; 23] {
         json!(test.dividends),
         json!(test.currency),
         json!(test.initial_cash),
-        json!(test.return_pct),
-        json!(test.hold_pct),
-        json!(test.sharpe),
-        json!(test.trades),
+        json!(test.results.map(|r| r.return_pct)),
+        json!(test.results.and_then(|r| r.hold_pct)),
+        json!(test.results.and_then(|r| r.sharpe)),
+        json!(test.results.map(|r| r.trades)),
         json!(test.command),
     ]
 }

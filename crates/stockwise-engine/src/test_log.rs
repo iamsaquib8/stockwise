@@ -124,6 +124,18 @@ pub struct TestedAs<'a> {
     pub command: String,
 }
 
+/// What came of a test.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TestResults {
+    pub return_pct: f64,
+    /// Return of buying and holding the same symbols. `None` when that could not buy any.
+    pub hold_pct: Option<f64>,
+    /// Sharpe ratio by the year. `None` when nothing was traded.
+    pub sharpe: Option<f64>,
+    /// Closed trades.
+    pub trades: usize,
+}
+
 /// One finished test.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TestEntry {
@@ -157,13 +169,9 @@ pub struct TestEntry {
     pub dividends: bool,
     pub currency: String,
     pub initial_cash: String,
-    pub return_pct: f64,
-    /// Return of buying and holding the same symbols. `None` when that could not buy any.
-    pub hold_pct: Option<f64>,
-    /// Sharpe ratio by the year.
-    pub sharpe: Option<f64>,
-    /// Closed trades.
-    pub trades: usize,
+    /// What came of it. `None` when the prices may not be passed on: such a test still counts.
+    #[serde(default)]
+    pub results: Option<TestResults>,
     /// The command that tests it again.
     pub command: String,
     /// The version of StockWise that made the test.
@@ -202,13 +210,23 @@ impl TestEntry {
             dividends: config.dividends.counted,
             currency: config.initial_cash.currency.code().into(),
             initial_cash: config.initial_cash.amount.normalize().to_string(),
-            return_pct: result.total_return_pct,
-            hold_pct: bought.then_some(held.total_return_pct),
-            sharpe: result.sharpe,
-            trades: result.trades,
+            results: Some(TestResults {
+                return_pct: result.total_return_pct,
+                hold_pct: bought.then_some(held.total_return_pct),
+                sharpe: result.sharpe,
+                trades: result.trades,
+            }),
             command: tested.command,
             version: env!("CARGO_PKG_VERSION").into(),
         }
+    }
+
+    /// The line without its results, for prices whose terms do not let them be passed on: the return of holding a
+    /// share between two dates is a price change.
+    #[must_use]
+    pub fn without_results(mut self) -> Self {
+        self.results = None;
+        self
     }
 
     /// What makes two tests the same try: the rules, the size and the bars. Not the costs, which are no
@@ -404,7 +422,7 @@ fn deflated<'a>(
     ratios.extend(
         others
             .filter(|entry| minutes(entry) == scale)
-            .map(|entry| entry.sharpe.unwrap_or(0.0) / yearly),
+            .filter_map(|entry| Some(entry.results?.sharpe.unwrap_or(0.0) / yearly)),
     );
     // Without a second ratio the luckiest of several tries is not known.
     if tries > 1 && ratios.len() < 2 {
@@ -464,10 +482,12 @@ mod tests {
             dividends: true,
             currency: "USD".into(),
             initial_cash: "100000".into(),
-            return_pct: 1.5,
-            hold_pct: None,
-            sharpe: Some(0.5),
-            trades: 3,
+            results: Some(TestResults {
+                return_pct: 1.5,
+                hold_pct: None,
+                sharpe: Some(0.5),
+                trades: 3,
+            }),
             command: "stockwise backtest quick.toml".into(),
             version: "0.9.0".into(),
         }
@@ -568,7 +588,8 @@ mod tests {
             .zip(&all[1..])
             .map(|(name, returns)| {
                 let mut entry = entry(name);
-                entry.sharpe = return_moments(returns).map(|m| m.sharpe * yearly);
+                let sharpe = return_moments(returns).map(|m| m.sharpe * yearly);
+                entry.results.as_mut().unwrap().sharpe = sharpe;
                 entry
             })
             .collect();
@@ -590,6 +611,16 @@ mod tests {
         minutes.resolution = "1m".into();
         let before = count(&[minutes]);
         assert_eq!((before.settings, before.deflated_sharpe), (1, None));
+        // Nor does a test whose results were not kept. It is a try all the same.
+        let before = count(&[entry("a").without_results()]);
+        assert_eq!(
+            (before.settings, before.tries, before.deflated_sharpe),
+            (1, 2, None)
+        );
+        let known = [entry("a"), entry("b")];
+        let more = [entry("a"), entry("b"), entry("c").without_results()];
+        let [two, three] = [&known[..], &more].map(|saved| count(saved).deflated_sharpe.unwrap());
+        assert!(three < two, "{three} {two}");
         let idle = tested_before(&[entry("a")], &[entry("now")], &[vec![0.0; 250]], 1.0);
         assert_eq!((idle.settings, idle.deflated_sharpe), (1, None));
     }

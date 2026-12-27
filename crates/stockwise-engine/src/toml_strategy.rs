@@ -12,6 +12,7 @@ use crate::strategy::Strategy;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -476,13 +477,40 @@ impl TomlStrategySpec {
             StrategyKind::Rules => "rules",
             StrategyKind::Rebalance => "rebalance",
         };
-        let params = if self.kind == StrategyKind::Rules {
-            // `params_label` names only the windows, so `>` and `<` would read the same.
-            let json = |list: &Option<Vec<RuleCondition>>| {
-                let one_space = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-                let list = list.iter().flatten().map(|c| c.map(one_space));
-                serde_json::Value::from_iter(list.map(|c| c.json())).to_string()
+        // `params_label` names only the windows, so `>` and `<` would read the same.
+        let json = |list: &Option<Vec<RuleCondition>>| {
+            let one_space = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let list = list.iter().flatten().map(|c| c.map(one_space));
+            serde_json::Value::from_iter(list.map(|c| c.json())).to_string()
+        };
+        let params = if self.kind == StrategyKind::Rebalance {
+            // "5%" and "5.0%" are the same share.
+            let pct = |raw: &str| {
+                let number = raw.trim().trim_end_matches('%').trim();
+                Decimal::from_str(number)
+                    .map_or_else(|_| raw.trim().into(), |n| format!("{}%", n.normalize()))
             };
+            let weights = match &spec.weights {
+                Some(Weights::Table(table)) => {
+                    let one = |(symbol, share): (&String, &String)| {
+                        let id = symbol.parse::<InstrumentId>();
+                        let name = id.map_or(symbol.clone(), |id| id.canonical().to_string());
+                        (name, pct(share))
+                    };
+                    let table: BTreeMap<String, String> = table.iter().map(one).collect();
+                    serde_json::json!(table).to_string()
+                }
+                Some(Weights::Word(_)) | None => "equal".into(),
+            };
+            // The label has the rest, but neither the weights nor the conditions in full.
+            format!(
+                "{} weights={weights} hold_if={} rank_by={} min_trade={}",
+                spec.params_label(),
+                json(&spec.hold_if),
+                spec.rank_by.as_deref().map_or("none", str::trim),
+                pct(spec.min_trade.as_deref().unwrap_or("0.5%")),
+            )
+        } else if self.kind == StrategyKind::Rules {
             format!(
                 "entry={} filter={} exit={}{}",
                 json(&spec.entry),
@@ -758,6 +786,145 @@ mod tests {
     fn settings(body: &str) -> (String, String) {
         let spec: TomlStrategySpec = toml::from_str(body).unwrap();
         spec.signal_settings()
+    }
+
+    /// Two different rules with the same settings would count as one, in the saved signals and in the list of
+    /// backtests.
+    #[test]
+    fn every_field_is_part_of_the_settings_or_left_out_on_purpose() {
+        // A new field stops this from compiling: add it here, and to the pairs or the reasons below.
+        let TomlStrategySpec {
+            // The same rule under another name, in another size, or in a file with its format named.
+            format_version: _,
+            name: _,
+            order_qty: _,
+            size: _,
+            risk_per_trade: _,
+            // Only "long" is accepted.
+            side: _,
+            // Not in a file: which shares are tested, and their bars.
+            symbols: _,
+            references: _,
+            // Each of these has a pair below.
+            kind: _,
+            entry: _,
+            exit: _,
+            filter: _,
+            fast: _,
+            slow: _,
+            period: _,
+            oversold: _,
+            overbought: _,
+            lookback: _,
+            trailing_stop_pct: _,
+            atr_stop_mult: _,
+            atr_period: _,
+            exit_after_bars: _,
+            every: _,
+            drift: _,
+            weights: _,
+            hold_if: _,
+            top: _,
+            rank_by: _,
+            min_trade: _,
+        } = resolve_strategy_spec("sma-cross", Qty::new(dec!(1))).unwrap();
+
+        let rules = "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) > 70']";
+        let basket = "kind='rebalance'\nevery='month'";
+        for (field, one, other) in [
+            ("kind", "kind='breakout'", "kind='sma_cross'"),
+            ("fast", "kind='sma_cross'", "kind='sma_cross'\nfast=9"),
+            ("slow", "kind='sma_cross'", "kind='sma_cross'\nslow=31"),
+            (
+                "period",
+                "kind='rsi_reversion'",
+                "kind='rsi_reversion'\nperiod=15",
+            ),
+            (
+                "oversold",
+                "kind='rsi_reversion'",
+                "kind='rsi_reversion'\noversold=29",
+            ),
+            (
+                "overbought",
+                "kind='rsi_reversion'",
+                "kind='rsi_reversion'\noverbought=71",
+            ),
+            (
+                "lookback",
+                "kind='breakout'",
+                "kind='breakout'\nlookback=21",
+            ),
+            (
+                "entry",
+                rules,
+                "kind='rules'\nentry=['rsi(14) > 30']\nexit=['rsi(14) > 70']",
+            ),
+            (
+                "exit",
+                rules,
+                "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) < 70']",
+            ),
+            ("filter", rules, &format!("{rules}\nfilter=['close > 5']")),
+            (
+                "trailing_stop_pct",
+                rules,
+                &format!("{rules}\ntrailing_stop_pct='5'"),
+            ),
+            (
+                "atr_stop_mult",
+                rules,
+                &format!("{rules}\natr_stop_mult=2.0"),
+            ),
+            (
+                "atr_period",
+                &format!("{rules}\natr_stop_mult=2.0"),
+                &format!("{rules}\natr_stop_mult=2.0\natr_period=15"),
+            ),
+            (
+                "exit_after_bars",
+                rules,
+                &format!("{rules}\nexit_after_bars=5"),
+            ),
+            ("every", basket, "kind='rebalance'\nevery='quarter'"),
+            ("drift", basket, &format!("{basket}\ndrift='5%'")),
+            (
+                "weights",
+                &format!("{basket}\n[weights]\nAAPL='40%'\nMSFT='50%'"),
+                &format!("{basket}\n[weights]\nAAPL='50%'\nMSFT='40%'"),
+            ),
+            (
+                "hold_if",
+                basket,
+                &format!("{basket}\nhold_if=['close > sma(200)']"),
+            ),
+            (
+                "hold_if with the same window",
+                &format!("{basket}\nhold_if=['close > sma(200)']"),
+                &format!("{basket}\nhold_if=['close < sma(200)']"),
+            ),
+            (
+                "top",
+                &format!("{basket}\ntop=2\nrank_by='return(126)'"),
+                &format!("{basket}\ntop=3\nrank_by='return(126)'"),
+            ),
+            (
+                "rank_by",
+                &format!("{basket}\ntop=2\nrank_by='return(126)'"),
+                &format!("{basket}\ntop=2\nrank_by='return(63)'"),
+            ),
+            ("min_trade", basket, &format!("{basket}\nmin_trade='1%'")),
+        ] {
+            let [one, other] = [one, other].map(|body| settings(&format!("name='t'\n{body}")));
+            assert_ne!(one.1, other.1, "`{field}` is not in {}", other.0);
+        }
+        // The same basket in other words.
+        let [one, other] = [
+            "min_trade='0.5%'\n[weights]\nAAPL='40%'",
+            "[weights]\n'NASDAQ:AAPL'='40.0%'",
+        ]
+        .map(|more| settings(&format!("name='t'\n{basket}\n{more}")));
+        assert_eq!(one, other);
     }
 
     #[test]

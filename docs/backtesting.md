@@ -317,6 +317,8 @@ these tries. `stockwise tested` [shows the list](commands.md#tested).
 - **The same settings again count once.** Other rules, another size or another bar size make another try. Other
   costs, dividends or a new name do not.
 - **The symbols have to be the same ones.** A test on `AAPL` does not count for one on `AAPL,MSFT`.
+- **A price source can forbid passing its prices on.** Then the list has the test without its results. It still counts as a try,
+  but not for how much the results of the tries differ.
 - **Tests by an AI app count too**, when it uses the same data folder.
 - **It does not know everything.** Tests made on another computer or with another program are missing. So are the
   nearby settings that `--cpcv` tried, which its own figures count.

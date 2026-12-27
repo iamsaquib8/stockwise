@@ -7,8 +7,8 @@ fn test(command: &str) -> TestEntry {
         "symbols": ["AUTO:AAPL", "AUTO:MSFT"], "from": "2024-01-02", "to": "2024-12-31",
         "resolution": "1d", "source": "yahoo", "charges": "us-zero", "fill_timing": "next-open",
         "fill_model": {"name": "square-root", "max_volume_pct": "10"}, "dividends": false,
-        "currency": "USD", "initial_cash": "5000", "return_pct": 12.345, "hold_pct": null,
-        "sharpe": null, "trades": 3, "command": command, "version": "0.9.0"
+        "currency": "USD", "initial_cash": "5000", "command": command, "version": "0.9.0",
+        "results": {"return_pct": 12.345, "hold_pct": null, "sharpe": null, "trades": 3}
     });
     serde_json::from_value(line).unwrap()
 }
@@ -72,4 +72,28 @@ fn an_empty_log_says_how_to_begin_and_a_log_that_is_off_says_so() {
     let first = text(Vec::new(), false, true);
     assert!(first.contains("stockwise backtest sma-cross"), "{first}");
     assert!(text(Vec::new(), false, false).contains("`test_log = false`"));
+}
+
+#[test]
+fn a_test_without_results_is_listed_and_shows_none() {
+    let kept_back = || vec![test("again").without_results()];
+    let shown = text(kept_back(), false, true);
+    assert!(
+        shown.contains("Result   : not saved, because the source"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("1 backtest, 1 different setting."),
+        "{shown}"
+    );
+    let entries = kept_back();
+    let row = json(&[&entries[0]]);
+    for key in [
+        "total_return_pct",
+        "buy_hold_return_pct",
+        "sharpe",
+        "trades",
+    ] {
+        assert!(row["tests"][0][key].is_null(), "{key}: {row}");
+    }
 }
