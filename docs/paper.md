@@ -65,6 +65,9 @@ To go back, stop `run`, close the desk and quit your AI apps first. Then, in the
 
 Orders from after the date of the copy are not in it.
 
+An older version also refuses a settings file with `[paper]`, because it does not know that key. Take
+[`[paper]`](#choose-the-starting-cash) out first.
+
 ## Orders and fills
 
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
