@@ -311,10 +311,8 @@ differences between `run` and a backtest did to your own strategy, use
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
   outside the US saves every day as if it ended early. This matters only in a test with several symbols.
   Move the `vault` folder away and download again on a full trading day.
-- **A damaged or deleted file in the vault blocks its symbol**, and no command repairs it yet. Move the
-  whole `vault` folder away; prices are then downloaded again.
-- **Paper orders and `run` do not look at volume.** The day's volume is not known while it trades, so they
-  fill whole at the fixed slippage. A large order does better there than in a backtest.
+- **Paper orders and `run` do not look at volume.** The day's volume is not known while it trades, so a
+  large order is neither cut for it nor costs more. It does better there than in a backtest.
 - **When the bars of one day end at different times**, an order decided when the first one ends can already
   know how much of another share was bought that morning. That quantity depends on the other share's volume
   for the whole day. Bars that end together have no such gap.

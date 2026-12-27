@@ -83,7 +83,7 @@ them made, and counts all. It only reads the paper account.
 
 | Resource | Shows | Updates |
 |---|---|---|
-| `stockwise://streams/quotes` | Last prices of your watch list, or of others with `?symbols=AAPL,INFY.NS` | Yes |
+| `stockwise://streams/quotes` | Last prices of the first 25 symbols of your watch list, or of up to 25 others with `?symbols=AAPL,INFY.NS` | Yes |
 | `stockwise://streams/orderbook/{symbol}` | The 10 best bids and asks of a coin on Binance or Coinbase | Yes |
 | `stockwise://engine/runs` | Strategies that `stockwise run` trades on paper now, with their last decision, order and warning | Yes |
 | `stockwise://risk/state` | Risk limits and kill switch | Yes |

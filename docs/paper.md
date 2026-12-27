@@ -45,7 +45,7 @@ Orders from after the date of the copy are not in it.
 ## Orders and fills
 
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
-  charges from the [cost model](methodology.md#costs). It fills whole, whatever its size: only a
+  charges from the [cost model](methodology.md#costs). The volume traded does not matter: only a
   [backtest](backtesting.md#large-orders) limits large orders and makes them cost more.
 - With `--limit`, it fills at once only if the live price allows it. Otherwise it waits.
 - **While the market is closed, every order waits** for the first price of the next session, and the
