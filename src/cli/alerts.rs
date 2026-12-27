@@ -4,10 +4,14 @@
 pub(super) mod commands;
 mod deliver;
 mod notify;
+mod once;
 mod triggers;
 
-pub(super) use self::deliver::Target;
+#[cfg(test)]
+pub(super) use self::deliver::address;
+pub(super) use self::deliver::{MAX_NEWS_CHARS, Target};
 use self::notify::{Notifier, Resolve};
+pub(super) use self::once::notes_path;
 use self::triggers::{Data, Indicator, Need};
 use crate::cli::config::AlertSpec;
 use crate::cli::error::bail_invalid;
@@ -21,7 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_bus::{Kind, Notice, notice};
+use stockwise_bus::{Kind, Notice, hours, notice};
 use stockwise_types::{InstrumentId, Price, SessionState, Tick};
 use stockwise_venues::{KeylessRouter, LiveFeed, OsKeyring, VenueError};
 use tokio::sync::mpsc::{self, Receiver};
@@ -191,6 +195,10 @@ struct Alert {
     quoted_both: bool,
     /// The user knows that the level was typed in pence.
     small_said: bool,
+    /// Checked by `alert check`, which sees one price now and then instead of all of them.
+    once: bool,
+    /// Why the last check could not judge it.
+    problem: Option<String>,
 }
 
 /// What to print and send for one firing.
@@ -207,14 +215,61 @@ fn utc(ts_ns: i64) -> DateTime<Utc> {
 }
 
 impl Alert {
+    /// Read one alert of the settings.
+    fn read(spec: &AlertSpec) -> Result<Self> {
+        let when = spec.when.trim();
+        let (symbol, rule) = match parse(when) {
+            Ok(parsed) => parsed,
+            Err(why) => bail_invalid!("alert `{when}`: {why}"),
+        };
+        let indicator = if rule == Rule::Indicator {
+            let rest = when.split_once(char::is_whitespace).map_or("", |(_, r)| r);
+            match Indicator::parse(rest) {
+                Ok(indicator) => Some(indicator),
+                Err(why) => bail_invalid!("alert `{when}`: {why}; or {FORMS}"),
+            }
+        } else {
+            None
+        };
+        let id = match symbols::resolve(&symbol).parse::<InstrumentId>() {
+            Ok(id) => id,
+            Err(err) => bail_invalid!("alert `{when}`: invalid symbol `{symbol}`: {err}"),
+        };
+        let mut targets = Vec::new();
+        for name in &spec.notify {
+            match Target::parse(name) {
+                Ok(target) => targets.push(target),
+                Err(why) => bail_invalid!("alert `{when}`: {why}"),
+            }
+        }
+        Ok(Self {
+            when: when.to_string(),
+            id,
+            rule,
+            note: spec.note.clone(),
+            targets,
+            indicator,
+            track: Track::default(),
+            last_ts: i64::MIN,
+            waiting_said: false,
+            cannot_said: false,
+            quoted_both: false,
+            small_said: false,
+            once: false,
+            problem: None,
+        })
+    }
+
     fn check(&mut self, tick: &Tick, prev: Option<(Price, i64)>, now_ns: i64) -> Option<Event> {
         if tick.ts_ns < self.last_ts {
             return None;
         }
         let old =
             tick.session == SessionState::Closed || now_ns.saturating_sub(tick.ts_ns) > MAX_AGE_NS;
-        // An old price only says how things stood when watching began.
-        if old && self.track.seen {
+        // An old price only says how things stood when watching began. Between two starts of
+        // `alert check` it can be news, but each price only once.
+        let is_new = self.once && tick.ts_ns > self.last_ts;
+        if self.track.seen && !is_new && (old || self.once) {
             return None;
         }
         let price = tick.last.as_decimal();
@@ -260,7 +315,7 @@ impl Alert {
                 fired
             }
             Rule::Change(percent) => {
-                let usable = !old && tick.session == SessionState::Regular;
+                let usable = (self.once || !old) && tick.session == SessionState::Regular;
                 let Some(prev) = close_for(tick, prev).filter(|_| usable) else {
                     // Watching has begun: what comes true later is news, not "already true".
                     if !self.track.seen {
@@ -269,7 +324,14 @@ impl Alert {
                     }
                     return None;
                 };
-                if self.track.seen && tick.ts_ns.saturating_sub(self.last_ts) > NEW_SESSION_NS {
+                let new_session = if self.once {
+                    // The time between two starts says nothing. Coins have no sessions.
+                    let day = |ts_ns| hours::session_day(&tick.instrument, ts_ns);
+                    !tick.instrument.is_crypto_pair() && day(tick.ts_ns) != day(self.last_ts)
+                } else {
+                    tick.ts_ns.saturating_sub(self.last_ts) > NEW_SESSION_NS
+                };
+                if self.track.seen && new_session {
                     self.track.armed = true;
                 }
                 let prev = prev.as_decimal();
@@ -293,22 +355,24 @@ impl Alert {
         let Some(unit) = priced.unit().filter(|unit| unit.looks_small(level, last)) else {
             return false;
         };
-        if !std::mem::replace(&mut self.small_said, true) {
-            eprintln!(
-                "warning: alert `{}` never fires: prices of {} are in {} here, not in {}, and the last one is {}",
-                self.when,
-                self.id.symbol(),
-                unit.currency(),
-                unit.small_name().unwrap_or(unit.code()),
-                last.as_decimal(),
-            );
+        let why = format!(
+            "prices of {} are in {} here, not in {}, and the last one is {}",
+            self.id.symbol(),
+            unit.currency(),
+            unit.small_name().unwrap_or(unit.code()),
+            last.as_decimal(),
+        );
+        if !std::mem::replace(&mut self.small_said, true) && !self.once {
+            eprintln!("warning: alert `{}` never fires: {why}", self.when);
         }
+        self.problem = Some(why);
         true
     }
 
     /// Say once why this alert will not fire.
     fn cannot(&mut self, why: &str) {
-        if !std::mem::replace(&mut self.cannot_said, true) {
+        self.problem = Some(why.to_string());
+        if !std::mem::replace(&mut self.cannot_said, true) && !self.once {
             notice::warn(format!("warning: alert `{}` cannot fire: {why}", self.when));
         }
     }
@@ -462,7 +526,11 @@ impl Alert {
     fn finish(&self, fired: Fired, what: &str, price: Decimal, ts_ns: i64) -> Event {
         let at = utc(ts_ns);
         let already = if fired == Fired::AlreadyTrue {
-            ", already true when watching began"
+            if self.once {
+                ", already true at the first check"
+            } else {
+                ", already true when watching began"
+            }
         } else {
             ""
         };
@@ -480,24 +548,30 @@ impl Alert {
             "note": self.note,
             "message": message,
         });
-        let mut notice = Notice::new(Kind::Alert, self.id.to_string(), message.clone());
-        for name in [
-            "condition",
-            "symbol",
-            "price",
-            "time",
-            "already_true",
-            "note",
-        ] {
-            notice = notice.with(name, json[name].clone());
-        }
         Event {
+            notice: told(&json),
             message,
             json,
-            notice,
             targets: self.targets.clone(),
         }
     }
+}
+
+/// The message about an event, from its JSON.
+fn told(event: &serde_json::Value) -> Notice {
+    let text = |name: &str| event[name].as_str().unwrap_or_default();
+    let mut notice = Notice::new(Kind::Alert, text("symbol"), text("message"));
+    for name in [
+        "condition",
+        "symbol",
+        "price",
+        "time",
+        "already_true",
+        "note",
+    ] {
+        notice = notice.with(name, event[name].clone());
+    }
+    notice
 }
 
 /// The alerts of one `watch --stream` run.
@@ -513,53 +587,17 @@ impl Alerts {
         let mut list = Vec::with_capacity(specs.len());
         let mut addresses = HashMap::new();
         for spec in specs {
-            let when = spec.when.trim();
-            let (symbol, rule) = match parse(when) {
-                Ok(parsed) => parsed,
-                Err(why) => bail_invalid!("alert `{when}`: {why}"),
-            };
-            let indicator = if rule == Rule::Indicator {
-                let rest = when.split_once(char::is_whitespace).map_or("", |(_, r)| r);
-                match Indicator::parse(rest) {
-                    Ok(indicator) => Some(indicator),
-                    Err(why) => bail_invalid!("alert `{when}`: {why}; or {FORMS}"),
-                }
-            } else {
-                None
-            };
-            let id = match symbols::resolve(&symbol).parse::<InstrumentId>() {
-                Ok(id) => id,
-                Err(err) => bail_invalid!("alert `{when}`: invalid symbol `{symbol}`: {err}"),
-            };
-            let mut targets = Vec::new();
-            for name in &spec.notify {
-                let target = match Target::parse(name) {
-                    Ok(target) => target,
-                    Err(why) => bail_invalid!("alert `{when}`: {why}"),
-                };
+            let alert = Alert::read(spec)?;
+            for &target in &alert.targets {
                 // A missing or wrong address is said now, not when the alert fires.
                 if let Entry::Vacant(slot) = addresses.entry(target) {
                     match resolve(target, webhook) {
                         Ok(address) => slot.insert(address),
-                        Err(why) => bail_invalid!("alert `{when}`: {why}"),
+                        Err(why) => bail_invalid!("alert `{}`: {why}", alert.when),
                     };
                 }
-                targets.push(target);
             }
-            list.push(Alert {
-                when: when.to_string(),
-                id,
-                rule,
-                note: spec.note.clone(),
-                targets,
-                indicator,
-                track: Track::default(),
-                last_ts: i64::MIN,
-                waiting_said: false,
-                cannot_said: false,
-                quoted_both: false,
-                small_said: false,
-            });
+            list.push(alert);
         }
         let notifier = (!addresses.is_empty()).then(|| {
             let resolve: Resolve = Arc::new(move |target| {
@@ -734,6 +772,43 @@ fn resolve(target: Target, webhook: Option<&str>) -> Result<deliver::Address, St
     notify::lookup(target, env, config.map(str::to_string), &OsKeyring)
 }
 
+/// How long to wait for a keyring that may be asking a user who is not there.
+const KEYRING: Duration = Duration::from_secs(20);
+
+/// Sends one message at a time and says whether it arrived, for a command that has to know.
+pub(super) struct Courier(Resolve);
+
+impl Courier {
+    /// `webhook` is the one of the user's own settings.
+    pub(super) fn new(webhook: Option<String>) -> Self {
+        Self::with(Arc::new(move |target| resolve(target, webhook.as_deref())))
+    }
+
+    pub(super) fn with(resolve: Resolve) -> Self {
+        Self(resolve)
+    }
+
+    /// `id` is the same when a message is sent again. The error never quotes the address.
+    pub(super) async fn send(
+        &self,
+        target: Target,
+        notice: Notice,
+        id: &str,
+    ) -> Result<(), String> {
+        let (found, address) = tokio::sync::oneshot::channel();
+        let resolve = Arc::clone(&self.0);
+        // On a thread of its own: the program can end while the keyring still waits.
+        std::thread::spawn(move || found.send(resolve(target)));
+        let address = match tokio::time::timeout(KEYRING, address).await {
+            Ok(Ok(address)) => address?,
+            Ok(Err(_)) => return Err("its address could not be read".into()),
+            Err(_) => return Err("the keyring did not answer".into()),
+        };
+        let sent = deliver::deliver(&address, &notice, id).await;
+        sent.map_err(|failure| failure.why)
+    }
+}
+
 /// Send what happens (paper orders, risk limits, price feeds) to the targets of `notify` until the
 /// returned value is dropped. A wrong setting only warns: it must not stop a command that trades.
 pub(super) fn listen(names: &[String], webhook: Option<String>) -> Option<Notifier> {
@@ -755,4 +830,4 @@ pub(super) fn listen(names: &[String], webhook: Option<String>) -> Option<Notifi
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::cli) mod tests;

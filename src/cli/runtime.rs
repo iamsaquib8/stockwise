@@ -6,13 +6,15 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::history;
 use crate::cli::last_test;
-use crate::cli::quotes::{self, emit_quotes};
+use crate::cli::quotes::{self, QuoteRow, emit_quotes};
 use crate::cli::record;
 use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbol_file::SymbolFile;
 use crate::cli::symbols;
-use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, own, paper, statusbar};
+use crate::cli::{
+    OutputFormat, VaultCommand, broker, csv_escape, output, own, paper, statusbar, vault_check,
+};
 use anyhow::{Context, Result, bail};
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
@@ -24,10 +26,11 @@ use stockwise_engine::{
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
 use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
+use stockwise_venues::frames::Known;
 use stockwise_venues::history::{saved_dividends, unofficial_text};
 use stockwise_venues::{
-    KeylessRouter, MarketFeed, OsKeyring, SecretBackend, VenueError, build_venue_catalog,
-    ensure_supported, open_execution_venue, session, venue_account_key,
+    BrokerQuotes, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, TimeFrame, VenueError,
+    build_venue_catalog, ensure_supported, open_execution_venue, session, venue_account_key,
 };
 
 pub(super) fn default_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
@@ -68,40 +71,24 @@ pub(super) fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
         .collect()
 }
 
-/// Execute `stockwise watch [SYMBOLS...] [--stream]`.
-pub async fn run_watch(
-    cfg: &WorkspaceConfig,
-    symbols: &[String],
-    stream: bool,
-    format: OutputFormat,
+/// A row for each of `ids`, why some failed, and the first of those errors.
+pub(super) async fn watch_rows(
+    router: &KeylessRouter,
+    ids: &[InstrumentId],
     choose: symbols::Choose<'_>,
-) -> Result<()> {
-    let list = default_symbols_or_fallback(symbols);
-    let mut ids = parse_ids(&list)?;
-    let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
-    if stream {
-        if choose.is_some() {
-            for id in &mut ids {
-                *id = symbols::ask_if_unknown(&router, id, choose).await;
-            }
-        }
-        let interval = Duration::from_millis(cfg.refresh_ms.max(250));
-        let alerts = crate::cli::alerts::Alerts::new(&cfg.alerts, cfg.alert_webhook().as_deref())?;
-        return record::watch_stream(router, &ids, interval, format, alerts).await;
-    }
-
+) -> Result<(Vec<QuoteRow>, Vec<String>, Option<VenueError>)> {
     let mut rows = Vec::with_capacity(ids.len());
     let mut errors = Vec::new();
     let mut first_error = None;
     let mut searches = 3;
     let now = chrono::Utc::now().timestamp();
-    for id in &ids {
+    for id in ids {
         let mut id = id.clone();
         loop {
-            let err = match router.fetch_quote_with_prev_close(&id).await {
-                Ok((tick, prev)) => {
-                    statusbar::keep_quote(&id, &tick, prev, now);
-                    rows.push(quotes::quote_row(&id, &tick, prev));
+            let err = match router.fetch_quote_and_source(&id).await {
+                Ok(quoted) => {
+                    statusbar::keep_row(&id, &statusbar::Row::shown(&id, &quoted, now));
+                    rows.push(QuoteRow::shown(&id, &quoted));
                     break;
                 }
                 Err(err) => err,
@@ -127,6 +114,35 @@ pub async fn run_watch(
             break;
         }
     }
+    Ok((rows, errors, first_error))
+}
+
+/// Execute `stockwise watch [SYMBOLS...] [--stream]`.
+pub async fn run_watch(
+    cfg: &WorkspaceConfig,
+    symbols: &[String],
+    stream: bool,
+    format: OutputFormat,
+    choose: symbols::Choose<'_>,
+) -> Result<()> {
+    let list = default_symbols_or_fallback(symbols);
+    let mut ids = parse_ids(&list)?;
+    let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
+    if stream {
+        if choose.is_some() {
+            for id in &mut ids {
+                *id = symbols::ask_if_unknown(&router, id, choose).await;
+            }
+        }
+        let interval = Duration::from_millis(cfg.refresh_ms.max(250));
+        let alerts = crate::cli::alerts::Alerts::new(&cfg.alerts, cfg.alert_webhook().as_deref())?;
+        return record::watch_stream(router, &ids, interval, format, alerts).await;
+    }
+
+    let router = broker::router(cfg)?;
+    let (mut rows, mut errors, first_error) = watch_rows(&router, &ids, choose).await?;
+    let mut notes: Vec<String> = rows.iter().filter_map(|r| r.source_note.clone()).collect();
+    notes.dedup();
     let shown_at = chrono::Utc::now().timestamp();
     for last in rows.iter_mut().filter_map(|row| row.last_good.as_mut()) {
         last.age_until(shown_at);
@@ -135,6 +151,9 @@ pub async fn run_watch(
     let all_failed = errors.len() == ids.len();
     if all_failed {
         rows.retain(|row| row.last_good.is_some());
+        errors.extend(router.broker().and_then(BrokerQuotes::problem));
+    } else {
+        errors.extend(notes);
     }
     let warnings: &[String] = if all_failed { &[] } else { &errors };
     emit_quotes(format, &rows, warnings, true)?;
@@ -168,8 +187,12 @@ fn export_text(vault: &Vault, id: &InstrumentId, picked: bool, format: &str) -> 
     })
 }
 
-/// Execute `stockwise vault <pull|record|ls|verify|export>`.
+/// Execute `stockwise vault <pull|record|ls|verify|check|export>`.
 pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()> {
+    // Before the vault is opened, which can change it.
+    if let VaultCommand::Check(args) = action {
+        return vault_check::run(args, format);
+    }
     let vault_dir = paper::vault_dir();
     let vault = Vault::open(&vault_dir)
         .with_context(|| format!("failed to open vault at {}", vault_dir.display()))?;
@@ -274,7 +297,28 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                 .map(|(id, _)| id);
             let results = vault.verify_all(filter.as_ref())?;
             emit_verify(format, &results)?;
-            let failed = results.iter().filter(|r| !r.ok).count();
+            let series = |r: &VerifyResult| (r.segment.instrument.clone(), r.segment.kind);
+            let kept: Vec<_> = results.iter().filter(|r| r.newer).map(series).collect();
+            let newer = kept.len();
+            let damaged = results.iter().filter(|r| !r.ok && !r.newer);
+            // Loading or downloading a series again would replace its newer files too.
+            let (later, now): (Vec<_>, Vec<_>) = damaged.partition(|r| kept.contains(&series(r)));
+            let failed = now.len();
+            if newer > 0 {
+                let mut keep = format!(
+                    "{newer} price file(s) are from a newer StockWise; keep them, and update stockwise to read them"
+                );
+                if !later.is_empty() {
+                    keep.push_str(&format!(
+                        ". After that you can repair {} damaged file(s) of the same prices",
+                        later.len()
+                    ));
+                }
+                if failed == 0 {
+                    bail_invalid!("{keep}");
+                }
+                eprintln!("note: {keep}");
+            }
             if *own && failed > 0 {
                 bail!(
                     "{failed} file(s) with your own prices are damaged; load them again with `stockwise vault import` and `--replace`"
@@ -288,6 +332,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             }
             Ok(())
         }
+        VaultCommand::Check(_) => unreachable!("answered above"),
         VaultCommand::Export {
             symbol,
             format: export_fmt,
@@ -471,7 +516,11 @@ async fn backtest(
         .collect();
     // What the symbols alone settle is refused before anything is downloaded.
     let vault = Vault::open(&paper::vault_dir())?;
-    let kind = history::bar_kind(&query.resolution)?;
+    let frame = history::time_frame(&query.resolution)?;
+    let kind = frame.base();
+    for id in &ids {
+        history::ensure_frame(frame, id)?;
+    }
     let market = one_market(&ids, cfg);
     // A name that is no symbol looks like a share in another currency.
     match ids.iter().find(|id| symbols::names_no_market(id)) {
@@ -487,7 +536,7 @@ async fn backtest(
     // The symbols are of one market, but a coin can be quoted in its currency too.
     let starts = ids.iter().map(|id| history::range_of(id, asked).0);
     let first_ns = starts.min().flatten();
-    if kind != SegmentKind::Bars1d {
+    if frame == TimeFrame::M1 {
         eprintln!("warning: annualised ratios (Sharpe, Sortino) assume daily bars, not 1m");
     }
     let mut specs = load_strategies(args, &ids, &cfg.risk)?;
@@ -495,7 +544,7 @@ async fn backtest(
     // strategies start on the day that suits the slowest of them.
     let warmups = specs.iter().map(TomlStrategySpec::warmup_bars);
     let warmup = warmups.max().unwrap_or(0);
-    let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
+    let lead_ns = frame.lead_ns(lead_bars(warmup));
     let router = KeylessRouter::new()?;
     let mut events = Vec::new();
     let mut missing_days = Vec::new();
@@ -506,16 +555,18 @@ async fn backtest(
         let (from_ns, to_ns) = history::range_of(id, asked);
         let (bars, unofficial) = if query.own {
             let (bars, adjusted) = own::load_bars(vault.root(), id, kind, from_ns, to_ns, lead_ns)?;
+            let known = Known::of(frame, None, to_ns).at_the_end_of(&bars);
+            let bars = history::build(frame, bars, known)?;
             not_adjusted.extend((!adjusted).then(|| own::not_adjusted_text(id)));
             (bars, None)
         } else {
-            let loaded = history::load_next(
+            let loaded = history::load_frame(
                 loading.next(id),
                 query.source,
                 &router,
                 &vault,
                 id,
-                kind,
+                frame,
                 from_ns,
                 to_ns,
                 lead_ns,
@@ -524,6 +575,9 @@ async fn backtest(
             symbols::suggest(id, loaded).await?
         };
         unofficial_closes.extend(unofficial);
+        if let Err(why) = frame.check_history(id, &bars, from_ns, warmup) {
+            bail_invalid!("{why}");
+        }
         let asked = bars
             .iter()
             .filter(|b| from_ns.is_none_or(|from| b.open_ts_ns >= from))
@@ -563,7 +617,7 @@ async fn backtest(
     }
     let mut about_references = Vec::new();
     for (spec, name) in specs.iter_mut().zip(args.strategies()) {
-        let (ready, late, about) = references::load(spec.clone(), &router, &vault, kind, &events)
+        let (ready, late, about) = references::load(spec.clone(), &router, &vault, frame, &events)
             .await
             .with_context(|| format!("failed to load strategy `{name}`"))?;
         *spec = ready;
@@ -589,7 +643,7 @@ async fn backtest(
         &router,
         &vault,
         &ids,
-        kind,
+        frame,
         &events,
         replay_cfg.dividends.is_total_return(),
         &mut unofficial_closes,
@@ -608,7 +662,7 @@ async fn backtest(
         let mut output = test_strategy(spec, name, ground, args, index.clone())?;
         output.symbol = symbols.join(",");
         output.source = report::source_name(query, &ids);
-        output.last_bar = report::last_bar(kind, &events);
+        output.last_bar = report::last_bar(frame, &events);
         output.missing_days.clone_from(&missing_days);
         output.unofficial_closes.clone_from(&unofficial_closes);
         output.assessment.warnings.extend(not_adjusted.clone());
@@ -617,7 +671,7 @@ async fn backtest(
     }
     let run = |spec: TomlStrategySpec| -> Result<_> {
         let config = spec.config(&replay_cfg)?;
-        Ok(report::Run::new(args, ids, spec, config, kind, &events))
+        Ok(report::Run::new(args, ids, spec, config, frame, &events))
     };
     if !args.others.is_empty() {
         let cv = if args.cpcv {
@@ -855,7 +909,17 @@ pub async fn run_tui(
             "the desk needs an interactive terminal; use `stockwise watch` to print quotes"
         );
     }
-    let state = desk_state(cfg, symbols)?;
+    let mut state = desk_state(cfg, symbols)?;
+    let mut held_note = None;
+    match broker::quantities(cfg).await {
+        Some(Ok(held)) if !held.is_empty() => state.add_broker_group("OpenAlgo", held),
+        Some(Ok(_)) => held_note = Some("OpenAlgo reports no holdings".to_string()),
+        Some(Err(why)) => held_note = Some(format!("OpenAlgo holdings are not shown: {why}")),
+        None => {}
+    }
+    if let Some(note) = held_note {
+        state.status_line = note;
+    }
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let paper_path = paper::db_path();
     // Ensure default paper cash is seeded before opening the desk.
@@ -918,7 +982,7 @@ pub async fn run_mcp(
         let settings = now.unwrap_or_else(|_| settings.clone());
         Box::pin(async move {
             let compared = super::run_compare::for_ai(&settings, asked).await;
-            compared.map_err(|e| format!("{e:#}"))
+            compared.map_err(|e| super::error::for_ai(&e))
         })
     };
     let mut server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))

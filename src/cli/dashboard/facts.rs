@@ -1,11 +1,12 @@
 //! From the settings and the saved prices to what the dashboard says.
 
 use super::limits::Account;
+use crate::cli::broker::Held;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::exchange_time::local_date;
 use crate::cli::portfolio::{self, MAX_SILENCE_SECS};
 use crate::cli::report::{shell_quote, short};
-use crate::cli::statusbar::{Row, change_pct};
+use crate::cli::statusbar::{Row, change_pct, source_notes};
 use chrono::{DateTime, Local, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -67,6 +68,12 @@ pub(super) struct View {
     pub paper: Account,
     pub test: Option<Tested>,
     pub next: Vec<Next>,
+    /// What the broker holds, apart from everything else here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker: Option<Held>,
+    /// Why prices are not from the source that the user chose.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source_notes: Vec<String>,
 }
 
 /// The last backtest and what to think of it.
@@ -84,6 +91,7 @@ pub(super) struct Sources<'a> {
     /// Why the settings file could not be read; `cfg` is then the last good one.
     pub config_error: Option<String>,
     pub rows: &'a [Row],
+    pub held: Option<&'a Held>,
     pub test: Option<TestFact>,
     pub paper: Account,
     /// No prices have been asked for yet; `rows` are the ones saved last time.
@@ -251,6 +259,8 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         attention,
         paper: from.paper.clone(),
         test,
+        broker: from.held.cloned(),
+        source_notes: source_notes(rows).into_iter().map(String::from).collect(),
     }
 }
 
@@ -372,6 +382,7 @@ fn first_run(moves: &[IndexMove], base: Currency) -> Changes {
             currency: base,
             bars: Vec::new(),
         }],
+        percents: String::new(),
     }
 }
 

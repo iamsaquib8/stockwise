@@ -1,7 +1,7 @@
 //! SQLite WAL catalog indexing instruments and `.swv` segment metadata.
 
 use crate::{SegmentKind, VaultError};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,10 +10,19 @@ use std::path::Path;
 use std::sync::Mutex;
 use stockwise_types::{Dividend, InstrumentId, private_fs};
 
-const SCHEMA_SQL: &str = "
+/// Newest layout of the tables that this version knows, kept in the file as `PRAGMA user_version`.
+/// Catalogs from before it was kept have 0 and the same tables as 1. Raise it only for a change that
+/// an older version would misread, because an older version refuses the file then. A new format of the
+/// `.swv` files is such a change: an older version then stops before it takes in new prices or looks
+/// for damaged files.
+const SCHEMA_VERSION: i64 = 1;
+
+const SETTINGS_SQL: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+";
 
+const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS instruments (
     venue TEXT NOT NULL,
     symbol TEXT NOT NULL,
@@ -75,6 +84,19 @@ CREATE TABLE IF NOT EXISTS listings (
     PRIMARY KEY (venue, symbol)
 );
 ";
+
+fn schema_version(conn: &Connection) -> Result<i64, VaultError> {
+    let found = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|err| sqlite_err("read catalog version".to_string(), err))?;
+    if found > SCHEMA_VERSION {
+        return Err(VaultError::NewerCatalog {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(found)
+}
 
 /// Catalog metadata describing a single `.swv` segment file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,22 +165,34 @@ impl Catalog {
     }
 
     fn init(mut conn: Connection, vault_root: Option<&Path>) -> Result<Self, VaultError> {
-        conn.execute_batch(SCHEMA_SQL)
+        // Before anything is changed in it.
+        schema_version(&conn)?;
+        let busy = |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+        private_fs::set_up_sqlite(busy, || conn.execute_batch(SETTINGS_SQL))
+            .map_err(|err| sqlite_err("set up catalog".to_string(), err))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin catalog transaction".to_string(), err))?;
+        // Again, now that no other program can convert it: a newer one may just have.
+        let found = schema_version(&tx)?;
+        tx.execute_batch(SCHEMA_SQL)
             .map_err(|err| sqlite_err("initialize catalog schema".to_string(), err))?;
-        Self::migrate_segment_scales(&mut conn, vault_root)?;
+        Self::migrate_segment_scales(&tx, vault_root)?;
+        if found < SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(|err| sqlite_err("write catalog version".to_string(), err))?;
+        }
+        tx.commit()
+            .map_err(|err| sqlite_err("commit catalog transaction".to_string(), err))?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
     fn migrate_segment_scales(
-        conn: &mut Connection,
+        tx: &Connection,
         vault_root: Option<&Path>,
     ) -> Result<(), VaultError> {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| sqlite_err("begin scale migration transaction".to_string(), err))?;
-
         let columns: Vec<String> = {
             let mut stmt = tx
                 .prepare("PRAGMA table_info(segments)")
@@ -265,8 +299,6 @@ impl Catalog {
             }
         }
 
-        tx.commit()
-            .map_err(|err| sqlite_err("commit scale migration transaction".to_string(), err))?;
         Ok(())
     }
 
@@ -830,7 +862,6 @@ struct RawSegmentRow {
     updated_at_ns: i64,
 }
 
-/// Name of a series' dividends in the `coverage` table.
 fn delete_series(
     conn: &Connection,
     instrument: &InstrumentId,
@@ -852,6 +883,7 @@ fn delete_series(
     Ok(())
 }
 
+/// Name of a series' dividends in the `coverage` table.
 fn dividend_kind(kind: SegmentKind) -> String {
     format!("{}:dividends", kind.as_str())
 }
@@ -1007,9 +1039,19 @@ fn read_segment_header_scales(
 }
 
 pub(crate) fn sqlite_err(context: String, err: rusqlite::Error) -> VaultError {
+    let damaged = matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    );
+    let hint = if damaged {
+        ". The list of the saved prices, `catalog.db` in the vault folder, is damaged. Move it to another folder; prices \
+         are then downloaded again when they are needed"
+    } else {
+        ""
+    };
     VaultError::Sqlite {
         context,
-        message: err.to_string(),
+        message: format!("{err}{hint}"),
     }
 }
 
@@ -1045,6 +1087,17 @@ mod tests {
             byte_len: 592,
             updated_at_ns: 9_999,
         }
+    }
+
+    #[test]
+    fn a_damaged_catalog_says_what_to_do() {
+        let folder = std::env::temp_dir().join(format!("stockwise-catalog-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("catalog.db");
+        std::fs::write(&path, "no database, but longer than nothing").unwrap();
+        let err = Catalog::open(&path).err().unwrap().to_string();
+        assert!(err.contains("Move it to another folder"), "{err}");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -1178,6 +1231,7 @@ mod tests {
         let rows = cat.list_segments(None).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].price_scale, rows[0].qty_scale), (2, 4));
+        assert_eq!(schema_version(&cat.lock_conn().unwrap()), Ok(1));
         drop(cat);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1319,6 +1373,51 @@ mod tests {
         assert_eq!((rows[2].price_scale, rows[2].qty_scale), (5, 6));
         assert_eq!((rows[3].price_scale, rows[3].qty_scale), (5, 6));
         drop(cat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_catalog_of_a_newer_version_is_refused_and_not_changed() {
+        let dir = std::env::temp_dir().join(format!("stockwise-newer-cat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.db");
+        let newer = Connection::open(&path).unwrap();
+        newer
+            .execute_batch("CREATE TABLE brand_new (x); PRAGMA user_version = 2;")
+            .unwrap();
+        let err = Catalog::open(&path).unwrap_err();
+        assert!(
+            matches!(err, VaultError::NewerCatalog { found: 2, .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("update stockwise"), "{err}");
+        let tables: i64 = newer
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tables, 1);
+        drop(newer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn programs_that_create_the_same_catalog_wait_for_each_other() {
+        let name = format!("stockwise-vault-first-open-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        for round in 0..5 {
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("catalog.db");
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        start.wait();
+                        let opened = Catalog::open(&path);
+                        assert!(opened.is_ok(), "round {round}: {opened:?}");
+                    });
+                }
+            });
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

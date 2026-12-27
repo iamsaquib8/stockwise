@@ -1,5 +1,6 @@
 //! Pure application state, sorting, exact `Decimal` P&L helpers, and key handling for the TUI desk.
 
+use crate::search::SearchLine;
 use crate::totals::{FxRates, Totals, comparable_values};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rust_decimal::Decimal;
@@ -78,6 +79,16 @@ impl Account {
             Self::Paper => "Paper",
         }
     }
+}
+
+/// What the user's broker holds, in a group of its own. It is in no total of another group, and never
+/// becomes a holding of the user or of the paper account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerGroup {
+    /// Where it is among the groups.
+    index: usize,
+    /// How many of each share.
+    held: BTreeMap<InstrumentId, Decimal>,
 }
 
 /// Sort order applied to the active watchlist group.
@@ -435,6 +446,8 @@ pub enum DeskCommand {
     SelectInstrument(InstrumentId),
     /// Force an immediate refresh of quotes, bars, and order book.
     RefreshNow,
+    /// Ask whether this share exists. The answer goes to [`DeskState::looked_up`].
+    LookUp(InstrumentId),
 }
 
 /// Complete state snapshot rendered by `crate::ui::draw`.
@@ -495,6 +508,8 @@ pub struct DeskState {
     pub show_paper: bool,
     /// The group made for declared symbols that no other group lists.
     pub holdings_group: Option<usize>,
+    /// The group with the holdings that the user's broker reports.
+    pub(crate) broker: Option<BrokerGroup>,
     /// Most recent persisted paper fills (newest first).
     pub recent_fills: Vec<Fill>,
     /// Active modal order ticket, if opened.
@@ -506,6 +521,14 @@ pub struct DeskState {
     pub fx: FxRates,
     /// Wall-clock time of this frame, from which ages are measured.
     pub now_ns: i64,
+    /// The line to find a share, while it is open. Then every letter goes into it.
+    pub search: Option<SearchLine>,
+    /// What was searched for last, for the next match.
+    pub(crate) last_search: String,
+    /// The share that was asked for with Enter, until another key is pressed.
+    pub(crate) looking_for: Option<InstrumentId>,
+    /// The group with the shares that were looked up.
+    pub(crate) found_group: Option<usize>,
     /// Signal for the runner event loop to exit cleanly.
     pub should_quit: bool,
 }
@@ -542,12 +565,45 @@ impl DeskState {
             declared_positions: Vec::new(),
             show_paper: false,
             holdings_group: None,
+            broker: None,
             recent_fills: Vec::new(),
             order_ticket: None,
             order_sizes: BTreeMap::new(),
             fx: FxRates::default(),
             now_ns: 0,
+            search: None,
+            last_search: String::new(),
+            looking_for: None,
+            found_group: None,
             should_quit: false,
+        }
+    }
+
+    /// Show what the broker holds as the last group, called `name`.
+    pub fn add_broker_group(&mut self, name: &str, held: Vec<(InstrumentId, Decimal)>) {
+        let ids = held.iter().map(|(id, _)| id.clone()).collect();
+        self.broker = Some(BrokerGroup {
+            index: self.groups.len(),
+            held: held.into_iter().collect(),
+        });
+        self.groups.push(WatchGroupState::new(name, ids));
+        self.sync_positions();
+    }
+
+    /// Whether the active group is that of the broker.
+    #[must_use]
+    pub fn at_broker(&self) -> bool {
+        self.broker
+            .as_ref()
+            .is_some_and(|b| b.index == self.active_group)
+    }
+
+    /// Whose quantities and values are on screen.
+    #[must_use]
+    pub fn holder(&self) -> &str {
+        match self.active_group_state().filter(|_| self.at_broker()) {
+            Some(group) => &group.name,
+            None => self.account().label(),
         }
     }
 
@@ -646,6 +702,14 @@ impl DeskState {
     /// Value and unrealized P&L of the active group, by currency.
     #[must_use]
     pub fn totals(&self) -> Totals {
+        if self.at_broker() {
+            // The broker does not say what a share cost, which leaves no value out.
+            let mut rows: Vec<WatchRow> = self.active_rows().into_iter().cloned().collect();
+            for row in &mut rows {
+                row.unrealized_pnl = row.market_value.map(|_| Decimal::ZERO);
+            }
+            return Totals::of(&rows, &self.fx, self.currency, self.now_ns);
+        }
         Totals::of(self.active_rows(), &self.fx, self.currency, self.now_ns)
     }
 
@@ -887,7 +951,12 @@ impl DeskState {
         unlisted.retain(|row| self.is_open(&row.instrument));
         for position in &self.paper_positions {
             let id = &position.instrument;
-            let known = self.groups.iter().any(|g| g.symbols.contains(id))
+            let broker = self.broker.as_ref().map(|b| b.index);
+            let own = self.groups.iter().enumerate();
+            let mut own = own
+                .filter(|(n, _)| Some(*n) != broker)
+                .map(|(_, group)| group);
+            let known = own.any(|g| g.symbols.contains(id))
                 || unlisted.iter().any(|row| row.instrument == *id);
             if !known && self.is_open(id) {
                 unlisted.push(WatchRow::new(id.clone()));
@@ -904,6 +973,20 @@ impl DeskState {
             row.apply_position(held.get(&row.instrument));
             if unusable.contains(&row.instrument) {
                 row.leave_unvalued();
+            }
+        }
+        if let Some(broker) = &self.broker
+            && let Some(group) = self.groups.get_mut(broker.index)
+        {
+            for row in &mut group.rows {
+                row.apply_position(None);
+                row.qty = broker
+                    .held
+                    .get(&row.instrument)
+                    .copied()
+                    .unwrap_or_default();
+                row.held = !row.qty.is_zero();
+                row.recompute_metrics();
             }
         }
         self.select(selected.as_ref());
@@ -1029,6 +1112,11 @@ impl DeskState {
         if self.order_ticket.is_some() {
             return self.handle_ticket_key(key);
         }
+        // Whoever goes on is not moved to the share when the answer comes.
+        self.looking_for = None;
+        if self.search.is_some() {
+            return self.handle_search_key(key);
+        }
         // What was said about the last key does not belong to this one.
         self.status_line.clear();
 
@@ -1101,6 +1189,10 @@ impl DeskState {
             KeyCode::Char('a') | KeyCode::Char('A') => self.toggle_account(),
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 self.open_order_ticket();
+                None
+            }
+            KeyCode::Char('/') => {
+                self.open_search();
                 None
             }
             KeyCode::Char('!') => {
@@ -1230,6 +1322,64 @@ mod tests {
     }
 
     /// 15 AAPL declared at 150 and 20 on paper at 180, now 200; 5 MSFT on paper only.
+    #[test]
+    fn what_the_broker_holds_is_in_a_group_of_its_own() {
+        let ids = |raw: &[&str]| raw.iter().map(|s| s.parse().unwrap()).collect::<Vec<_>>();
+        let groups = vec![WatchGroupState::new("core", ids(&["SBIN.NS"]))];
+        let mut state = DeskState::new(groups, Currency::INR, 1000);
+        // The paper account has a share that only the broker's group lists.
+        let mut paper = Position::new("INFY.NS".parse().unwrap(), Currency::INR, Decimal::ONE);
+        paper.lots.push(stockwise_types::Lot {
+            qty: stockwise_types::Qty::new(dec!(1)),
+            unit_cost: Price::try_new(dec!(1000)).unwrap(),
+            fee: Decimal::ZERO,
+            opened_ts_ns: 0,
+        });
+        state.paper_positions.push(paper);
+        let held = vec![
+            ("SBIN.NS".parse().unwrap(), dec!(7)),
+            ("INFY.NS".parse().unwrap(), dec!(3)),
+        ];
+        state.add_broker_group("OpenAlgo", held);
+        for row in state.rows_mut() {
+            row.last = Some(Price::try_new(dec!(100)).unwrap());
+        }
+        state.sync_positions();
+
+        // The user's own group shows nothing of it, and neither does its total.
+        assert_eq!(
+            (state.holder(), state.totals().by_currency.len()),
+            ("Paper", 0)
+        );
+        assert!(state.sorted_rows().iter().all(|row| !row.held));
+        assert!(state.declared_positions.is_empty());
+        assert_eq!(state.paper_positions[0].net_qty(), dec!(1));
+        assert_eq!(state.unlisted.len(), 1, "the paper share is still listed");
+
+        state.active_group = 1;
+        assert_eq!(state.holder(), "OpenAlgo");
+        let mut shown: Vec<_> = state
+            .sorted_rows()
+            .iter()
+            .map(|r| (r.qty, r.market_value))
+            .collect();
+        shown.sort();
+        assert_eq!(
+            shown,
+            [(dec!(3), Some(dec!(300))), (dec!(7), Some(dec!(700)))]
+        );
+        let totals = state.totals();
+        assert_eq!(
+            (totals.by_currency[0].value, totals.left_out),
+            (dec!(1000), 0)
+        );
+        let screen = crate::render_text(&state, 100, 24);
+        assert!(
+            screen.contains("OpenAlgo") && !screen.contains("P&L "),
+            "{screen}"
+        );
+    }
+
     #[test]
     fn holdings_and_paper_are_never_added_together() {
         let group =

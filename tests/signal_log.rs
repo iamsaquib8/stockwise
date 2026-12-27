@@ -1,8 +1,13 @@
-//! `signal list` of the real program, on a log with made-up signals. Offline.
+//! `signal list` and the messages of `signal check` of the real program. Offline, with made-up signals
+//! and a target on this computer.
 #![cfg(unix)]
 
+mod offline;
+
+use offline::offline;
 use rust_decimal::Decimal;
 use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use stockwise_engine::{Answer, LogEntry, SignalLog, resolve_strategy_spec};
@@ -25,17 +30,21 @@ impl Folder {
         Self(folder)
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_stockwise"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
+        command
             .args(args)
             .current_dir(&self.0)
             .env("HOME", &self.0)
             .env("STOCKWISE_DATA_DIR", self.0.join("data"))
             // CI forces colour for the whole test run.
             .env_remove("CLICOLOR_FORCE")
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap()
+            .env("NO_COLOR", "1");
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -124,7 +133,88 @@ fn no_command_changes_or_deletes_a_signal() {
         .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(names, ["check", "list", "help"]);
+    assert_eq!(names, ["check", "list", "score", "help"]);
+}
+
+/// A target on this computer: its address, and the bodies of what arrives.
+fn target() -> (String, std::sync::mpsc::Receiver<Value>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let (send, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = BufReader::new(socket.unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            while socket.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).unwrap();
+            send.send(serde_json::from_slice(&body).unwrap()).unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            socket.get_mut().write_all(answer).unwrap();
+        }
+    });
+    (url, seen)
+}
+
+/// Without a connection there is no answer, which is told like a change: once, and never as a signal.
+#[test]
+fn a_message_goes_out_only_with_the_option() {
+    let folder = Folder::new("tell");
+    let (url, seen) = target();
+    std::fs::write(folder.0.join("stockwise.toml"), "notify = [\"webhook\"]\n").unwrap();
+    let check = |more: &[&str]| {
+        let args = ["signal", "check", "sma-cross", "--symbols", "AAPL"];
+        let mut command = folder.command(&[&args[..], more].concat());
+        let command = offline(&mut command).env("STOCKWISE_ALERT_WEBHOOK", &url);
+        let out = command.output().unwrap();
+        // No share has an answer.
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    check(&[]);
+    assert!(seen.try_recv().is_err());
+
+    let said = check(&["--tell-changes"]);
+    assert!(
+        said.contains("note: the changes were sent to webhook"),
+        "{said}"
+    );
+    let message = seen.try_recv().unwrap();
+    assert_eq!(message["event"], "signals_changed");
+    let text = message["message"].as_str().unwrap();
+    assert!(
+        text.contains("NO ANSWER for AAPL: prices could not be loaded"),
+        "{text}"
+    );
+    assert!(!text.contains("ENTER") && !text.contains("EXIT"), "{text}");
+
+    let said = check(&["--tell-changes"]);
+    assert!(said.contains("note: nothing new to tell webhook"), "{said}");
+    assert!(seen.try_recv().is_err());
+}
+
+#[test]
+fn telling_changes_needs_a_target() {
+    let folder = Folder::new("no-target");
+    let args = [
+        "signal",
+        "check",
+        "sma-cross",
+        "--symbols",
+        "AAPL",
+        "--tell-changes",
+    ];
+    let mut command = folder.command(&args);
+    let out = offline(&mut command).output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("`--tell-changes` needs a target"), "{said}");
+    assert_eq!(std::fs::read_dir(folder.0.join("data")).unwrap().count(), 0);
 }
 
 #[test]

@@ -2,11 +2,13 @@
 
 use super::facts::{Market, Next, State, Tested, View};
 use super::limits::{Account, Paper};
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
+use crate::cli::broker::{APART, Held};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::fmt::Write as _;
 use stockwise_engine::insights::{Bar, Curve, Group, Insight, Kind, money, share_text};
+use stockwise_types::Currency;
 
 /// Lines of the attention list shown before "and 2 more".
 const SHOWN: usize = 3;
@@ -50,11 +52,25 @@ pub(super) fn content(view: &View) -> String {
         esc(&view.changes.detail)
     );
     if !moves.is_empty() {
-        let _ = write!(out, "<section class=\"moves\">{moves}</section>");
+        let percents = esc(&view.changes.percents);
+        let _ = write!(
+            out,
+            "<section class=\"moves\">{moves}<p class=\"percents\">{percents}</p></section>"
+        );
     }
     out += "</div></div></div>";
     if view.state != State::FirstRun || !view.attention.is_empty() {
         out += &attention(view);
+    }
+    for note in &view.source_notes {
+        let _ = write!(
+            out,
+            "<div class=\"wrap\"><p class=\"note\">{}.</p></div>",
+            esc(note)
+        );
+    }
+    if let Some(held) = &view.broker {
+        out += &broker(held);
     }
     out += &paper(&view.paper, view.state);
     if let Some(tested) = &view.test {
@@ -137,8 +153,11 @@ fn bar_html(bar: &Bar, group: &Group, scale: &Scale, state: State) -> String {
         None if state == State::Loading => ("<i></i>".into(), "getting price".into()),
         None => ("<i></i>".into(), "left out".into()),
     };
+    let part = bar
+        .pct_of_total
+        .map_or_else(String::new, |p| share_text(p, 1));
     format!(
-        "<li><details data-id=\"bar {0}\"><summary><b>{0}</b>{drawing}<span class=\"amount\">{amount}</span></summary><p>{1}</p></details></li>",
+        "<li><details data-id=\"bar {0}\"><summary><b>{0}</b>{drawing}<span class=\"part\">{part}</span><span class=\"amount\">{amount}</span></summary><p>{1}</p></details></li>",
         esc(&bar.symbol),
         esc(&bar.why)
     )
@@ -206,6 +225,56 @@ fn insight(insight: &Insight) -> String {
         esc(&insight.age),
         esc(&insight.detail)
     )
+}
+
+/// What the broker holds, in a part of its own.
+fn broker(held: &Held) -> String {
+    let mut out = String::from(
+        "<section class=\"broker\"><div class=\"wrap\"><h2>At your broker <em>From OpenAlgo</em></h2>",
+    );
+    let end = "</div></section>";
+    let shares = match &held.shares {
+        Ok(shares) if shares.is_empty() => {
+            return out + "<p>OpenAlgo reports no holdings.</p>" + end;
+        }
+        Ok(shares) => shares,
+        Err(why) => {
+            let _ = write!(out, "<p>Not shown: {}.</p>{end}", esc(why));
+            return out;
+        }
+    };
+    let inr = |amount: Option<Decimal>| {
+        amount.map_or_else(|| "no price".into(), |a| money(a, Currency::INR))
+    };
+    out += "<table><thead><tr><th>Share</th><th>Quantity</th><th>Value</th><th>Of total</th><th>Today</th></tr></thead><tbody>";
+    for (share, part) in shares.iter().zip(held.parts()) {
+        let day = share
+            .day()
+            .map_or_else(String::new, |d| signed(d, &money(d.abs(), Currency::INR)));
+        let _ = write!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{day}</td></tr>",
+            esc(share.id.symbol()),
+            share.qty.normalize(),
+            esc(&inr(share.value())),
+            part.map_or_else(String::new, |p| share_text(p, 1))
+        );
+    }
+    let (value, day, missing) = held.total();
+    let day = day.map_or_else(String::new, |d| signed(d, &money(d.abs(), Currency::INR)));
+    let _ = write!(
+        out,
+        "</tbody><tfoot><tr><td>Together</td><td></td><td>{}</td><td></td><td>{day}</td></tr></tfoot></table>",
+        esc(&money(value, Currency::INR))
+    );
+    if missing > 0 {
+        let _ = write!(out, "<p>Without {missing} that have no price here.</p>");
+    }
+    if let Some(prices) = held.prices(&Local) {
+        let _ = write!(out, "<p>Prices: {}.</p>", esc(&prices));
+    }
+    let _ = write!(out, "<p>{APART}.</p>{end}");
+    out
 }
 
 fn paper(account: &Account, state: State) -> String {

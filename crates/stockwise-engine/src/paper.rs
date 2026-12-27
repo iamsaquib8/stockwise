@@ -22,7 +22,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
+    Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
     Position, Price, Qty, RiskLimits, Side, SplitRatio, private_fs,
 };
 
@@ -261,6 +261,13 @@ fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
     Ok(found)
 }
 
+/// Turn on write-ahead logging, also while another program does the same: with a new account, and with a copy
+/// of one, which is a plain file until it is opened.
+fn set_pragmas(conn: &Connection) -> rusqlite::Result<()> {
+    let busy = |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+    private_fs::set_up_sqlite(busy, || conn.execute_batch(PRAGMAS_SQL))
+}
+
 /// Bring the account to the format of this version. An account of an earlier one is first copied
 /// beside `path`, and without a copy it stays as it is. Returns what to tell the user about it.
 fn prepare_schema(
@@ -274,7 +281,7 @@ fn prepare_schema(
     let mut told = None;
     if schema_version(conn)? < SCHEMA_VERSION {
         if !has_tables(conn)? {
-            conn.execute_batch(PRAGMAS_SQL)?;
+            set_pragmas(conn)?;
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the file while this one waited for the lock.
@@ -307,7 +314,7 @@ fn prepare_schema(
             notice::warn(format!("note: {what}"));
         }
     }
-    conn.execute_batch(PRAGMAS_SQL)?;
+    set_pragmas(conn)?;
     if has_old_names(conn)? {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         merge_names(&tx)?;
@@ -680,9 +687,16 @@ fn load_ledger_from_conn(
         }
     }
 
-    let max_id: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM fills", [], |r| r.get(0))?;
-    let order_count: i64 = conn.query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?;
-    let fill_seq = max_id.max(order_count).max(0) as u64;
+    // The highest number that any order has. Counting orders or fills gives one number twice, because an order can
+    // fill in several parts.
+    let last_number: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(CAST(SUBSTR(venue_order_id, 7) AS INTEGER)), 0)
+         FROM (SELECT venue_order_id FROM orders UNION ALL SELECT venue_order_id FROM fills)
+         WHERE venue_order_id LIKE 'paper-%'",
+        [],
+        |r| r.get(0),
+    )?;
+    let fill_seq = last_number.max(0) as u64;
 
     let fills = load_fills(conn)?;
 
@@ -912,6 +926,20 @@ fn status_of(conn: &Connection, client_order_id: &str) -> Result<Option<String>,
     Ok(status)
 }
 
+/// The next id after `taken` that no order has: `cli-8` after `cli-7`.
+fn next_free_id(conn: &Connection, taken: &str) -> Result<String, EngineError> {
+    let numbered = taken.rsplit_once('-');
+    let numbered = numbered.and_then(|(name, number)| Some((name, number.parse::<u64>().ok()?)));
+    let (name, mut number) = numbered.unwrap_or((taken, 1));
+    loop {
+        number = number.saturating_add(1);
+        let id = format!("{name}-{number}");
+        if status_of(conn, &id)?.is_none() {
+            return Ok(id);
+        }
+    }
+}
+
 /// The fills of an order, the newest first.
 fn fills_of(conn: &Connection, client_order_id: &str) -> Result<Vec<Fill>, EngineError> {
     let mut stmt = conn.prepare(
@@ -928,20 +956,15 @@ fn fills_of(conn: &Connection, client_order_id: &str) -> Result<Vec<Fill>, Engin
     Ok(out)
 }
 
-/// Stored status of an order that has ended, from the last thing that happened to it. One that
-/// traded in part before it was refused is stored as cancelled.
+/// Stored status of an order that has ended, from the last thing that happened to it, also when a part of it
+/// traded before. [`PaperBackplane::outcome`] tells a strategy from this whether to try the rest again.
 fn final_status(events: &[ExecutionEvent], client_order_id: &str) -> &'static str {
     let mut own = events
         .iter()
         .filter(|e| e.client_order_id() == client_order_id);
-    let first = own.next();
-    match own.next_back().or(first) {
+    match own.next_back() {
         Some(ExecutionEvent::Filled(_)) => "filled",
-        Some(ExecutionEvent::Rejected { .. })
-            if !matches!(first, Some(ExecutionEvent::Filled(_))) =>
-        {
-            "rejected"
-        }
+        Some(ExecutionEvent::Rejected { .. }) => "rejected",
         _ => "cancelled",
     }
 }
@@ -1089,6 +1112,8 @@ pub struct PaperBackplane {
     pub(crate) split_unknown: paper_splits::Unknown,
     /// The last split of a share that the sender of an order knows of; see [`Self::expect_split`].
     known_split: Option<(InstrumentId, Option<(i64, SplitRatio)>)>,
+    /// See [`Self::use_free_ids`].
+    free_ids: bool,
     /// See [`Self::format_change`].
     format_change: Option<String>,
     /// See [`Self::take_size_notes`].
@@ -1101,7 +1126,9 @@ type PlainFile = (std::path::PathBuf, Option<FileState>);
 
 /// Open the account at `path` so that nothing can change it, and nothing appears beside it while nobody
 /// writes. Then its state is returned as well: see [`PaperBackplane::is_current`].
-fn read_only_connection(path: &Path) -> Result<(Connection, Option<PlainFile>), EngineError> {
+pub(crate) fn read_only_connection(
+    path: &Path,
+) -> Result<(Connection, Option<PlainFile>), EngineError> {
     // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
     let path = &path.canonicalize().map_err(|source| EngineError::Io {
         path: path.display().to_string(),
@@ -1134,7 +1161,7 @@ fn read_only_connection(path: &Path) -> Result<(Connection, Option<PlainFile>), 
 }
 
 /// `None` while another program has the file open for writing, or when it cannot be read.
-fn file_state(path: &Path) -> Option<FileState> {
+pub(crate) fn file_state(path: &Path) -> Option<FileState> {
     use std::io::Read;
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
@@ -1241,6 +1268,7 @@ impl PaperBackplane {
             told: notice::is_watched(path),
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
+            free_ids: false,
             format_change,
             size_notes: Vec::new(),
         };
@@ -1279,6 +1307,7 @@ impl PaperBackplane {
             told: false,
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
+            free_ids: false,
             format_change: None,
             size_notes: Vec::new(),
         })
@@ -1313,6 +1342,7 @@ impl PaperBackplane {
             told: false,
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
+            free_ids: false,
             format_change: None,
             size_notes: Vec::new(),
         };
@@ -1697,7 +1727,9 @@ impl PaperBackplane {
             quoted,
             now_ns,
         };
-        let (mut events, _) = self.operate(operation, Some(intent), |sim, _, now_ns| {
+        let (mut events, _) = self.operate(operation, Some(intent), |sim, _, now_ns, sent| {
+            let intent = sent.unwrap_or(intent);
+            let client_order_id = intent.client_order_id();
             sim.end_stale_day_orders(today);
             let events = sim.submit_today(intent, now_ns)?;
             let waits = matches!(events[..], [ExecutionEvent::Accepted { .. }]);
@@ -1764,13 +1796,13 @@ impl PaperBackplane {
     /// With `exits_only` only those see them that can do no more than reduce a position.
     pub fn on_volume(
         &mut self,
-        bars: impl IntoIterator<Item = Bar>,
+        bars: impl IntoIterator<Item = impl Into<NewPrice>>,
         exits_only: bool,
         limits: &RiskLimits,
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        let bars = bars.into_iter().map(|bar| MarketEvent::Bar(bar).into());
+        let bars = bars.into_iter().map(Into::into);
         let show = |sim: &mut SimBroker, bars: &[NewPrice], _| sim.count_volume(bars, exits_only);
         self.meet_market(bars.collect(), limits, marks, now_ns, show)
     }
@@ -1804,36 +1836,29 @@ impl PaperBackplane {
             quoted: BTreeSet::new(),
             now_ns,
         };
-        let show = |sim: &mut SimBroker, prices: &[NewPrice], now_ns| Ok(show(sim, prices, now_ns));
+        let show = |sim: &mut SimBroker, prices: &[NewPrice], now_ns, _: Option<&OrderIntent>| {
+            Ok(show(sim, prices, now_ns))
+        };
         let (events, _) = self.operate(operation, None, show)?;
         Ok(events)
     }
 
     /// [`Self::on_market`] for the orders that only reduce a position. The others do not see the
     /// price and go on waiting, whatever `limits` say.
-    pub fn on_market_for_exits(
+    pub fn on_price_for_exits(
         &mut self,
-        event: &MarketEvent,
+        price: &NewPrice,
         limits: &RiskLimits,
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        let price = NewPrice::from(event.clone());
-        self.meet_market(vec![price], limits, marks, now_ns, |sim, _, now_ns| {
-            let (mut out, mut stay) = (Vec::new(), Vec::new());
-            // One at a time: after a fill, the next may no longer be an exit.
-            for waiting in std::mem::take(&mut sim.waiting) {
-                if waiting.order.instrument == *event.instrument() && sim.is_exit(&waiting) {
-                    sim.waiting = vec![waiting];
-                    out.extend(sim.on_market(event, now_ns));
-                    stay.append(&mut sim.waiting);
-                } else {
-                    stay.push(waiting);
-                }
-            }
-            sim.waiting = stay;
-            out
-        })
+        self.meet_market(
+            vec![price.clone()],
+            limits,
+            marks,
+            now_ns,
+            |sim, _, now_ns| sim.on_price_for_exits(price, now_ns),
+        )
     }
 
     /// Say which split of `instrument` was the last, from [`Self::last_split`], when the quantity of the next
@@ -1841,6 +1866,14 @@ impl PaperBackplane {
     /// refused: it is for the old number of shares.
     pub fn expect_split(&mut self, instrument: &InstrumentId, last: Option<(i64, SplitRatio)>) {
         self.known_split = Some((instrument.canonical(), last));
+    }
+
+    /// Say that the ids of the next orders come from the clock. Programs that waited for each other go on in the
+    /// same moment and can read the same time. An id that is taken then becomes the next free one, in the
+    /// transaction that books the order. Without this the order is refused, because it can be a request that was
+    /// sent twice.
+    pub fn use_free_ids(&mut self) {
+        self.free_ids = true;
     }
 
     /// Whether the price given with an order for `instrument` is left over from an earlier session.
@@ -1870,7 +1903,8 @@ impl PaperBackplane {
     ///
     /// Everything happens in one `BEGIN IMMEDIATE` transaction: a second process waits for it and
     /// then sees the orders this one filled as closed, so no order fills twice. When `action`
-    /// fails only the day and the prices given are saved. `submitted` is the intent `action` sends, if any.
+    /// fails only the day and the prices given are saved. `submitted` is the intent to send, if any.
+    /// `action` gets it back, with another id where [`Self::use_free_ids`] asks for one.
     // ponytail: rebuilds positions from every stored fill each time. Store positions once ledgers
     // hold enough fills for that to show.
     fn operate(
@@ -1881,6 +1915,7 @@ impl PaperBackplane {
             &mut SimBroker,
             &[NewPrice],
             i64,
+            Option<&OrderIntent>,
         ) -> Result<Vec<ExecutionEvent>, EngineError>,
     ) -> Result<(Vec<ExecutionEvent>, SimBroker), EngineError> {
         let mut quote_times: Vec<_> = self.quote_times.iter().map(|(i, ts)| (i, *ts)).collect();
@@ -1988,12 +2023,21 @@ impl PaperBackplane {
         sim.current = prices.last().map(|price| price.event.clone());
         sim.waiting = before.iter().map(|(w, _)| w.clone()).collect();
 
-        let duplicate = match submitted {
+        let mut duplicate = match submitted {
             Some(OrderIntent::Submit {
                 client_order_id, ..
             }) => status_of(&tx, client_order_id)?.is_some(),
             _ => false,
         };
+        let mut renamed = submitted.filter(|_| duplicate && self.free_ids).cloned();
+        if let Some(OrderIntent::Submit {
+            client_order_id, ..
+        }) = &mut renamed
+        {
+            *client_order_id = next_free_id(&tx, client_order_id)?;
+            duplicate = false;
+        }
+        let submitted = renamed.as_ref().or(submitted);
         let began = (sim.today.clone(), sim.ledger.today.clone());
         // In this transaction, so that no other program can book one in between.
         let split_since = match (submitted, &self.known_split) {
@@ -2038,7 +2082,7 @@ impl PaperBackplane {
                 reason: "an order with this id already exists".into(),
             }])
         } else {
-            action(&mut sim, &prices, now_ns)
+            action(&mut sim, &prices, now_ns, submitted)
         };
         let events = match acted {
             Ok(events) => events,
@@ -2231,9 +2275,9 @@ impl PaperBackplane {
         let mut events: Vec<_> = fills.into_iter().map(ExecutionEvent::Filled).collect();
         let client_order_id = client_order_id.to_string();
         match status.as_deref() {
-            // What the cash did not pay for was refused.
+            // What the cash did not pay for. An older version saved it as cancelled when a part had filled.
             Some("rejected") => {}
-            Some("cancelled") if !events.is_empty() => {}
+            // By the user, or the rest of an order that the volume cut.
             Some("cancelled") => {
                 events.push(ExecutionEvent::Cancelled { client_order_id });
                 return Ok(events);
@@ -2474,6 +2518,9 @@ impl<'a> PaperBroker<'a> {
             by_clock: !matches!(self.current, Some(MarketEvent::Bar(_))),
             quoted: self.marked.clone(),
             now_ns,
+        };
+        let action = |sim: &mut SimBroker, prices: &[NewPrice], now_ns, _: Option<&OrderIntent>| {
+            action(sim, prices, now_ns)
         };
         let (events, sim) = self.paper.operate(operation, submitted, action)?;
         self.last_prices = sim.last_prices;

@@ -2,12 +2,12 @@
 
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use stockwise_bus::EventEnvelope;
+use stockwise_bus::{EventEnvelope, SimulatedClock};
 use stockwise_engine::benchmark::assess;
 use stockwise_engine::{
-    CostModel, DividendSet, EngineError, FillModel, FillTiming, ReplayConfig, ReplayResult,
-    ShortTerms, Strategy, StrategyContext, TomlStrategySpec, monte_carlo_bootstrap, run_cpcv,
-    run_replay, run_walk_forward,
+    CostModel, DividendSet, EngineError, FillModel, FillTiming, OrderTerms, PortfolioLedger,
+    ReplayConfig, ReplayResult, ShortTerms, SimBroker, Strategy, StrategyContext, TomlStrategySpec,
+    monte_carlo_bootstrap, run_cpcv, run_replay, run_walk_forward, step,
 };
 use stockwise_types::{
     Bar, Currency, Dividend, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
@@ -593,7 +593,8 @@ fn random_orders_never_own_shares_and_never_owe_more_than_the_account() {
         (seed >> 33) as i64 % n
     };
     let (mut sales, mut covers) = (0, 0);
-    for _ in 0..400 {
+    for round in 0..400 {
+        let weekly = round % 2 == 1;
         let names = ["AAPL", "MSFT"];
         let mut price = [dec!(100); 2];
         let (mut events, mut orders) = (Vec::new(), Vec::new());
@@ -603,7 +604,12 @@ fn random_orders_never_own_shares_and_never_owe_more_than_the_account() {
                     |p: Decimal| (p * Decimal::from(80 + below(51)) / dec!(100)).round_dp(2);
                 let open = near(*price);
                 *price = near(open).max(dec!(1));
-                events.push(bar_with(name, day, open.max(dec!(1)), *price, 20_000));
+                let n = if weekly { 7 * day } else { day };
+                let mut event = bar_with(name, n, open.max(dec!(1)), *price, 20_000);
+                if let (true, MarketEvent::Bar(bar)) = (weekly, &mut event) {
+                    bar.close_ts_ns += 4 * DAY_NS;
+                }
+                events.push(event);
                 let kind = [
                     OrderType::Market,
                     OrderType::Limit {
@@ -790,4 +796,227 @@ fn what_cannot_be_is_refused_with_a_reason() {
             .check_symbols()
             .is_ok()
     );
+}
+
+/// The bars of whole weeks, from Monday's open to Friday's close.
+fn weeks(rows: &[(i64, i64)]) -> Vec<MarketEvent> {
+    let week = |((open, close), n): (&(i64, i64), i64)| {
+        let MarketEvent::Bar(day) = bar("AAPL", 7 * n, (*open).into(), (*close).into()) else {
+            unreachable!()
+        };
+        MarketEvent::Bar(Bar {
+            close_ts_ns: day.close_ts_ns + 4 * DAY_NS,
+            ..day
+        })
+    };
+    rows.iter().zip(0..).map(week).collect()
+}
+
+/// A week costs seven nights: four until its close and three over the weekend. Nothing is left out at the end
+/// of the test, and the day of the purchase costs nothing.
+#[test]
+fn weekly_bars_pay_for_every_night_and_for_a_dividend_inside_the_week() {
+    let rows = [(100, 110), (100, 98), (99, 90), (92, 92)];
+    let result = test(&simple("order_qty = \"10\""), &weeks(&rows));
+    assert_eq!(
+        fills(&result),
+        [
+            (7, Sell, dec!(10), dec!(100)),
+            (21, Buy, dec!(10), dec!(92))
+        ]
+    );
+    // 0.1% of the value a night: seven at 98 and seven at 90.
+    assert_eq!(borrow_cost(&result), dec!(6.86) + dec!(6.3));
+    assert_eq!(result.final_equity, dec!(100_080) - dec!(13.16));
+
+    // Still owed at the last close, that week costs its four nights.
+    let open = test(&simple("order_qty = \"10\""), &weeks(&rows[..2]));
+    assert_eq!(borrow_cost(&open), dec!(3.92));
+    assert_eq!(open.final_equity, dec!(100_020) - dec!(3.92));
+
+    // The ex-date is the Wednesday of the week after the sale, and then one of a week that owes nothing.
+    let mut cfg = cfg();
+    cfg.dividends = DividendSet::new(true);
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let paid = |day: i64| Dividend {
+        instrument: id.clone(),
+        ex_ns: open_ns(day),
+        amount: dec!(0.5),
+    };
+    cfg.dividends
+        .add(&id, vec![paid(2), paid(16), paid(23)], true);
+    let result = test_with(&simple("order_qty = \"10\""), &weeks(&rows), &cfg);
+    assert_eq!(result.total_dividends, dec!(-5));
+    assert_eq!(result.final_equity, dec!(100_075) - dec!(13.16));
+}
+
+/// Days and weeks of the same prices: the week cannot know the closes inside it, so only its cost of borrowing
+/// is a little different, and only by what the price moved in it.
+#[test]
+fn a_share_that_stands_still_costs_the_same_in_days_and_in_weeks() {
+    let daily: Vec<_> = (0..26)
+        .filter(|day| day % 7 < 5)
+        .map(|day| {
+            let close = if day == 4 { dec!(110) } else { dec!(100) };
+            bar("AAPL", day, dec!(100), close)
+        })
+        .collect();
+    let hold = simple("order_qty = \"10\"").without_exit();
+    let by_day = test(&hold, &daily);
+    let by_week = test(
+        &hold,
+        &weeks(&[(100, 110), (100, 100), (100, 100), (100, 100)]),
+    );
+    assert_eq!(fills(&by_day), [(7, Sell, dec!(10), dec!(100))]);
+    assert_eq!(fills(&by_week), fills(&by_day));
+    // From Monday of the second week to Friday of the fourth: 18 nights at 1 a night.
+    assert_eq!(borrow_cost(&by_day), dec!(18));
+    assert_eq!(borrow_cost(&by_week), dec!(18));
+    assert_eq!(by_week.final_equity, by_day.final_equity);
+}
+
+/// Hourly bars pay once for a night, however many of them a day has, and the account is judged at each close.
+#[test]
+fn hourly_bars_pay_once_a_night_and_are_judged_each_hour() {
+    let hour_ns = DAY_NS / 24;
+    let hours = |rows: &[(i64, i64, i64, i64)]| -> Vec<MarketEvent> {
+        let one = |(day, hour, open, close): &(i64, i64, i64, i64)| {
+            let MarketEvent::Bar(whole) = bar("AAPL", *day, (*open).into(), (*close).into()) else {
+                unreachable!()
+            };
+            let open_ts_ns = whole.open_ts_ns + hour * hour_ns;
+            MarketEvent::Bar(Bar {
+                open_ts_ns,
+                close_ts_ns: open_ts_ns + hour_ns - 1,
+                ..whole
+            })
+        };
+        rows.iter().map(one).collect()
+    };
+    // Sold in the second hour of Thursday and bought back on Monday morning.
+    let result = test(
+        &simple("order_qty = \"10\""),
+        &hours(&[
+            (3, 0, 100, 110),
+            (3, 1, 100, 100),
+            (3, 2, 100, 102),
+            (4, 0, 100, 100),
+            (4, 1, 100, 90),
+            (7, 0, 95, 95),
+            (7, 1, 95, 95),
+        ]),
+    );
+    assert_eq!(
+        fills(&result),
+        [(3, Sell, dec!(10), dec!(100)), (7, Buy, dec!(10), dec!(95))]
+    );
+    // One night at 102 and three at 90.
+    assert_eq!(borrow_cost(&result), dec!(1.02) + dec!(2.7));
+
+    // At 165 the account cannot cover 900 shares. Daily bars would only show it at the end of the day.
+    let hold = simple("order_qty = \"900\"").without_exit();
+    let result = test(
+        &hold,
+        &hours(&[
+            (0, 0, 100, 110),
+            (0, 1, 100, 100),
+            (0, 2, 150, 165),
+            (0, 3, 166, 120),
+            (0, 4, 120, 120),
+        ]),
+    );
+    assert_eq!(
+        fills(&result)[1],
+        (0, Buy, dec!(900), dec!(166)),
+        "at the open of the next hour"
+    );
+    assert_eq!(borrow_cost(&result), dec!(0));
+}
+
+/// Holidays can leave one trading day of a week. Its bar has no night inside, and the nights until the next one
+/// count from that day.
+#[test]
+fn a_week_with_one_trading_day_pays_for_the_nights_after_it() {
+    let mut events = weeks(&[(100, 110)]);
+    // Only the Wednesday of the second week, and then whole weeks again.
+    events.push(bar("AAPL", 9, dec!(100), dec!(98)));
+    for (monday, open, close) in [(14, 99, 90), (21, 92, 92)] {
+        let MarketEvent::Bar(day) = bar("AAPL", monday, open.into(), close.into()) else {
+            unreachable!()
+        };
+        events.push(MarketEvent::Bar(Bar {
+            close_ts_ns: day.close_ts_ns + 4 * DAY_NS,
+            ..day
+        }));
+    }
+    let result = test(&simple("order_qty = \"10\""), &events);
+    assert_eq!(
+        fills(&result),
+        [
+            (9, Sell, dec!(10), dec!(100)),
+            (21, Buy, dec!(10), dec!(92))
+        ]
+    );
+    // Five nights at 98 from Wednesday to Monday, then seven at 90.
+    assert_eq!(borrow_cost(&result), dec!(4.9) + dec!(6.3));
+}
+
+/// `step` gives a broker one week after the other, without the opens that a backtest shows it first.
+#[test]
+fn weeks_bar_by_bar_cost_and_end_the_same_as_in_a_backtest() {
+    let mut cfg = cfg();
+    cfg.dividends = DividendSet::new(true);
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let paid = |day: i64| Dividend {
+        instrument: id.clone(),
+        ex_ns: open_ns(day),
+        amount: dec!(0.5),
+    };
+    // Inside the week of the sale, at the open of the next one, and inside that.
+    let dividends = vec![paid(9), paid(14), paid(16)];
+    cfg.dividends.add(&id, dividends, true);
+    for (qty, rows, forced) in [
+        (10, vec![(100, 110), (100, 98), (99, 90), (92, 92)], 0),
+        // The account is worth too little at the second close and is bought back at the third open.
+        (900, vec![(100, 110), (100, 175), (180, 185), (185, 185)], 1),
+        // A sale that is due in a week that begins with a forced purchase.
+        (
+            900,
+            vec![(100, 110), (100, 175), (180, 110), (110, 90), (90, 90)],
+            1,
+        ),
+    ] {
+        let spec = simple(&format!("order_qty = \"{qty}\""));
+        let events = weeks(&rows);
+        let cfg = spec.config(&cfg).unwrap();
+        let mut ledger = PortfolioLedger::new();
+        ledger.deposit(cfg.initial_cash).unwrap();
+        let terms = OrderTerms::Fixed {
+            currency: Currency::USD,
+            cost_model: Box::new(cfg.cost_model.clone()),
+        };
+        let mut broker = SimBroker::new(ledger, cfg.risk_limits, terms, cfg.fill_timing, true)
+            .unwrap()
+            .with_dividends(&cfg.dividends.dividends)
+            .with_fill_model(cfg.fill_model, &[])
+            .with_short_terms(cfg.cost_model.short.unwrap());
+        let (mut strategy, mut seq) = (spec.clone().build().unwrap(), 0);
+        let clock = SimulatedClock::new(events[0].ts_ns());
+        for event in &events {
+            clock.advance_to(event.ts_ns()).unwrap();
+            step(strategy.as_mut(), &mut broker, event, &clock, &mut seq).unwrap();
+        }
+        let whole = test_with(&spec, &events, &cfg);
+        let short = broker.short_summary().unwrap().unwrap();
+        assert_eq!(short.borrow_cost, borrow_cost(&whole), "{rows:?}");
+        assert_eq!(short.forced_covers.len(), forced, "{rows:?}");
+        assert_eq!(whole.short.as_ref().unwrap().forced_covers.len(), forced);
+        let paid: Decimal = broker.dividend_payments().iter().map(|p| p.cash).sum();
+        assert_eq!(paid, whole.total_dividends, "{rows:?}");
+        let ledger = stockwise_engine::Broker::ledger(&broker);
+        assert_eq!(ledger.fills, whole.fills, "{rows:?}");
+        let prices = stockwise_engine::Broker::last_prices(&broker);
+        let worth = ledger.equity(Currency::USD, prices).unwrap();
+        assert_eq!(worth, whole.final_equity, "{rows:?}");
+    }
 }

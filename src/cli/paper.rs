@@ -64,10 +64,17 @@ pub(super) fn look_at_account(default_currency: Currency) -> Result<(PaperBackpl
 fn open_account_at(path: &Path, default_currency: Currency) -> Result<PaperBackplane> {
     let mut paper = PaperBackplane::open(path)
         .with_context(|| format!("failed to open paper ledger at {}", path.display()))?;
-    if paper.cash_balances()?.is_empty() {
-        paper.deposit(Money::new(DEFAULT_PAPER_CASH, default_currency))?;
-    }
+    start_with_cash(&mut paper, default_currency)?;
     Ok(paper)
+}
+
+/// Give a new account its starting cash. Another program can do so at the same moment, and the cash must be
+/// there once.
+fn start_with_cash(paper: &mut PaperBackplane, default_currency: Currency) -> Result<()> {
+    if paper.cash_balances()?.is_empty() {
+        paper.ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, default_currency))?;
+    }
+    Ok(())
 }
 
 pub(super) fn new_order_id(prefix: &str) -> String {
@@ -265,6 +272,7 @@ async fn submit(
         waiting::fetch_marks(feed, &held, currency, now_ns, &mut quotes, notes).await?;
     }
     quotes.date_in(paper);
+    paper.use_free_ids();
     let event = paper.execute_order_with_marks(
         intent,
         reference,
@@ -292,7 +300,7 @@ async fn preview_own_price(
     let (Some(feed), true) = (&ctx.router, ctx.paper_db_path.exists()) else {
         return Ok(None);
     };
-    let copy = ScratchLedger::of(&ctx.paper_db_path).map_err(anyhow::Error::msg)?;
+    let copy = ScratchLedger::of(&ctx.paper_db_path)?;
     let mut paper = PaperBackplane::open(&copy.path())?;
     if !only_reduces(&paper, id, side, qty)? {
         return Ok(None);
@@ -347,13 +355,13 @@ async fn preview_own_price(
 pub(super) async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPreview> {
     let (outcome, notes) = match preview_own_price(ctx, order).await? {
         Some(found) => found,
-        None => stockwise_mcp::preview_order(ctx, order)
-            .await
-            .map_err(anyhow::Error::msg)?,
+        None => stockwise_mcp::preview_order(ctx, order).await?,
     };
     warn(&notes);
-    if let Ok(ExecutionEvent::Rejected { reason, .. }) | Err(reason) = outcome.verdict {
-        bail_rejected!("order rejected: {reason}");
+    match outcome.verdict {
+        Ok(ExecutionEvent::Rejected { reason, .. }) => bail_rejected!("order rejected: {reason}"),
+        Err(why) => bail_rejected!("order rejected: {why}"),
+        Ok(_) => {}
     }
     let (id, qty) = (&order.instrument, order.qty.as_decimal());
     let price = order.limit.unwrap_or(outcome.reference_price);

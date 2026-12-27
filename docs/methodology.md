@@ -13,7 +13,7 @@ The same input gives the same orders.
 `stockwise signal check` makes each answer in three steps:
 
 1. It updates the daily prices of the share and takes finished days only: those whose session ended at least 20
-   minutes ago, and for coins every day that is over. When the official close is not out yet, it uses Yahoo's last
+   minutes ago, [30 in India](paper.md#the-closing-price-in-india), and for coins every day that is over. When the official close is not out yet, it uses Yahoo's last
    price of that day and says so.
 2. It runs your rule on that one share with the engine of `backtest`: orders fill at the next open, with charges,
    dividends and the volume limit.
@@ -61,6 +61,30 @@ another record.
 
 Each answer is [saved when it is made](commands.md#saved-signals) and is never changed afterwards, not even when a price is corrected later.
 
+### How saved signals are scored
+
+`stockwise signal score` asks whether the days after ENTER were better than ordinary days of the same share.
+
+- **The clock starts at the first open after the signal was saved**, not at the price of the signal, which was gone by
+  then. It ends at the close of the 20th trading day. A check that was made late starts late.
+- **Trading days are those of the index.** So 20 days also pass for a share that was suspended. When it did not trade on
+  the last day, its next price ends the period: nobody could sell before. Shares without an index use their own days.
+- **Splits and dividends.** Both prices are from today's history, which is adjusted for splits, so a split in between
+  changes nothing. A dividend counts when the share was held over the close before the ex-date. The saved price of a
+  signal is only shown, never used.
+- **Ordinary days** are all days since the first check of the share on which no ENTER began, each followed for 20 trading days in the
+  same way. They need no check of their own, because they are about the share and not about the rule. Each
+  share weighs as much as it has ENTER signals. So a share that always rises does not make a rule look good.
+- **The verdict** compares ENTER with ordinary days, both against the index. The difference has to be more than what
+  buying and selling costs, with the charges of `signal check`, for 100,000 or 100 times the price if that is more. The table itself is before costs.
+- **It can still be luck.** 30 signals are not many. Signals of the same weeks overlap and share the same news, so the count
+  proves less than it seems to. That is also why they have to come from at least 10 different days.
+- **It is not the result of your rule.** The rule sells when its own exit says so, and not after 20 days. For that result
+  see the record of `signal check` and the [backtest](backtesting.md).
+- **One signal counts once**, also when its order waited for days because too little was traded.
+- A signal waits until the official close of its last day is out, so that a finished score does not move. A price that
+  the source corrects later can still change it.
+
 ## Money
 
 Prices, quantities, cash and fees use exact decimals. Indicators, chart positions and ratios use
@@ -78,18 +102,27 @@ The model follows the instrument. Percentages are of the order value.
 | `crypto-bps` | Crypto | 10 basis points | 10 basis points |
 | `in-delivery` | NSE/BSE | Brokerage (lower of 20 or 0.1%), STT 0.1% each side, exchange, SEBI, stamp duty, GST 18%, DP charge 15.93 per sell | 5 basis points |
 | `in-intraday` | NSE/BSE with `--intraday` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, exchange, SEBI, stamp duty, GST | 5 basis points |
-| `zerodha-delivery` | NSE/BSE with `charges = "zerodha"`, and `order check` | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
+| `zerodha-delivery` | NSE/BSE with `charges = "zerodha"`, and `order check` | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE, 0.003% from 1 January 2027), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
 | `zerodha-intraday` | The same with `--intraday`, or MIS in `order check` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
-| `groww-delivery` | NSE/BSE with `charges = "groww"` | Brokerage (lower of 20 or 0.1%, at least 5, or 2.5% of an order under 200), STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 23.60 on every sell, or 4.13 under 100 | 5 basis points |
+| `groww-delivery` | NSE/BSE with `charges = "groww"` | Brokerage (lower of 20 or 0.1%, at least 5, or 2.5% of an order under 200), STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE, 0.003% from 1 January 2027), SEBI, stamp duty, GST 18%, depository 23.60 on every sell, or 4.13 under 100 | 5 basis points |
 | `groww-intraday` | The same with `--intraday` | The same brokerage, STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
 
 The Zerodha rates are from [its price list](https://zerodha.com/charges), read on 23 December 2026.
 The Groww rates are from [its price page](https://groww.in/pricing) and a
 [help page](https://groww.in/help/brokerage-and-taxes/charges-for-delivery/what-are-the-different-charges-mentioned-in-the-report),
 read on 26 December 2026. See [what is assumed](#what-is-assumed-for-groww).
-BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST. The symbol does not tell the group, so
-the price lists of brokers always use 0.00375%; `order check` says so. The `in-` models use 0.00297% for
-both exchanges.
+
+**BSE lowers its charge on 1 January 2027**, from 375 to 300 rupees per crore on each side, for groups A, B, E, F,
+FC, G, GC, NS, NT, W and T. This is from
+[BSE's notice 20261217-21](https://www.bseindia.com/downloads/UploadDocs/Notices/20261217-21/20261217-21.pdf) and
+[Zerodha's bulletin](https://zerodha.com/marketintel/bulletin/465704/revision-in-bse-transaction-charges-from-january-1-2027),
+read on 27 December 2026. The day in India on which an order is placed decides, also in a backtest and in `holdings
+returns`. For `run` and a backtest that is the day of the bar on which it was decided. You need not restart anything
+at New Year. An order that already waits then keeps 0.00375%.
+
+Other groups pay more and keep their rates: 0.1% for X, XT and Z and 1% for SS and ST. For ZP, Zerodha's price list says
+0.1% and Groww's 1%. The symbol does not tell the group, so the price lists of brokers always use the lower rate above;
+`order check` says so. The `in-` models use 0.00297% for both exchanges.
 
 ### Your broker's charges
 
@@ -170,8 +203,8 @@ usual move of a bar x square root of (order size / usual volume of a bar)
   markets](https://arxiv.org/abs/1105.1694), Physical Review X 1, 021006 (2011). The law has a
   constant in front; setting it to 1 is our assumption, not a figure from the paper.
 - The usual volume is the average, and the usual move the root mean square of the change from close to
-  close, of the last 20 bars with trading. At the start of the data there can be fewer. Daily and minute
-  bars use the same formula.
+  close, of the last 20 bars with trading. At the start of the data there can be fewer. All
+  bar sizes use the same formula.
 - The size never costs more than half of the price. A limit order pays its limit or better, as before.
 
 **Quantity.** All orders on a bar together get at most 10% of its volume, in whole shares.
@@ -200,6 +233,7 @@ order fills:
 shares owed x close before x borrow_rate / 365 x nights since then
 ```
 
+- On weekly bars the nights inside a week are charged at its close, on the price of that close.
 - A weekend is three nights. The day of the sale and that of the purchase cost nothing by themselves.
 - 100 shares at 50 with a rate of 3.65% cost 0.50 a night.
 - Dividends are charged on the ex-date for the shares owed over the close before.
@@ -226,7 +260,7 @@ the order's currency. Fees count. Deposits do not.
 - A holding is measured from its last price before the day began, so an overnight gap belongs to the
   new day. A position opened today is measured from what it cost.
 - Selling does not change the figure: only what the holding lost today counts.
-- A daily bar counts for the day it opened on.
+- A daily bar counts for the day it opened on. A weekly bar has no days, so its whole move counts.
 - A waiting order can be filled by a bar from yesterday that only arrives today. What it gained
   yesterday does not count today; a loss on it does.
 - For US and Indian shares paper trading takes the start from the venue's previous close, which comes
@@ -270,8 +304,18 @@ as on any other day:
   with crypto only, nobody can know the real day, and the loss is missing from today.
 ## Statistics
 
-- **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every
-  market and bar size. With minute bars the annual figure is therefore not comparable.
+- **Sharpe, Sortino**: from one return per bar, annualised with the number of bars in a year:
+
+  | Bar size | Bars in a year |
+  |---|---|
+  | `1d` and `1m`, every market | 252. With minute bars the annual figure is therefore not comparable |
+  | `1w` | 52 |
+  | `5m` to `1h`, shares | 252 times the bars of a full session, the shorter one at its end included. A session has 6.5 hours in New York, 6.25 in Mumbai and 8.5 in London, so on `1h` that is 7, 7 and 9 bars, and on `5m` 78, 75 and 102 |
+  | `5m` to `1h`, coins | 365 times those of 24 hours |
+
+  The Sharpe ratios of `--walkforward` and `--cpcv` use the same numbers. PSR, the timing score, PBO and the deflated
+  Sharpe work with single bars and need no year. A test of a month says little about a year, whatever the bar
+  size.
 - **PSR**: the probability that the true Sharpe ratio is above zero (Bailey and López de Prado). It is
   in the JSON output only: on random prices that rise 15% a year, about 4 in 10 strategies without
   skill reach 0.95.

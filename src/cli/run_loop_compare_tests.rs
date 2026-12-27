@@ -51,7 +51,7 @@ fn settings(
         params: spec.params_label(),
         size: None,
         symbols: spec.symbols.iter().map(ToString::to_string).collect(),
-        resolution: "1d".into(),
+        resolution: session.frame.unwrap_or(TimeFrame::D1).name().into(),
         risk: limits(),
         once: session.once,
         last_fill: None,
@@ -469,6 +469,9 @@ async fn starts_once_a_day_made_the_same_trades() {
     assert!(list(market, "only_backtest").is_empty(), "{out:#}");
 }
 
+#[path = "new_charge_tests.rs"]
+mod new_charge;
+
 /// Two evenings without a start.
 #[tokio::test(start_paused = true)]
 async fn a_day_that_run_once_missed_is_named_as_late() {
@@ -682,4 +685,69 @@ async fn run_once_pays_the_charges_of_its_settings() {
         market["run"]["charges"], market["backtest"]["charges"],
         "{out:#}"
     );
+}
+
+const QUICK: &str =
+    "name = \"quick\"\nkind = \"sma_cross\"\norder_qty = \"3\"\nfast = 1\nslow = 3\n";
+
+/// The second start of two goes on where the first one stopped.
+async fn compared_by(tag: &str, session: Session1, bars: &[Bar], begin: usize) {
+    let db = Db::new(&format!("compare-{tag}"));
+    let last = bars.len() - 1;
+    let soon = |n: usize| bars[n].close_ts_ns + 2 * MINUTE_NS;
+    let mid = begin + (last - begin) / 2;
+    let first = start(&db, &session, QUICK, soon(begin), soon(mid)).await;
+    let second = start(&db, &session, QUICK, soon(mid), soon(last)).await;
+    let out = compared(&db, vec![first, second], bars);
+    let market = &out["markets"][0];
+    assert_eq!(out["resolution"], session.frame.unwrap().name());
+    assert_eq!(out["bars"], last - begin, "{out:#}");
+    assert_eq!(out["bars_traded"], last - begin, "{out:#}");
+    assert!(market["in_both"].as_u64().unwrap() > 2, "{out:#}");
+    assert_eq!(market["in_both"], db.fills().len(), "{out:#}");
+    assert!(list(market, "only_run").is_empty(), "{out:#}");
+    assert!(list(market, "only_backtest").is_empty(), "{out:#}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hours_are_compared_like_days() {
+    let (minutes, hours) = frames::hourly_days(3);
+    compared_by("hours", frames::by_hour(&minutes), &hours, 4).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn weeks_are_compared_like_days() {
+    let days = frames::weekly_days(60);
+    let weeks = frames::weeks(&days);
+    compared_by("weeks", frames::by_week(&days), &weeks, 3).await;
+}
+
+/// `run` stops on the evening of Thursday, and Friday is a holiday. Nobody can know then that the week is over,
+/// so it is not compared.
+#[tokio::test(start_paused = true)]
+async fn a_week_that_was_not_over_when_run_stopped_is_not_compared() {
+    let mut days = frames::weekly_days(40);
+    let holiday = at("2026-04-03T13:30:00Z");
+    days.retain(|b| b.open_ts_ns != holiday);
+    let weeks = frames::weeks(&days);
+    let short = weeks
+        .iter()
+        .position(|w| w.close_ts_ns < holiday && w.close_ts_ns + 3 * DAY_NS > holiday)
+        .unwrap();
+    let session = frames::by_week(&days);
+    let soon = |n: usize| weeks[n].close_ts_ns + 2 * MINUTE_NS;
+    let count = async |tag: &str, to: i64| {
+        let db = Db::new(&format!("compare-short-week-{tag}"));
+        let past = start(&db, &session, QUICK, soon(1), to).await;
+        let out = compared(&db, vec![past], &weeks);
+        (
+            out["bars"].as_u64().unwrap(),
+            out["bars_traded"].as_u64().unwrap(),
+        )
+    };
+    let whole = u64::try_from(short - 2).unwrap();
+    // The weeks after the start and before the short one, then that one as well.
+    assert_eq!(count("thursday", soon(short)).await, (whole, whole));
+    let saturday = at("2026-04-04T13:00:00Z");
+    assert_eq!(count("saturday", saturday).await, (whole + 1, whole + 1));
 }

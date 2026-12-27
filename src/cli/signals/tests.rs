@@ -2,7 +2,7 @@ use super::prices::{ForSignal, Loaded, Prices, load, plain_error, progress};
 use super::{Request, Row, SignalCommand, check as check_rule, opened_since, output, request};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, json_error};
-use crate::cli::history::{DAY_NS, day_of, warmup_lead_ns};
+use crate::cli::history::{DAY_NS, day_of};
 use crate::cli::{Cli, Command};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Weekday};
@@ -18,9 +18,12 @@ use stockwise_types::{
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::Note;
+use stockwise_venues::history::warmup_lead_ns;
 use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 mod saved;
+mod scored;
+mod told;
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const WARMUP: usize = 10;
@@ -477,7 +480,7 @@ async fn an_index_keeps_the_days_of_its_own_market() {
 }
 
 #[tokio::test]
-async fn a_day_is_finished_twenty_minutes_after_the_close() {
+async fn a_day_is_finished_some_minutes_after_the_close() {
     let bars = [
         days("INFY.NS", "2026-03-05"),
         days("^NSEI", "2026-03-05"),
@@ -486,10 +489,11 @@ async fn a_day_is_finished_twenty_minutes_after_the_close() {
         days("^SP500TR", "2026-03-05"),
         days("BTC-USD", "2026-03-05"),
     ];
-    // India closes at 10:00 UTC and New York at 21:00.
+    // India closes at 10:00 UTC, with an auction until 10:15, and New York at 21:00.
     for (n, (symbol, index, now, last)) in [
         ("INFY.NS", "^NSEI", "2026-03-05T10:05:00Z", "2026-03-04"),
-        ("INFY.NS", "^NSEI", "2026-03-05T10:25:00Z", "2026-03-05"),
+        ("INFY.NS", "^NSEI", "2026-03-05T10:29:00Z", "2026-03-04"),
+        ("INFY.NS", "^NSEI", "2026-03-05T10:31:00Z", "2026-03-05"),
         ("AAPL", "^GSPC", "2026-03-05T21:05:00Z", "2026-03-04"),
         ("AAPL", "^GSPC", "2026-03-05T21:25:00Z", "2026-03-05"),
     ]
@@ -1181,6 +1185,24 @@ async fn a_signal_pays_the_charges_of_the_chosen_broker() {
         }
         // Zerodha's list is for India only.
         assert_eq!(all[0] == all[1], symbol == "AAPL", "{symbol}: {all:?}");
+    }
+}
+
+/// The session of 1 January opens in Sydney at 23:00 UTC on 31 December.
+#[tokio::test]
+async fn a_test_in_sydney_begins_on_the_first_day_asked_for() {
+    let vault = TempVault::new("sydney-start");
+    let bars = [
+        ending("BHP.AX", "2026-03-04", &rising(3)),
+        ending("^AXJO", "2026-03-04", &[]),
+        ending("INFY.NS", "2026-03-04", &rising(3)),
+        ending("^NSEI", "2026-03-04", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    for row in rows(&feed, &vault, RULE, &["BHP.AX", "INFY.NS"]).await {
+        let first_ns = row.signal.unwrap().first_ns;
+        let day = stockwise_bus::hours::session_date(&row.id, first_ns);
+        assert_eq!(day.to_string(), FROM, "{}", row.id);
     }
 }
 

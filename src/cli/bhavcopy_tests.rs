@@ -6,14 +6,14 @@ const HOLIDAY: &str = "2024-07-17";
 const SATURDAY_SESSION: &str = "2024-07-20";
 const EX_DATE: &str = "2024-07-15";
 
-fn day(raw: &str) -> NaiveDate {
+pub(super) fn day(raw: &str) -> NaiveDate {
     raw.parse().unwrap()
 }
 
 /// An invented exchange with one bonus of 1:1, a holiday and a Saturday session.
 #[derive(Default)]
-struct Exchange {
-    requests: Vec<String>,
+pub(super) struct Exchange {
+    pub(super) requests: Vec<String>,
     /// Answer this status to every request after so many.
     fail_after: Option<(usize, &'static str)>,
     /// The bundle whose corporate-action list is empty.
@@ -46,7 +46,7 @@ fn session_before(d: NaiveDate) -> NaiveDate {
 }
 
 /// A zip archive holding `text` uncompressed.
-fn zip(name: &str, text: &str) -> Vec<u8> {
+pub(super) fn zip(name: &str, text: &str) -> Vec<u8> {
     let u32s = |n: usize| u32::try_from(n).unwrap().to_le_bytes();
     let mut shared = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     shared.extend(stockwise_vault::crc32(text.as_bytes()).to_le_bytes());
@@ -115,7 +115,7 @@ fn answer(path: &str) -> Option<Vec<u8>> {
     Some(zip("prices.csv", &text))
 }
 
-async fn serve(exchange: Exchange) -> (BhavcopyClient, Arc<Mutex<Exchange>>) {
+pub(super) async fn serve(exchange: Exchange) -> (BhavcopyClient, Arc<Mutex<Exchange>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let shared = Arc::new(Mutex::new(exchange));
@@ -162,10 +162,10 @@ async fn serve(exchange: Exchange) -> (BhavcopyClient, Arc<Mutex<Exchange>>) {
     (BhavcopyClient::with_base(&base).unwrap(), shared)
 }
 
-struct TempVault(PathBuf, Vault);
+pub(super) struct TempVault(PathBuf, pub(super) Vault);
 
 impl TempVault {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "stockwise-bhavcopy-{name}-{}-{}",
             std::process::id(),
@@ -184,6 +184,16 @@ impl Drop for TempVault {
 
 fn acme() -> InstrumentId {
     "ACME.NS".parse().unwrap()
+}
+
+fn acme_actions(store: &Store, bars: &[Bar]) -> Result<Listed> {
+    let part = Part {
+        symbol: "ACME".into(),
+        raw: "NSE-RAW:ACME.NS".parse().unwrap(),
+        first: day("2010-01-01"),
+        last: day("2100-01-01"),
+    };
+    stored_actions(store, DayFile::NseShares, &ListedAs::Parts(&[part]), bars)
 }
 
 async fn sync_acme(client: &BhavcopyClient, vault: &Vault, from: &str, to: &str) -> Result<Synced> {
@@ -283,7 +293,7 @@ async fn an_empty_action_list_is_replaced_by_the_one_before() {
     let store = Store::new(&vault.1);
     let raw: InstrumentId = "NSE-RAW:ACME.NS".parse().unwrap();
     let bars = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap();
-    let found = stored_actions(&store, "ACME", &bars).unwrap();
+    let found = acme_actions(&store, &bars).unwrap();
     assert_eq!((found.actions.len(), found.unlisted.len()), (1, 0));
     assert_eq!(found.actions[0].ex_date, day(EX_DATE));
     assert!(found.doubts.is_empty(), "the price halved");
@@ -291,7 +301,7 @@ async fn an_empty_action_list_is_replaced_by_the_one_before() {
     for d in store.days(DayFile::NseActions).unwrap() {
         std::fs::remove_file(store.path(DayFile::NseActions, d)).unwrap();
     }
-    let found = stored_actions(&store, "ACME", &bars).unwrap();
+    let found = acme_actions(&store, &bars).unwrap();
     assert!(found.actions.is_empty());
     assert!(found.unlisted.contains(&day(EX_DATE)));
 }
@@ -304,7 +314,7 @@ fn both_lists_around_an_ex_date_count_and_each_action_once() {
         let vault = listed("lists", &days);
         let raw = "NSE-RAW:ACME.NS".parse().unwrap();
         let bars = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap();
-        let found = stored_actions(&Store::new(&vault.1), "ACME", &bars).unwrap();
+        let found = acme_actions(&Store::new(&vault.1), &bars).unwrap();
         assert!(found.unlisted.is_empty());
         (found.actions.len(), found.doubts.len())
     };
@@ -612,6 +622,7 @@ fn flat_bar(id: &InstrumentId, d: NaiveDate, price: Decimal) -> Bar {
     let row = DayRow {
         symbol: "ACME".into(),
         code: String::new(),
+        isin: String::new(),
         open: price,
         high: price,
         low: price,
@@ -656,7 +667,7 @@ async fn a_postponed_split_is_applied_once() {
 fn a_split_that_was_called_off_is_warned_about() {
     let vault = postponed("called-off");
     let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
-    let got = read_adjusted(&vault.1, &wanted, &acme(), 0, i64::MAX).unwrap();
+    let got = read_adjusted(&vault.1, Source::Nse, &wanted, &acme(), 0, i64::MAX).unwrap();
     assert_eq!(got.actions.len(), 2, "both on the 8th");
     assert_eq!(got.warnings.len(), 1, "{:?}", got.warnings);
     assert!(got.warnings[0].contains("2023-03-03"), "{:?}", got.warnings);
@@ -763,7 +774,7 @@ fn a_split_changes_neither_the_volume_limit_nor_the_price_of_size() {
             "{before}"
         );
     }
-    // Prices as traded, as from the BSE files, show a fall that never was, so size costs more.
+    // Prices as traded show a fall that never was, so size costs more.
     let (qty, price) = bought(&raw, 6);
     assert_eq!(qty, dec!(200));
     assert!(price > dec!(101), "{price}");
@@ -844,7 +855,7 @@ fn an_undated_split_warns_the_owner_of_that_share_once() {
         &[(1, price, &odd), (2, price, &odd), (3, price, &[])],
     );
     let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
-    let got = read_adjusted(&vault.1, &wanted, &acme(), 0, i64::MAX).unwrap();
+    let got = read_adjusted(&vault.1, Source::Nse, &wanted, &acme(), 0, i64::MAX).unwrap();
     assert!(got.actions.is_empty());
     assert_eq!(got.warnings.len(), 1, "{:?}", got.warnings);
     assert!(got.warnings[0].contains("CNSLDATNRE1 TO RS10"));

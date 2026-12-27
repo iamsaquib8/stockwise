@@ -369,3 +369,132 @@ async fn trades_saved_while_an_import_waited_are_not_lost() {
     assert!(err.contains("nothing was saved"), "{err}");
     assert_eq!(saved(&folder.0, Broker::Groww).unwrap(), other.merged.all);
 }
+
+/// Made up, in the layout of Zerodha's tradebook.
+fn tradebook(rows: &[&str]) -> String {
+    let head = "symbol,isin,trade_date,exchange,segment,series,trade_type,auction,quantity,price,trade_id,order_id,order_execution_time";
+    format!("{head}\n{}\n", rows.join("\n"))
+}
+
+#[tokio::test]
+async fn overlapping_tradebooks_add_each_trade_of_an_order_once() {
+    let folder = Folder::new("trades-zerodha");
+    let now = on("2026-12-26").and_time(NaiveTime::MIN).and_utc();
+    let now = now.timestamp_nanos_opt().unwrap();
+    let feed = charts().await;
+    let one = "X,INE000A00013,2026-01-05,NSE,EQ,EQ,buy,false,5.000000,100,11,1,2026-01-05T10:00:00";
+    let two = "X,INE000A00013,2026-01-05,NSE,EQ,EQ,buy,false,3.000000,100,12,1,2026-01-05T10:00:00";
+    // Old lines without ids: two equal parts of one order.
+    let old = "X,INE000A00013,2025-01-06,NSE,EQ,EQ,buy,false,1.000000,90,,,";
+    let sale = "X,INE000A00013,2026-02-03,BSE,EQ,A,sell,false,2.000000,60,11,7,2026-02-03T10:00:00";
+    let option = "X26FEB100CE,,2026-01-06,NSE,FO,,buy,false,50,2,9,9,2026-01-06T10:00:00";
+    let first = folder.file(&tradebook(&[old, old, one, two, option]));
+    let first = look(&feed, &folder.0, Broker::Zerodha, &first, now)
+        .await
+        .unwrap();
+    assert_eq!(first.merged.added, 4);
+    let text = preview(&first, Broker::Zerodha);
+    for part in [
+        "Zerodha trades: 4 in the file, from 2025-01-06 to 2026-01-05",
+        "bought 4 times for 980.00 INR",
+        "not shares: 1 in the segment FO",
+        "estimates them with Zerodha's price list",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    save(&folder.0, Broker::Zerodha, &first.merged.all).unwrap();
+
+    let second = folder.file(&tradebook(&[old, old, two, sale]));
+    let second = look(&feed, &folder.0, Broker::Zerodha, &second, now)
+        .await
+        .unwrap();
+    let merged = &second.merged;
+    assert_eq!((merged.added, merged.corrected, merged.kept), (1, 0, 0));
+    assert_eq!(merged.all.len(), 5);
+    // The sale on BSE is of the same share. The splits of X are known: two for one on 2 February.
+    assert!(merged.all.iter().all(|t| t.symbol == "X.NS"));
+    let splits = [split("2026-02-02", 2, 1)];
+    assert_eq!(
+        held(&merged.all, "X.NS", &splits, on("2026-03-01")),
+        dec!(18)
+    );
+    save(&folder.0, Broker::Zerodha, &merged.all).unwrap();
+    assert!(!path(&folder.0, Broker::Groww).exists());
+    let both = super::super::saved_trades(&folder.0).unwrap();
+    assert_eq!((both.len(), both[0].0), (1, Broker::Zerodha));
+}
+
+/// `stockwise holdings trades a.csv --yes & stockwise holdings trades b.csv --yes`: every import that says it
+/// saved something did.
+#[tokio::test]
+async fn of_imports_that_save_at_the_same_moment_none_is_lost() {
+    let folder = Folder::new("trades-at-once");
+    let now = on("2026-12-26").and_time(NaiveTime::MIN).and_utc();
+    let now = now.timestamp_nanos_opt().unwrap();
+    let feed = charts().await;
+    let mut waiting = Vec::new();
+    for number in 0..8 {
+        let file = folder.file(&format!(
+            "Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status\n\
+             X LIMITED,X,INE000A00013,BUY,1,10,NSE,{number},05-01-2026 10:00 AM,Executed\n"
+        ));
+        let found = look(&feed, &folder.0, Broker::Groww, &file, now).await;
+        waiting.push(found.unwrap());
+    }
+    let at_once = std::sync::Barrier::new(waiting.len());
+    let done: Vec<bool> = std::thread::scope(|scope| {
+        let imports: Vec<_> = waiting
+            .iter()
+            .map(|found| {
+                scope.spawn(|| {
+                    at_once.wait();
+                    save_agreed(&folder.0, Broker::Groww, found).is_ok()
+                })
+            })
+            .collect();
+        imports.into_iter().map(|i| i.join().unwrap()).collect()
+    });
+    // They all began with an empty folder, so only the first may write.
+    assert_eq!(done.iter().filter(|saved| **saved).count(), 1);
+    let first = done.iter().position(|saved| *saved).unwrap();
+    assert_eq!(
+        saved(&folder.0, Broker::Groww).unwrap(),
+        waiting[first].merged.all
+    );
+}
+
+#[tokio::test]
+async fn a_trade_from_the_future_is_refused() {
+    let folder = Folder::new("trades-future");
+    let now = on("2026-12-26").and_time(NaiveTime::MIN).and_utc();
+    let file = folder.file(
+        "Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status\n\
+         X LIMITED,X,INE000A00013,BUY,1,10,NSE,1,28-12-2026 10:00 AM,Executed\n",
+    );
+    let feed = charts().await;
+    let now_ns = now.timestamp_nanos_opt().unwrap();
+    let found = look(&feed, &folder.0, Broker::Groww, &file, now_ns).await;
+    let err = found.unwrap_err().to_string();
+    assert!(err.contains("2026-12-28, which is in the future"), "{err}");
+}
+
+/// Trades on BSE were imported first. The holdings then match the share on NSE, by its ISIN of today.
+#[test]
+fn trades_on_bse_belong_to_the_share_that_the_holdings_name_later() {
+    let folder = Folder::new("trades-first");
+    let mut before = trade("2025-01-05", Side::Buy, dec!(10), "X.BO");
+    before.isin = "INE021A01018".into();
+    let after = trade("2026-01-05", Side::Buy, dec!(10), "X.BO");
+    let mut other = trade("2026-01-05", Side::Buy, dec!(1), "X.BO");
+    (other.isin, other.id) = ("INE999Z01018".into(), "other".into());
+    save(&folder.saved(), Broker::Groww, &[before, after, other]).unwrap();
+    let symbols = || -> Vec<String> {
+        let all = super::super::saved_trades(&folder.saved()).unwrap();
+        all[0].1.iter().map(|t| t.symbol.clone()).collect()
+    };
+    assert_eq!(symbols(), ["X.BO"; 3]);
+    let known = BTreeMap::from([("INE021A01026", "X.NS")]);
+    write_json(&folder.saved().join(SYMBOLS), &known).unwrap();
+    // The same letters at another company are another share.
+    assert_eq!(symbols(), ["X.NS", "X.NS", "X.BO"]);
+}

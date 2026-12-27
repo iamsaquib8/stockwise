@@ -385,6 +385,75 @@ async fn try_order(
     (event, notes)
 }
 
+/// Commands that waited for each other go on in the same moment, and a clock that counts microseconds gives some of
+/// them the same time.
+#[test]
+fn commands_that_read_the_same_time_all_place_their_order() {
+    const COMMANDS: usize = 24;
+    let dir = std::env::temp_dir().join(format!("stockwise-same-time-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("paper.db");
+    drop(open_account_at(&path, Currency::USD).unwrap());
+    let now_ns = WallClock::new().now_ns();
+    let coin: InstrumentId = "BTC-USD".parse().unwrap();
+    let at_once = std::sync::Barrier::new(COMMANDS);
+    let command = || {
+        let mut paper = open_account_at(&path, Currency::USD).unwrap();
+        let feed = Feed {
+            quotes: vec![quote(&coin, dec!(100), now_ns)],
+            ..Feed::default()
+        };
+        let intent = OrderIntent::Submit {
+            client_order_id: format!("cli-{now_ns}"),
+            instrument: coin.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        let (cfg, free, mut notes) = (WorkspaceConfig::default(), CostModel::none(), Vec::new());
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(async {
+            let market = OrderType::Market;
+            let price = market_price(&feed, &coin, market, false, now_ns, &mut notes).await;
+            at_once.wait();
+            submit(
+                &feed,
+                &mut paper,
+                &cfg,
+                &intent,
+                &free,
+                price.unwrap(),
+                &mut notes,
+            )
+            .await
+        })
+    };
+    let said: Vec<_> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..COMMANDS).map(|_| scope.spawn(command)).collect();
+        all.into_iter().map(|one| one.join().unwrap()).collect()
+    });
+    // Each command names the order that is in the account.
+    let mut named: Vec<_> = (said.iter())
+        .map(|event| match event {
+            Ok(ExecutionEvent::Filled(fill)) => fill.client_order_id.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    named.sort();
+    let paper = open_account_at(&path, Currency::USD).unwrap();
+    let fills = paper.recent_fills(100).unwrap();
+    let mut booked: Vec<_> = fills.iter().map(|f| f.client_order_id.clone()).collect();
+    booked.sort();
+    assert_eq!(named, booked);
+    booked.dedup();
+    assert_eq!(booked.len(), COMMANDS);
+    drop(paper);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_holding_without_a_current_price_stops_a_buy_that_adds_risk() {
     let mut paper = with_a_gone_holding();
@@ -1047,4 +1116,30 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
         .await
         .unwrap();
     assert_eq!(held(&paper), dec!(10));
+}
+
+/// Two programs open a new account at the same moment: `run` and an AI app, or two scheduled starts.
+#[test]
+fn two_programs_that_create_an_account_give_it_its_cash_once() {
+    let folder = std::env::temp_dir().join(format!("stockwise-cash-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let path = folder.join("paper.db");
+    let programs = 8;
+    let at_once = std::sync::Barrier::new(programs);
+    std::thread::scope(|scope| {
+        for _ in 0..programs {
+            scope.spawn(|| {
+                let mut paper = PaperBackplane::open(&path).unwrap();
+                assert!(paper.cash_balances().unwrap().is_empty());
+                at_once.wait();
+                // The others may have filled the account since it was opened here.
+                start_with_cash(&mut paper, Currency::USD).unwrap();
+            });
+        }
+    });
+    let paper = open_account_at(&path, Currency::USD).unwrap();
+    let cash = [Money::new(DEFAULT_PAPER_CASH, Currency::USD)];
+    assert_eq!(paper.cash_balances().unwrap(), cash);
+    drop(paper);
+    std::fs::remove_dir_all(&folder).unwrap();
 }

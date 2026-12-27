@@ -1,5 +1,6 @@
 //! The page `backtest --report` saves: one file, no scripts, nothing loaded from the network.
 
+use crate::cli::exchange_time::local_date;
 use crate::cli::report::{self, BacktestOutput, GENERATOR, Line, Run};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate};
@@ -10,7 +11,7 @@ use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands, timing_sentence};
 use stockwise_engine::{FillTiming, closed_results};
 use stockwise_types::{Currency, Side};
-use stockwise_venues::{history::unofficial_text, venue_label};
+use stockwise_venues::{TimeFrame, history::unofficial_text, venue_label};
 
 const HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -277,8 +278,7 @@ fn years_table(lines: &[Line<'_>], start: Decimal, run: &Run) -> String {
     for (i, line) in lines.iter().enumerate() {
         let mut ends: BTreeMap<i32, Decimal> = BTreeMap::new();
         for (ts, value) in line.curve {
-            let year = DateTime::from_timestamp_nanos(run.opened(*ts)).year();
-            ends.insert(year, *value);
+            ends.insert(run.year(*ts), *value);
         }
         let mut before = start;
         for (year, end) in ends {
@@ -491,6 +491,10 @@ fn costs_text(run: &Run) -> String {
             parts.push(format!("{name} {pct}%"));
         }
     }
+    if let Some(new) = c.exchange_change {
+        let day = local_date(&run.ids[0], new.from_ns).format("%-d %B %Y");
+        parts.push(format!("exchange charge {}% from {day} on", new.pct));
+    }
     if !c.dp_per_sell.is_zero() {
         parts.push(format!("depository charge {} a sale", c.dp_per_sell));
         if let Some(small) = c.dp_small_sale {
@@ -536,7 +540,7 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
             format!(
                 "{} {} bars from {}, saved in the local vault{}",
                 group_thousands(&output.bars.to_string()),
-                if run.is_daily() { "daily" } else { "1-minute" },
+                run.frame.adjective(),
                 source(run),
                 if output.unofficial_closes.is_empty() {
                     ""
@@ -768,11 +772,16 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
         legend(&names(|l| -l.drawdown_pct)),
         chart("Percent below the previous high", &falls)
     );
-    if run.is_daily() {
+    if run.by_date() {
         let _ = writeln!(
             out,
-            "<section><h2>Return by year</h2>{}<p class=\"soft\">The first and last year can be partial.</p></section>",
-            years_table(&lines, start, run)
+            "<section><h2>Return by year</h2>{}<p class=\"soft\">The first and last year can be partial.{}</p></section>",
+            years_table(&lines, start, run),
+            if run.frame == TimeFrame::W1 {
+                " A year ends with the last week that closed in it."
+            } else {
+                ""
+            }
         );
     }
     let _ = write!(

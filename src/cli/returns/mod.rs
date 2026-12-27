@@ -138,7 +138,7 @@ pub(super) async fn report(
     let imported = holdings::saved_trades(folder)?;
     if imported.is_empty() {
         bail_invalid!(
-            "no trades are saved. Import your broker's file with dated trades first: `stockwise holdings trades FILE --broker groww`"
+            "no trades are saved. Import your broker's file with dated trades first: `stockwise holdings trades FILE --broker groww` (or `zerodha`)"
         );
     }
     let mut saved = Saved::default();

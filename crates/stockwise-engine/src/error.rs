@@ -162,6 +162,19 @@ pub enum EngineError {
         source: toml::de::Error,
     },
 
+    /// The strategy file was written for a newer version.
+    #[error(
+        "the strategy file {path} has format {found}, but this version reads up to {supported}; update stockwise"
+    )]
+    NewerStrategyFile {
+        /// Source file path.
+        path: String,
+        /// Format named in the file.
+        found: i64,
+        /// Newest format this version knows.
+        supported: i64,
+    },
+
     /// Filesystem I/O failure.
     #[error("I/O error on {path}: {source}")]
     Io {
@@ -191,6 +204,17 @@ pub enum EngineError {
         "the signal log has format {found}, but this version reads up to {supported}; update stockwise"
     )]
     NewerSignalLog {
+        /// Format found in the file.
+        found: i64,
+        /// Newest format this version knows.
+        supported: i64,
+    },
+
+    /// The notes of `alert check` were written by a newer version.
+    #[error(
+        "the notes about alerts have format {found}, but this version reads up to {supported}; update stockwise"
+    )]
+    NewerAlertNotes {
         /// Format found in the file.
         found: i64,
         /// Newest format this version knows.
