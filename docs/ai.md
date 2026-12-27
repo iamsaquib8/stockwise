@@ -51,7 +51,8 @@ assistant in the middle of a long run changes the cash and the positions of the 
 - `get_paper_positions` only reads. Waiting orders are not checked and new share splits are not corrected; `as_of`
   and `note` say how old the picture is.
 - `vault_pull`, `run_backtest`, `compare_paper_run`, `check_signals` and a score of saved signals still download prices
-  into your saved price history, because a test needs them. `check_signals` saves nothing in your signal log then.
+  into your saved price history, because a test needs them. `run_backtest` also adds a line to the
+  [list of your backtests](commands.md#tested), so that its tries count. `check_signals` saves nothing in your signal log then.
 
 To go back, connect again without the option. If you connect again for another reason, such as an update, give the option
 again: `connect` says so when an app that could only read gets all tools. To start the server yourself, use `stockwise mcp --read-only`, also with
@@ -112,7 +113,8 @@ to test a `rebalance` file ([baskets](backtesting.md#baskets)). `size` sets the 
 report for each, without its fills, and says how far luck explains the best one. The checks for luck count
 all strategies together.
 
-The numbers are those of `stockwise backtest` for the same strategies, symbols, dates and settings. These
+The numbers are those of `stockwise backtest` for the same strategies, symbols, dates and settings. Each test goes
+into [the list of your backtests](commands.md#tested), and later tests count it. These
 differences are left:
 
 - With too few days for `walkforward`, the answer says so and has the rest of the test.
@@ -139,7 +141,7 @@ of a [strategy file](backtesting.md#strategy-files):
 3. Both answers have the text as `strategy_text`. To use the rule with `stockwise run`, save that as a `.toml` file yourself.
 
 A text can have 16,384 bytes. It is read as settings only: no program runs, it cannot name a file, and StockWise does not
-save the text. A rule can also [sell short](backtesting.md#selling-short), in a backtest only.
+save the text. The [list of your backtests](commands.md#tested) keeps its settings. A rule can also [sell short](backtesting.md#selling-short), in a backtest only.
 
 ### What your rules say today
 

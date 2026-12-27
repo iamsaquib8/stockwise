@@ -45,8 +45,18 @@ pub fn offline(dir: &TempDir) -> McpContext {
             kill_switch_armed: false,
         },
         risk_source: None,
+        test_log: None,
         allow_short: false,
         router: None,
+    }
+}
+
+/// Wait when a new quarter of an hour is about to begin. A share can come back split with it, so a quote from
+/// after that moment is not shown to an order until the next look, and a test of waiting orders would fail.
+async fn clear_of_a_new_quarter() {
+    let since = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() % 900;
+    if since >= 895 {
+        tokio::time::sleep(std::time::Duration::from_secs(901 - since)).await;
     }
 }
 
@@ -55,6 +65,7 @@ pub async fn online(
     dir: &TempDir,
     chart: impl Fn(&str) -> Option<Value> + Send + Sync + 'static,
 ) -> McpContext {
+    clear_of_a_new_quarter().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let chart = Arc::new(chart);

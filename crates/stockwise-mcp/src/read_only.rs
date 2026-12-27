@@ -1,4 +1,4 @@
-//! A connection that can look at everything and change nothing but the saved price history. The paper
+//! A connection that can look at everything and change nothing but the saved price history and the list of tests. The paper
 //! account stays as it is, so an app cannot disturb a strategy that `stockwise run` trades there.
 
 use crate::ToolError;
@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-/// They change the saved price history only, and a test of a strategy needs it. `check_signals` saves no
-/// signal then.
+/// They change the saved price history, and a test of a strategy needs it. `run_backtest` also adds to the list of tests:
+/// one that is not in there would make a later one look better than it is. `check_signals` saves no signal then.
 const DOWNLOADS: [&str; 5] = [
     "vault_pull",
     "run_backtest",

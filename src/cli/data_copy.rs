@@ -17,8 +17,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use stockwise_engine::copy_database;
 use stockwise_engine::returns::plain_name;
+use stockwise_engine::{TestLog, copy_database};
 use stockwise_types::{InstrumentId, private_fs};
 use stockwise_vault::{Catalog, SegmentKind, copy_segments};
 
@@ -272,6 +272,9 @@ impl Draft {
             let files = self.files(folder, "holdings", "json")?;
             self.add("holdings", files);
         }
+        let log = TestLog::beside(&places.account);
+        let log = self.file(log.path(), Path::new("tested.jsonl"))?;
+        self.add("tested", usize::from(log));
         let reports = places.account.with_file_name("reports");
         let reports = self.files(&reports, "reports", "html")?;
         self.add("reports", reports);
@@ -452,6 +455,7 @@ fn human(report: &Report) -> String {
             "saved_signals" => ("saved signals", ""),
             "alert_notes" => ("alerts that were told", ""),
             "holdings" => ("imported holdings and trades", "files"),
+            "tested" => ("list of your backtests", ""),
             "reports" => ("reports", "files"),
             "settings" => ("settings", ""),
             "own_prices" => ("prices from your own files", "series"),

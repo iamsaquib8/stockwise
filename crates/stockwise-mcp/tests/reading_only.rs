@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use stockwise_engine::TestLog;
 use stockwise_mcp::server::DispatchError;
 use stockwise_mcp::{McpContext, StockWiseMcpServer, TOOL_NAMES, staged};
 use stockwise_types::{Bar, InstrumentId, Price};
@@ -165,12 +166,16 @@ async fn the_age_of_an_account_behind_a_link_is_that_of_its_last_change() {
     assert!(note.contains("less than a minute ago"), "{note}");
 }
 
-/// Whatever a tool keeps of its work, such as a list of finished backtests, is a change too.
+/// The list of tests is the one thing beside prices that such an app adds to: a try that is not in there would make a later
+/// one look better than it is.
 #[tokio::test]
-async fn a_finished_backtest_leaves_no_file_but_prices() {
+async fn a_finished_backtest_leaves_only_prices_and_its_line_in_the_list_of_tests() {
     const DAY: i64 = 86_400 * 1_000_000_000;
     let dir = TempDir::new();
-    let ctx = offline(&dir);
+    let ctx = McpContext {
+        test_log: Some(TestLog::beside(&dir.0.join("paper.db"))),
+        ..offline(&dir)
+    };
     let id: InstrumentId = "AAPL".parse().unwrap();
     let bars: Vec<Bar> = (0..90)
         .map(|day| {
@@ -195,8 +200,11 @@ async fn a_finished_backtest_leaves_no_file_but_prices() {
     let answer = answer.unwrap();
     assert_eq!(answer["strategies"].as_array().unwrap().len(), 2);
     let left = std::fs::read_dir(&dir.0).unwrap();
-    let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
-    assert_eq!(left, ["vault"]);
+    let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!(left, ["tested.jsonl", "vault"]);
+    let list = std::fs::read_to_string(dir.0.join("tested.jsonl")).unwrap();
+    assert_eq!(list.lines().count(), 2, "{list}");
 }
 
 #[tokio::test]

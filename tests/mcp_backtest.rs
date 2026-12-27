@@ -242,6 +242,32 @@ fn example(name: &str) -> String {
     file.join(name).to_str().unwrap().into()
 }
 
+/// A signal shows what a rule says. It is no try that a later test has to count.
+#[test]
+fn a_look_at_signals_adds_nothing_to_the_list_of_tests() {
+    let home = Home::new("signals-list");
+    let list = home.vault().with_file_name("tested.jsonl");
+    let mut server = Server::start(&home);
+    let mut call = |name: &str, arguments: Value| {
+        let answer = server.ask(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        assert_ne!(answer["result"]["isError"], true, "{answer}");
+        answer["result"]["structuredContent"].clone()
+    };
+    let checked = call(
+        "check_signals",
+        json!({ "strategy": "sma-cross", "symbols": "AAPL,MSFT" }),
+    );
+    assert_eq!(checked["shares"].as_array().unwrap().len(), 2, "{checked}");
+    call("get_saved_signals", json!({ "score": true }));
+    assert!(!list.exists());
+    let test = json!({ "strategy": "sma-cross", "symbol": "AAPL", "from": FROM, "to": TO });
+    call("run_backtest", test);
+    assert_eq!(std::fs::read_to_string(&list).unwrap().lines().count(), 1);
+}
+
 /// A rule that sells short, as a file for the command and as a text for the AI app.
 #[test]
 fn a_short_rule_from_the_chat_gives_the_numbers_of_the_command() {
@@ -766,4 +792,69 @@ fn bars_of_other_sizes_give_the_numbers_of_the_command() {
         let tool = server.backtest(&sma, options).unwrap_err();
         assert!(tool.contains(why), "{tool}");
     }
+}
+
+#[test]
+fn tests_of_an_ai_app_and_of_the_command_count_together() {
+    let home = Home::new("log");
+    let mut server = Server::start(&home);
+    let options = json!({ "symbol": "AAPL", "qty": "3", "max_volume": "5%" });
+    let tool = server.backtest("breakout", options).unwrap();
+    assert_eq!(tool["tested_before"]["settings"], 0);
+    let cli = home.cli("sma-cross", "AAPL", &[]).unwrap();
+    assert_eq!(cli["tested_before"]["settings"], 1);
+    let both = json!({ "symbol": "AAPL", "compare_with": "rsi-reversion" });
+    let both = server.backtest("breakout", both).unwrap();
+    // `breakout` with another size is another try.
+    assert_eq!(both["tested_before"]["settings"], 2);
+    assert_eq!(both["tested_before"]["tries"], 4);
+
+    let list = home.command().args(["--json", "tested"]).output().unwrap();
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let tests = list["tests"].as_array().unwrap();
+    let by: Vec<&str> = tests.iter().map(|t| t["by"].as_str().unwrap()).collect();
+    assert_eq!(by, ["mcp", "mcp", "cli", "mcp"]);
+    // The command gives what the AI app got.
+    let command = tests[3]["command"].as_str().unwrap();
+    assert!(command.contains("--max-volume 5% --size 3"), "{command}");
+    let words = command.split(' ').skip(1);
+    let again = home.command().arg("--json").args(words).output().unwrap();
+    let again: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again["result"]["fills"], tool["fills"]);
+    assert_eq!(again["result"]["final_equity"], tool["final_equity"]);
+}
+
+/// A rule from the chat has no file, so no command can repeat it. As a file with the same settings it is no other try.
+#[test]
+fn a_rule_from_the_chat_is_in_the_list_without_a_command() {
+    let home = Home::new("log-chat");
+    let mut server = Server::start(&home);
+    let text = "name = 'my rule'\nkind = 'rules'\nsize = '20%'\nentry = ['close > sma(20)']\n\
+                exit = ['close < sma(20)']\n";
+    let tool = server.backtest(text, json!({ "symbol": "AAPL" })).unwrap();
+    assert_eq!(tool["tested_before"]["settings"], 0);
+    let path = home.0.join("mine.toml");
+    std::fs::write(&path, text).unwrap();
+    let cli = home.cli(path.to_str().unwrap(), "AAPL", &[]).unwrap();
+    assert_eq!(cli["tested_before"]["settings"], 0);
+
+    let list = home.command().args(["--json", "tested"]).output().unwrap();
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list["different_settings"], 1, "{list:#}");
+    let [file, chat] = [0, 1].map(|n| &list["tests"][n]);
+    assert!(
+        chat["command"].is_null() && file["command"].is_string(),
+        "{list:#}"
+    );
+    assert!(
+        chat["settings"].as_str().unwrap().contains("sma(20)"),
+        "{chat:#}"
+    );
+    let shown = home.command().arg("tested").output().unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    let words = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("no command, because the rule was only in a chat"),
+        "{shown}"
+    );
 }

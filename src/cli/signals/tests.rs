@@ -1762,3 +1762,19 @@ async fn a_signal_over_more_than_two_years_says_what_to_ask_for() {
     assert!(why.starts_with("prices could not be loaded: Yahoo Finance could not be reached; no"));
     assert!(why.contains(&format!("`--from {oldest}`")), "{why}");
 }
+
+/// So a saved signal can have prices of Massive only through its own share, see `log::keep`.
+#[test]
+fn rules_that_look_at_another_symbol_are_refused_before_any_price_is_loaded() {
+    let file = std::env::temp_dir().join(format!("sw-signal-other-{}.toml", std::process::id()));
+    let text =
+        "name='a'\nkind='rules'\norder_qty='1'\nentry=['close of KO > 1']\nexit=['close < 1']\n";
+    std::fs::write(&file, text).unwrap();
+    let refused = super::rule(file.to_str().unwrap()).unwrap_err();
+    std::fs::remove_file(&file).unwrap();
+    let why = format!("{refused:#}");
+    assert!(
+        why.contains("this command does not load its prices"),
+        "{why}"
+    );
+}
