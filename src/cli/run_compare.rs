@@ -257,7 +257,12 @@ async fn comparison(
     let account = Account::read(&path)?;
     let mut chosen = choose(starts, args, &account)?;
     chosen.notes.extend(charges_note(&chosen, cfg.charges));
-    chosen.pauses = Pauses::beside(&path).of(&chosen.last().settings.name)?;
+    match Pauses::beside(&path).of(&chosen.last().settings.name) {
+        Ok(pauses) => chosen.pauses = pauses,
+        Err(why) => chosen.notes.push(format!(
+            "It is not known when the strategy was paused, so a trade can be missing without a reason: {why:#}"
+        )),
+    }
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
     let loaded = load(&feed, &vault, &chosen, report).await?;

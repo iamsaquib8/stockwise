@@ -97,6 +97,7 @@ fn runs(runs: Vec<Run>) -> Runs {
 fn facts() -> PaperFacts {
     PaperFacts {
         pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: fills(),
         runs: runs(vec![
             on("sma-cross", &["TCS.NS"], "2025-02-01", NOW, &[]),
@@ -478,6 +479,7 @@ async fn early_in_a_month_there_is_no_result_of_the_month_before_in_its_place() 
 async fn a_share_that_is_gone_does_not_stop_the_page() {
     let paper = PaperFacts {
         pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: vec![fill(
             "lost-1",
             "GONE.NS",
@@ -538,6 +540,7 @@ async fn with_nothing_to_report_it_says_how_to_begin() {
 async fn a_strategy_that_waits_for_its_first_trade_is_there() {
     let paper = PaperFacts {
         pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: Vec::new(),
         runs: runs(vec![on("patient", &["TCS.NS"], "2026-11-20", NOW, &[])]),
     };
@@ -643,6 +646,7 @@ async fn half(tag: &str, slow: &'static str) -> Report {
     };
     let paper = PaperFacts {
         pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: vec![fill(
             "rsi-1",
             "INFY.NS",
@@ -725,6 +729,7 @@ async fn a_split_does_not_look_like_a_sale_of_somebody_elses_shares() {
     by_hand.client_order_id = "cli-1700000000000000001".into();
     let paper = PaperFacts {
         pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: vec![
             by_hand,
             fill(
@@ -929,4 +934,27 @@ async fn a_pause_is_named_beside_the_numbers() {
     }
     let other = part(&report, "rsi (INR)").unsure.join(" ");
     assert!(!other.contains("paused"), "{other}");
+}
+
+#[tokio::test]
+async fn a_list_of_pauses_that_cannot_be_read_is_a_note_and_no_error() {
+    let mut paper = facts();
+    paper.pauses_unknown = Some("cannot read paused.json".into());
+    let holdings = folder("paused-unread", &real());
+    let now = ns(day(NOW));
+    let report = build(
+        &Feed::default(),
+        &holdings,
+        &Ok(paper),
+        day("2026-11-01"),
+        now,
+    )
+    .await;
+    std::fs::remove_dir_all(&holdings).unwrap();
+    let report = report.unwrap();
+    let text = part(&report, "sma-cross").unsure.join(" ");
+    assert!(
+        text.contains("not known whether it was paused: cannot read paused.json."),
+        "{text}"
+    );
 }

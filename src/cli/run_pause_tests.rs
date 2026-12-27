@@ -309,34 +309,73 @@ async fn run_once_keeps_to_the_pause_and_still_sells() {
     }
 }
 
-/// The file is damaged, or the pause was saved and the order not cancelled, while a purchase waits.
+/// The pause was saved and the order not cancelled, for example because the command was interrupted.
 #[tokio::test(start_paused = true)]
-async fn a_purchase_that_waits_does_not_fill_after_a_start_that_may_not_buy() {
+async fn a_purchase_that_waits_does_not_fill_at_the_first_start_after_a_pause() {
     let (days, buy, sell) = bought_and_sold();
-    for (n, damaged) in [(0, true), (1, false)] {
-        for once in [false, true] {
-            let db = Db::new(&format!("pause-start-{n}-{once}"));
-            let mut session = Session1::daily(&days);
-            session.once = once;
-            let evening = after(&days, buy - 1) + HOUR_NS;
-            let from = if once { evening } else { after(&days, 5) };
-            session.run(&db, sma(), from, evening + 2 * HOUR_NS).await;
-            assert_eq!(db.open().open_orders().unwrap().len(), 1);
-            if damaged {
-                std::fs::write(db.0.join("paused.json"), "{\"form").unwrap();
-            } else {
-                db.pauses().pause("sma", 1).unwrap();
+    for once in [false, true] {
+        let db = Db::new(&format!("pause-start-{once}"));
+        let mut session = Session1::daily(&days);
+        session.once = once;
+        let evening = after(&days, buy - 1) + HOUR_NS;
+        let from = if once { evening } else { after(&days, 5) };
+        session.run(&db, sma(), from, evening + 2 * HOUR_NS).await;
+        assert_eq!(db.open().open_orders().unwrap().len(), 1);
+        db.pauses().pause("sma", 1).unwrap();
+        // The next start comes when the market has opened: the first thing it does is to fill what waits.
+        let late = days[buy].open_ts_ns + 2 * HOUR_NS;
+        let said = session.run(&db, sma(), late, after(&days, sell - 1)).await;
+        assert_eq!(db.fills(), [], "{once}: {said:#?}");
+        assert_eq!(
+            count(&said, "note: BUY 3 AAPL was cancelled"),
+            1,
+            "{said:#?}"
+        );
+    }
+}
+
+/// Another program can hold the file for a moment. The purchase waits meanwhile, and is not lost.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_purchase_outlives_a_list_that_cannot_be_read_for_a_while() {
+    let (days, buy, _) = bought_and_sold();
+    let want = backtest(sma(), &days);
+    let session = Session1::daily(&days);
+    let open = days[buy].open_ts_ns;
+    // While `run` is on, and for a `run` that is started meanwhile.
+    for restarted in [false, true] {
+        let db = Db::new(&format!("pause-unread-{restarted}"));
+        db.open();
+        let file = db.0.join("paused.json");
+        let first = after(&days, 5);
+        let start = if restarted {
+            session.run(&db, sma(), first, open - HOUR_NS).await;
+            std::fs::write(&file, "{\"form").unwrap();
+            open + 2 * MINUTE_NS
+        } else {
+            first
+        };
+        let pass = async |from: i64, to: i64| {
+            tokio::time::sleep(Duration::from_nanos((to - from).unsigned_abs())).await;
+        };
+        let holding = async {
+            if !restarted {
+                pass(start, open - HOUR_NS).await;
+                std::fs::write(&file, "{\"form").unwrap();
+                pass(open - HOUR_NS, open + 2 * MINUTE_NS).await;
             }
-            // The next start comes when the market has opened: the first thing it does is to fill what waits.
-            let late = days[buy].open_ts_ns + 2 * HOUR_NS;
-            let said = session.run(&db, sma(), late, after(&days, sell - 1)).await;
-            assert_eq!(db.fills(), [], "{n} {once}: {said:#?}");
-            assert_eq!(
-                count(&said, "note: BUY 3 AAPL was cancelled"),
-                1,
-                "{said:#?}"
-            );
-        }
+            pass(open + 2 * MINUTE_NS, open + 10 * MINUTE_NS).await;
+            assert_eq!(db.fills(), [], "it filled while nobody knew");
+            assert_eq!(db.open().open_orders().unwrap().len(), 1);
+            std::fs::remove_file(&file).unwrap();
+        };
+        let (said, ()) = tokio::join!(session.run(&db, sma(), start, after(&days, buy)), holding);
+        let filled = trades(&db.fills(), &days);
+        assert_eq!(filled.len(), 1, "{restarted}: {said:#?}");
+        assert_eq!(
+            (filled[0].0, filled[0].1, filled[0].2),
+            (want[0].0, want[0].1, want[0].2)
+        );
+        assert_eq!(count(&said, "note: `sma` can buy again"), 1, "{said:#?}");
     }
 }
 

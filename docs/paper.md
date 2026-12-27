@@ -430,8 +430,8 @@ drop. A sale that already waits still fills. To sell a share, use `stockwise ord
 rebalances when its next bar has ended, if that was due in the meantime.
 
 `run --status` and the monthly `report` name the pause, and `compare` gives it as the reason of a missing trade. The file is
-`paused.json` beside `paper.db`. When it cannot be read, no strategy buys anything until it can, because nobody
-knows which ones are paused.
+`paused.json` beside `paper.db`. While it cannot be read, no strategy buys anything, because nobody knows
+which ones are paused. Waiting purchases are kept, and can fill once it can be read again.
 
 ### Compare `run` with its backtest
 

@@ -944,8 +944,13 @@ impl RunBroker {
         self.risk_notes.extend(self.risk.refresh());
     }
 
-    /// Read again whether the strategy is paused. While it may not buy, its waiting purchases end, whoever placed
-    /// them. After a new pause, also one that is over already, it hears of those that the command ended.
+    /// Whether nobody knows if the strategy is paused. Purchases wait then, as while the limits are not known.
+    fn pause_unknown(&self) -> bool {
+        self.paused.as_deref().is_some_and(|why| why != PAUSED)
+    }
+
+    /// Read again whether the strategy is paused. While it is, its waiting purchases end. After a new pause, also
+    /// one that is over already, it hears of those that the command ended.
     fn read_pause(&mut self) -> Result<(), EngineError> {
         let (now, last_ns) = self.pauses.look(&self.name);
         if now != self.paused {
@@ -964,9 +969,9 @@ impl RunBroker {
             self.hear_cancelled()?;
             self.last_pause_ns = last_ns;
         }
-        let Some(why) = self.paused.clone() else {
+        if self.paused.is_none() || self.pause_unknown() {
             return Ok(());
-        };
+        }
         let open = self.paper.open_orders()?;
         let waiting = pause::waiting_buys(&self.name, open, self.paper.ledger());
         for order in waiting {
@@ -975,7 +980,7 @@ impl RunBroker {
             self.record(&about, vec![ended]);
             let text = pause::order_text(&order);
             self.risk_notes
-                .push(format!("note: {text} was cancelled, because {why}"));
+                .push(format!("note: {text} was cancelled, because {PAUSED}"));
         }
         Ok(())
     }
@@ -1001,7 +1006,8 @@ impl RunBroker {
     fn waiting_limits(&mut self) -> Result<Option<ForWaiting>, EngineError> {
         self.read_pause()?;
         self.read_limits();
-        let limits = self.risk.for_waiting();
+        let mut limits = self.risk.for_waiting();
+        limits.exits_only |= self.pause_unknown();
         if self.held && !limits.exits_only {
             return Ok(None);
         }
@@ -1841,8 +1847,10 @@ impl Runner<'_> {
     async fn after_sleep(&mut self) -> Result<()> {
         let now_ns = self.clock.now_ns();
         let paused_ns = now_ns - std::mem::replace(&mut self.awake_ns, now_ns);
+        self.broker.read_pause()?;
         self.broker.read_limits();
-        let known_again = self.broker.held && self.broker.risk.unknown().is_none();
+        let known = self.broker.risk.unknown().is_none() && !self.broker.pause_unknown();
+        let known_again = self.broker.held && known;
         if paused_ns > SLEPT_NS || known_again {
             self.catch_up().await?;
         }
@@ -1857,6 +1865,7 @@ impl Runner<'_> {
         // Before a price that came meanwhile fills a purchase.
         self.broker.read_pause()?;
         let about = ordered(&self.broker.paper)?;
+        let pause_unknown = self.broker.pause_unknown();
         let RunBroker {
             paper,
             risk,
@@ -1866,7 +1875,8 @@ impl Runner<'_> {
         } = &mut self.broker;
         let limits = |_: &mut Vec<String>| {
             risk_notes.extend(risk.refresh());
-            let limits = risk.for_waiting();
+            let mut limits = risk.for_waiting();
+            limits.exits_only |= pause_unknown;
             *held = limits.exits_only;
             limits
         };

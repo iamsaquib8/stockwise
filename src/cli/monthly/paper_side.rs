@@ -33,6 +33,8 @@ pub(in crate::cli) struct PaperFacts {
     pub(super) runs: Runs,
     /// When a strategy in `runs` was paused, by its name.
     pub(super) pauses: BTreeMap<String, Vec<Pause>>,
+    /// Why that is not known.
+    pub(super) pauses_unknown: Option<String>,
 }
 
 impl PaperFacts {
@@ -51,9 +53,15 @@ pub(in crate::cli) fn read(account: &Path) -> Result<PaperFacts> {
     let runs = Runs::read(account)?;
     let paused = Pauses::beside(account);
     let of = |name: String| Ok((name.clone(), paused.of(&name)?));
+    let pauses: Result<BTreeMap<_, _>> = runs.names().into_iter().map(of).collect();
+    let (pauses, pauses_unknown) = match pauses {
+        Ok(pauses) => (pauses, None),
+        Err(why) => (BTreeMap::new(), Some(format!("{why:#}"))),
+    };
     let mut facts = PaperFacts {
         fills: fills(account)?,
-        pauses: runs.names().into_iter().map(of).collect::<Result<_>>()?,
+        pauses,
+        pauses_unknown,
         runs,
     };
     facts.forget_lost_runs();
@@ -74,9 +82,12 @@ fn fills(account: &Path) -> Result<Vec<Fill>> {
     anyhow::bail!("another program is changing the paper account right now; try again")
 }
 
-/// Each pause that had begun by the day `until`, in a sentence.
-fn paused_text(pauses: Option<&Vec<Pause>>, until: NaiveDate) -> Vec<String> {
-    let begun = pauses.into_iter().flatten();
+/// Each pause of the strategy `name` that had begun by the day `until`, in a sentence.
+fn paused_text(facts: &PaperFacts, name: &str, until: NaiveDate) -> Vec<String> {
+    if let Some(why) = &facts.pauses_unknown {
+        return vec![format!("It is not known whether it was paused: {why}.")];
+    }
+    let begun = facts.pauses.get(name).into_iter().flatten();
     let begun = begun.filter(|pause| day_of(pause.from_ns) <= until);
     begun
         .map(|pause| {
@@ -319,7 +330,7 @@ pub(super) async fn parts(
         let began = runs.map(|r| r.started).min().filter(|day| *day <= until);
         if let Some(began) = began.filter(|_| strategies.iter().all(|s| s.name != *name)) {
             let mut said = vec![format!("On since {}, with no trade yet.", long_day(began))];
-            said.extend(paused_text(facts.pauses.get(name), until));
+            said.extend(paused_text(facts, name, until));
             let said = said.join(" ");
             parts.push(Part::empty(Kind::Paper, name.clone(), said));
         }
@@ -400,8 +411,7 @@ fn part(
         .iter()
         .map(|l| format!("{} is not in these numbers: {}", l.share, l.why))
         .collect();
-    let paused = facts.pauses.get(&strategy.name);
-    unsure.extend(paused_text(paused, as_of));
+    unsure.extend(paused_text(facts, &strategy.name, as_of));
     unsure.extend(days_note(days.as_ref(), when));
     if changed {
         unsure.push(
