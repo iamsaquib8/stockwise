@@ -21,8 +21,8 @@ use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillTiming, ReplayConfig, TomlStrategySpec,
-    benchmark::assess, benchmark::is_crypto, calendar::bars_per_year, cold_symbols, lead_bars,
-    monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all,
+    benchmark::assess, benchmark::is_crypto, breakdown, calendar::bars_per_year, cold_symbols,
+    lead_bars, monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all,
     run_replay_after, run_walk_forward, split_warmup,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
@@ -680,6 +680,7 @@ async fn backtest(
         let ground = (&earlier[..], &events[..], &replay_cfg);
         let mut output = test_strategy(spec, name, ground, args, index.clone())?;
         output.symbol = symbols.join(",");
+        output.breakdown = breakdown(&output.result, &ids, &events)?;
         output.source = report::source_name(query, &ids, &instead);
         output.instead.clone_from(&instead);
         output.last_bar = report::last_bar(frame, &events);
@@ -810,6 +811,7 @@ fn test_strategy(
         monte_carlo: mc,
         cpcv: cv,
         tested_before: None,
+        breakdown: Default::default(),
         assessment,
     })
 }

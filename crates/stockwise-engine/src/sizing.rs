@@ -4,6 +4,7 @@ use crate::error::EngineError;
 use crate::exits::AtrStop;
 use crate::indicators::AtrState;
 use crate::ledger::PortfolioLedger;
+use crate::reason::Reasons;
 use crate::short::Direction;
 use crate::strategies::event_high_low_close;
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
@@ -360,6 +361,10 @@ impl Strategy for SizedStrategy {
             out.push(intent);
         }
         out
+    }
+
+    fn reasons(&self) -> Reasons {
+        self.inner.reasons()
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {

@@ -266,8 +266,8 @@ fn assert_same(cli: &Value, tool: &Value) {
     let mut want: Map<String, Value> = cli.as_object().unwrap().clone();
     let result = want.remove("result").unwrap();
     want.extend(result.as_object().unwrap().clone());
-    // The tool leaves these out: one is too long for an AI app, the other is `refused` in short.
-    for left_out in ["equity_curve", "reject_reasons"] {
+    // The tool leaves these out: two are too long for an AI app, and the last is `refused` in short.
+    for left_out in ["equity_curve", "breakdown", "reject_reasons"] {
         assert!(want.remove(left_out).is_some(), "{left_out}");
     }
     // The tool does not name the source of its prices and the last bar yet (issue 338).

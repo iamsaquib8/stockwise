@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use stockwise_engine::{
-    DEFAULT_ORDER_QTY, PortfolioLedger, PriceList, TomlStrategySpec, resolve_strategy_spec,
+    DEFAULT_ORDER_QTY, PortfolioLedger, PriceList, Reason, TomlStrategySpec, resolve_strategy_spec,
 };
 use stockwise_types::{InstrumentId, Qty, RiskLimits, Side, private_fs};
 use stockwise_venues::history::now_ns;
@@ -166,6 +166,9 @@ pub(super) struct Asked {
     pub(super) id: String,
     pub(super) symbol: String,
     pub(super) side: Side,
+    /// Why the strategy asked for it. Older versions did not note it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<Reason>,
 }
 
 /// A bar the strategy saw while `run` was on.
@@ -502,7 +505,7 @@ pub(super) fn read_all(dir: &Path) -> Result<Vec<Past>> {
 mod tests {
     use super::*;
     use crate::cli::config::WorkspaceConfig;
-    use stockwise_engine::resolve_strategy_source;
+    use stockwise_engine::{ReasonKind, resolve_strategy_source};
 
     /// What `run` saves when `meanwhile` happens while it loads the prices.
     fn settings_after(strategy: &str, size: Option<&str>, meanwhile: impl FnOnce()) -> Settings {
@@ -542,6 +545,7 @@ mod tests {
                 id: "run-5-sma-cross-1".into(),
                 symbol: "AUTO:AAPL".into(),
                 side: Side::Buy,
+                reason: Some(Reason::new(ReasonKind::Entry, "close > sma(20)")),
             }],
         };
         log.add(&Line::Bar(bar.clone()));
@@ -654,6 +658,7 @@ mod tests {
                     id: "run-1".into(),
                     symbol: id(symbol).to_string(),
                     side: Side::Buy,
+                    reason: None,
                 }],
             }));
         }

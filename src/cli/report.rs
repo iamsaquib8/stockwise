@@ -18,8 +18,8 @@ use stockwise_engine::benchmark::{
     total_return_index,
 };
 use stockwise_engine::{
-    CpcvReport, CpcvTrial, FillModel, FillTiming, MonteCarloSummary, ReplayConfig, ReplayResult,
-    StrategyKind, TestCommand, TestedBefore, TomlStrategySpec, WalkForwardReport,
+    Breakdown, CpcvReport, CpcvTrial, FillModel, FillTiming, MonteCarloSummary, ReplayConfig,
+    ReplayResult, StrategyKind, TestCommand, TestedBefore, TomlStrategySpec, WalkForwardReport,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, StartingCash};
 use stockwise_vault::Vault;
@@ -107,6 +107,8 @@ pub struct BacktestOutput {
     /// several strategies, which are counted together.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tested_before: Option<TestedBefore>,
+    /// Months, shares and falls.
+    pub breakdown: Breakdown,
     #[serde(flatten)]
     pub assessment: Assessment,
 }
@@ -164,6 +166,23 @@ pub struct Run {
     /// Open time of each bar by its close time: fills and equity carry the close, which for a
     /// saved daily bar can already be the next day.
     opens: BTreeMap<i64, i64>,
+    /// The closes of each share by the time their bar opened, in the order of `ids`. Only for a page.
+    pub(super) prices: Vec<(InstrumentId, Vec<(i64, Decimal)>)>,
+}
+
+fn closes(
+    ids: &[InstrumentId],
+    events: &[MarketEvent],
+) -> Vec<(InstrumentId, Vec<(i64, Decimal)>)> {
+    let mut all: BTreeMap<&InstrumentId, Vec<(i64, Decimal)>> = BTreeMap::new();
+    for event in events {
+        if let MarketEvent::Bar(bar) = event {
+            let close = (bar.open_ts_ns, bar.close.as_decimal());
+            all.entry(&bar.instrument).or_default().push(close);
+        }
+    }
+    let mut own = |id: &InstrumentId| (id.clone(), all.remove(id).unwrap_or_default());
+    ids.iter().map(&mut own).collect()
 }
 
 impl Run {
@@ -185,10 +204,14 @@ impl Run {
             .collect();
         Self {
             args: args.clone(),
-            ids,
             spec,
             config,
             frame,
+            prices: match args.report {
+                Some(_) => closes(&ids, events),
+                None => Vec::new(),
+            },
+            ids,
             opens,
         }
     }
@@ -245,10 +268,14 @@ impl Run {
 
     /// The year that the value at the close `ts_ns` belongs to. A week can begin in the year before.
     pub(super) fn year(&self, ts_ns: i64) -> i32 {
-        let close = self.ids.first().filter(|_| self.frame == TimeFrame::W1);
-        close.map_or_else(
-            || DateTime::from_timestamp_nanos(self.opened(ts_ns)).year(),
-            |id| hours::session_date(id, ts_ns).year(),
+        let day_ns = match self.frame {
+            TimeFrame::W1 => ts_ns,
+            _ => self.opened(ts_ns),
+        };
+        // By the day at the exchange, like the months: in Sydney a session opens the evening before in UTC.
+        self.ids.first().map_or_else(
+            || DateTime::from_timestamp_nanos(day_ns).year(),
+            |id| hours::session_date(id, day_ns).year(),
         )
     }
 
