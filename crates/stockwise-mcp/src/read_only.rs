@@ -10,8 +10,14 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 /// They change the saved price history, and a test of a strategy needs it. `run_backtest` also adds to the list of tests:
-/// one that is not in there would make a later one look better than it is.
-const DOWNLOADS: [&str; 3] = ["vault_pull", "run_backtest", "compare_paper_run"];
+/// one that is not in there would make a later one look better than it is. `check_signals` saves no signal then.
+const DOWNLOADS: [&str; 5] = [
+    "vault_pull",
+    "run_backtest",
+    "compare_paper_run",
+    "check_signals",
+    "get_saved_signals",
+];
 
 const POSITIONS: &str = "get_paper_positions";
 
@@ -30,6 +36,13 @@ pub(crate) fn tools() -> Vec<Tool> {
                 let reads = ToolAnnotations::new().read_only(true).destructive(false);
                 tool.annotations = Some(reads.idempotent(true).open_world(false));
                 "Only reads: returns the cash, positions and waiting orders of the paper account as last saved. Waiting orders are not checked against current prices. Say how old it is, see `as_of` and `note`."
+            }
+            "check_signals" => {
+                let mut schema = tool.input_schema.as_ref().clone();
+                let arguments = schema.get_mut("properties").and_then(Value::as_object_mut);
+                arguments.and_then(|arguments| arguments.remove("save"));
+                tool.input_schema = schema.into();
+                "Changes local data: downloads daily prices, then says what a rule that the user chose says about each share after its last finished day: `enter`, `hold`, `exit`, `out` or `no_answer` with the reason, and how the rule did on that share. Use it for questions such as \"what does my rule say today?\". This connection saves no signals. The output of a rule, not advice: never turn it into \"buy\" or \"sell\", and never rank shares by it."
             }
             "get_paper_fills" => {
                 "Only reads: returns saved fills from the paper ledger, optionally for one order_id."
@@ -88,6 +101,8 @@ pub(crate) fn positions(ctx: &McpContext) -> Result<Value, ToolError> {
 
 /// When something was last written to the account at `path`.
 fn last_change(path: &Path) -> Option<i64> {
+    // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
+    let path = &path.canonicalize().ok()?;
     let mut newest = path.as_os_str().to_owned();
     newest.push("-wal");
     let changed = |path: &Path| {

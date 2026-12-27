@@ -242,6 +242,32 @@ fn example(name: &str) -> String {
     file.join(name).to_str().unwrap().into()
 }
 
+/// A signal shows what a rule says. It is no try that a later test has to count.
+#[test]
+fn a_look_at_signals_adds_nothing_to_the_list_of_tests() {
+    let home = Home::new("signals-list");
+    let list = home.vault().with_file_name("tested.jsonl");
+    let mut server = Server::start(&home);
+    let mut call = |name: &str, arguments: Value| {
+        let answer = server.ask(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        assert_ne!(answer["result"]["isError"], true, "{answer}");
+        answer["result"]["structuredContent"].clone()
+    };
+    let checked = call(
+        "check_signals",
+        json!({ "strategy": "sma-cross", "symbols": "AAPL,MSFT" }),
+    );
+    assert_eq!(checked["shares"].as_array().unwrap().len(), 2, "{checked}");
+    call("get_saved_signals", json!({ "score": true }));
+    assert!(!list.exists());
+    let test = json!({ "strategy": "sma-cross", "symbol": "AAPL", "from": FROM, "to": TO });
+    call("run_backtest", test);
+    assert_eq!(std::fs::read_to_string(&list).unwrap().lines().count(), 1);
+}
+
 /// A rule that sells short, as a file for the command and as a text for the AI app.
 #[test]
 fn a_short_rule_from_the_chat_gives_the_numbers_of_the_command() {

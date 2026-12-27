@@ -1,4 +1,4 @@
-//! 17-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
+//! 19-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
 //!
 //! All tools return deterministic market data, local `.swv` vault records,
 //! historical backtest simulations, or paper-account operations. No live
@@ -11,6 +11,7 @@ use crate::orders::{self, Notes, Order};
 use crate::paper_run::RunComparer;
 use crate::ranges::{self, Part};
 use crate::sessions::{self, Calls, HttpSessions};
+use crate::signals::SignalReader;
 use crate::staged::Store;
 use crate::strategy_text::Source;
 use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
@@ -65,7 +66,7 @@ operations for educational and research purposes only. Not financial advice, not
 recommendation, and not a SEBI-registered investment advisory or research analyst service. \
 No price targets or forecasts.";
 
-/// Canonical names of all 17 MCP tools exposed by [`StockWiseMcpServer`].
+/// Canonical names of all 19 MCP tools exposed by [`StockWiseMcpServer`].
 pub const TOOL_NAMES: &[&str] = &[
     "get_quote",
     "get_bars",
@@ -79,6 +80,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "check_strategy",
     "run_backtest",
     "compare_paper_run",
+    "check_signals",
+    "get_saved_signals",
     "get_paper_positions",
     "get_paper_fills",
     "preview_order",
@@ -127,13 +130,14 @@ impl McpContext {
     }
 }
 
-/// `rmcp` [`ServerHandler`] exposing StockWise's 17 trading, vault, backtest, and paper-order tools.
+/// `rmcp` [`ServerHandler`] exposing StockWise's 19 trading, vault, backtest, and paper-order tools.
 #[derive(Clone)]
 pub struct StockWiseMcpServer {
     ctx: Arc<McpContext>,
     hub: Arc<Hub>,
     session: Arc<Session>,
     compare_run: Option<RunComparer>,
+    signals: Option<SignalReader>,
     /// Where orders for the Alpaca practice account wait; `None` unless the user turned that on.
     staged: Option<Store>,
     /// See [`Self::reading_only`].
@@ -183,6 +187,7 @@ impl StockWiseMcpServer {
             hub,
             session: Arc::default(),
             compare_run: None,
+            signals: None,
             staged: None,
             read_only: false,
         }
@@ -192,6 +197,13 @@ impl StockWiseMcpServer {
     #[must_use]
     pub fn comparing_runs(mut self, compare: RunComparer) -> Self {
         self.compare_run = Some(compare);
+        self
+    }
+
+    /// Let `check_signals` and `get_saved_signals` work, with `read`.
+    #[must_use]
+    pub fn reading_signals(mut self, read: SignalReader) -> Self {
+        self.signals = Some(read);
         self
     }
 
@@ -371,6 +383,12 @@ impl StockWiseMcpServer {
                 .await
                 .map_err(DispatchError::Tool),
             "compare_paper_run" => crate::paper_run::compare(self.compare_run.as_ref(), args)
+                .await
+                .map_err(DispatchError::Tool),
+            "check_signals" => crate::signals::check(self.signals.as_ref(), args, self.read_only)
+                .await
+                .map_err(DispatchError::Tool),
+            "get_saved_signals" => crate::signals::saved(self.signals.as_ref(), args)
                 .await
                 .map_err(DispatchError::Tool),
             "get_paper_positions" => tool_settled_positions(&self.ctx)
@@ -603,7 +621,7 @@ impl ServerHandler for StockWiseMcpServer {
     }
 }
 
-/// Serve the 17-tool StockWise MCP server over stdin/stdout.
+/// Serve the 19-tool StockWise MCP server over stdin/stdout.
 pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     let running = rmcp::serve_server(server, rmcp::transport::io::stdio())
         .await
@@ -615,7 +633,7 @@ pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     Ok(())
 }
 
-/// Serve the 17-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
+/// Serve the 19-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
 pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
     let config = StreamableHttpServerConfig::default().with_allowed_hosts([
         "localhost".to_string(),
@@ -682,7 +700,7 @@ fn read_only_remote() -> ToolAnnotations {
     annotations(true, false, true, true)
 }
 
-/// Build the complete list of all 17 MCP [`Tool`] definitions.
+/// Build the complete list of all 19 MCP [`Tool`] definitions.
 #[must_use]
 pub fn all_tools() -> Vec<Tool> {
     vec![
@@ -846,6 +864,36 @@ pub fn all_tools() -> Vec<Tool> {
             ),
         )
         .with_annotations(annotations(false, true, true, true)),
+        Tool::new(
+            "check_signals",
+            "Changes local data: downloads daily prices, then says what a rule that the user chose says about each share after its last finished day: `enter`, `hold`, `exit`, `out` or `no_answer` with the reason, and how the rule did on that share. Use it for questions such as \"what does my rule say today?\". The answers are saved in the user's signal log, once for each day, and nobody can delete them: set `save` to false when you only try something out. The output of a rule, not advice: never turn it into \"buy\" or \"sell\", and never rank shares by it.",
+            schema_obj(
+                json!({
+                    "strategy": { "type": "string", "description": "The user's rule: a built-in name (sma-cross, rsi-reversion, breakout) or the path of a .toml strategy file. If the user did not name one, ask." },
+                    "symbols": { "type": "string", "description": "Shares, separated by commas, such as AAPL,INFY.NS, at most 50. Give either `symbols` or `group`." },
+                    "group": { "type": "string", "description": "The name of a group of shares in the user's settings file." },
+                    "save": { "type": "boolean", "description": "Save the answers in the signal log. Default: true." }
+                }),
+                &["strategy"],
+            ),
+        )
+        .with_annotations(annotations(false, false, true, true)),
+        Tool::new(
+            "get_saved_signals",
+            "Changes local data: downloads prices, but only with `score`. Returns the signals that the user has saved, newest first, or with `score` how they turned out after 20 trading days. It never changes or deletes a signal. Say `verdict_text` with a score. The output of rules that the user chose, not advice.",
+            schema_obj(
+                json!({
+                    "score": { "type": "boolean", "description": "How the signals turned out, in place of the list. Default: false." },
+                    "strategy": { "type": "string", "description": "Only this rule with the settings it has now: a built-in name or the path of a .toml strategy file. Default: all rules." },
+                    "symbols": { "type": "string", "description": "Only these shares, separated by commas. Not with `score`." },
+                    "all": { "type": "boolean", "description": "Also signals that said HOLD or OUT, not only ENTER and EXIT. Not with `score`. Default: false." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Most signals in the answer. Default: 100." },
+                    "skip": { "type": "integer", "minimum": 0, "description": "For the next part of a cut answer: the number that `cut` names." }
+                }),
+                &[],
+            ),
+        )
+        .with_annotations(annotations(false, false, true, true)),
         Tool::new(
             "get_paper_positions",
             "Changes local data: first corrects all holdings and waiting PAPER orders for new share splits, and fills or ends waiting orders against current prices, then returns cash, positions and the orders still waiting.",
@@ -1668,13 +1716,13 @@ fn backtest_symbols(args: &Map<String, Value>) -> Result<(Vec<InstrumentId>, boo
 
 /// `strategy`, then those of `compare_with`, and whether there are any.
 fn backtest_strategies(args: &Map<String, Value>) -> Result<(Vec<Source>, bool), ToolError> {
-    let mut all = vec![crate::strategy_text::one(crate::strategy_text::given(
-        args,
-    )?)?];
+    let size = optional_str(args, "size");
+    let given = crate::strategy_text::given(args)?;
+    let mut all = vec![crate::strategy_text::one(given, size)?];
     let Some(others) = optional_str(args, "compare_with") else {
         return Ok((all, false));
     };
-    all.extend(crate::strategy_text::several(others)?);
+    all.extend(crate::strategy_text::several(others, size)?);
     if all.len() == 1 {
         return Err(ToolError::invalid("no strategies in `compare_with`"));
     }
@@ -2501,11 +2549,21 @@ mod tests {
         ("200 OK", body)
     }
 
+    /// Wait when a new quarter of an hour is about to begin. A share can come back split with it, so a quote from
+    /// after that moment is not shown to an order until the next look, and a test of waiting orders would fail.
+    async fn clear_of_a_new_quarter() {
+        let since = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() % 900;
+        if since >= 895 {
+            tokio::time::sleep(std::time::Duration::from_secs(901 - since)).await;
+        }
+    }
+
     /// `ctx` with quotes from a local venue.
     async fn quoted(
         mut ctx: McpContext,
         prices: &[(&str, &str)],
     ) -> (McpContext, Arc<Mutex<Venue>>) {
+        clear_of_a_new_quarter().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let venue = Arc::new(Mutex::new(Venue {
@@ -2918,10 +2976,10 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exact_seventeen_tools_with_valid_schemas() {
-        assert_eq!(TOOL_NAMES.len(), 17);
+    fn exposes_exact_nineteen_tools_with_valid_schemas() {
+        assert_eq!(TOOL_NAMES.len(), 19);
         let tools = all_tools();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 19);
 
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(names.as_slice(), TOOL_NAMES);

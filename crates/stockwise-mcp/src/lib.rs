@@ -14,6 +14,7 @@ mod resources;
 pub mod runs;
 pub mod server;
 mod sessions;
+mod signals;
 pub mod staged;
 mod strategy_file;
 mod strategy_text;
@@ -30,6 +31,7 @@ pub use server::{
     DISCLAIMER, McpContext, RiskSource, StockWiseMcpServer, TOOL_NAMES, all_tools, serve_http,
     serve_stdio,
 };
+pub use signals::{AskSignals, SignalReader};
 pub use streams::StreamSettings;
 pub use tool_error::{ToolError, error_code, io_code};
 

@@ -50,9 +50,9 @@ assistant in the middle of a long run changes the cash and the positions of the 
   error with the code `rejected`.
 - `get_paper_positions` only reads. Waiting orders are not checked and new share splits are not corrected; `as_of`
   and `note` say how old the picture is.
-- `vault_pull`, `run_backtest` and `compare_paper_run` still download prices into your saved price history, because a
-  test needs them. `run_backtest` also adds a line to the [list of your backtests](commands.md#tested), so that
-  its tries count.
+- `vault_pull`, `run_backtest`, `compare_paper_run`, `check_signals` and a score of saved signals still download prices
+  into your saved price history, because a test needs them. `run_backtest` also adds a line to the
+  [list of your backtests](commands.md#tested), so that its tries count. `check_signals` saves nothing in your signal log then.
 
 To go back, connect again without the option. If you connect again for another reason, such as an update, give the option
 again: `connect` says so when an app that could only read gets all tools. To start the server yourself, use `stockwise mcp --read-only`, also with
@@ -71,12 +71,13 @@ any program on your machine can call it.
 
 ## Tools
 
-There are 17 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 15.
+There are 19 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 17.
 
 | What it does | Tools |
 |---|---|
 | Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `check_strategy`, `get_paper_fills`, `preview_order` |
-| Changes saved price history | `vault_pull`, `run_backtest`, `compare_paper_run` |
+| Changes saved price history | `vault_pull`, `run_backtest`, `compare_paper_run`, `get_saved_signals` with `score` |
+| Changes saved price history and the signal log | `check_signals` |
 | Changes the paper account | `get_paper_positions` (corrects splits and fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
 
@@ -97,8 +98,10 @@ first and last close, the highest and lowest price and the number of days in pla
 what is saved in your price history, as JSON or CSV, also the prices that `vault record` saved.
 
 An answer has 100 bars (`get_bars`) or 200 records (`vault_export`) unless the app asks for more with `limit`, at most
-5,000. Many apps cannot show more than about 200 in a chat. An answer that does not have all of them says so in `cut`,
-with how many are left and the `skip` for the next part. `get_bars` saves nothing: days that are not in your price
+5,000. Many apps cannot show more than about 200 in a chat. An answer that does not have all of them says so in `cut`:
+with `from`, and for `vault_export`, it has how many are left and the `skip` for the next part. Without `from`, `get_bars` gives
+the newest bars, and `from` and `to` give older ones. If prices are added between two parts, the rows can move, so ask again
+from the first part then. `get_bars` saves nothing: days that are not in your price
 history come from the price feed each time.
 
 `run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
@@ -139,6 +142,25 @@ of a [strategy file](backtesting.md#strategy-files):
 
 A text can have 16,384 bytes. It is read as settings only: no program runs, it cannot name a file, and StockWise does not
 save the text. The [list of your backtests](commands.md#tested) keeps its settings. A rule can also [sell short](backtesting.md#selling-short), in a backtest only.
+
+### What your rules say today
+
+`check_signals` answers a question such as "what does my rule say today?" with the numbers of
+[`stockwise signal check`](commands.md#signal): ENTER, HOLD, EXIT, OUT or NO ANSWER for each share, the reason, and how
+the rule did on that share. Name the rule and the shares, or a group of your settings file, at most 50 shares in one
+answer. The order is that of the command and never the best record first.
+
+With a group, the app learns which shares you listed in it, and a name that is no group tells it the names of your groups.
+StockWise does not tell it which of these shares you really own.
+
+**The answers are saved in your signal log**, once for each rule, share and day, as the command does. No tool changes or
+deletes a saved signal. The app can leave the saving out with `save`, for example when it only tries something. An app
+that is connected [for reading only](#reading-only) never saves one.
+
+`get_saved_signals` returns the saved signals like `stockwise signal list`, or with `score` how they turned out, like
+`stockwise signal score`.
+
+All of this is the output of rules that you chose, not advice, and the answers tell the app so.
 
 ### Orders for your Alpaca practice account
 

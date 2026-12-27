@@ -1155,6 +1155,8 @@ mod tests {
             top: _,
             rank_by: _,
             min_trade: _,
+            // The size of the bars, which each test in the list has beside its settings.
+            bars: _,
         } = resolve_strategy_spec("sma-cross", Qty::new(dec!(1))).unwrap();
 
         let rules = "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) > 70']";

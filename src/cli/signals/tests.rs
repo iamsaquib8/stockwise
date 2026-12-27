@@ -22,6 +22,7 @@ use stockwise_venues::history::Note;
 use stockwise_venues::history::warmup_lead_ns;
 use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
+mod for_ai;
 mod saved;
 mod scored;
 mod told;

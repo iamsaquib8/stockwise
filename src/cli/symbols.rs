@@ -523,7 +523,7 @@ pub fn names_no_market(id: &InstrumentId) -> bool {
 }
 
 /// Asks a person which of the matches was meant, under a title. `None` where nobody can answer.
-pub type Choose<'a> = Option<&'a dyn Fn(&str, &[Match]) -> Option<String>>;
+pub type Choose<'a> = Option<&'a (dyn Fn(&str, &[Match]) -> Option<String> + Sync)>;
 
 /// For commands that only read prices. Orders and `run` never offer a choice.
 pub fn chooser(format: OutputFormat) -> Choose<'static> {
@@ -1238,7 +1238,7 @@ mod tests {
         assert_eq!(known, (id("SBIN.NS"), false));
         assert_eq!(settled("hdfc", None).unwrap(), (id("HDFC"), false));
         for choose in [
-            Some(&last as &dyn Fn(&str, &[Match]) -> Option<String>),
+            Some(&last as &(dyn Fn(&str, &[Match]) -> Option<String> + Sync)),
             None,
         ] {
             let err = settled("Zee Entertainment", choose)
@@ -1254,9 +1254,9 @@ mod tests {
     fn own_prices_offer_only_what_is_loaded() {
         let loaded = [id("HDFCLIFE.NS"), id("INFY.NS"), id("AAPL")];
         let has = |id: &InstrumentId| loaded.contains(id);
-        let shown = std::cell::RefCell::new(Vec::new());
+        let shown = std::sync::Mutex::new(Vec::new());
         let first = |_: &str, matches: &[Match]| {
-            shown.borrow_mut().push(did_you_mean(matches));
+            shown.lock().unwrap().push(did_you_mean(matches));
             Some(matches[0].symbol.clone())
         };
         let names = typed(&["HDFC", "INFY", "AAPL", "infosys", "RELIANCE"]);
@@ -1271,10 +1271,10 @@ mod tests {
             ]
         );
         let offered = ["(did you mean HDFCLIFE.NS?)", "(did you mean INFY.NS?)"];
-        assert_eq!(*shown.borrow(), offered);
+        assert_eq!(*shown.lock().unwrap(), offered);
         for choose in [
             None,
-            Some(&(|_: &str, _: &[Match]| None) as &dyn Fn(&str, &[Match]) -> _),
+            Some(&(|_: &str, _: &[Match]| None) as &(dyn Fn(&str, &[Match]) -> _ + Sync)),
         ] {
             let err = settle_own(&typed(&["HDFC"]), &has, choose).unwrap_err();
             assert!(err.to_string().ends_with(offered[0]), "{err}");

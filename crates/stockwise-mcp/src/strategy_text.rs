@@ -53,10 +53,10 @@ fn is_text(raw: &str) -> bool {
     raw.contains('\n') && raw.contains('=')
 }
 
-/// The strategy that `raw` names or describes.
-pub(crate) fn one(raw: &str) -> Result<Source, ToolError> {
+/// The strategy that `raw` names or describes. `size` is the one that a test sets for all.
+pub(crate) fn one(raw: &str, size: Option<&str>) -> Result<Source, ToolError> {
     if is_text(raw) {
-        return read(raw);
+        return read(raw, size);
     }
     crate::strategy_file::checked(raw).map(Source::Named).map_err(|why| {
         if raw.contains('=') && !raw.ends_with(".toml") {
@@ -71,7 +71,7 @@ pub(crate) fn one(raw: &str) -> Result<Source, ToolError> {
 
 /// The strategies of `compare_with`: names and paths with commas between them, and texts. A line with
 /// `---` stands before and after a text.
-pub(crate) fn several(raw: &str) -> Result<Vec<Source>, ToolError> {
+pub(crate) fn several(raw: &str, size: Option<&str>) -> Result<Vec<Source>, ToolError> {
     ensure_size(raw)?;
     let mut texts = 0;
     let mut parts = vec![String::new()];
@@ -89,11 +89,11 @@ pub(crate) fn several(raw: &str) -> Result<Vec<Source>, ToolError> {
             texts += 1;
             // The lines are counted from the start of each text.
             let which = |why: &str| format!("text {texts} of `compare_with`: {why}");
-            all.push(read(part).map_err(|why| why.reworded(which))?);
+            all.push(read(part, size).map_err(|why| why.reworded(which))?);
             continue;
         }
         for name in part.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            all.push(one(name)?);
+            all.push(one(name, size)?);
         }
     }
     Ok(all)
@@ -117,7 +117,7 @@ pub(crate) fn given(args: &Map<String, Value>) -> Result<&str, ToolError> {
     Ok(raw.filter(|raw| is_text(raw)).unwrap_or(trimmed))
 }
 
-fn read(text: &str) -> Result<Source, ToolError> {
+fn read(text: &str, size: Option<&str>) -> Result<Source, ToolError> {
     ensure_size(text)?;
     let spec = TomlStrategySpec::from_toml(text).map_err(|why| {
         ToolError::invalid(match why {
@@ -129,7 +129,7 @@ fn read(text: &str) -> Result<Source, ToolError> {
             other => other.to_string(),
         })
     })?;
-    check(&spec).map_err(|why| {
+    check(&spec, size).map_err(|why| {
         let why = match why {
             EngineError::InvalidStrategySpec(why) => why,
             other => other.to_string(),
@@ -145,11 +145,15 @@ fn read(text: &str) -> Result<Source, ToolError> {
     })
 }
 
-/// All that is known of a strategy without symbols and prices.
-fn check(spec: &TomlStrategySpec) -> Result<(), EngineError> {
+/// All that is known of a strategy without symbols and prices, with the `size` of a test in place of its own.
+pub(crate) fn check(spec: &TomlStrategySpec, size: Option<&str>) -> Result<(), EngineError> {
     let mut spec = spec.clone().with_references(Vec::new()).for_backtest();
     // The size of the bars comes with the test. On the smallest ones a rule can look at all others.
     spec.bars = BarSize::parse("1m");
+    // A size that does not fit is refused with the test, as for a file.
+    if let Some(sized) = size.and_then(|size| spec.clone().with_size(size).ok()) {
+        spec = sized;
+    }
     if spec.kind == StrategyKind::Rebalance && !matches!(spec.weights, Some(Weights::Table(_))) {
         // An equal-weight basket needs some, and which ones is said with the test.
         let some = (0..spec.top.unwrap_or(1).clamp(1, 1000)).map(|n| format!("S{n}").parse());
@@ -162,24 +166,53 @@ fn check(spec: &TomlStrategySpec) -> Result<(), EngineError> {
 /// The line of `text` that `why` is about: that of the condition it quotes, else that of the first
 /// setting it names.
 fn line_of(text: &str, why: &str) -> Option<usize> {
-    let lines = || (1..).zip(text.lines());
-    let quoted = why.split_once(" item ").and_then(|(_, rest)| {
-        let (_, rest) = rest.split_once('"')?;
-        Some(rest.split_once("\", character ")?.0)
-    });
-    if let Some(condition) = quoted
-        && let Some((n, _)) = lines().find(|(_, line)| line.contains(condition))
-    {
-        return Some(n);
-    }
+    let lines = || (1..).zip(text.lines().map(without_comment));
     let key = |line: &str| Some(line.split_once('=')?.0.trim().to_string());
-    let words = why.split(|c: char| !c.is_alphanumeric() && c != '_');
-    let mut found = words.filter_map(|word| {
-        lines()
-            .find(|(_, line)| key(line).is_some_and(|key| key == word))
-            .map(|(n, _)| n)
+    let line_of_key = |name: &str| {
+        let mut lines = lines();
+        Some(
+            lines
+                .find(|(_, line)| key(line).is_some_and(|key| key == name))?
+                .0,
+        )
+    };
+    // `exit item 1 "rsi(3 > 60", character 6: ...`
+    let quoted = why.split_once(" item ").and_then(|(before, rest)| {
+        let list = before.split_whitespace().last()?;
+        let (_, rest) = rest.split_once('"')?;
+        Some((list, rest.split_once("\", character ")?.0))
     });
-    found.next()
+    if let Some((list, condition)) = quoted
+        && let Some(first) = line_of_key(list)
+    {
+        // Another condition can have the same words and more.
+        let whole = ['"', '\''].map(|quote| format!("{quote}{condition}{quote}"));
+        let with = |part: &str| {
+            let mut lines = lines().filter(|(n, _)| *n >= first);
+            Some(lines.find(|(_, line)| line.contains(part))?.0)
+        };
+        let found = whole.iter().find_map(|whole| with(whole));
+        return found.or_else(|| with(condition)).or(Some(first));
+    }
+    let mut words = why.split(|c: char| !c.is_alphanumeric() && c != '_');
+    words.find_map(line_of_key)
+}
+
+/// `line` of a TOML text up to its comment.
+fn without_comment(line: &str) -> &str {
+    let (mut quote, mut escaped) = (None, false);
+    for (at, c) in line.char_indices() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if c == '#' => return &line[..at],
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None => {}
+        }
+    }
+    line
 }
 
 /// `check_strategy`: whether a text is a valid strategy, and what it does in plain words.
@@ -191,7 +224,7 @@ pub(crate) fn check_strategy(args: &Map<String, Value>) -> Result<Value, ToolErr
              list_strategies has examples",
         ));
     }
-    let Source::Text { text, spec } = read(raw)? else {
+    let Source::Text { text, spec } = read(raw, None)? else {
         return Err(ToolError::invalid("give the text of a strategy file"));
     };
     let failed = |why: EngineError| ToolError::invalid(why.to_string());

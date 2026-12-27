@@ -179,13 +179,17 @@ pub(crate) async fn bars(
         None => (Vec::new(), None),
     };
     let length = minutes(resolution).map_or(DAY_NS, |n| MINUTE_NS.saturating_mul(n as i64));
-    if to.saturating_sub(from) / length.max(1) > MAX_FETCHED {
+    let too_long = to.saturating_sub(from) / length.max(1) > MAX_FETCHED;
+    if too_long && saved.is_empty() {
         return Err(ToolError::invalid(format!(
             "these are too many {resolution} bars for one answer: ask for a shorter period, or for a longer \
              `resolution`, such as 1d"
         )));
     }
     let why = match &ctx.router {
+        _ if too_long => ToolError::invalid(format!(
+            "the period is too long to ask the venue for its {resolution} bars"
+        )),
         Some(router) => match live(router, instrument, resolution, (from, to)).await {
             // Free sources keep minutes for about a month, and the vault can have older ones.
             Ok(found) if found.bars.len() >= saved.len() => return Ok(found),

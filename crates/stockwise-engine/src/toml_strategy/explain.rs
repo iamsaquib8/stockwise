@@ -123,7 +123,8 @@ impl TomlStrategySpec {
                 drift.trim().trim_end_matches('%')
             ));
         }
-        let when = when.join(", and ");
+        // A new period is enough, and so is the drift within one.
+        let when = when.join(", or ");
         let mut held = String::new();
         if let (Some(top), Some(rank)) = (self.top, &self.rank_by) {
             held.push_str(&format!(
@@ -175,14 +176,20 @@ impl TomlStrategySpec {
 
     fn explain_stops(&self) -> Vec<String> {
         let mut stops = Vec::new();
-        let (sells, highest, bought) = if self.is_short() {
+        let (sells, highest, bought, looser) = if self.is_short() {
             (
                 "buys back",
                 "above the lowest close since the short sale",
                 "sold",
+                "up",
             )
         } else {
-            ("sells", "below the highest close since the buy", "bought")
+            (
+                "sells",
+                "below the highest close since the buy",
+                "bought",
+                "down",
+            )
         };
         if let Some(pct) = &self.trailing_stop_pct {
             stops.push(format!(
@@ -193,7 +200,7 @@ impl TomlStrategySpec {
         if let Some(mult) = self.atr_stop_mult {
             let period = self.atr_period();
             stops.push(format!(
-                "{sells} when a bar closes more than {mult} times atr({period}) {highest}"
+                "{sells} when a bar closes more than {mult} times atr({period}) {highest}. The price of this stop never goes {looser}, also when atr changes"
             ));
         }
         let (lost, won, price) = if self.is_short() {

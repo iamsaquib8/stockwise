@@ -727,6 +727,14 @@ pub fn register_client(
         )
     };
 
+    // The app is connected by then, so an error here has to say what it can do from now on.
+    let add_skills = |all_tools: &str| {
+        let added = client.skills.as_deref().map(write_skill).transpose();
+        added.with_context(|| {
+            format!("the app is connected, but its skills could not be installed{all_tools}")
+        })
+    };
+
     if client.format == Format::Manual {
         return Ok(ConnectReport {
             client: client.id.to_string(),
@@ -743,7 +751,7 @@ pub fn register_client(
             .and_then(|path| std::fs::read_to_string(path).ok())
             .unwrap_or_default();
         add_to_claude_code(&command, &args)?;
-        let skill_path = client.skills.as_deref().map(write_skill).transpose()?;
+        let skill_path = add_skills(&all_tools_again(&earlier))?;
         return Ok(ConnectReport {
             client: client.id.to_string(),
             status: "connected".into(),
@@ -808,7 +816,7 @@ pub fn register_client(
         write_file_atomic(&write_target, &updated)?;
     }
 
-    let skill_path = client.skills.as_deref().map(write_skill).transpose()?;
+    let skill_path = add_skills(&all_tools_again(&existing))?;
 
     Ok(ConnectReport {
         client: client.id.to_string(),
@@ -1049,6 +1057,35 @@ mod tests {
             let said = [false, true, true, false, false].map(connect);
             assert_eq!(said, [false, false, false, true, false], "{}", client.id);
         }
+    }
+
+    /// The entry is there by then, so the next try cannot say it any more.
+    #[test]
+    fn a_failure_with_the_skills_does_not_hide_that_the_app_can_do_more() {
+        let home = TempHome::new("skills-fail");
+        let bin = Path::new("/usr/local/bin/stockwise");
+        let list = clients_with_overrides(&home.0, None, None, None);
+        let client = list.iter().find(|c| c.id == "antigravity").unwrap();
+        register_client(client, bin, None, None, true).unwrap();
+        let skills = client.skills.as_deref().unwrap();
+        std::fs::remove_dir_all(skills).unwrap();
+        std::fs::write(skills, "a file in the way").unwrap();
+        let connect = |read_only| {
+            let error = register_client(client, bin, None, None, read_only).unwrap_err();
+            format!("{error:#}")
+        };
+        let why = connect(true);
+        assert!(why.contains("skills could not be installed"), "{why}");
+        assert!(!why.contains("Until now"), "{why}");
+        let why = connect(false);
+        assert!(
+            why.contains("From now on it can change your paper account"),
+            "{why}"
+        );
+        assert!(
+            why.contains("`stockwise connect antigravity --read-only`"),
+            "{why}"
+        );
     }
 
     #[cfg(unix)]

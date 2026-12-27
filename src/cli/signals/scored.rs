@@ -141,7 +141,7 @@ pub(super) fn human(scores: &Scores, saved: &[LogEntry], wanted: &Wanted) -> Str
 }
 
 /// What the numbers are.
-fn how(scores: &Scores) -> String {
+pub(super) fn how(scores: &Scores) -> String {
     let mut text = format!(
         "Counted from the first open after the check to the close of the {HORIZON}th trading day, \
          before costs and with dividends. Ordinary days are all days since the first check of a share \

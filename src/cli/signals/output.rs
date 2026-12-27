@@ -23,7 +23,7 @@ const INDENT: usize = 15;
 const UNOFFICIAL: &str = "not official yet, using Yahoo's last price";
 const OPENED: &str = "the market has opened since, so the price the rule would get is gone";
 const NO_ANSWER: &str = "NO ANSWER";
-const NOT_USED: &str = "Your [risk] limits and the size in the file are not used here.";
+pub(super) const NOT_USED: &str = "Your [risk] limits and the size in the file are not used here.";
 const NOT_ADVICE: &str = "  Output of a rule you chose. Not advice.\n";
 
 pub(super) fn emit(
