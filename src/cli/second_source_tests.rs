@@ -2,12 +2,14 @@
 //! `crates/stockwise-venues/tests/second_source.rs`.
 
 use super::history::{DAY_NS, Loaded, load_frame, now_ns};
+use super::references;
 use chrono::{DateTime, Datelike, Weekday};
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use stockwise_types::InstrumentId;
+use stockwise_engine::TomlStrategySpec;
+use stockwise_types::{InstrumentId, MarketEvent};
 use stockwise_vault::Vault;
 use stockwise_venues::feeds::massive::oldest_ns;
 use stockwise_venues::{
@@ -127,6 +129,33 @@ async fn a_first_week_that_massive_has_only_in_part_is_left_out() {
         assert_eq!(prices, [dec!(50), dec!(54), dec!(50), dec!(54)], "{week:?}");
         assert_eq!(week.volume, dec!(5000), "{week:?}");
     }
+}
+
+#[tokio::test]
+async fn a_symbol_that_only_the_rules_look_at_names_massive_too() {
+    let place = Place::new("rules");
+    let router = with_massive(&place.0).await;
+    let ko = place.load(TimeFrame::D1, now_ns() - 200 * DAY_NS, 0).await;
+    let events = ko.unwrap().bars.into_iter().map(|mut bar| {
+        bar.instrument = "AAPL".parse().unwrap();
+        MarketEvent::Bar(bar)
+    });
+    let events: Vec<_> = events.collect();
+    let text =
+        "name='a'\nkind='rules'\norder_qty='1'\nentry=['close of KO > 1']\nexit=['close < 1']\n";
+    let spec: TomlStrategySpec = toml::from_str(text).unwrap();
+    let load = |spec| references::load(spec, &router, &place.1, TimeFrame::D1, &events);
+    let ready = load(spec).await.unwrap();
+    assert_eq!(ready.instead.len(), 1);
+    assert_eq!(ready.instead[0].source, "massive");
+    assert!(ready.warnings.contains(&ready.instead[0].text()));
+    // So the backtest goes neither to the dashboard nor, with its results, into the list of tests.
+    assert!(!ready.may_be_saved(&[]));
+    let traded = ready.instead;
+    let alone = text.replace("close of KO", "close");
+    let ready = load(toml::from_str(&alone).unwrap()).await.unwrap();
+    assert!(ready.instead.is_empty() && ready.warnings.is_empty());
+    assert!(ready.may_be_saved(&[]) && !ready.may_be_saved(&traded));
 }
 
 #[tokio::test]
