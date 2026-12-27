@@ -150,6 +150,8 @@ notify = ["desktop", "slack"]
 - the kill switch turned on, while `run` or the desk is open
 - a start of `run --once` that failed, or that came too late for a day (a missed day is not told to
   PagerDuty)
+- with `signal check --tell-changes`, a [rule that changed](#a-message-when-a-signal-changes) to ENTER or EXIT, or a
+  check that failed. Signals are not told to PagerDuty
 - a price feed lost, and back, while prices stream (`watch --stream`, `vault record`, `run`, the
   desk). A feed is lost when it answers for none of the symbols you follow. One symbol that keeps
   failing while others have prices is told by its name, and not to PagerDuty
@@ -438,6 +440,7 @@ Name the shares in one of three ways, at most 100 in one check:
 | `--file <LIST>` | The [symbols in a file](#symbols-from-a-file) |
 | `--from` | First day to test (`YYYY-MM-DD`). Default: 5 years ago. Such a check is not saved |
 | `--no-log` | Do not save the answers |
+| `--tell-changes` | [Send one message](#a-message-when-a-signal-changes) about what changed |
 
 | Answer | Meaning |
 |---|---|
@@ -536,6 +539,38 @@ it. On Windows it has the permissions of its folder.
 `settings_hash` and `version`. An ENTER or EXIT whose `since` is before `day` was still waiting, because too little was traded.
 `--csv` has the same names as columns.
 
+### A message when a signal changes
+
+```bash
+stockwise signal check ./my-sma.toml --group india --tell-changes
+```
+
+With `--tell-changes`, one message goes to the [targets](#targets) in `notify` when your rule changed to ENTER or EXIT since
+the signal saved before. Without the option `signal check` sends nothing.
+
+```text
+Signals of your rule my-sma. ENTER on 5 Mar 2026: INFY.NS, TCS.NS. EXIT on 5 Mar 2026: LT.NS. NO ANSWER for
+SBIN.NS: no price for 5 Mar 2026. This is the output of a rule you chose, not advice.
+```
+
+- **One message for all shares of a check.** When nothing changed, nothing is sent.
+- **The same day is not told twice**, however often you check. A signal that waits, because too little was traded, is
+  told once. On the first check of a share, an ENTER or EXIT is told too.
+- **NO ANSWER is told as that**, with the reason. While it lasts it is told once, and again only after there was an answer.
+- **A day without a check.** When your rule bought or sold in the meantime, the message says so under "Between two checks",
+  with the day. The price of that day is gone.
+- **When a target does not take the message**, the command says so and ends with exit code 1. The next start with
+  `--tell-changes` sends it again, with its day, and only to that target. If the target took the message but its reply got
+  lost, it comes twice; a `webhook` sees that from the same `id`.
+- **When the check itself fails**, such as for a rule file that cannot be read, or when nothing can be saved, a message
+  about that goes out at each start.
+- When a corrected price gives another answer later on the same day, the log keeps the first one and nothing more is sent.
+- `pagerduty` gets failed checks but no signals, because it wakes people. `desktop` can cut off a long message.
+- The message goes to a service of somebody else, such as Slack, and names your rule and the shares. It has no quantity and
+  no price. `webhook` gets the settings of the rule too, as `settings`, and the lists `changes` and `no_answer`.
+
+[Let the computer start it](paper.md#signal-check-once-a-day) once a day.
+
 ### How saved signals turned out
 
 ```bash
@@ -588,7 +623,8 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 [Paper trading](paper.md#run). `--size` is the size of each buy, as for [`backtest`](#backtest).
 `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
-it [once a day](paper.md#once-a-day). `--paper` is the default. `--live` is
+it [once a day](paper.md#once-a-day). `--status` trades nothing and shows whether each paper strategy is
+[still running](paper.md#is-it-still-running). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` has no
 effect and is [deprecated](stability.md#how-changes-are-announced).
 
@@ -771,7 +807,7 @@ default_mode = "paper"        # "live" is refused
 # charges = "zerodha"         # or "groww": your broker's price list for NSE and BSE
 # alert_webhook = "https://..."
 # quotes = "openalgo"         # ask your own OpenAlgo server first for NSE and BSE prices
-# notify = ["desktop"]        # paper orders, risk limits, price feeds and `run --once`
+# notify = ["desktop"]        # paper orders, risk limits, price feeds, `run --once`, `signal check --tell-changes`
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]

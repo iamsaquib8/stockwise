@@ -72,6 +72,8 @@ stockwise signal check ./my-rule.toml --group india --json
   `stockwise signal list --all --json` shows the saved ones. Use `--no-log` when
   you only try something out. There is no command to change or delete one:
   never edit or remove `signals.db` yourself.
+- Add `--tell-changes` only when the user asks for it: it sends a message to their
+  chat or webhook.
 - `stockwise signal score --json` compares the saved signals after 20 trading days
   with ordinary days of the same shares. With `verdict` `too_few` or `no_index`,
   say that nothing can be concluded, and do not quote the averages as a result.

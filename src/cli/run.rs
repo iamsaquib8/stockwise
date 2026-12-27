@@ -43,7 +43,7 @@ use tokio::sync::mpsc::Receiver;
 
 #[path = "run_once.rs"]
 mod once;
-pub(super) use once::tell_failure;
+pub(super) use once::{tell_failure, without_home};
 
 const SECOND_NS: i64 = 1_000_000_000;
 const MINUTE_NS: i64 = 60 * SECOND_NS;

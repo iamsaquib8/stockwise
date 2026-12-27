@@ -267,6 +267,34 @@ trades of missed days.
 It keeps what it needs in the folder `run-days` beside `paper.db`. If you delete that, it forgets the missed days
 and a basket begins again. To start again with a new account, remove both.
 
+#### Is it still running?
+
+```bash
+stockwise run --status
+```
+
+This shows each paper strategy that was started on the account, with `run` or with `--once`, and trades nothing.
+Name a strategy, as in `stockwise run sma-cross --status`, to see only that one:
+
+- its symbols, how it was started, and when it last ran;
+- the day it last decided on, the days it missed, and its orders that still wait;
+- whether it is **behind**: the market has finished a newer day that it did not decide on. After each close
+  this is so until the next start of `--once`, or for some minutes with a `run` that is on. The output says
+  until when a start of `--once` still counts.
+
+There is no list of holidays. A day counts when the share has a price of it, so a holiday is not a missed day.
+Without a connection, or when a closing price is late, the output says that it is not known.
+
+A strategy that you stopped on purpose stays in the list as behind. One that you started again without some of its
+symbols is shown twice: as it is now, and as replaced.
+
+For a script, `stockwise --json run --status` has the field `behind`: `true`, `false`, or `null` when it is not
+known. It is there for all strategies together and in each entry of `strategies`. With `--once`, `start_before`
+is the time until which the newest day can still be decided on.
+
+It only reads: the paper account and the files beside it stay as they are, also while `run` is on. The days
+that a `run` without `--once` missed are found with the prices, so without a connection some can be left out.
+
 #### Let the computer start it
 
 StockWise installs nothing by itself. Ready files with made-up paths are in
@@ -322,6 +350,26 @@ asleep or off.
 0 18 * * *  /home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once >> /home/you/run-once.log 2>&1
 30 7 * * *  /home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once >> /home/you/run-once.log 2>&1
 ```
+
+#### `signal check` once a day
+
+The computer can also start [`signal check`](commands.md#signal) and send you
+[a message](commands.md#a-message-when-a-signal-changes) when your rule changed to ENTER or EXIT. It places no order.
+Everything above about paths, settings and times holds for it too. With cron, for Indian shares on a computer that is
+set to Indian time:
+
+```text
+30 16 * * 1-5  /home/you/.local/bin/stockwise signal check /home/you/strategies/trend.toml --symbols INFY.NS,TCS.NS --tell-changes >> /home/you/signals.log 2>&1
+0 8 * * 2-6    /home/you/.local/bin/stockwise signal check /home/you/strategies/trend.toml --symbols INFY.NS,TCS.NS --tell-changes >> /home/you/signals.log 2>&1
+```
+
+- **The first time is after the close**, at least 20 minutes, because a day counts as finished only then.
+- **The second time is before the next open.** It sends what did not go out the evening before, and says nothing else twice.
+- For launchd and systemd, take the files in [`examples/run-once`](../examples/run-once). Give them another name and
+  label, and replace the arguments after the program with those above.
+- cron and systemd may not reach your keyring. Then set the address in the environment, such as
+  `STOCKWISE_ALERT_SLACK`, in a file that only you can read.
+- Send yourself a test first: `stockwise alert test slack`.
 
 ### Compare `run` with its backtest
 
