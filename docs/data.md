@@ -172,6 +172,13 @@ stockwise backtest sma-cross --symbols RELIANCE.NS --source nse
   You get a warning when the prices do not fit a ratio, or when NSE lists a split without its date.
 - Rights issues, demergers and capital reductions are not adjusted; you get a warning. For
   dividends see [current limits](backtesting.md#current-limits).
-- BSE (`--source bse`, from January 2024) is not adjusted at all.
+- BSE prices (`--source bse`, from January 2024) use the same ratios. The two exchanges can write a symbol
+  differently, so shares are matched by ISIN, the international number that both files have. NSE's lists are
+  downloaded with the BSE files, and NSE's prices for some of the days.
+- A share that is only on BSE is in none of NSE's lists. Its prices stay as traded and you get a warning, also
+  when it gets a new ISIN, as after a split.
 - `^NSEI`, `^NSEBANK`, `^CNXIT` and `^INDIAVIX` come from NSE's index file.
-- A renamed share starts at its new symbol.
+- A renamed share keeps its earlier prices: `NEW.NS` includes the days on which it was `OLD.NS`. The output
+  says so. This works by ISIN, so not for files without one, the oldest.
+- When another company has the old symbol now, its prices are never joined with those of the first one. You get
+  only the company that had the symbol at the end of the days you ask for, and a warning.

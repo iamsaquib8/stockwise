@@ -369,3 +369,57 @@ async fn trades_saved_while_an_import_waited_are_not_lost() {
     assert!(err.contains("nothing was saved"), "{err}");
     assert_eq!(saved(&folder.0, Broker::Groww).unwrap(), other.merged.all);
 }
+
+/// Made up, in the layout of Zerodha's tradebook.
+fn tradebook(rows: &[&str]) -> String {
+    let head = "symbol,isin,trade_date,exchange,segment,series,trade_type,auction,quantity,price,trade_id,order_id,order_execution_time";
+    format!("{head}\n{}\n", rows.join("\n"))
+}
+
+#[tokio::test]
+async fn overlapping_tradebooks_add_each_trade_of_an_order_once() {
+    let folder = Folder::new("trades-zerodha");
+    let now = on("2026-12-26").and_time(NaiveTime::MIN).and_utc();
+    let now = now.timestamp_nanos_opt().unwrap();
+    let feed = charts().await;
+    let one = "X,INE000A00013,2026-01-05,NSE,EQ,EQ,buy,false,5.000000,100,11,1,2026-01-05T10:00:00";
+    let two = "X,INE000A00013,2026-01-05,NSE,EQ,EQ,buy,false,3.000000,100,12,1,2026-01-05T10:00:00";
+    // Old lines without ids: two equal parts of one order.
+    let old = "X,INE000A00013,2025-01-06,NSE,EQ,EQ,buy,false,1.000000,90,,,";
+    let sale = "X,INE000A00013,2026-02-03,BSE,EQ,A,sell,false,2.000000,60,11,7,2026-02-03T10:00:00";
+    let option = "X26FEB100CE,,2026-01-06,NSE,FO,,buy,false,50,2,9,9,2026-01-06T10:00:00";
+    let first = folder.file(&tradebook(&[old, old, one, two, option]));
+    let first = look(&feed, &folder.0, Broker::Zerodha, &first, now)
+        .await
+        .unwrap();
+    assert_eq!(first.merged.added, 4);
+    let text = preview(&first, Broker::Zerodha);
+    for part in [
+        "Zerodha trades: 4 in the file, from 2025-01-06 to 2026-01-05",
+        "bought 4 times for 980.00 INR",
+        "not shares: 1 in the segment FO",
+        "estimates them with Zerodha's price list",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    save(&folder.0, Broker::Zerodha, &first.merged.all).unwrap();
+
+    let second = folder.file(&tradebook(&[old, old, two, sale]));
+    let second = look(&feed, &folder.0, Broker::Zerodha, &second, now)
+        .await
+        .unwrap();
+    let merged = &second.merged;
+    assert_eq!((merged.added, merged.corrected, merged.kept), (1, 0, 0));
+    assert_eq!(merged.all.len(), 5);
+    // The sale on BSE is of the same share. The splits of X are known: two for one on 2 February.
+    assert!(merged.all.iter().all(|t| t.symbol == "X.NS"));
+    let splits = [split("2026-02-02", 2, 1)];
+    assert_eq!(
+        held(&merged.all, "X.NS", &splits, on("2026-03-01")),
+        dec!(18)
+    );
+    save(&folder.0, Broker::Zerodha, &merged.all).unwrap();
+    assert!(!path(&folder.0, Broker::Groww).exists());
+    let both = super::super::saved_trades(&folder.0).unwrap();
+    assert_eq!((both.len(), both[0].0), (1, Broker::Zerodha));
+}

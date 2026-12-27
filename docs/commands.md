@@ -282,13 +282,15 @@ When a source does not answer, the last good price stays, marked with its age: `
 ```bash
 stockwise holdings import holdings.xlsx --broker groww
 stockwise holdings trades orders.xlsx --broker groww
+stockwise holdings trades tradebook.csv --broker zerodha
 stockwise holdings returns
 ```
 
 `import` reads your real shares from the file your broker lets you download, so that you do not have to type
-them. Groww is the first broker. There is no login, no key and no order.
+them. It knows the files of Groww and Zerodha. There is no login, no key and no order.
 
-1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks.
+1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks. In Zerodha's Console, open
+   Portfolio, Holdings, and [download the XLSX file](https://support.zerodha.com/category/console/portfolio/articles/holding-report).
 2. If the file asks for a password, open it in a spreadsheet program (Groww's help says the password is
    your PAN in capitals) and save a copy without one.
 3. Run the command. It shows what it found and asks before it saves anything. Without a terminal it saves
@@ -296,7 +298,7 @@ them. Groww is the first broker. There is no login, no key and no order.
 
 | Option | Meaning |
 |---|---|
-| `--broker <NAME>` | Broker the file is from: `groww` |
+| `--broker <NAME>` | Broker the file is from: `groww` or `zerodha` |
 | `--match <ISIN=SYMBOL>` | Symbol of a share that was left out. Repeatable |
 | `--yes` | Save without asking |
 
@@ -307,7 +309,7 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
   BSE symbol, it looks for the same one on NSE. Nothing else of the file is sent: no names, quantities,
   amounts or client codes. After that, prices are asked for by symbol, as for every holding.
 - **No guessing.** A match counts only if it is a single share on NSE, or else on BSE, and its name fits
-  the one in the file. Every other share is named and left out. If you know its symbol, import again with
+  the one in the file. Zerodha's file has symbols and no names, so there the symbol has to be the same. Every other share is named and left out. If you know its symbol, import again with
   `--match INE021A01026=ASIANPAINT.NS`. The same option corrects a symbol that has changed.
 - **Shares without a cost,** such as ones moved in from another broker, are left out too. Type them under
   `[[lots]]`.
@@ -320,25 +322,37 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
   which ones.
 - **Splits and bonus issues** after the date of the file are not applied. Download a new file.
 - A row that cannot be read is named by its number, and then nothing is imported. A file in which a needed
-  column is missing or there twice is refused too: Groww does not document its file, so StockWise reads
-  only the names it knows. Columns it does not need are ignored.
-- Mutual funds are not read.
+  column is missing or there twice is refused too: neither Groww nor Zerodha documents its files, so StockWise
+  reads only the names it knows. For Zerodha they come from public programs that read the same files, and nobody
+  has tried StockWise with a real one yet. Columns it does not need are ignored.
+- **Pledged shares at Zerodha** are still yours, so they are added to the available ones, and the summary names
+  them. Zerodha does not say how its file counts them, so compare the number with Console. A share of which
+  some are marked as discrepant is left out.
+- Mutual funds are not read. For Zerodha the summary says how many there are.
 
-To forget an import, delete `groww.json` in that folder.
+To forget an import, delete `groww.json` or `zerodha.json` in that folder.
 
 ### Dated trades
 
 A holdings file does not say when you bought. `holdings trades` reads your buys and sells with their dates
 from Groww's "Stocks Order History":
-[Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history).
+[Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history),
+or from Zerodha's tradebook for shares, as CSV or `.xlsx`:
+[Console, Reports, Tradebook](https://support.zerodha.com/category/console/reports/articles/where-can-i-see-all-the-trades-i-ve-taken-for-a-particular-period).
 It shows a summary and asks before it saves. `--broker` and `--yes` work as for `import`.
 
-- **No charges.** Groww's file has none, so StockWise says that they are not known. It does not count them
-  as zero and does not estimate them here. The price is the order's value divided by its quantity.
+- **No charges.** Neither file has any, so StockWise says that they are not known. It does not count them
+  as zero and does not estimate them here; [`holdings returns`](returns.md#your-return) does, with the broker's price
+  list. Groww's file has no price either: it is the order's value divided by its quantity.
 - **Several files.** Import one for each period, also overlapping ones. An order that is saved already is
   not added again. If a file was made while an order was still being filled, the larger quantity counts,
   whichever file you import first, and the summary says so. A file that has a saved order as another share
-  or with the other side is refused.
+  or with the other side is refused. Zerodha gives at most 365 days in one file.
+- **Zerodha lists trades, not orders.** An order that was filled in parts has several, and each counts once. They
+  are told apart by exchange, day, order id and trade id. Some old lines have no trade id. Then the share, side,
+  quantity, price and time count too, and two lines that are the same in all of it are two trades.
+- **A Zerodha line without an ISIN** is refused, because it is not certain which share it is. If you know the ISIN,
+  write it into the CSV file with a text editor.
 - **Compared with your holdings.** After `holdings import`, the summary names every share whose number does
   not follow from the trades. Splits and bonus issues after a trade are counted, with the ratios Yahoo
   names; for that, the symbols of your trades are asked for. Shares from an IPO, a gift, a demerger or
@@ -346,8 +360,9 @@ It shows a summary and asks before it saves. `--broker` and `--yes` work as for 
   file again to compare again.
 - **Refused** are files without the columns it needs, or with one of them twice, and rows that are not certain, such as an unknown order status,
   a date a spreadsheet has rewritten, or an order that is there twice. Use the file as downloaded.
-- Cancelled, rejected and failed orders are left out and counted. Futures and options are not read.
-- Saved as traded, not adjusted for splits, in `groww-trades.json` in the same folder.
+- Cancelled, rejected and failed orders are left out and counted. Futures, options, currencies and mutual funds are
+  not read. Zerodha's lines of other segments than shares (`EQ`) are counted by segment.
+- Saved as traded, not adjusted for splits, in `groww-trades.json` or `zerodha-trades.json` in the same folder.
 
 ### What your shares earned
 

@@ -1,5 +1,8 @@
 //! Groww's files. Groww does not document their columns, so a file with others is refused.
+//!
+//! What the files of all brokers share is here too.
 
+use super::Broker;
 use super::table::Row;
 use super::trades::Trade;
 use chrono::{NaiveDate, NaiveDateTime};
@@ -11,35 +14,44 @@ use stockwise_types::Side;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Held {
     pub isin: String,
+    /// The symbol where the file has no name.
     pub name: String,
+    /// The symbol without an exchange, if the file has one.
+    pub symbol: Option<String>,
     pub quantity: Decimal,
     /// `None` when the file has no cost, as for shares moved in from another broker.
     pub average_price: Option<Decimal>,
+    /// Why the quantity is not certain. Such a share is left out.
+    pub unsure: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct HoldingsFile {
     pub as_of: Option<NaiveDate>,
     pub held: Vec<Held>,
+    /// What to tell the user about the file.
+    pub notes: Vec<String>,
 }
 
 /// Lines above the table are looked at this far.
-const PREAMBLE: usize = 40;
+pub(super) const PREAMBLE: usize = 40;
 
 /// The lines above the first table that has all `columns`, where each column is, and the lines below.
-type Found<'a, const N: usize> = (&'a [Row], [usize; N], &'a [Row]);
+pub(super) type Found<'a, const N: usize> = (&'a [Row], [usize; N], &'a [Row]);
 
-/// Other columns than the needed ones are ignored. `what` names the file for the error.
-fn find<'a, const N: usize>(
+/// Other columns than the needed ones are ignored. `trade_id` is the column `Trade ID`. `broker` and `what` name
+/// the file for the error.
+pub(super) fn find<'a, const N: usize>(
     tables: &'a [Vec<Row>],
     columns: [&str; N],
+    broker: Broker,
     what: &str,
 ) -> Result<Found<'a, N>, String> {
     for rows in tables {
         for (i, row) in rows.iter().take(PREAMBLE).enumerate() {
             let places = columns.map(|column| {
                 let cells = 0..row.cells.len();
-                cells.filter(move |&c| row.cell(c).eq_ignore_ascii_case(column))
+                cells.filter(move |&c| row.cell(c).replace('_', " ").eq_ignore_ascii_case(column))
             });
             let places = places.map(Iterator::collect::<Vec<_>>);
             if places.iter().any(Vec::is_empty) {
@@ -54,15 +66,16 @@ fn find<'a, const N: usize>(
             return Ok((&rows[..i], places.map(|at| at[0]), &rows[i + 1..]));
         }
     }
+    let broker = broker.name();
     Err(format!(
-        "it is not Groww's {what}, or Groww changed it: no table has the columns {}",
+        "it is not {broker}'s {what}, or {broker} changed it: no table has the columns {}",
         columns.join(", ")
     ))
 }
 
 /// `2,41,004.00` or `₹ 12.5`. A spreadsheet stores 0.1 as 0.10000000000000001, so digits past the
 /// 15th are rounded away.
-fn number(text: &str) -> Option<Decimal> {
+pub(super) fn number(text: &str) -> Option<Decimal> {
     let plain: String = text
         .chars()
         .filter(|c| !matches!(c, ',' | '₹') && !c.is_whitespace())
@@ -75,7 +88,7 @@ fn number(text: &str) -> Option<Decimal> {
 }
 
 /// The name of a share, without line breaks and other control characters: it is printed and saved.
-fn share_name(text: &str) -> String {
+pub(super) fn share_name(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
@@ -89,7 +102,7 @@ pub(super) fn is_isin(text: &str) -> bool {
 }
 
 /// `rows` that cannot be read, by number. The values are not repeated: the file has personal data.
-fn refused(bad: &[(usize, &str)]) -> String {
+pub(super) fn refused(bad: &[(usize, &str)]) -> String {
     const SHOWN: usize = 10;
     let mut text = "nothing was loaded, because these rows cannot be read:".to_string();
     for (number, why) in bad.iter().take(SHOWN) {
@@ -103,18 +116,26 @@ fn refused(bad: &[(usize, &str)]) -> String {
 
 const HOLDINGS: [&str; 4] = ["Stock Name", "ISIN", "Quantity", "Average buy price"];
 
-/// The day in `Holdings statement for stocks as on 20-10-2026`.
-fn as_on(preamble: &[Row]) -> Option<NaiveDate> {
+/// Whether `text` is there and has only ASCII letters, digits and `others`.
+pub(super) fn plain(text: &str, others: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || others.contains(c))
+}
+
+/// The day, written in `form`, in `Holdings statement for stocks as on 20-10-2026`.
+pub(super) fn as_on(preamble: &[Row], form: &str) -> Option<NaiveDate> {
     preamble.iter().flat_map(|row| &row.cells).find_map(|cell| {
         let (_, day) = cell.split_once(" as on ")?;
-        NaiveDate::parse_from_str(day.trim(), "%d-%m-%Y").ok()
+        NaiveDate::parse_from_str(day.trim(), form).ok()
     })
 }
 
 /// Read the holdings file. Names and client codes above the table are not looked at.
 pub(super) fn holdings(tables: &[Vec<Row>]) -> Result<HoldingsFile, String> {
     let (preamble, [name, isin, quantity, average], rows) =
-        find(tables, HOLDINGS, "holdings file")?;
+        find(tables, HOLDINGS, Broker::Groww, "holdings file")?;
     let (mut held, mut bad): (Vec<Held>, _) = (Vec::new(), Vec::new());
     for row in rows {
         let (id, count, cost) = (row.cell(isin), row.cell(quantity), row.cell(average));
@@ -140,8 +161,10 @@ pub(super) fn holdings(tables: &[Vec<Row>]) -> Result<HoldingsFile, String> {
                 held.push(Held {
                     isin: id.to_string(),
                     name: share_name(row.cell(name)),
+                    symbol: None,
                     quantity,
                     average_price: (!cost.is_zero()).then_some(cost),
+                    unsure: None,
                 });
                 continue;
             }
@@ -154,8 +177,9 @@ pub(super) fn holdings(tables: &[Vec<Row>]) -> Result<HoldingsFile, String> {
     }
     if bad.is_empty() {
         Ok(HoldingsFile {
-            as_of: as_on(preamble),
+            as_of: as_on(preamble, "%d-%m-%Y"),
             held,
+            notes: Vec::new(),
         })
     } else {
         Err(refused(&bad))
@@ -180,11 +204,18 @@ pub(super) struct TradesFile {
     pub trades: Vec<Trade>,
     /// Orders that were not carried out, by what the file calls that.
     pub not_done: BTreeMap<String, usize>,
+    /// Trades in something else than shares, by the segment the file names.
+    pub other_segments: BTreeMap<String, usize>,
 }
 
 /// Read the "Stocks Order History" file. One line is one order; the file has no price and no charges.
 pub(super) fn trades(tables: &[Vec<Row>]) -> Result<TradesFile, String> {
-    let (_, at, rows) = find(tables, TRADES, "\"Stocks Order History\" file")?;
+    let (_, at, rows) = find(
+        tables,
+        TRADES,
+        Broker::Groww,
+        "\"Stocks Order History\" file",
+    )?;
     let (mut trades, mut bad) = (Vec::<Trade>::new(), Vec::new());
     let (mut not_done, mut ids) = (BTreeMap::new(), BTreeSet::new());
     for row in rows {
@@ -205,7 +236,11 @@ pub(super) fn trades(tables: &[Vec<Row>]) -> Result<TradesFile, String> {
         }
     }
     if bad.is_empty() {
-        Ok(TradesFile { trades, not_done })
+        Ok(TradesFile {
+            trades,
+            not_done,
+            other_segments: BTreeMap::new(),
+        })
     } else {
         Err(refused(&bad))
     }
@@ -230,12 +265,6 @@ fn trade(cells: [&str; 10]) -> Result<Trade, &'static str> {
     if !is_isin(isin) {
         return Err("the ISIN is missing or not valid; only shares are read");
     }
-    let plain = |text: &str, others: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || others.contains(c))
-    };
     if !plain(symbol, "&-_") {
         return Err("the symbol is missing or not valid");
     }
