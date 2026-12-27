@@ -343,15 +343,15 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
 
 /// The paper account's open positions and cash.
 fn paper_account(cfg: &WorkspaceConfig) -> Result<(Vec<Position>, Vec<Money>)> {
-    let paper = super::paper::open_account(cfg.currency)?;
+    let (paper, cash) = super::paper::look_at_account(cfg.currency)?;
     let mut positions = paper.positions()?;
     positions.retain(|p| !p.lots.is_empty());
-    Ok((positions, paper.cash_balances()?))
+    Ok((positions, cash))
 }
 
 /// Take the prices out of `rows` that are in another unit than the paper account booked the share in.
 fn drop_changed(cfg: &WorkspaceConfig, rows: &mut [Row]) -> Result<()> {
-    let account = super::paper::open_account(cfg.currency)?;
+    let (account, _) = super::paper::look_at_account(cfg.currency)?;
     for row in rows {
         if let Some(id) = row.instrument()
             && let Some(why) = account.currency_conflict(&id)?

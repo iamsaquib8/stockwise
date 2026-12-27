@@ -435,6 +435,13 @@ impl TomlStrategySpec {
     /// saved record of a rule belongs to these settings.
     #[must_use]
     pub fn signal_settings(&self) -> (String, String) {
+        let mut spec = self.clone();
+        // "5" and "5.0" are the same stop.
+        if let Some(pct) = &mut spec.trailing_stop_pct
+            && let Ok(number) = Decimal::from_str(pct.trim())
+        {
+            *pct = number.normalize().to_string();
+        }
         let kind = match self.kind {
             StrategyKind::SmaCross => "sma_cross",
             StrategyKind::RsiReversion => "rsi_reversion",
@@ -451,13 +458,13 @@ impl TomlStrategySpec {
             };
             format!(
                 "entry={} filter={} exit={}{}",
-                json(&self.entry),
-                json(&self.filter),
-                json(&self.exit),
-                self.stops_label()
+                json(&spec.entry),
+                json(&spec.filter),
+                json(&spec.exit),
+                spec.stops_label()
             )
         } else {
-            self.params_label()
+            spec.params_label()
         };
         let settings = format!("{kind} {params}");
         let hash = Sha256::digest(settings.as_bytes())
@@ -754,6 +761,26 @@ mod tests {
             assert!(ten.0.ends_with(" exit_after_bars=10"), "{}", ten.0);
             assert_ne!(ten.1, after("exit_after_bars=11").1);
             assert_ne!(ten.1, after("").1);
+        }
+    }
+
+    #[test]
+    fn a_stop_written_in_another_way_is_the_same_rule() {
+        for kind in [
+            "kind='sma_cross'",
+            "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) > 70']",
+        ] {
+            let stop = |pct: &str| {
+                settings(&format!(
+                    "name='t'\norder_qty='1'\n{kind}\ntrailing_stop_pct='{pct}'"
+                ))
+            };
+            let five = stop("5");
+            assert!(five.0.ends_with(" trailing_stop_pct=5"), "{}", five.0);
+            for same in ["5.0", " 5.00 ", "05"] {
+                assert_eq!(five, stop(same), "{same}");
+            }
+            assert_ne!(five.1, stop("5.5").1);
         }
     }
 

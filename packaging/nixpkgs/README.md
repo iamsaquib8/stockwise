@@ -1,11 +1,13 @@
 # nixpkgs
 
-`package.nix` is a ready-to-submit nixpkgs expression for the released
+`package.nix` is a nixpkgs expression for the released
 `v0.8.2` tag (`rustPlatform.buildRustPackage` with `cargoHash`,
 `versionCheckHook`, `nix-update-script`). The flake in the
 repository root stays the way to build from a checkout; this file is only for
 nixpkgs. The `nix` job in `.github/workflows/packaging.yml` builds it with the
 flake's nixpkgs on every packaging change.
+
+**Do not submit 0.8.2:** it is the older finance app. Submit 0.9.0 or newer.
 
 ## Submitting (one time)
 
@@ -14,8 +16,9 @@ flake's nixpkgs on every packaging change.
    `name`, `email`), in its own commit:
    `maintainers: add iamsaquib8`.
 2. Copy this file to `pkgs/by-name/st/stockwise/package.nix` and put your
-   handle in `maintainers = with lib.maintainers; [ iamsaquib8 ];`. If a newer
-   tag is out, bump `version` and refresh both hashes (see *Updating*).
+   handle in `maintainers = with lib.maintainers; [ iamsaquib8 ];`. Set `version` to the
+   latest release, refresh both hashes (see *Updating*) and remove `checkFlags`: those tests
+   exist only in 0.8.2.
 3. Build and check it from the nixpkgs checkout:
 
    ```bash
@@ -25,7 +28,7 @@ flake's nixpkgs on every packaging change.
    nix fmt pkgs/by-name/st/stockwise/package.nix
    ```
 
-4. Commit as `stockwise: init at 0.8.2` and open a pull request against
+4. Commit as `stockwise: init at <version>` and open a pull request against
    `master`, filling in the template (tested platforms, `nixpkgs-review`
    result). Reviews can take a few weeks.
 

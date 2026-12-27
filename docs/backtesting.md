@@ -283,7 +283,7 @@ who was in an index in the past, and it has no list of today's members.
 
 ## Current limits
 
-This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned. To see what the
+This is the one list of known gaps. The [roadmap](../ROADMAP.md) says what is planned. To see what the
 differences between `run` and a backtest did to your own strategy, use
 [`stockwise compare`](paper.md#compare-run-with-its-backtest).
 

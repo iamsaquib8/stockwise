@@ -82,11 +82,15 @@ pub(crate) enum Address {
     PagerDuty { url: Secret, key: Secret },
 }
 
+/// Whether `url` leads to this computer.
+fn is_local(url: &reqwest::Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
 /// `https`, or `http` to this computer only.
 fn allowed_url(url: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(url.trim()).ok()?;
-    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    (url.scheme() == "https" || url.scheme() == "http" && local).then_some(url)
+    (url.scheme() == "https" || url.scheme() == "http" && is_local(&url)).then_some(url)
 }
 
 /// What was saved for `target`, checked. The error never quotes it.
@@ -349,7 +353,12 @@ pub(crate) struct Failure {
 /// POST with no redirects and a 5 s limit, tried once more after a wait when it cannot have been
 /// taken, or when `tells_repeats`: the receiver sees from the id that it is the same message.
 pub(super) async fn post(url: &str, body: &Value, tells_repeats: bool) -> Result<(), Failure> {
-    let client = stockwise_venues::build_http_client(5).map_err(|_| Failure {
+    let build = if reqwest::Url::parse(url).is_ok_and(|url| is_local(&url)) {
+        stockwise_venues::build_local_http_client
+    } else {
+        stockwise_venues::build_http_client
+    };
+    let client = build(5).map_err(|_| Failure {
         why: "no HTTP client".into(),
         passing: false,
     })?;
