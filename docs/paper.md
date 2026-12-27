@@ -270,6 +270,7 @@ Name a strategy, as in `stockwise run sma-cross --status`, to see only that one:
   until when a start of `--once` still counts.
 
 There is no list of holidays. A day counts when the share has a price of it, so a holiday is not a missed day.
+In India a day counts [from 16:00 there](#the-closing-price-in-india), when `run` decides on it.
 Without a connection, or when a closing price is late, the output says that it is not known.
 
 A strategy that you stopped on purpose stays in the list as behind. One that you started again without some of its
