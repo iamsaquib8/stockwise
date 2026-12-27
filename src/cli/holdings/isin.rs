@@ -3,7 +3,7 @@
 //! Yahoo's search is asked for each ISIN once; nothing else of the file is sent. A match is
 //! remembered. One that is not certain is left out with the reason, never guessed.
 
-use super::{read_json, write_json};
+use super::{alone, read_json, write_json};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -185,16 +185,22 @@ pub(super) async fn resolve(
 /// Add to the symbols in `path`, read again because another import may have saved some meanwhile. What
 /// Yahoo `answered` never replaces one of them; what the user `chose` does.
 fn remember(path: &Path, chosen: &[(String, String)], answered: Vec<(&str, String)>) -> Result<()> {
-    let before: BTreeMap<String, String> = read_json(path)?.unwrap_or_default();
-    let mut known = before.clone();
-    for (isin, symbol) in answered {
-        known.entry(isin.to_string()).or_insert(symbol);
+    if answered.is_empty() && chosen.is_empty() {
+        return Ok(());
     }
-    known.extend(chosen.iter().cloned());
-    if known != before {
-        write_json(path, &known).context("cannot remember the symbols")?;
-    }
-    Ok(())
+    let folder = path.parent().unwrap_or(path);
+    alone(folder, || {
+        let before: BTreeMap<String, String> = read_json(path)?.unwrap_or_default();
+        let mut known = before.clone();
+        for (isin, symbol) in answered {
+            known.entry(isin.to_string()).or_insert(symbol);
+        }
+        known.extend(chosen.iter().cloned());
+        if known != before {
+            write_json(path, &known).context("cannot remember the symbols")?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
