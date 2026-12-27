@@ -8,6 +8,7 @@ pub mod evals;
 mod orders;
 mod paper_run;
 mod quote;
+mod ranges;
 mod read_only;
 mod resources;
 pub mod runs;

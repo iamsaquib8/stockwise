@@ -9,6 +9,7 @@
 use crate::ToolError;
 use crate::orders::{self, Notes, Order};
 use crate::paper_run::RunComparer;
+use crate::ranges::{self, Part};
 use crate::sessions::{self, Calls, HttpSessions};
 use crate::staged::Store;
 use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
@@ -685,12 +686,16 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "get_bars",
-            "Only reads: returns the latest OHLCV bars, from the local .swv vault when it is up to date, else from the live feed. If `note` is set, the bars are old: say so. Informational data only.",
+            "Only reads: returns OHLCV prices, saved or from the live feed. Without dates: the newest bars. For certain days give `from` and `to`; for a long period add `summary`, which gives the first and last close, the highest and the lowest price instead of rows. `cut` says what is left out and how to get it. If `note` is set, say it. Informational data only.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier." },
                     "resolution": { "type": "string", "description": "Bar resolution (e.g. 1m, 5m, 15m, 1h, 1d). Default: 1d." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Maximum bars to return. Default: 100." }
+                    "from": { "type": "string", "description": "First day, YYYY-MM-DD." },
+                    "to": { "type": "string", "description": "Last day, YYYY-MM-DD. Default: today." },
+                    "summary": { "type": "boolean", "description": "One summary of the period instead of its bars. Needs `from`. Default: false." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Most bars in the answer. More than 200 can be too long for a chat. Default: 100." },
+                    "skip": { "type": "integer", "minimum": 0, "description": "For the next part of a cut answer: the number that `cut` names. Needs `from`." }
                 }),
                 &["symbol"],
             ),
@@ -755,12 +760,16 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "vault_export",
-            "Only reads: returns local .swv records for a symbol as JSON or CSV (exact Decimal strings).",
+            "Only reads: returns records saved in the local vault as JSON or CSV, oldest first, for certain days with `from` and `to`. Use it for CSV and for recorded prices (`ticks`), and get_bars for all other questions about prices. `cut` says what is left out and how to get it.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier." },
                     "kind": { "type": "string", "enum": ["bars_1d", "bars_1m", "ticks"], "description": "Segment kind. Default: bars_1d." },
-                    "format": { "type": "string", "enum": ["json", "csv"], "description": "Export format. Default: json." }
+                    "format": { "type": "string", "enum": ["json", "csv"], "description": "Export format. Default: json." },
+                    "from": { "type": "string", "description": "First day, YYYY-MM-DD. Default: the first saved one." },
+                    "to": { "type": "string", "description": "Last day, YYYY-MM-DD. Default: the last saved one." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Most records in the answer. More than 200 can be too long for a chat. Default: 200." },
+                    "skip": { "type": "integer", "minimum": 0, "description": "For the next part of a cut answer: the number that `cut` names." }
                 }),
                 &["symbol"],
             ),
@@ -898,7 +907,7 @@ pub(crate) fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Optio
         .filter(|s| !s.is_empty())
 }
 
-fn optional_usize(
+pub(crate) fn optional_usize(
     args: &Map<String, Value>,
     key: &str,
     default: usize,
@@ -1054,7 +1063,12 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
     let symbol = required_str(args, "symbol")?;
     let instrument = parse_instrument(symbol)?;
     let resolution = optional_str(args, "resolution").unwrap_or("1d");
-    let limit = optional_usize(args, "limit", 100, 1, 5000)?;
+    let part = Part::of(args, 100)?;
+    let summary = args.get("summary") == Some(&json!(true));
+    if summary || part.skip > 0 || ["from", "to"].iter().any(|key| args.contains_key(*key)) {
+        return bars_of_days(ctx, args, &instrument, resolution, part).await;
+    }
+    let limit = part.limit;
 
     let now = stockwise_venues::http::now_ts_ns();
     let mut old = Vec::new();
@@ -1068,7 +1082,8 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             "first_day": bars.first().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
             "last_day": bars.last().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
             "note": note,
-            "bars": bars.iter().map(bar_to_json).collect::<Vec<_>>(),
+            "cut": (bars.len() == limit).then(|| ranges::newest_only(limit)),
+            "bars": bars.iter().map(dated_bar).collect::<Vec<_>>(),
             "disclaimer": DISCLAIMER,
         })
     };
@@ -1134,6 +1149,66 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             }),
         }),
     }
+}
+
+/// A bar with its day, which a model cannot work out from nanoseconds.
+fn dated_bar(bar: &Bar) -> Value {
+    let mut row = bar_to_json(bar);
+    row["day"] = json!(history::session_date(&bar.instrument, bar.open_ts_ns));
+    row
+}
+
+/// `get_bars` for the days between `from` and `to`.
+async fn bars_of_days(
+    ctx: &McpContext,
+    args: &Map<String, Value>,
+    instrument: &InstrumentId,
+    resolution: &str,
+    part: Part,
+) -> Result<Value, ToolError> {
+    let summary = ranges::wants_summary(args)?;
+    let range = history::range_of(instrument, date_args(args)?);
+    if range.0.is_none() && part.skip > 0 {
+        return Err(ToolError::invalid(
+            "`skip` needs `from`, the first day of the period",
+        ));
+    }
+    let kind = parse_bar_kind(resolution).ok();
+    let found = ranges::bars(ctx, instrument, resolution, kind, range, part.limit).await?;
+    let (mut bars, mut notes) = (found.bars, found.notes);
+    notes.extend(ranges::what_is_missing(
+        instrument, resolution, range, &bars,
+    ));
+    let currency = bars
+        .first()
+        .and_then(|bar| Some(bar.instrument.quote_currency().ok()?.code().to_string()));
+    let mut answer = json!({
+        "symbol": instrument.to_string(),
+        "resolution": resolution,
+        "source": found.source,
+        "currency": currency,
+        "disclaimer": DISCLAIMER,
+    });
+    if summary {
+        answer["total"] = json!(bars.len());
+        answer["summary"] = json!(ranges::summary(&bars));
+    } else {
+        let cut = if range.0.is_some() {
+            answer["total"] = json!(bars.len());
+            let (rows, cut) = part.take(bars)?;
+            bars = rows;
+            cut
+        } else {
+            let more = bars.len() >= part.limit;
+            bars.drain(..bars.len().saturating_sub(part.limit));
+            more.then(|| ranges::newest_only(part.limit))
+        };
+        answer["count"] = json!(bars.len());
+        answer["cut"] = json!(cut);
+        answer["bars"] = bars.iter().map(dated_bar).collect();
+    }
+    answer["note"] = json!((!notes.is_empty()).then(|| notes.join(". ")));
+    Ok(answer)
 }
 
 async fn tool_get_orderbook(
@@ -1234,7 +1309,8 @@ fn tool_vault_list(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value,
 
 fn date_args(args: &Map<String, Value>) -> Result<(Option<i64>, Option<i64>), ToolError> {
     history::date_range(optional_str(args, "from"), optional_str(args, "to"))
-        .map_err(ToolError::invalid)
+        // It names the options of the commands.
+        .map_err(|why| ToolError::invalid(why.replace("`--", "`")))
 }
 
 async fn tool_vault_pull(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
@@ -1316,13 +1392,18 @@ fn tool_vault_export(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
             "unsupported export format `{format}`: expected `json` or `csv`"
         )));
     }
+    let part = Part::of(args, 200)?;
+    let (from, to) = history::range_of(&instrument, date_args(args)?);
+    let (from, to) = (from.unwrap_or(i64::MIN), to.unwrap_or(i64::MAX));
 
     let vault = Vault::open(&ctx.vault_dir).map_err(saying("failed to open vault"))?;
     match kind {
         SegmentKind::Bars1d | SegmentKind::Bars1m => {
             let bars = vault
-                .read_bars(&instrument, kind, i64::MIN, i64::MAX)
+                .read_bars(&instrument, kind, from, to)
                 .map_err(saying("failed to read vault bars"))?;
+            let total = bars.len();
+            let (bars, cut) = part.take(bars)?;
             let data = if format == "csv" {
                 let mut csv =
                     String::from("instrument,open_ts_ns,close_ts_ns,open,high,low,close,volume\n");
@@ -1348,13 +1429,17 @@ fn tool_vault_export(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
                 "kind": kind.as_str(),
                 "format": format,
                 "record_count": bars.len(),
+                "total": total,
+                "cut": cut,
                 "data": data,
             }))
         }
         SegmentKind::Ticks => {
             let ticks = vault
-                .read_ticks(&instrument, i64::MIN, i64::MAX)
+                .read_ticks(&instrument, from, to)
                 .map_err(saying("failed to read vault ticks"))?;
+            let total = ticks.len();
+            let (ticks, cut) = part.take(ticks)?;
             let data = if format == "csv" {
                 let mut csv = String::from("instrument,ts_ns,last,size,bid,ask,session\n");
                 for t in &ticks {
@@ -1386,6 +1471,8 @@ fn tool_vault_export(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
                 "kind": kind.as_str(),
                 "format": format,
                 "record_count": ticks.len(),
+                "total": total,
+                "cut": cut,
                 "data": data,
             }))
         }

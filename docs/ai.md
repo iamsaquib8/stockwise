@@ -91,6 +91,15 @@ the code `rejected` when the order could not even be checked, for example becaus
 `preview_order` says `allowed: false` with a `reject_reason` instead of the event. `stage_practice_order` always
 gives the error.
 
+`get_bars` returns the newest prices, or those of the days from `from` to `to`. For a long period, `summary` gives the
+first and last close, the highest and lowest price and the number of days in place of the rows. `vault_export` returns
+what is saved in your price history, as JSON or CSV, also the prices that `vault record` saved.
+
+An answer has 100 bars (`get_bars`) or 200 records (`vault_export`) unless the app asks for more with `limit`, at most
+5,000. Many apps cannot show more than about 200 in a chat. An answer that does not have all of them says so in `cut`,
+with how many are left and the `skip` for the next part. `get_bars` saves nothing: days that are not in your price
+history come from the price feed each time.
+
 `run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
 `AAPL,MSFT,JNJ,JPM`. Several symbols share one account and must trade in one currency. This is also how
 to test a `rebalance` file ([baskets](backtesting.md#baskets)). `size` sets the size of each buy, such as
