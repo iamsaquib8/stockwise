@@ -8,8 +8,6 @@ use std::fmt::Write;
 
 /// Widest line.
 const WIDTH: usize = 90;
-/// Column at which the text of a finding starts.
-const INDENT: usize = 18;
 /// Most stretches of days in one finding. `--json` and `--csv` have all.
 const MOST: usize = 8;
 
@@ -282,16 +280,17 @@ fn advice(out: &mut String, report: &Report, own: bool) {
     }
 }
 
-/// `start`, then `text` wrapped under [`INDENT`].
+/// `start`, then `text` wrapped under its own first word.
 fn wrapped(start: &str, text: &str) -> String {
     let mut out = start.to_string();
-    let mut used = start.chars().count();
+    let indent = start.chars().count();
+    let mut used = indent;
     let mut is_first = true;
     for word in text.split_whitespace() {
         let len = word.chars().count();
         if !is_first && used + 1 + len > WIDTH {
-            let _ = write!(out, "\n{:INDENT$}", "");
-            used = INDENT;
+            let _ = write!(out, "\n{:indent$}", "");
+            used = indent;
             is_first = true;
         }
         if !is_first {
