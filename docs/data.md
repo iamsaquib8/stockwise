@@ -10,6 +10,8 @@ No API key is needed.
 | `COINBASE:` symbols and symbols ending in `-USD` | Coinbase |
 | Everything else, including US and Indian stocks | Yahoo Finance |
 
+For NSE and BSE shares you can ask [your own broker](brokers.md#quotes-from-your-broker) first.
+
 These are free public feeds. They can be delayed, rate limited, wrong or unavailable.
 
 `watch --stream` and the desk stream US shares and ETFs from Yahoo's unofficial feed (about 2 seconds

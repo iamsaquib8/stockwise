@@ -177,7 +177,7 @@ fn every_output_names_the_source_and_the_oldest_price() {
     assert_eq!(json["holdings"][0]["source"], "yahoo");
     assert_eq!(json["holdings"][0]["time"], "2023-11-14T22:13:20Z");
     assert_eq!(json["holdings"][1]["time"], "2023-11-14T21:13:20Z");
-    let csv = report_csv(&report);
+    let csv = report_csv(&report, None);
     assert!(csv.lines().next().unwrap().ends_with(",note,source,time"));
     assert!(
         csv.lines()
@@ -208,7 +208,7 @@ fn every_output_names_the_rate_and_what_was_left_out() {
     assert_eq!(json["converted"]["value"], "3543.75");
     assert_eq!(json["rates"][0]["source"], "yahoo");
     assert_eq!(json["holdings"][1]["currency"], "INR");
-    let csv = report_csv(&report);
+    let csv = report_csv(&report, None);
     assert!(
         csv.contains("converted,,USD,,,3543.75,13.75,0.39,238.75,"),
         "{csv}"

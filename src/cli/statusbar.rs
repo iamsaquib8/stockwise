@@ -5,6 +5,7 @@
 //! goes to the network at most once per [`FRESH_SECS`]. A failed fetch never
 //! replaces a good cached quote; the old quote is shown marked stale.
 
+use super::broker;
 use super::config::WorkspaceConfig;
 use super::portfolio::{self, Report, signed};
 use super::quotes::{prices_note, source_failed, utc_time};
@@ -17,10 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_types::{
-    Currency, InstrumentId, Price, QuoteUnit, Tick, fmt_age, folders, private_fs,
-};
-use stockwise_venues::{KeylessRouter, MarketFeed, VenueError, route_venue};
+use stockwise_types::{Currency, InstrumentId, Price, QuoteUnit, Tick, fmt_age, private_fs};
+use stockwise_venues::{BrokerQuotes, MarketFeed, Quoted, VenueError, route_venue};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 const FRESH_SECS: i64 = 5;
@@ -64,6 +63,9 @@ pub struct Row {
     /// What the feed quotes the listing in. The prices here are in its main currency all the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<QuoteUnit>,
+    /// Why the price is not from the source that the user chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_note: Option<String>,
 }
 
 impl Row {
@@ -92,6 +94,16 @@ impl Row {
             stale: false,
             not_found: false,
             unit: tick.instrument.unit(),
+            source_note: None,
+        }
+    }
+
+    /// [`Self::quoted`] with the source that answered.
+    pub(super) fn shown(id: &InstrumentId, quoted: &Quoted, now: i64) -> Self {
+        Self {
+            venue: quoted.source.clone(),
+            source_note: quoted.note.clone(),
+            ..Self::quoted(id, &quoted.tick, quoted.prev, now)
         }
     }
 
@@ -127,7 +139,11 @@ struct Cache {
 
 pub(super) fn cache_path(ids: &[InstrumentId]) -> PathBuf {
     let name = cache_name(ids);
-    folders::cache_dir()
+    // A test must not write to the cache of the person who runs it.
+    #[cfg(test)]
+    return super::paper::db_path().with_file_name("cache").join(name);
+    #[cfg(not(test))]
+    stockwise_types::folders::cache_dir()
         .map(|d| d.join(&name))
         .unwrap_or_else(|| PathBuf::from(format!(".stockwise-{name}")))
 }
@@ -166,8 +182,12 @@ fn kept(path: &Path, id: &InstrumentId) -> Option<Row> {
 
 /// [`keep`] a quote that a command has just shown.
 pub(super) fn keep_quote(id: &InstrumentId, tick: &Tick, prev: Option<Price>, now: i64) {
-    let row = Row::quoted(id, tick, prev, now);
-    keep(&cache_path(std::slice::from_ref(id)), id, &row);
+    keep_row(id, &Row::quoted(id, tick, prev, now));
+}
+
+/// [`keep`] a row that a command has just shown.
+pub(super) fn keep_row(id: &InstrumentId, row: &Row) {
+    keep(&cache_path(std::slice::from_ref(id)), id, row);
 }
 
 /// The last good quote of `id` that any command has shown. See [`kept`].
@@ -208,6 +228,47 @@ fn is_fresh(cache: &Cache, now: i64) -> bool {
     (0..FRESH_SECS).contains(&(now - cache.attempted_at))
 }
 
+/// The quotes of `ids`, all asked for at once.
+pub(super) async fn fetch_all<F>(
+    feed: &Arc<F>,
+    ids: &[InstrumentId],
+) -> Vec<Result<Quoted, VenueError>>
+where
+    F: MarketFeed + 'static,
+{
+    // The broker gets its requests one after the other, and when it fails a free source is still asked.
+    let broker = feed.broker().map(|_| BrokerQuotes::extra_time(ids.len()));
+    let limit = FETCH_TIMEOUT + broker.unwrap_or_default();
+    let tasks: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let (feed, id) = (Arc::clone(feed), id.clone());
+            tokio::spawn(async move {
+                tokio::time::timeout(limit, feed.fetch_quote_and_source(&id))
+                    .await
+                    .unwrap_or_else(|_| Err(VenueError::Timeout(format!("quote for {id}"))))
+            })
+        })
+        .collect();
+    let mut quotes = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let failed = |e| Err(VenueError::Http(format!("quote task failed: {e}")));
+        quotes.push(task.await.unwrap_or_else(failed));
+    }
+    quotes
+}
+
+/// Why prices are not from the source that the user chose, each reason once.
+pub(super) fn source_notes(rows: &[Row]) -> Vec<&str> {
+    let mut notes: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r.source_note.as_deref())
+        .collect();
+    notes.sort_unstable();
+    notes.dedup();
+    notes
+}
+
 /// Fetch every symbol at once. Failed symbols keep their cached quote, marked
 /// stale. Errors only when there is no quote at all to show.
 async fn refresh<F>(
@@ -219,22 +280,7 @@ async fn refresh<F>(
 where
     F: MarketFeed + 'static,
 {
-    let tasks: Vec<_> = ids
-        .iter()
-        .map(|id| {
-            let (feed, id) = (Arc::clone(&feed), id.clone());
-            tokio::spawn(async move {
-                tokio::time::timeout(FETCH_TIMEOUT, feed.fetch_quote_with_prev_close(&id))
-                    .await
-                    .unwrap_or_else(|_| Err(VenueError::Timeout(format!("quote for {id}"))))
-            })
-        })
-        .collect();
-
-    let mut quotes = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        quotes.push(task.await.context("quote task failed")?);
-    }
+    let quotes = fetch_all(&feed, ids).await;
     // Read after fetching, so quotes another pane saved meanwhile are not overwritten.
     let old = read_cache(path).unwrap_or_default().rows;
     let mut rows = Vec::with_capacity(ids.len());
@@ -243,8 +289,8 @@ where
     for (id, quote) in ids.iter().zip(quotes) {
         let key = id.to_string();
         rows.push(match quote {
-            Ok((tick, prev)) => {
-                let row = Row::quoted(id, &tick, prev, now);
+            Ok(quoted) => {
+                let row = Row::shown(id, &quoted, now);
                 keep(path, id, &row);
                 row
             }
@@ -306,6 +352,9 @@ where
     let (rows, errors) = load_quietly(feed, ids, path, now).await?;
     for error in &errors {
         eprintln!("warning: {error}");
+    }
+    for note in source_notes(&rows) {
+        eprintln!("warning: {note}");
     }
     Ok(rows)
 }
@@ -556,6 +605,9 @@ fn json_row(row: &Row, pct_only: bool, now: i64) -> serde_json::Value {
         "time": row.ts_ns.map(utc_time),
         "age_seconds": row.age_secs(now),
     });
+    if let Some(note) = &row.source_note {
+        out["source_note"] = note.as_str().into();
+    }
     if !pct_only {
         let spread = row.bid.zip(row.ask).map(|(b, a)| a - b);
         let text = |v: Option<Decimal>| v.map(|d| d.to_string());
@@ -603,6 +655,7 @@ fn line_ids(mut ids: Vec<InstrumentId>) -> Vec<InstrumentId> {
 
 /// Execute `stockwise statusbar`.
 pub async fn run_statusbar(
+    cfg: &WorkspaceConfig,
     symbols: &[String],
     format: Option<StatusbarFormat>,
     pct_only: bool,
@@ -615,8 +668,7 @@ pub async fn run_statusbar(
     let ids = line_ids(super::runtime::parse_ids(&symbols)?);
     let path = cache_path(&ids);
     let now = chrono::Utc::now().timestamp();
-    let router = || KeylessRouter::new().context("failed to initialize keyless feed router");
-    let rows = load(router, &ids, &path, now).await?;
+    let rows = load(|| broker::router(cfg), &ids, &path, now).await?;
     match output {
         OutputFormat::Human => println!("{}", render(&rows, format, pct_only, &Local, now)),
         OutputFormat::Json => {
