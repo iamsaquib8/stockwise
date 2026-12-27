@@ -102,7 +102,7 @@ Paper trading is the default. Risk limits check every paper order; they reduce m
 
 ## Docs
 
-[Quickstart](docs/quickstart.md) · [Install](docs/install.md) · [Commands](docs/commands.md) · [Data](docs/data.md) · [Paper trading](docs/paper.md) · [Methodology](docs/methodology.md) · [Troubleshooting](docs/troubleshooting.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
+[Quickstart](docs/quickstart.md) · [Install](docs/install.md) · [Commands](docs/commands.md) · [Data](docs/data.md) · [Paper trading](docs/paper.md) · [Methodology](docs/methodology.md) · [What stays stable](docs/stability.md) · [Troubleshooting](docs/troubleshooting.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
 If StockWise helped you test an idea, a star helps other people find it. Found a wrong number? Please [open an issue](https://github.com/iamsaquib8/stockwise/issues).
 

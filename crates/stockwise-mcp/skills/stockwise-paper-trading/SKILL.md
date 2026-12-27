@@ -132,7 +132,7 @@ has the order: tell the user to look there, and do not prepare it again.
 ## Brokers
 
 StockWise does not trade with real money. `stockwise run` trades on paper, and
-`--live` is refused. `--headless` has no effect yet.
+`--live` is refused. `--headless` is deprecated and has no effect.
 
 Broker connectors keep credentials in the OS keyring: `zerodha`, `angel`,
 `upstox`, `dhan`, `fyers`, `openalgo`, `alpaca` and `ibkr`. `stockwise venue`
