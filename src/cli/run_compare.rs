@@ -1272,7 +1272,6 @@ impl Test<'_> {
     }
 }
 
-/// The orders of `run` in `ids`, with the bars they were decided on.
 /// The start of `run` that sent the order `id`, which is named after the time it loaded its prices.
 fn started_by<'a>(starts: &'a [Past], id: &str) -> Option<&'a Past> {
     let (time, _) = id.strip_prefix("run-")?.split_once('-')?;
@@ -1281,6 +1280,7 @@ fn started_by<'a>(starts: &'a [Past], id: &str) -> Option<&'a Past> {
     before.max_by_key(|p| p.settings.started_ns)
 }
 
+/// The orders of `run` in `ids`, with the bars they were decided on.
 fn asked_by_run(starts: &[Past], ids: &[InstrumentId]) -> Result<Vec<Decision>> {
     let mut out = Vec::new();
     for bar in starts.iter().flat_map(|p| &p.bars) {

@@ -105,9 +105,9 @@ than the plain backtest alone. Use an earlier `from` for more history.
   size is the honest fix. A basket orders the rest again the next day, so there
   the same shares can be in the list more than once. `--slippage fixed` fills everything at one
   cost; do not switch to it to make a result look better. `stockwise run` always
-  has the default limit of 10% and this cost. A paper order placed by hand pays for
-  its size too when it is a market order and the volume is known, and the volume
-  does not limit it.
+  has the default limit of 10% and the cost that grows with the size of the order.
+  A paper order placed by hand has that cost too when it is a market order and the
+  volume is known, and the volume does not limit it.
 - Dividends are paid as cash on the ex-date to the shares held over the close
   before, in full and not reinvested; buy and hold gets the same. `dividends` in
   the JSON says how much they added or that none were available: say which when
