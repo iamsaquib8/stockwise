@@ -670,7 +670,9 @@ impl SimBroker {
             let priced = order.priced()?;
             Some(session_day(&instrument, priced.ts_ns))
         };
-        if priced_day(order).is_none_or(|priced| priced < day) && first_ts_ns >= order.eligible_ns {
+        // The bar of the day it was priced on can come after the first price of the next one, above all where
+        // trading never stops. So a price stays until a whole bar has settled it.
+        if order.priced().is_none() && first_ts_ns >= order.eligible_ns {
             let price = match event {
                 MarketEvent::Bar(bar) => Some(bar.open),
                 MarketEvent::Tick(tick) => Some(tick_price(tick, order.order.side)),
@@ -1187,9 +1189,13 @@ impl SimBroker {
     /// only its holding, so while an exit takes several bars it can ask for the same again.
     fn repeats_unfinished(&self, order: &OpenOrder, costs: &CostModel) -> bool {
         let limited = costs.size.as_ref().and_then(OrderSize::limited_by);
+        // A paper account can have the orders of several strategies.
+        let own = |w: &WaitingOrder| {
+            strategy_of(&w.order.client_order_id) == strategy_of(&order.client_order_id)
+        };
         order.order_type == OrderType::Market
             && self.waiting.iter().any(|w| {
-                (self.volume.is_some() || (limited.is_some() && w.limited_by().is_some()))
+                (self.volume.is_some() || (limited.is_some() && w.limited_by().is_some() && own(w)))
                     && w.order.instrument == order.instrument
                     && w.order.side == order.side
                     && w.order.order_type == OrderType::Market
@@ -1836,6 +1842,17 @@ impl SimBroker {
             reason,
         });
     }
+}
+
+/// The strategy that sent an order of `run`, which is stored as `run-<time>-<strategy>-<number>`, or with `-stop`
+/// before the number.
+fn strategy_of(id: &str) -> &str {
+    let sent = id
+        .strip_prefix("run-")
+        .and_then(|rest| rest.split_once('-'));
+    let sent = sent.map_or(id, |(_, sent)| sent);
+    let name = sent.rsplit_once('-').map_or(sent, |(name, _)| name);
+    name.strip_suffix("-stop").unwrap_or(name)
 }
 
 /// Names the day or bar of `event` whose volume limits an order.

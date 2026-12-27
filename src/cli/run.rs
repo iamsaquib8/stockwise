@@ -2341,23 +2341,35 @@ impl Runner<'_> {
     /// the others.
     async fn count_volume(&mut self) -> Result<()> {
         let mut waits: BTreeMap<InstrumentId, i64> = BTreeMap::new();
+        // Orders that no bar of this run settles: another one left them, in a share or with a limit that this
+        // one does not follow.
+        let mut left = BTreeSet::new();
         for order in self.broker.paper.open_orders()? {
             if let Some(ByVolume {
-                limited_by: LimitedBy::Day,
+                limited_by,
                 priced: Some((_, priced_ns)),
             }) = order.by_volume
             {
+                let followed = |t: &Track| !t.reference && t.id == order.instrument;
+                let own = limited_by == self.broker.limited_by && self.tracks.iter().any(followed);
+                if !own {
+                    left.insert(order.instrument.clone());
+                } else if limited_by == LimitedBy::Bar {
+                    continue;
+                }
                 let first = waits.entry(order.instrument).or_insert(priced_ns);
                 *first = priced_ns.min(*first);
             }
         }
         self.volume_due.retain(|id, _| waits.contains_key(id));
+        let mut look_back = false;
         for (id, priced_ns) in waits {
             let now_ns = self.clock.now_ns();
             let minute_ns = priced_ns.div_euclid(MINUTE_NS) * MINUTE_NS;
             let first = (minute_ns + MINUTE_NS + VOLUME_SETTLED_NS, 0);
             let due = self.volume_due.entry(id.clone()).or_insert(first);
-            if now_ns < due.0 {
+            // Until it is known whether it was split, nothing of its new session counts.
+            if now_ns < due.0 || self.split_retry.contains_key(&id) {
                 continue;
             }
             // Once a minute at first, and up to four times an hour for one that takes the whole day.
@@ -2365,6 +2377,10 @@ impl Runner<'_> {
                 now_ns + (MINUTE_NS << due.1.saturating_sub(2).min(4)),
                 due.1 + 1,
             );
+            if left.contains(&id) {
+                look_back = true;
+                continue;
+            }
             let opened_ns = self.broker.bar_open(&id, false, priced_ns);
             let from_ns = opened_ns.unwrap_or(minute_ns).min(minute_ns);
             // Without an answer it is asked for again.
@@ -2382,6 +2398,9 @@ impl Runner<'_> {
                 self.broker.count_volume(minutes, now_ns)?;
                 self.report_executions();
             }
+        }
+        if look_back {
+            self.catch_up().await?;
         }
         Ok(())
     }

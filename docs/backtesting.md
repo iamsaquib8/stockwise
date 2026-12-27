@@ -299,7 +299,8 @@ differences between `run` and a backtest did to your own strategy, use
   cases.** Both fill orders in the order they were placed, and count money from a sale from the next bar.
   But `run` waits only a minute for a share without a first price. After an interruption it uses the
   first minute each share traded, and money from a sale a minute earlier counts. While only the desk is
-  open, orders fill as prices arrive.
+  open, orders fill as prices arrive. And when the closing prices of two shares come minutes apart, `run`
+  keeps the cash back that an earlier buy could need at most, so a later one can get less.
 - **With markets that open at different hours in one backtest**, a fill can be checked against an older
   price of another symbol, never against a later one.
 - **With several symbols, a decision can already see that a limit order filled later that day**, at a

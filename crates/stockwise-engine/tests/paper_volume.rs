@@ -3,7 +3,7 @@
 
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
     CostModel, FillModel, FillTiming, LimitedBy, NewPrice, OrderSize, PaperBackplane, ReplayConfig,
@@ -355,9 +355,9 @@ fn a_large_sale_goes_on_at_the_next_opens_until_all_is_sold() {
     for (n, day) in (20..23).enumerate() {
         plan.push((day, market(&format!("b{n}"), "AAPL", Buy, 900)));
     }
-    plan.push((23, market("out", "AAPL", Sell, 2_700)));
+    plan.push((23, market("s-1", "AAPL", Sell, 2_700)));
     // A strategy can ask again while the first sale is not done.
-    plan.push((24, market("again", "AAPL", Sell, 1_700)));
+    plan.push((24, market("s-2", "AAPL", Sell, 1_700)));
     let setup = Setup {
         days: moving(&["AAPL"], quiet, 7),
         first: 20,
@@ -371,9 +371,9 @@ fn a_large_sale_goes_on_at_the_next_opens_until_all_is_sold() {
     assert_eq!(
         parts,
         [
-            ("out", 24, dec!(1_000)),
-            ("out", 25, dec!(1_000)),
-            ("out", 26, dec!(700))
+            ("s-1", 24, dec!(1_000)),
+            ("s-1", 25, dec!(1_000)),
+            ("s-1", 26, dec!(700))
         ]
     );
 }
@@ -432,18 +432,16 @@ fn random_setup(seed: u64) -> Setup {
         days.push(shares);
     }
     let first = 3 + random.below(3);
-    let mut plan = Vec::new();
+    let (mut plan, mut seen) = (Vec::new(), BTreeSet::new());
     for n in first..11 {
         for _ in 0..random.below(4) {
             let name = NAMES[random.below(3) as usize];
             let side = if random.below(5) < 3 { Buy } else { Sell };
             // One buy and one sale of a share a day: strategies send no more.
-            let id = format!("{n}-{name}-{side:?}");
-            if plan
-                .iter()
-                .all(|(_, o): &(i64, OrderIntent)| o.client_order_id() != id)
-            {
+            if seen.insert((n, name, side == Buy)) {
                 let most = [20, 400, 3_000][random.below(3) as usize];
+                // All of one strategy, which counts its orders.
+                let id = format!("s-{}", seen.len());
                 plan.push((n, market(&id, name, side, 1 + random.below(most))));
             }
         }
@@ -547,6 +545,92 @@ fn a_small_order_does_not_wait_for_the_end_of_the_day() {
     let paid = fill.fill_price.as_decimal();
     assert!(paid > dec!(101.73) && paid < dec!(101.76), "{paid}");
     assert!(paper.open_orders().unwrap().is_empty());
+}
+
+/// A coin trades without a break: its bar of the day comes after the first prices of the next one.
+#[test]
+fn the_bar_of_a_day_settles_an_order_also_after_the_next_day_has_begun() {
+    let id = "BINANCE:BTCUSDT";
+    let bar = |day: i64, volume: Decimal| Bar {
+        instrument: inst(id),
+        open_ts_ns: (JAN_6 + day) * DAY_NS,
+        close_ts_ns: (JAN_6 + day + 1) * DAY_NS - 1,
+        open: px(dec!(100)),
+        high: px(dec!(100)),
+        low: px(dec!(100)),
+        close: px(dec!(100)),
+        volume,
+    };
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let (usdt, none) = (inst(id).infer_currency(Currency::USD), BTreeMap::new());
+    paper.deposit(Money::new(dec!(100_000), usdt)).unwrap();
+    let costs = CostModel {
+        size: OrderSize::from_bars(&[bar(0, dec!(1000))]).map(|s| s.limited(LimitedBy::Day)),
+        ..CostModel::none()
+    };
+    // Decided a minute into day 1, when the bar of day 0 is there.
+    let start = |day: i64| (JAN_6 + day) * DAY_NS;
+    let order = market("run-1-s-1", id, Buy, 300);
+    let at_ns = start(1) + MINUTE_NS;
+    paper
+        .submit_for_next_price(&order, px(dec!(100)), usdt, &costs, &risk(), &none, at_ns)
+        .unwrap();
+    let quote = |ts_ns: i64, last| {
+        MarketEvent::Tick(Tick {
+            instrument: inst(id),
+            ts_ns,
+            last: px(last),
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        })
+    };
+    for (ts_ns, last) in [(at_ns + 1, dec!(110)), (start(2) + 1, dec!(120))] {
+        let event = quote(ts_ns, last);
+        assert_eq!(paper.on_market(&event, &risk(), &none, ts_ns).unwrap(), []);
+    }
+    let day = MarketEvent::Bar(bar(1, dec!(1000)));
+    let got = paper
+        .on_market(&day, &risk(), &none, start(2) + MINUTE_NS)
+        .unwrap();
+    let [
+        ExecutionEvent::Filled(fill),
+        ExecutionEvent::Cancelled { .. },
+    ] = &got[..]
+    else {
+        panic!("{got:?}");
+    };
+    assert_eq!(
+        (fill.fill_qty.as_decimal(), fill.fill_price),
+        (dec!(100), px(dec!(110)))
+    );
+}
+
+/// While a sale of one strategy goes on, that of another one is not taken for the same.
+#[test]
+fn the_unfinished_order_of_one_strategy_does_not_end_that_of_another() {
+    let past = moving(&["AAPL"], quiet, 0);
+    let size = OrderSize::from_bars(past.iter().map(|d| &d[0].whole)).unwrap();
+    let costs = CostModel {
+        size: Some(size.limited(LimitedBy::Day)),
+        ..CostModel::none()
+    };
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    paper
+        .deposit(Money::new(dec!(1_000_000), Currency::USD))
+        .unwrap();
+    let mut send = |id: &str, at_ns: i64| {
+        let (none, usd) = (BTreeMap::new(), Currency::USD);
+        let order = market(id, "AAPL", Buy, 10);
+        paper
+            .submit_for_next_price(&order, px(dec!(100)), usd, &costs, &risk(), &none, at_ns)
+            .unwrap()
+    };
+    let accepted = |event| matches!(event, ExecutionEvent::Accepted { .. });
+    assert!(accepted(send("run-1-one-1", open_ns(21))));
+    assert!(accepted(send("run-2-two-7", open_ns(21) + 5)));
+    assert!(!accepted(send("run-3-one-stop-1", open_ns(21) + 9)));
 }
 
 /// The kill switch stops an order that has its price and is not booked yet.

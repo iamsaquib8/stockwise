@@ -373,9 +373,12 @@ async fn fetch_missed(
                 }
             }
         }
-        // No day that began since then can be over earlier.
-        let waits = by_day.get(id).copied();
-        if let Some(from_ns) = waits.filter(|from| now_ns - from >= SHORTEST_SESSION_NS) {
+        // No session that began since then can be over earlier, and a coin's day ends at midnight.
+        let over = |from_ns: &i64| {
+            now_ns - from_ns >= SHORTEST_SESSION_NS
+                || from_ns.div_euclid(DAY_NS) < now_ns.div_euclid(DAY_NS)
+        };
+        if let Some(from_ns) = by_day.get(id).copied().filter(over) {
             match finished_days(feed, id, from_ns - DAY_NS, now_ns).await {
                 Ok(bars) => days.extend(bars),
                 Err(e) => notes.push(format!(

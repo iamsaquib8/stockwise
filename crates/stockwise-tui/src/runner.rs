@@ -149,6 +149,8 @@ struct Sizes {
     market: Arc<dyn MarketFeed>,
     task: JoinSet<(InstrumentId, Result<OrderSize, String>)>,
     asked: Option<InstrumentId>,
+    /// An order for this share was not sent for want of an answer.
+    wanted: Option<InstrumentId>,
     /// The answers are from this UTC day.
     day: i64,
 }
@@ -159,6 +161,7 @@ impl Sizes {
             market,
             task: JoinSet::new(),
             asked: None,
+            wanted: None,
             day: 0,
         }
     }
@@ -180,8 +183,9 @@ impl Sizes {
         if state.order_ticket.is_none() {
             // The next ticket asks again for one without an answer.
             state.order_sizes.retain(|_, size| size.is_ok());
+            self.wanted = None;
         }
-        if let Some(id) = state.sized_by_ticket()
+        if let Some(id) = state.sized_by_ticket().or_else(|| self.wanted.clone())
             && !state.order_sizes.contains_key(&id)
             && self.asked.as_ref() != Some(&id)
         {
@@ -199,9 +203,11 @@ impl Sizes {
     }
 
     /// Why a market order for `symbol` has to wait a moment: nobody could see yet what its size costs.
-    fn refuses(&self, state: &DeskState, symbol: &str) -> Option<String> {
+    fn refuses(&mut self, state: &DeskState, symbol: &str) -> Option<String> {
         let id = state.identified(symbol.parse().ok()?);
         (!state.order_sizes.contains_key(&id)).then(|| {
+            // Also while the symbol is still being typed.
+            self.wanted = Some(id.clone());
             format!(
                 "No order placed: still reading how much of {} is traded. Try again in a moment.",
                 id.symbol()
@@ -489,6 +495,10 @@ impl WaitingOrders {
             self.held |= limits.exits_only;
             let shown = waiting::show_missed(paper, missed, limits, state.now_ns);
             changed |= report_waiting(state, paper, shown);
+            if let Some(note) = paper.take_size_notes().pop() {
+                state.status_line = note;
+                changed = true;
+            }
         }
         if self.task.is_empty() {
             match self.look_for_splits(paper) {
@@ -570,8 +580,17 @@ fn show_tick(
     }
     let marks = state.marks_map();
     paper.set_quote_dates(&state.quote_dates());
+    // An order of `run` that gets its price now is told by no event.
+    let unpriced = |o: &OpenOrder| {
+        o.instrument == tick.instrument && o.by_volume.is_some_and(|by| by.priced.is_none())
+    };
+    let may_be_priced = state.waiting_orders.iter().any(unpriced);
     let shown = waiting::on_price(paper, &MarketEvent::Tick(tick), limits, &marks, now_ns);
-    report_waiting(state, paper, shown)
+    let changed = report_waiting(state, paper, shown);
+    if may_be_priced && !changed {
+        let _ = sync_paper_state(state, paper);
+    }
+    changed || may_be_priced
 }
 
 /// Find the holdings whose newest price is in another unit than the account booked them in, say why, and
@@ -1144,9 +1163,10 @@ mod tests {
         let ticket = state.order_ticket.as_mut().unwrap();
         (ticket.qty, ticket.limit) = ("10".into(), String::new());
         assert_eq!(state.size_line().unwrap(), "Reading how much is traded...");
-        let sizes = Sizes::new(Arc::new(KeylessRouter::new().unwrap()));
+        let mut sizes = Sizes::new(Arc::new(KeylessRouter::new().unwrap()));
         let why = sizes.refuses(&state, "SAP.DE").unwrap();
         assert!(why.contains("still reading"), "{why}");
+        assert_eq!(sizes.wanted, Some(id.clone()));
 
         // A day that moved 10% and traded 1,000: 10 shares are 1% of it and pay a tenth of the move.
         let up = Price::try_new(price.as_decimal() * dec!(1.1)).unwrap();
@@ -1361,6 +1381,58 @@ mod tests {
         );
         assert!(state.waiting_orders.is_empty());
         assert_eq!(state.paper_positions[0].avg_unit_cost(), Some(dec!(89)));
+    }
+
+    /// An order of `run` gets its price here and is booked later, so the desk has to see that it waits for volume.
+    #[test]
+    fn an_order_of_run_that_gets_its_price_at_the_desk_is_looked_after() {
+        let (mut state, mut paper) = quoted("NVDA", &["USD"]);
+        let nvda: InstrumentId = "NVDA".parse().unwrap();
+        let price = Price::try_new(dec!(100)).unwrap();
+        let day = Bar {
+            instrument: nvda.clone(),
+            open_ts_ns: 0,
+            close_ts_ns: 1,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: dec!(1000),
+        };
+        let size = OrderSize::from_bars(&[day]).unwrap();
+        let costs = CostModel {
+            size: Some(size.limited(stockwise_engine::LimitedBy::Day)),
+            ..CostModel::none()
+        };
+        let order = OrderIntent::Submit {
+            client_order_id: "run-1-s-1".into(),
+            instrument: nvda.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        let (usd, none) = (stockwise_types::Currency::USD, BTreeMap::new());
+        let at_ns = now_ns() - 1;
+        paper
+            .submit_for_next_price(&order, price, usd, &costs, &LIMITS, &none, at_ns)
+            .unwrap();
+        sync_paper_state(&mut state, &mut paper).unwrap();
+        let mut orders = WaitingOrders::new(Arc::new(KeylessRouter::new().unwrap()));
+        assert!(!orders.volume_is_due(&state) && orders.volume_asked.is_none());
+        let tick = Tick {
+            instrument: nvda,
+            ts_ns: now_ns(),
+            last: price,
+            size: Qty::ZERO,
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        };
+        assert!(show_tick(&mut state, &mut paper, &LIMITS, tick));
+        assert!(paper.recent_fills(1).unwrap().is_empty());
+        assert!(!orders.volume_is_due(&state), "not at once");
+        assert!(orders.volume_asked.is_some(), "but soon");
     }
 
     /// Desk with prices for AAPL and NVDA, on an account that bought 10 AAPL at 100 weeks ago.

@@ -2035,6 +2035,72 @@ async fn an_order_is_booked_once_enough_was_traded_for_it() {
     }
 }
 
+/// A run that has ended left a large sale of a share that this one does not trade.
+#[tokio::test(start_paused = true)]
+async fn an_order_left_by_another_run_is_settled_too() {
+    let days = us_days(10);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    // 300 a day, so 30 of the 50.
+    let mut other = walk("MSFT", 21, opens, 13 * HOUR_NS / 2);
+    for day in &mut other {
+        day.volume = dec!(300);
+    }
+    let db = Db::new("left-over");
+    let mut account = db.open();
+    let usd = Currency::USD;
+    account
+        .ensure_currency_cash(Money::new(dec!(100000), usd))
+        .unwrap();
+    for (n, side) in [(4, Side::Buy), (5, Side::Sell)] {
+        let mut intent = order(&format!("run-1-gone-{n}"), side, 50, None);
+        if let OrderIntent::Submit {
+            instrument, tif, ..
+        } = &mut intent
+        {
+            (*instrument, *tif) = (inst("MSFT"), TimeInForce::Ioc);
+        }
+        let size = OrderSize::from_bars(&other[..n]).unwrap();
+        let costs = CostModel {
+            size: (side == Side::Sell).then(|| size.limited(LimitedBy::Day)),
+            ..CostModel::us_zero()
+        };
+        let limits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(100),
+            ..limits()
+        };
+        let (marks, at_ns) = (BTreeMap::new(), other[n].close_ts_ns + 1);
+        account
+            .submit_for_next_price(&intent, other[n].close, usd, &costs, &limits, &marks, at_ns)
+            .unwrap();
+        if side == Side::Buy {
+            let bought = MarketEvent::Bar(other[n + 1].clone());
+            let now_ns = other[n + 1].close_ts_ns;
+            account.on_market(&bought, &limits, &marks, now_ns).unwrap();
+        }
+    }
+    drop(account);
+    let mut session = Session1::daily(&days);
+    session.only_held = other.clone();
+    let none: [(usize, &str, Side, i64); 0] = [];
+    let said = session
+        .run(
+            &db,
+            scripted_on_one(&none),
+            after(&days, 5),
+            after(&days, 8),
+        )
+        .await;
+    let sold = db.fills().into_iter().filter(|f| f.side == Side::Sell);
+    let sold: Vec<_> = sold.map(|f| (f.ts_ns, f.fill_qty.as_decimal())).collect();
+    let [first, second] = &sold[..] else {
+        panic!("{sold:?} {said:#?}");
+    };
+    assert_eq!((first.1, second.1), (dec!(30), dec!(20)));
+    assert!(first.0 >= other[6].open_ts_ns && first.0 < other[6].close_ts_ns);
+    assert!(second.0 >= other[7].open_ts_ns && second.0 < other[7].close_ts_ns);
+}
+
 /// Without a volume nothing is guessed: the order fills whole at once, and the user hears why.
 #[tokio::test(start_paused = true)]
 async fn an_order_without_a_known_volume_fills_whole_and_says_so_once() {
