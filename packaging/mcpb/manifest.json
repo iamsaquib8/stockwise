@@ -76,6 +76,14 @@
       "description": "Changes local data: first downloads missing or stale bars into the local vault, then compares a strategy that `stockwise run` has traded on paper with a backtest over the same days, symbols and settings. Shows both results and the trades that only one of them made, with the reason where it is known. The paper account is only read. Say `too_few_trades` and `notes` with the numbers. For several strategies against each other use `run_backtest` with `compare_with`. Paper trading only, not forecasts or advice."
     },
     {
+      "name": "check_signals",
+      "description": "Changes local data: downloads daily prices, then says what a rule that the user chose says about each share after its last finished day: `enter`, `hold`, `exit`, `out` or `no_answer` with the reason, and how the rule did on that share. Use it for questions such as \"what does my rule say today?\". The answers are saved in the user's signal log, once for each day, and nobody can delete them: set `save` to false when you only try something out. The output of a rule, not advice: never turn it into \"buy\" or \"sell\", and never rank shares by it."
+    },
+    {
+      "name": "get_saved_signals",
+      "description": "Changes local data: downloads prices, but only with `score`. Returns the signals that the user has saved, newest first, or with `score` how they turned out after 20 trading days. It never changes or deletes a signal. Say `verdict_text` with a score. The output of rules that the user chose, not advice."
+    },
+    {
       "name": "get_paper_positions",
       "description": "Changes local data: first corrects all holdings and waiting PAPER orders for new share splits, and fills or ends waiting orders against current prices, then returns cash, positions and the orders still waiting."
     },

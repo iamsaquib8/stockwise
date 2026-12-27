@@ -6,10 +6,10 @@ mod offline;
 
 use offline::offline;
 use rust_decimal::Decimal;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use stockwise_engine::{Answer, LogEntry, SignalLog, resolve_strategy_spec};
 use stockwise_types::Qty;
 
@@ -45,6 +45,37 @@ impl Folder {
 
     fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
+    }
+
+    /// The answer of a tool of `stockwise mcp` with `options`.
+    fn tool(&self, options: &[&str], name: &str, arguments: Value) -> Value {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
+        offline(&mut command)
+            .arg("mcp")
+            .args(options)
+            .current_dir(&self.0)
+            .env("HOME", &self.0)
+            .env("STOCKWISE_DATA_DIR", self.0.join("data"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut process = command.spawn().unwrap();
+        let mut input = process.stdin.take().unwrap();
+        let mut lines = BufReader::new(process.stdout.take().unwrap()).lines();
+        let mut ask = |method: &str, params: Value| -> Value {
+            let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            writeln!(input, "{request}").unwrap();
+            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap()
+        };
+        let client = json!({ "name": "test", "version": "0" });
+        ask(
+            "initialize",
+            json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": client }),
+        );
+        let call = json!({ "name": name, "arguments": arguments });
+        let answer = ask("tools/call", call)["result"]["structuredContent"].take();
+        drop(input);
+        process.wait().unwrap();
+        answer
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -104,6 +135,61 @@ fn saved_signals_are_shown_in_every_format() {
     let csv = folder.ok(&["--csv", "signal", "list", "--symbols", "NASDAQ:AAPL"]);
     assert_eq!(csv.lines().count(), 2, "{csv}");
     assert!(csv.contains("\n2026-03-04,AUTO:AAPL,enter,"), "{csv}");
+}
+
+#[test]
+fn an_ai_app_reads_the_saved_signals_as_the_command_shows_them() {
+    let folder = Folder::new("ai");
+    folder.save(&[("2026-03-04", Answer::Enter), ("2026-03-05", Answer::Hold)]);
+    let read = || std::fs::read(folder.0.join("data/signals.db")).unwrap();
+    let before = read();
+    for (options, arguments) in [
+        (vec![], json!({})),
+        (vec!["--all"], json!({ "all": true })),
+        (
+            vec!["--strategy", "breakout"],
+            json!({ "strategy": "breakout" }),
+        ),
+        (
+            vec!["--symbols", "NASDAQ:AAPL"],
+            json!({ "symbols": "NASDAQ:AAPL" }),
+        ),
+    ] {
+        let command = [&["--json", "signal", "list"], &options[..]].concat();
+        let command: Value = serde_json::from_str(&folder.ok(&command)).unwrap();
+        for connection in [&[][..], &["--read-only"]] {
+            let told = folder.tool(connection, "get_saved_signals", arguments.clone());
+            for key in ["signals", "not_shown"] {
+                assert_eq!(told[key], command[key], "{options:?} {told}");
+            }
+        }
+    }
+    assert_eq!(read(), before);
+    // Without a connection no share has an answer, so nothing is saved, and the reason is there.
+    let ask = json!({ "strategy": "sma-cross", "symbols": "AAPL" });
+    let told = folder.tool(&["--read-only"], "check_signals", ask);
+    assert_eq!(told["shares"][0]["signal"], "no_answer", "{told}");
+    assert!(told["shares"][0]["reason"].is_string(), "{told}");
+    assert_eq!(read(), before);
+}
+
+/// A rule that sells short works in backtests only.
+#[test]
+fn an_ai_app_gets_no_signal_of_a_rule_that_sells_short() {
+    let folder = Folder::new("ai-short");
+    let rule =
+        "name = 'down'\nkind = 'breakout'\nsize = '20%'\nside = 'short'\nborrow_rate = '3%'\n";
+    let path = folder.0.join("down.toml");
+    std::fs::write(&path, rule).unwrap();
+    let path = path.to_str().unwrap();
+    let ask = json!({ "strategy": path, "symbols": "AAPL" });
+    let told = folder.tool(&[], "check_signals", ask).to_string();
+    let command = folder.run(&["signal", "check", path, "--symbols", "AAPL"]);
+    assert!(!command.status.success());
+    let command = String::from_utf8(command.stderr).unwrap();
+    for refused in [told, command] {
+        assert!(refused.contains("works in backtests only"), "{refused}");
+    }
 }
 
 #[test]

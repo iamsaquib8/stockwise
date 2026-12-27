@@ -37,6 +37,11 @@ fn offered() -> Vec<(&'static str, Value)> {
             json!({ "strategy": "breakout", "symbol": "AAPL" }),
         ),
         ("compare_paper_run", json!({ "strategy": "breakout" })),
+        (
+            "check_signals",
+            json!({ "strategy": "breakout", "symbols": "AAPL" }),
+        ),
+        ("get_saved_signals", json!({ "score": true })),
         ("get_paper_positions", json!({})),
         ("get_paper_fills", json!({})),
         ("preview_order", order),

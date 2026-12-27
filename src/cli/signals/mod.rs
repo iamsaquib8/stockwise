@@ -1,6 +1,7 @@
 //! `stockwise signal`: what the rule the user chose says about each share today, and how good it has
 //! been on it.
 
+mod for_ai;
 mod list;
 mod log;
 mod output;
@@ -19,6 +20,7 @@ use crate::cli::{OutputFormat, paper, report, run, symbols};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::DateTime;
 use clap::{ArgGroup, Args, Subcommand};
+pub(super) use for_ai::answer as answer_ai;
 use list::Wanted;
 pub(super) use log::log_path;
 use log::{IS_OTHER_PERIOD, NOT_ASKED, keep, leave_out};

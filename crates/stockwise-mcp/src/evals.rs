@@ -207,7 +207,7 @@ fn arg_matches(key: &str, expected: &Value, actual: &Value) -> bool {
             _ => false,
         };
     }
-    if key == "compare_with" {
+    if ["compare_with", "symbols"].contains(&key) {
         // In any order. The server refuses a strategy named twice and does not know `Breakout`.
         let names = |list: &str| {
             let mut names: Vec<String> = list.split(',').map(|name| name.trim().into()).collect();
