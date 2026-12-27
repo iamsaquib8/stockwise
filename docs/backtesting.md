@@ -82,6 +82,7 @@ rank_by = "return(126)"       # optional: who comes first
 - A share that cannot be bought, because it costs too much or a risk limit refuses it, gives its place to the next one.
 - `run` waits with its purchases until it has the closing prices of all shares, for up to an hour, and for a minute on
   bars of less than a day. Then it chooses between the others. Sales go at once. All shares must trade in one currency.
+- If you stop `run` during that wait, it buys nothing for that day and says so. `run --once` can still decide on it.
 - [`signal check`](commands.md#signal) looks at each share alone and does not count this limit.
 
 ### Size

@@ -641,6 +641,57 @@ async fn the_next_start_knows_which_shares_are_ordered() {
     }
 }
 
+/// The price of one share comes 40 minutes late. `run` stops before that, or finds with it that the share was split.
+#[tokio::test(start_paused = true)]
+async fn what_run_was_about_to_choose_is_not_lost() {
+    const ALL: &str = "name = \"all\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > 0\"]\n\
+                       exit = [\"close < 1\"]\nmax_positions = 2\n";
+    let days = us_days(12);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let mut bars = days.clone();
+    bars.extend(walk("MSFT", 21, opens, 13 * HOUR_NS / 2));
+    let ordered = |db: &Db| {
+        let waiting = db.open().open_orders().unwrap();
+        let mut ordered: Vec<_> = waiting.into_iter().map(|o| o.instrument).collect();
+        ordered.sort();
+        ordered
+    };
+    let mut session = Session1::daily(&bars);
+    session.late_share = Some((inst("MSFT"), 40 * MINUTE_NS));
+    (session.picks, session.keeps_days) = (true, true);
+    let from = after(&days, 5) + 4 * HOUR_NS;
+
+    let db = Db::new("room-stopped");
+    let build = settings(&session, ALL, from).1;
+    let said = session.run(&db, build(), from, after(&days, 6)).await;
+    assert_eq!(ordered(&db), [], "{said:#?}");
+    let told = said
+        .iter()
+        .filter(|s| s.contains("nothing was bought on the signals of 2026-"));
+    assert_eq!(told.count(), 1, "{said:#?}");
+    // The day is still open, so `run --once` decides on it.
+    let mut once = Session1::daily(&bars);
+    (once.picks, once.once) = (true, true);
+    let at = after(&days, 6) + 2 * HOUR_NS;
+    let build = settings(&once, ALL, at).1;
+    let said = once.run(&db, build(), at, at + HOUR_NS).await;
+    assert_eq!(ordered(&db), [inst(AAPL), inst("MSFT")], "{said:#?}");
+
+    let db = Db::new("room-split");
+    session.no_quotes = true;
+    session.split = Some(Split {
+        instrument: inst("MSFT"),
+        ex_ns: days[6].open_ts_ns,
+        ratio: SplitRatio::try_new(5.into(), 1.into()),
+    });
+    let build = settings(&session, ALL, from).1;
+    let said = session
+        .run(&db, build(), from, after(&days, 6) + 2 * HOUR_NS)
+        .await;
+    assert!(said.iter().any(|s| s.starts_with("split ")), "{said:#?}");
+    assert_eq!(ordered(&db), [inst(AAPL)], "{said:#?}");
+}
+
 /// The price paid is in new shares after a split, on paper and in the backtest.
 #[tokio::test(start_paused = true)]
 async fn a_split_moves_the_stop_and_the_target_with_the_shares() {

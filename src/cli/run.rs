@@ -1550,12 +1550,14 @@ async fn run(
     loop {
         // Bars are only read here, so stopping in the middle loses nothing.
         let mut fetched = tokio::select! {
-            () = &mut stop => return Ok(Ended::Stopped),
+            () = &mut stop => break,
             fetched = runner.fetch_due() => fetched,
         };
         runner.after_sleep().await?;
         runner.look_for_splits(&mut fetched).await?;
         if runner.split {
+            // The strategy starts again after this and takes these bars as past ones.
+            runner.choose();
             let traded = runner.tracks.into_iter().filter(|t| !t.reference);
             let decided = traded.map(|t| (t.id, t.last_open_ns)).collect();
             return Ok(Ended::Split { decided });
@@ -1563,13 +1565,13 @@ async fn run(
         runner.drain_quotes();
         runner.on_bars(fetched);
         tokio::select! {
-            () = &mut stop => return Ok(Ended::Stopped),
+            () = &mut stop => break,
             counted = runner.count_volume() => counted?,
         }
         runner.follow_quotes()?;
         let wait = Duration::from_nanos(runner.wait_ns().unsigned_abs());
         let quote = tokio::select! {
-            () = &mut stop => return Ok(Ended::Stopped),
+            () = &mut stop => break,
             event = next_quote(&mut runner.quotes) => Some(event),
             () = tokio::time::sleep(wait) => None,
         };
@@ -1578,6 +1580,8 @@ async fn run(
             runner.on_quote(event);
         }
     }
+    runner.stop_choosing();
+    Ok(Ended::Stopped)
 }
 
 /// Whether a bar that opens at `open_ns` comes after the one that opened at `last_ns`. Daily bars of one
@@ -2457,7 +2461,6 @@ impl Runner<'_> {
         );
         self.report_executions();
         done?;
-        self.note_day(&bar.instrument, bar.open_ts_ns);
         let signals = std::mem::take(&mut self.broker.signals);
         let decided = Decided {
             bar,
@@ -2504,12 +2507,39 @@ impl Runner<'_> {
         }
     }
 
+    /// `run` stops while the strategy waits to choose. It buys nothing any more, and the day stays open for
+    /// `run --once`. What was sold on it is told like every other order.
+    fn stop_choosing(&mut self) {
+        let Some(choosing) = self.choosing.take() else {
+            return;
+        };
+        let last = choosing.seen.iter().max_by_key(|d| d.bar.close_ts_ns);
+        let named = last.map(|Decided { bar, .. }| {
+            let times = (bar.open_ts_ns, bar.close_ts_ns);
+            bar_name(&bar.instrument, self.settings.frame, times)
+        });
+        for decided in choosing.seen.iter().filter(|d| !d.signals.is_empty()) {
+            self.tell_decided(decided);
+        }
+        let again = if self.settings.days.is_some() {
+            ". `run --once` can still decide on it before the next open"
+        } else {
+            ""
+        };
+        self.note(format!(
+            "warning: stopped while the strategy waited for the prices of all shares, so nothing was bought on the \
+             signals of {}{again}",
+            named.unwrap_or_default()
+        ));
+    }
+
     fn tell_decided(&mut self, decided: &Decided) {
         let Decided {
             bar,
             signals,
             trade,
         } = decided;
+        self.note_day(&bar.instrument, bar.open_ts_ns);
         let closed_ns = bar.close_ts_ns;
         let head = format!(
             "{} {} close {}",
