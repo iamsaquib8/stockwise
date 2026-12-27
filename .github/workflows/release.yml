@@ -118,6 +118,11 @@ jobs:
             # shellcheck disable=SC2086
             STOCKWISE_DATA_DIR="$data" "$program" $args
           done
+          echo "stockwise mcp, one request"
+          request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release","version":"1"}}}'
+          printf '%s\n' "$request" | STOCKWISE_DATA_DIR="$data" "$program" mcp > answer.json
+          grep -q '"serverInfo":{"name":"stockwise"' answer.json
+          rm answer.json
 
       # The licence texts that must travel with the binary, and an SBOM of the
       # crates linked into it. Not gated on tags, so dry runs exercise it.
