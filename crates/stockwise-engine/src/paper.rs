@@ -5,6 +5,7 @@ use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
 use crate::paper_copy;
+use crate::paper_rename::Renamed;
 use crate::paper_splits::{self, StoredFill};
 use crate::paper_units;
 use crate::session::Broker;
@@ -1112,6 +1113,8 @@ pub struct PaperBackplane {
     pub(crate) split_unknown: paper_splits::Unknown,
     /// The last split of a share that the sender of an order knows of; see [`Self::expect_split`].
     known_split: Option<(InstrumentId, Option<(i64, SplitRatio)>)>,
+    /// Shares that got a new symbol while this program had the account open.
+    renamed: Renamed,
     /// See [`Self::use_free_ids`].
     free_ids: bool,
     /// See [`Self::format_change`].
@@ -1268,6 +1271,7 @@ impl PaperBackplane {
             told: notice::is_watched(path),
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
+            renamed: Renamed::default(),
             free_ids: false,
             format_change,
             size_notes: Vec::new(),
@@ -1307,6 +1311,7 @@ impl PaperBackplane {
             told: false,
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
+            renamed: Renamed::default(),
             free_ids: false,
             format_change: None,
             size_notes: Vec::new(),
@@ -1342,6 +1347,7 @@ impl PaperBackplane {
             told: false,
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
+            renamed: Renamed::default(),
             free_ids: false,
             format_change: None,
             size_notes: Vec::new(),
@@ -1947,6 +1953,13 @@ impl PaperBackplane {
         {
             return Err(changed);
         }
+        self.renamed.see(&self.ledger, &ledger);
+        self.renamed.price(
+            &ledger,
+            &mut operation.last_prices,
+            &mut self.quote_times,
+            &mut self.not_current,
+        );
         // A holding whose price is in another unit now counts as one without a price.
         let (mut usable, mut changed) = (BTreeMap::new(), BTreeMap::new());
         for (instrument, price) in std::mem::take(&mut operation.last_prices) {
@@ -2438,6 +2451,7 @@ impl PaperBackplane {
 
     fn take(&mut self, loaded: Loaded) {
         self.clock_in_doubt = loaded.doubt != Doubt::None;
+        self.renamed.see(&self.ledger, &loaded.ledger);
         self.ledger = loaded.ledger;
         self.fill_seq = loaded.fill_seq;
     }
