@@ -450,12 +450,11 @@ fn checks_section(output: &BacktestOutput) -> String {
 }
 
 /// Where the prices are from, for a reader.
-pub(super) fn source(run: &Run) -> String {
+pub(super) fn source(output: &BacktestOutput, run: &Run) -> String {
     if let Some(label) = run.args.query.source_label() {
         return label.into();
     }
-    let names = report::source_name(&run.args.query, &run.ids);
-    let labels: Vec<&str> = names.split(',').map(venue_label).collect();
+    let labels: Vec<&str> = output.source.split(',').map(venue_label).collect();
     labels.join(" and ")
 }
 
@@ -538,7 +537,7 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
                 "{} {} bars from {}, saved in the local vault{}",
                 group_thousands(&output.bars.to_string()),
                 run.frame.adjective(),
-                source(run),
+                source(output, run),
                 if output.unofficial_closes.is_empty() {
                     ""
                 } else {
@@ -606,7 +605,7 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
     } else {
         format!(
             "Prices are free data from {}. They can be wrong, late or incomplete.",
-            source(run)
+            source(output, run)
         )
     }];
     items.extend(
@@ -615,6 +614,7 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
             .iter()
             .map(|m| format!("This test has {}.", m.text())),
     );
+    items.extend(output.instead.iter().map(|one| one.text() + "."));
     items.extend(output.unofficial_closes.iter().map(|bar| {
         let text = unofficial_text(bar);
         text[..1].to_uppercase() + &text[1..] + "."
