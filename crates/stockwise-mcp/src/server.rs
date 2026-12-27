@@ -1473,9 +1473,7 @@ async fn backtest_bars(
     history::warn_of_hole(instrument, &bars, kind, notes);
     // The vault can begin in the middle of a week.
     let known = Known::of(frame, None, to).at_the_end_of(&bars);
-    frame
-        .build(bars, known)
-        .map_err(ToolError::invalid)
+    frame.build(bars, known).map_err(ToolError::invalid)
 }
 
 /// Give the rules of `spec` the prices of the other `symbols` they look at, for a test over `events`.
