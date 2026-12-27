@@ -82,6 +82,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
 | Place a paper order | `stockwise order buy`, `stockwise order sell` | [Paper trading](docs/paper.md) |
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
+| Pause a paper strategy, so that it only sells | `stockwise pause`, `stockwise resume` | [Paper trading](docs/paper.md#pause-a-strategy) |
 | Check a paper run against its backtest | `stockwise compare` | [Paper trading](docs/paper.md#compare-run-with-its-backtest) |
 | Use Indian exchange files | `stockwise vault pull --source nse` | [Data](docs/data.md#official-indian-prices) |
 | Test on your own prices | `stockwise vault import` | [Data](docs/data.md#your-own-prices) |

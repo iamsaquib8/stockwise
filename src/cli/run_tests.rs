@@ -3,7 +3,7 @@ use super::*;
 use crate::cli::run_days::Days;
 use async_trait::async_trait;
 use rust_decimal_macros::dec;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use stockwise_engine::{
     CostModel, FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy,
     run_replay, run_replay_after,
@@ -14,6 +14,8 @@ use stockwise_venues::risk::ReadLimits;
 
 #[path = "run_frames_tests.rs"]
 mod frames;
+#[path = "run_pause_tests.rs"]
+mod paused;
 #[path = "same_charges_tests.rs"]
 mod same_charges;
 
@@ -76,7 +78,11 @@ struct Venue {
     no_quotes: bool,
     /// How long an answer with a quote is on its way.
     quotes_take: Option<Duration>,
+    /// Happens while the venue is asked for a history.
+    meanwhile: Option<Meanwhile>,
 }
+
+type Meanwhile = Arc<dyn Fn() + Send + Sync>;
 
 /// Asked for the history of a share after a point in time, the venue does not answer the `times` given,
 /// counted from 0: it gives the bar, and says nothing about splits.
@@ -248,6 +254,9 @@ impl MarketFeed for Venue {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<History, VenueError> {
+        if let Some(meanwhile) = &self.meanwhile {
+            meanwhile();
+        }
         if let Some(refusal) = &self.refuses
             && refusal.id == *id
             && refusal.after_ns <= self.clock.now_ns()
@@ -443,11 +452,21 @@ impl Db {
         paper
     }
 
+    fn pauses(&self) -> Pauses {
+        std::fs::create_dir_all(&self.0).unwrap();
+        Pauses::beside(&self.0.join("paper.db"))
+    }
+
     fn fills(&self) -> Vec<Fill> {
         let mut fills = self.open().recent_fills(usize::MAX >> 1).unwrap();
         fills.reverse();
         fills
     }
+}
+
+/// For a broker that no strategy uses.
+fn no_pauses() -> (&'static str, Pauses) {
+    ("none", Pauses::beside(Path::new("/nonexistent/paper.db")))
 }
 
 impl Drop for Db {
@@ -521,6 +540,8 @@ struct Session1 {
     /// Seconds between two quotes, if not the usual ones.
     poll_secs: Option<u64>,
     quotes_take: Option<Duration>,
+    /// Happens while the venue is asked for a history.
+    meanwhile: Option<Meanwhile>,
     charges: PriceList,
     /// What `compare` would find.
     kept: std::cell::RefCell<Vec<Line>>,
@@ -561,6 +582,7 @@ impl Session1 {
             label: "test",
             poll_secs: None,
             quotes_take: None,
+            meanwhile: None,
             charges: PriceList::default(),
             kept: Default::default(),
         }
@@ -624,6 +646,7 @@ impl Session1 {
             early: self.early,
             no_quotes: self.no_quotes,
             quotes_take: self.quotes_take,
+            meanwhile: self.meanwhile.clone(),
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -700,6 +723,7 @@ impl Session1 {
             charges: self.charges,
             basket: self.basket,
             references: known.into_iter().collect(),
+            pauses: db.pauses(),
         };
         let mut said = Vec::new();
         let mut report = |r: Report<'_>| {
@@ -1535,7 +1559,14 @@ fn orders_due_at_one_open_do_not_know_the_closes_of_that_bar() {
     paper
         .deposit(Money::new(dec!(100000), Currency::USD))
         .unwrap();
-    let mut broker = RunBroker::new(paper, fixed(limits()), Currency::USD, "run-1".into(), false);
+    let mut broker = RunBroker::new(
+        paper,
+        fixed(limits()),
+        Currency::USD,
+        "run-1".into(),
+        no_pauses(),
+        false,
+    );
     broker.trading = true;
     let bars = |day: i64, prices: [(i64, i64); 2]| -> Vec<Bar> {
         let bars = [AAPL, "MSFT"].into_iter().zip(prices);
@@ -2332,6 +2363,7 @@ fn the_fill_of_another_run_does_not_free_the_cash_of_a_waiting_buy() {
             fixed(limits),
             Currency::USD,
             prefix.into(),
+            no_pauses(),
             false,
         );
         broker.trading = true;
@@ -2562,6 +2594,7 @@ fn a_price_in_another_unit_values_nothing_and_its_order_leaves_no_cash_behind() 
         fixed(limits()),
         Currency::USD,
         "run-1".into(),
+        no_pauses(),
         false,
     );
     broker.trading = true;
@@ -2814,6 +2847,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         early: None,
         no_quotes: false,
         quotes_take: None,
+        meanwhile: None,
     };
     // In the prices of old shares, before a split and before the smallest reverse split there is.
     let before = |new: i64, old: i64, bar: &Bar| {

@@ -2,6 +2,7 @@ use super::paper_side::{judged, read};
 use super::watch::{Run, Runs};
 use super::*;
 use crate::cli::config::WorkspaceConfig;
+use crate::cli::pause::Pause;
 use crate::cli::returns::tests::{Feed, day, folder, line, ns};
 use crate::cli::run_days;
 use crate::cli::run_log::{Line, RunLog, Seen, Settings, dir_beside};
@@ -9,7 +10,7 @@ use chrono::Days;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::verdict::Judged;
 use stockwise_engine::{PaperBackplane, resolve_strategy_spec};
 use stockwise_types::{Currency, Fill, InstrumentId, Money, Price, Qty, Side};
@@ -95,6 +96,8 @@ fn runs(runs: Vec<Run>) -> Runs {
 
 fn facts() -> PaperFacts {
     PaperFacts {
+        pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: fills(),
         runs: runs(vec![
             on("sma-cross", &["TCS.NS"], "2025-02-01", NOW, &[]),
@@ -475,6 +478,8 @@ async fn early_in_a_month_there_is_no_result_of_the_month_before_in_its_place() 
 #[tokio::test]
 async fn a_share_that_is_gone_does_not_stop_the_page() {
     let paper = PaperFacts {
+        pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: vec![fill(
             "lost-1",
             "GONE.NS",
@@ -534,6 +539,8 @@ async fn with_nothing_to_report_it_says_how_to_begin() {
 #[tokio::test]
 async fn a_strategy_that_waits_for_its_first_trade_is_there() {
     let paper = PaperFacts {
+        pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: Vec::new(),
         runs: runs(vec![on("patient", &["TCS.NS"], "2026-11-20", NOW, &[])]),
     };
@@ -638,6 +645,8 @@ async fn half(tag: &str, slow: &'static str) -> Report {
         ..Feed::default()
     };
     let paper = PaperFacts {
+        pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: vec![fill(
             "rsi-1",
             "INFY.NS",
@@ -719,6 +728,8 @@ async fn a_split_does_not_look_like_a_sale_of_somebody_elses_shares() {
     );
     by_hand.client_order_id = "cli-1700000000000000001".into();
     let paper = PaperFacts {
+        pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: vec![
             by_hand,
             fill(
@@ -890,4 +901,77 @@ fn weekly_days_on(missed: bool, last: &str) {
     let (first, last) = (day("2026-11-02"), day(last));
     let want: BTreeSet<_> = first.iter_days().take_while(|d| *d <= last).collect();
     assert_eq!(*on, want);
+}
+
+#[tokio::test]
+async fn a_pause_is_named_beside_the_numbers() {
+    let pause = |from: &str, to: Option<&str>| Pause {
+        from_ns: ns(day(from)),
+        to_ns: to.map(|to| ns(day(to))),
+        ended: Vec::new(),
+    };
+    let mut paper = facts();
+    paper
+        .runs
+        .runs
+        .push(on("idle", &["AAPL"], "2025-02-01", NOW, &[]));
+    let begun = vec![
+        pause("2026-10-05", Some("2026-10-07")),
+        pause("2026-11-10", None),
+    ];
+    for name in ["sma-cross", "idle"] {
+        paper.pauses.insert(name.into(), begun.clone());
+    }
+    // It began after the month.
+    paper
+        .pauses
+        .insert("rsi".into(), vec![pause("2026-12-02", None)]);
+    let holdings = folder("paused", &real());
+    let now = ns(day(NOW));
+    let report = build(
+        &Feed::default(),
+        &holdings,
+        &Ok(paper),
+        day("2026-11-01"),
+        now,
+    )
+    .await;
+    std::fs::remove_dir_all(&holdings).unwrap();
+    let report = report.unwrap();
+    let idle = part(&report, "idle").empty.clone().unwrap();
+    for text in [part(&report, "sma-cross").unsure.join(" "), idle] {
+        assert!(
+            text.contains("It was paused from 5 October 2026 to 7 October 2026"),
+            "{text}"
+        );
+        assert!(
+            text.contains("It is paused since 10 November 2026"),
+            "{text}"
+        );
+    }
+    let other = part(&report, "rsi (INR)").unsure.join(" ");
+    assert!(!other.contains("paused"), "{other}");
+}
+
+#[tokio::test]
+async fn a_list_of_pauses_that_cannot_be_read_is_a_note_and_no_error() {
+    let mut paper = facts();
+    paper.pauses_unknown = Some("cannot read paused.json".into());
+    let holdings = folder("paused-unread", &real());
+    let now = ns(day(NOW));
+    let report = build(
+        &Feed::default(),
+        &holdings,
+        &Ok(paper),
+        day("2026-11-01"),
+        now,
+    )
+    .await;
+    std::fs::remove_dir_all(&holdings).unwrap();
+    let report = report.unwrap();
+    let text = part(&report, "sma-cross").unsure.join(" ");
+    assert!(
+        text.contains("not known whether it was paused: cannot read paused.json."),
+        "{text}"
+    );
 }

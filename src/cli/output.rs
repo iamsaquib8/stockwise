@@ -221,6 +221,8 @@ mod tests {
         ("signal list", "json, csv"),
         ("signal score", "json, csv (one row per signal)"),
         ("run", "json, csv (one record per execution event)"),
+        ("pause", "json; csv is refused"),
+        ("resume", "json; csv is refused"),
         (
             "compare",
             "json, csv (one row per trade that only one of them made)",

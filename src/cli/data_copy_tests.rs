@@ -146,6 +146,7 @@ fn full(tag: &str) -> Home {
     home.write("data/run-history/draft.new", "half");
     home.write("data/run-history/renames.log", RENAMED);
     home.write("data/tested.jsonl", "{}\n");
+    home.write("data/paused.json", "{}");
     home.write("data/reports/2026-11.html", "<p>");
     home.write("data/staged/1.waiting.json", "{}");
     home.write("data/runs/1-1.json", "{}");
@@ -199,6 +200,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
         [
             ("run_notes", 3),
             ("paper_account", 1),
+            ("paused_strategies", 1),
             ("saved_signals", 1),
             ("alert_notes", 1),
             ("holdings", 1),
@@ -227,6 +229,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
         "config.toml",
         "holdings/zerodha.json",
         "paper.db",
+        "paused.json",
         "reports/2026-11.html",
         "run-days/sma.json",
         "run-history/1-1.jsonl",
