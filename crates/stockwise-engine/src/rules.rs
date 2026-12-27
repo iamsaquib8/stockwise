@@ -20,6 +20,7 @@ use crate::indicators::{
     AtrState, BollingerState, EmaState, MacdState, PriorExtremeState, RsiState, SmaState,
     StochasticState,
 };
+use crate::short::Direction;
 use crate::strategies::{event_high_low_close, market_submit, next_order_id};
 use crate::strategy::{Strategy, StrategyContext};
 use outside::Outside;
@@ -30,7 +31,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use stockwise_bus::EventEnvelope;
-use stockwise_types::{Bar, InstrumentId, MarketEvent, OrderIntent, Qty, Side};
+use stockwise_types::{Bar, InstrumentId, MarketEvent, OrderIntent, Qty};
 
 /// Longest condition, in characters.
 const MAX_CONDITION_CHARS: usize = 200;
@@ -1201,6 +1202,8 @@ impl Screen {
 /// Long-only strategy that buys when its entry and filter conditions hold, and sells the whole
 /// position when its exit conditions hold.
 ///
+/// It buys on the entry conditions, or sells short with [`Direction::Short`].
+///
 /// Exits win: nothing is bought on a bar whose exit conditions hold. The filter only guards
 /// entries.
 pub struct RulesStrategy {
@@ -1208,6 +1211,7 @@ pub struct RulesStrategy {
     rules: Rules,
     outside: Outside,
     order_qty: Qty,
+    direction: Direction,
     seq: u64,
     states: BTreeMap<InstrumentId, RuleState>,
 }
@@ -1225,9 +1229,16 @@ impl RulesStrategy {
             outside: Outside::new(&rules, references),
             rules,
             order_qty,
+            direction: Direction::Long,
             seq: 0,
             states: BTreeMap::new(),
         })
+    }
+
+    /// Sell short on the entry conditions and buy back on those to exit.
+    pub(crate) const fn with_direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
     }
 }
 
@@ -1252,15 +1263,12 @@ impl Strategy for RulesStrategy {
             .update(&self.rules, &bar, &self.outside);
         let all = |list: &[Range<usize>]| list.iter().all(|any| holds[any.clone()].contains(&true));
 
-        let held = ctx
-            .ledger
-            .position(&instrument)
-            .map_or(Decimal::ZERO, |p| p.net_qty());
+        let held = self.direction.held(ctx, &instrument);
         let exit = all(&self.rules.exit);
         let (side, qty) = if held > Decimal::ZERO && exit {
-            (Side::Sell, Qty::new(held))
+            (self.direction.exit(), Qty::new(held))
         } else if held.is_zero() && !exit && all(&self.rules.entry) && all(&self.rules.filter) {
-            (Side::Buy, self.order_qty)
+            (self.direction.entry(), self.order_qty)
         } else {
             return Vec::new();
         };
@@ -1282,7 +1290,7 @@ mod tests {
     use crate::toml_strategy::{TomlStrategySpec, load_toml_strategy, resolve_strategy_spec};
     use crate::validation::run_cpcv;
     use rust_decimal_macros::dec;
-    use stockwise_types::{Currency, Money, Price, RiskLimits};
+    use stockwise_types::{Currency, Money, Price, RiskLimits, Side};
 
     const DAY: i64 = 86_400_000_000_000;
 
@@ -1733,7 +1741,7 @@ mod tests {
         assert!(error("entry = ['close > 1']").contains("at least one exit"));
         assert!(error("entry = ['close > 1']\nexit = [{ any_of = [] }]").contains("exit item 1"));
         assert!(error(&format!("{lists}lookback = 5")).contains("`lookback`"));
-        assert!(error(&format!("{lists}side = 'short'")).contains("long only"));
+        assert!(error(&format!("{lists}side = 'short'")).contains("needs borrow_rate"));
         assert!(spec(&format!("{lists}side = 'long'")).build().is_ok());
         let other = "name = 't'\nkind = 'breakout'\norder_qty = '1'\nfilter = ['close > 1']";
         let other: TomlStrategySpec = toml::from_str(other).unwrap();

@@ -4,6 +4,7 @@ use crate::error::EngineError;
 use crate::exits::AtrStop;
 use crate::indicators::AtrState;
 use crate::ledger::PortfolioLedger;
+use crate::short::Direction;
 use crate::strategies::event_high_low_close;
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
 use rust_decimal::Decimal;
@@ -108,6 +109,9 @@ struct InFlight {
     fills_before: usize,
     /// Whether nothing of it is left after its first fill, because the rest is cancelled or refused.
     one_fill: bool,
+    /// It is a short sale, which needs security instead of cash.
+    #[serde(default)]
+    short: bool,
 }
 
 impl InFlight {
@@ -120,7 +124,7 @@ impl InFlight {
         let own = since.iter().filter(|fill| {
             fill.client_order_id.strip_prefix(&self.prefix) == Some(self.client_order_id.as_str())
                 && fill.instrument == *instrument
-                && fill.side == Side::Buy
+                && (fill.side == Side::Sell) == self.short
         });
         let filled: Decimal = own.map(|fill| fill.fill_qty.as_decimal()).sum();
         if self.one_fill && filled > Decimal::ZERO {
@@ -142,17 +146,20 @@ struct Saved {
     inner: Option<Value>,
 }
 
-/// Wraps a strategy and sets the quantity of every buy from the account.
+/// Wraps a strategy and sets the quantity of every buy from the account, or of every short sale with
+/// [`Self::with_direction`].
 ///
 /// - Equity is cash plus open positions at their last prices, in the instrument's currency, when
 ///   the signal comes.
 /// - A buy never costs more than the free cash less [`CASH_RESERVE_PCT`], at the signal's price.
 ///   Buys sent for other instruments and not filled yet are not free cash.
 /// - Quantities are rounded down. A buy of nothing is dropped, and [`Strategy::warnings`] says why.
-/// - Sells pass through unchanged.
+/// - Short sales are worth no more than the account less what it owes already and [`CASH_RESERVE_PCT`].
+/// - Orders that close a position pass through unchanged.
 pub struct SizedStrategy {
     inner: Box<dyn Strategy>,
     rule: SizeRule,
+    direction: Direction,
     atrs: BTreeMap<InstrumentId, AtrState>,
     in_flight: BTreeMap<InstrumentId, InFlight>,
     /// What the account puts before the order ids, with its dash. Empty in a backtest.
@@ -167,11 +174,19 @@ impl SizedStrategy {
         Self {
             inner,
             rule,
+            direction: Direction::Long,
             atrs: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             order_prefix: String::new(),
             warnings: BTreeMap::new(),
         }
+    }
+
+    /// Set the size of the orders that open positions this way.
+    #[must_use]
+    pub const fn with_direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
     }
 
     /// Quantity to buy and its notional, or the kind of problem and a sentence about it.
@@ -223,8 +238,17 @@ impl SizedStrategy {
             .filter(|(_, b)| b.currency == currency)
             .map(|(id, b)| b.reserved(id, ctx.ledger))
             .sum();
-        let spendable = (ctx.ledger.cash_balance(currency).amount - promised)
-            * (Decimal::ONE - CASH_RESERVE_PCT / Decimal::ONE_HUNDRED);
+        let free = match self.direction {
+            Direction::Long => ctx.ledger.cash_balance(currency).amount,
+            // The cash is security for the shares owed.
+            Direction::Short => ctx
+                .ledger
+                .owed(currency, ctx.prices())
+                .and_then(|owed| equity.checked_sub(owed))
+                .ok_or_else(overflow)?,
+        };
+        let spendable =
+            (free - promised) * (Decimal::ONE - CASH_RESERVE_PCT / Decimal::ONE_HUNDRED);
         let affordable = spendable.checked_div(price).ok_or_else(overflow)?;
         let qty = round_down(instrument, wanted.min(affordable));
         if qty <= Decimal::ZERO {
@@ -253,6 +277,7 @@ impl SizedStrategy {
             notional,
             fills_before: ctx.ledger.fills.len(),
             one_fill: false,
+            short: self.direction == Direction::Short,
         };
         Ok((qty, buy))
     }
@@ -294,15 +319,17 @@ impl Strategy for SizedStrategy {
         }
 
         let mut out = Vec::new();
+        let entry = self.direction.entry();
         for mut intent in self.inner.on_event(env, ctx) {
             if let OrderIntent::Submit {
                 client_order_id,
                 instrument,
-                side: Side::Buy,
+                side,
                 qty,
                 tif,
                 ..
             } = &mut intent
+                && *side == entry
             {
                 if still_open && instrument == env.payload.instrument() {
                     continue;
@@ -311,17 +338,20 @@ impl Strategy for SizedStrategy {
                     Ok((sized, mut buy)) => {
                         *qty = Qty::new(sized);
                         buy.client_order_id.clone_from(client_order_id);
-                        // One that closes a short position goes on until it is closed.
-                        let own = ctx.ledger.position(instrument);
+                        // One that closes a position goes on until it is closed.
                         buy.one_fill = matches!(tif, TimeInForce::Ioc | TimeInForce::Fok)
-                            && own.is_none_or(|p| p.net_qty() >= Decimal::ZERO);
+                            && self.direction.held(ctx, instrument) >= Decimal::ZERO;
                         self.in_flight.insert(instrument.clone(), buy);
                     }
                     Err((kind, why)) => {
                         self.warnings
                             .entry((instrument.clone(), kind))
                             .or_insert_with(|| {
-                                format!("{instrument}: a buy signal gave no order: {why}")
+                                let what = match self.direction {
+                                    Direction::Long => "a buy signal",
+                                    Direction::Short => "a signal to sell short",
+                                };
+                                format!("{instrument}: {what} gave no order: {why}")
                             });
                         continue;
                     }
@@ -544,6 +574,7 @@ mod tests {
             notional: dec!(100),
             fills_before: 1,
             one_fill: false,
+            short: false,
         };
         let mut ledger = PortfolioLedger::default();
         let mut fill = |id: &str, symbol: &str, side: Side| {
