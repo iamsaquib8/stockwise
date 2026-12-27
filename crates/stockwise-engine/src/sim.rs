@@ -458,25 +458,40 @@ impl SimBroker {
         let Some(short) = &mut self.short else {
             return Ok(());
         };
-        let (instrument, ts_ns) = (event.instrument(), first_price_ts_ns(event));
-        let day = session_day(instrument, ts_ns);
-        let before = short.days.insert(instrument.clone(), day);
-        let nights = day - before.unwrap_or(day);
-        let Some(price) = self.last_prices.get(instrument).filter(|_| nights > 0) else {
-            return Ok(());
-        };
-        let amount = short.terms.cost(price.as_decimal(), nights);
-        let cost = Dividend {
-            instrument: instrument.clone(),
-            ex_ns: ts_ns,
-            amount: amount.ok_or(EngineError::Overflow("cost of borrowed shares"))?,
-        };
-        short.payments.extend(pay(&mut self.ledger, &cost, ts_ns)?);
+        let ts_ns = first_price_ts_ns(event);
+        // Also for shares without a bar that day: the lender wants the money all the same.
+        let owes = |p: &&Position| p.net_qty() < Decimal::ZERO;
+        let owed = self.ledger.positions.values().filter(owes);
+        let owed: BTreeSet<_> = owed.map(|p| p.instrument.clone()).collect();
+        for instrument in owed {
+            let day = session_day(&instrument, ts_ns);
+            let last = short.days.entry(instrument.clone()).or_insert(day);
+            let nights = day - std::mem::replace(last, day.max(*last));
+            let Some(price) = self.last_prices.get(&instrument).filter(|_| nights > 0) else {
+                continue;
+            };
+            let amount = short.terms.cost(price.as_decimal(), nights);
+            let cost = Dividend {
+                instrument,
+                ex_ns: ts_ns,
+                amount: amount.ok_or(EngineError::Overflow("cost of borrowed shares"))?,
+            };
+            short.payments.extend(pay(&mut self.ledger, &cost, ts_ns)?);
+        }
+        // A position that opens now is owed from this day on.
+        let own = event.instrument();
+        short.days.insert(own.clone(), session_day(own, ts_ns));
         Ok(())
     }
 
-    /// Buy everything back at the next open when the account is worth too little for the shares it owes.
-    fn cover_when_due(&mut self, now_ns: i64, out: &mut Vec<ExecutionEvent>) {
+    /// Before the first price of a new moment: buy everything back at that open when the account was worth
+    /// too little for the shares it owes at the last close. While another share still trades there is no
+    /// close to judge the account by.
+    fn cover_when_due(&mut self, event: &MarketEvent, out: &mut Vec<ExecutionEvent>) {
+        if !self.begun.is_empty() {
+            return;
+        }
+        let now_ns = first_price_ts_ns(event);
         let owes = |p: &&Position| p.net_qty() < Decimal::ZERO;
         let owed: Vec<_> = self.ledger.positions.values().filter(owes).collect();
         let (Some(short), Some(first)) = (&mut self.short, owed.first()) else {
@@ -493,12 +508,25 @@ impl SimBroker {
         if least.is_some_and(|least| equity >= least) {
             return;
         }
-        let forced: BTreeSet<_> = (self.waiting.iter().filter(|w| is_forced(w)))
+        // The strategy may be buying all of it back by itself.
+        let covers = |w: &WaitingOrder| {
+            let mut own = owed.iter().filter(|p| p.instrument == w.order.instrument);
+            is_forced(w)
+                || (w.order.side == Side::Buy
+                    && w.order.order_type == OrderType::Market
+                    && own.any(|p| w.order.qty.as_decimal() >= p.net_qty().abs()))
+        };
+        let covered: BTreeSet<_> = (self.waiting.iter().filter(|w| covers(w)))
             .map(|w| w.order.instrument.clone())
             .collect();
-        // Whatever the strategy still wanted: it opens nothing now, and its own purchase would come twice.
+        let forced: Vec<_> = owed
+            .into_iter()
+            .filter(|p| !covered.contains(&p.instrument))
+            .collect();
+        // What it wanted with these shares ends. In others it can open nothing now, as the account is worth less
+        // than it owes, and hears so when such an order is due.
         self.waiting.retain(|w| {
-            let stays = is_forced(w);
+            let stays = forced.iter().all(|p| p.instrument != w.order.instrument);
             if !stays {
                 out.push(ExecutionEvent::Cancelled {
                     client_order_id: w.order.client_order_id.clone(),
@@ -506,7 +534,7 @@ impl SimBroker {
             }
             stays
         });
-        for position in owed.into_iter().filter(|p| !forced.contains(&p.instrument)) {
+        for position in forced {
             let (instrument, qty) = (position.instrument.clone(), position.net_qty().abs());
             let (currency, cost_model) = self.terms.of(&instrument, now_ns);
             self.venue_seq = self.venue_seq.saturating_add(1);
@@ -626,6 +654,11 @@ impl SimBroker {
         let mut shown: Vec<_> = bars
             .map(|bar| Shown::new(MarketEvent::Bar(bar.clone()), bar.close_ts_ns))
             .collect();
+        if let Some(first) = shown.first() {
+            let mut untold = std::mem::take(&mut self.untold);
+            self.cover_when_due(&first.event, &mut untold);
+            self.untold = untold;
+        }
         for bar in &shown {
             self.pay_dividends(&bar.event, bar.now_ns)?;
         }
@@ -1039,9 +1072,6 @@ impl SimBroker {
             self.untold.append(&mut shown.executions);
             self.closed.push(shown.event.instrument().clone());
         }
-        let mut untold = std::mem::take(&mut self.untold);
-        self.cover_when_due(event.ts_ns(), &mut untold);
-        self.untold = untold;
     }
 
     /// Place, cancel or amend an order decided on the event last given to [`Self::on_market`].
@@ -1590,10 +1620,10 @@ impl SimBroker {
     ) -> Result<(), EngineError> {
         let id = order.client_order_id.clone();
         let (currency, cost_model) = self.terms.of(&order.instrument, now_ns);
-        // While everything is bought back, the strategy opens nothing and does not buy the same again.
-        let forced = self.short.is_some()
-            && (self.waiting.iter().filter(|w| is_forced(w)))
-                .any(|w| order.side == Side::Sell || w.order.instrument == order.instrument);
+        // While a share is bought back, the strategy does not sell it or buy the same again. In others it can
+        // only open what the account is worth enough for.
+        let forced = (self.waiting.iter().filter(|w| is_forced(w)))
+            .any(|w| w.order.instrument == order.instrument);
         if forced || self.repeats_unfinished(&order, &cost_model) {
             out.push(ExecutionEvent::Cancelled {
                 client_order_id: id,
@@ -2135,9 +2165,10 @@ impl Broker for SimBroker {
             self.current = Some(event.clone());
             return Ok(std::mem::take(&mut self.untold));
         }
+        let mut executions = Vec::new();
+        self.cover_when_due(event, &mut executions);
         self.pay_dividends(event, now_ns)?;
-        let mut executions = Self::on_market(self, event, now_ns);
-        self.cover_when_due(event.ts_ns(), &mut executions);
+        executions.append(&mut Self::on_market(self, event, now_ns));
         Ok(executions)
     }
 

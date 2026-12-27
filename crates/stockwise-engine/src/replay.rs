@@ -104,7 +104,7 @@ pub struct ReplayResult {
     pub short: Option<ShortSummary>,
 }
 
-/// Dividends and the cost of borrowed shares in the order they were booked.
+/// Dividends and the cost of borrowed shares in the order they were booked, for [`dividends::closed_results`].
 fn all_payments(
     dividends: &[DividendPayment],
     short: Option<&ShortSummary>,
@@ -252,6 +252,14 @@ pub fn run_replay_on(
         if let Some(refused) = traded.find_map(why_no_short) {
             return Err(EngineError::InvalidStrategySpec(refused));
         }
+        // It takes one share after the other, so the account's value at a close would mix two days.
+        if cfg.fill_timing == FillTiming::SameClose {
+            return Err(EngineError::InvalidStrategySpec(
+                "a strategy with side = \"short\" cannot be tested with fills at the close of the signal \
+                 (`--fill close`); leave that out"
+                    .into(),
+            ));
+        }
         broker = broker.with_short_terms(terms);
     }
 
@@ -375,6 +383,12 @@ pub(crate) fn period_returns(initial_cash: Decimal, equity_curve: &[(i64, Decima
 }
 
 impl ReplayResult {
+    /// Dividends and the cost of borrowed shares in the order they were booked.
+    #[must_use]
+    pub fn payments(&self) -> Vec<DividendPayment> {
+        all_payments(&self.dividend_payments, self.short.as_ref())
+    }
+
     /// Portfolio return at each timestamp (not each event), starting from the initial cash.
     #[must_use]
     pub fn period_returns(&self) -> Vec<f64> {

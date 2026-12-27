@@ -248,6 +248,7 @@ pub(crate) fn summarize(
     received: Decimal,
     held: Decimal,
     initial_cash: Money,
+    short: bool,
 ) -> DividendSummary {
     let return_pct = received
         .checked_div(initial_cash.amount)
@@ -280,8 +281,10 @@ pub(crate) fn summarize(
             .map(|id| id.to_string().trim_start_matches("AUTO:").to_string())
             .collect();
         note.push_str(&format!(
-            " Dividends of {} are not available for all of these dates, so the returns can be understated.",
-            names.join(", ")
+            " Dividends of {} are not available for all of these dates, so the returns can be {}.",
+            names.join(", "),
+            // The owner gets them, and who sold short pays them.
+            if short { "overstated" } else { "understated" }
         ));
     }
     DividendSummary {

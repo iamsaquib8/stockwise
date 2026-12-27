@@ -409,7 +409,7 @@ fn everything_is_bought_back_when_the_account_cannot_cover_the_loss() {
 /// The volume can spread a forced purchase over days, and the strategy cannot get in its way.
 #[test]
 fn a_forced_purchase_goes_on_until_all_is_bought() {
-    let hold = simple("order_qty = \"900\"\ntrailing_stop_pct = \"50\"").without_exit();
+    let hold = simple("order_qty = \"900\"").without_exit();
     let prices = [
         (100, 110),
         (100, 100),
@@ -442,6 +442,77 @@ fn a_forced_purchase_goes_on_until_all_is_bought() {
     );
     assert_eq!(result.trades, 1);
     assert_eq!(result.short.unwrap().forced_covers.len(), 1);
+
+    // A stop that fires at the same close buys the same, and then nobody has to force it.
+    let stops = simple("order_qty = \"900\"\ntrailing_stop_pct = \"50\"").without_exit();
+    let result = test_with(&stops, &events, &cfg);
+    let own: Vec<_> = fills(&result).iter().map(|f| (f.0, f.1, f.2)).collect();
+    assert_eq!(own, got);
+    assert!(result.short.unwrap().forced_covers.is_empty());
+}
+
+/// MSFT has no prices after the third day. What is owed of it still costs money and counts, and the report says
+/// that it could not be bought back.
+#[test]
+fn a_share_whose_prices_end_is_still_owed() {
+    let mut events = Vec::new();
+    let rows = [
+        (dec!(100), dec!(100)),
+        (dec!(100), dec!(100)),
+        (dec!(165), dec!(165)),
+    ];
+    for day in 0..8 {
+        let close = if day == 4 { dec!(110) } else { dec!(100) };
+        events.push(bar("AAPL", day, dec!(100), close));
+        if let Some((open, close)) = rows.get(usize::try_from(day).unwrap()) {
+            let close = if day == 0 { dec!(110) } else { *close };
+            events.push(bar("MSFT", day, *open, close));
+        }
+    }
+    let hold = simple("order_qty = \"900\"").without_exit();
+    let result = test(&hold, &events);
+    let got = fills(&result);
+    assert_eq!(got, [(1, Sell, dec!(900), dec!(100))]);
+    // One night at 100 and then five at 165, up to the last open.
+    assert_eq!(borrow_cost(&result), dec!(90) + dec!(148.5) * dec!(5));
+    // The account is not worth enough for AAPL, and says so instead of leaving the signal out.
+    assert_eq!(result.rejected_orders, 1);
+    let own = hold.config(&cfg()).unwrap();
+    let about = assess(&result, &events, &own, Err("none".into()), 0, 0, Vec::new()).unwrap();
+    let told = |what: &str| about.warnings.iter().any(|w| w.contains(what));
+    assert!(
+        told("900 of MSFT could not be bought back"),
+        "{:?}",
+        about.warnings
+    );
+}
+
+/// Of two shares that close together only the value of both counts.
+#[test]
+fn the_account_is_judged_when_every_close_is_known() {
+    let mut events = Vec::new();
+    let rows = [(110, 110), (100, 100), (160, 140), (170, 60), (170, 60)];
+    for (day, (a, m)) in (0..).zip(rows) {
+        let open = |now: i64| {
+            if day < 2 {
+                dec!(100)
+            } else {
+                Decimal::from(now)
+            }
+        };
+        events.push(bar("AAPL", day, open(a), a.into()));
+        // MSFT closes an hour later.
+        let MarketEvent::Bar(late) = bar("MSFT", day, open(m), m.into()) else {
+            unreachable!()
+        };
+        events.push(MarketEvent::Bar(Bar {
+            close_ts_ns: late.close_ts_ns + DAY_NS / 24,
+            ..late
+        }));
+    }
+    let result = test(&simple("order_qty = \"500\"").without_exit(), &events);
+    assert_eq!(fills(&result).len(), 2, "{:?}", fills(&result));
+    assert!(result.short.unwrap().forced_covers.is_empty());
 }
 
 #[test]
@@ -687,6 +758,14 @@ fn what_cannot_be_is_refused_with_a_reason() {
     let basket = "name = \"b\"\nkind = \"rebalance\"\nevery = \"month\"\nside = \"short\"\nborrow_rate = \"3%\"";
     let why = refused(parse(basket).for_backtest().build().map(|_| ()));
     assert!(why.contains("basket"), "{why}");
+
+    let mut at_close = cfg();
+    at_close.fill_timing = FillTiming::SameClose;
+    let rules = simple("order_qty = \"1\"");
+    let own = rules.config(&at_close).unwrap();
+    let mut strategy = rules.build().unwrap();
+    let why = refused(run_replay(strategy.as_mut(), &days(&[(1, 1)]), &own).map(|_| ()));
+    assert!(why.contains("--fill close"), "{why}");
 
     // Everything but a backtest builds a strategy without asking for one.
     let good = parse(&format!("{short}borrow_rate = \"3%\""));

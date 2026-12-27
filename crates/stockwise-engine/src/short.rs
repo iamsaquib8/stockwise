@@ -108,7 +108,8 @@ impl ShortTerms {
         let cost = a_year
             .checked_mul(Decimal::from(nights))?
             .checked_div(DAYS_PER_YEAR)?;
-        Some(cost.round_dp(10))
+        // Not to a number of decimals: some coins cost far less than a cent.
+        Some(cost.round_sf(12).unwrap_or(cost))
     }
 }
 
@@ -130,7 +131,7 @@ pub(crate) fn why_no_short(instrument: &InstrumentId) -> Option<String> {
 pub struct ForcedCover {
     /// The share.
     pub instrument: InstrumentId,
-    /// The close at which it was decided, in UTC nanoseconds. It fills at the next open.
+    /// The open at which it was ordered, in UTC nanoseconds, after the close that showed it.
     pub ts_ns: i64,
     /// How many were owed.
     pub qty: Decimal,
@@ -177,5 +178,7 @@ mod tests {
         let terms = ShortTerms::parse("3.65%").unwrap();
         assert_eq!(terms.cost(dec!(100), 1), Some(dec!(0.01)));
         assert_eq!(terms.cost(dec!(100), 3), Some(dec!(0.03)));
+        // A coin for a hundred-thousandth of a cent.
+        assert_eq!(terms.cost(dec!(0.0000001), 1), Some(dec!(0.00000000001)));
     }
 }

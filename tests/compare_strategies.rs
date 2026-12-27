@@ -309,6 +309,15 @@ fn a_short_strategy_can_be_compared_and_works_nowhere_else() {
     );
     let page = std::fs::read_to_string(home.0.join("down.html")).unwrap();
     assert!(page.contains("on, borrowing cost"));
+    // The page has the file as it is, of a strategy that buys as well.
+    assert!(
+        page.contains("side = &#39;short&#39;") || page.contains("side = 'short'"),
+        "{page}"
+    );
+    home.backtest(&[], &["dip.toml"], &["--report", "dip.html"])
+        .unwrap();
+    let page = std::fs::read_to_string(home.0.join("dip.html")).unwrap();
+    assert!(page.contains("rsi(14) &lt; 45") && !page.contains("changed or removed"));
 
     let why = home
         .run(&["run", "./down.toml", "--symbols", "AAPL"])

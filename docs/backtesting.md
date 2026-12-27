@@ -151,7 +151,9 @@ trailing_stop_pct = "10"      # optional
   they are sold. The money of the sale is security and pays for nothing else.
 - **A large rise ends it.** When the account is worth less than 30% of the shares it owes at a close, everything is
   bought back at the next open. A jump can still cost more than the account has. The result is then below
-  -100%, as it would be for you.
+  -100%, as it would be for you. Sharpe, Sortino and the drawdown count no changes below zero, and `--monte-carlo`
+  ends at -100%.
+- **`--fill close` is refused** for these strategies.
 - **Not for Indian shares.** In the ordinary cash market a short sale has to be closed on the same day, so such
   a test would show something that nobody can do. It is refused.
 

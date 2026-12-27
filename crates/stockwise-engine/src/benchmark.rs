@@ -5,8 +5,8 @@ use crate::costs::CostModel;
 use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
 use crate::replay::{ReplayConfig, ReplayResult, period_returns, push_value, return_moments};
-use crate::short::{MAINTENANCE_PCT, ShortSummary};
-use crate::sim::{NO_CASH, NO_SECURITY};
+use crate::short::{FORCED_ID, MAINTENANCE_PCT, ShortSummary};
+use crate::sim::{NO_CASH, NO_SECURITY, OpenOrder};
 use crate::stats::probabilistic_sharpe;
 use crate::volume::VolumeEffects;
 use rust_decimal::prelude::ToPrimitive;
@@ -620,12 +620,18 @@ pub fn assess(
             result.total_dividends,
             buy_and_hold.dividends_received,
             result.initial_cash,
+            result.short.is_some(),
         )
     });
     let no_trades_reason = no_trades_reason(result, &refused, events, warmup, ready, &warnings);
     // After the reason, which can be the first warning of the strategy.
     warnings.extend(cost_model.assumption().map(String::from));
-    warnings.extend(result.short.iter().flat_map(|s| about_short(s, currency)));
+    warnings.extend(
+        result
+            .short
+            .iter()
+            .flat_map(|s| about_short(s, &result.open_orders, currency)),
+    );
     if result.short.is_some() && !cfg.dividends.is_total_return() && !is_crypto(cost_model) {
         warnings.push(
             "not all dividends are counted. The strategy would have had to pay them, so its result can look \
@@ -651,7 +657,7 @@ pub fn assess(
 }
 
 /// What the reader of a test that sells short has to know.
-fn about_short(short: &ShortSummary, currency: Currency) -> Vec<String> {
+fn about_short(short: &ShortSummary, open_orders: &[OpenOrder], currency: Currency) -> Vec<String> {
     let mut about = vec![
         "this strategy sells short and gains when prices fall. Buy and hold gains when they rise, so most of the \
          difference is the direction of the market. The test takes for granted that the shares could always be \
@@ -671,6 +677,15 @@ fn about_short(short: &ShortSummary, currency: Currency) -> Vec<String> {
             display_money(first.equity, currency),
             currency.code(),
             display_money(first.owed, currency),
+        ));
+    }
+    let stuck = |o: &&OpenOrder| o.client_order_id.starts_with(FORCED_ID);
+    for order in open_orders.iter().filter(stuck) {
+        about.push(format!(
+            "{} of {} could not be bought back before the data ended, for example because its prices stop earlier. \
+             They count at the last price",
+            order.qty.as_decimal().normalize(),
+            order.instrument.to_string().trim_start_matches("AUTO:")
         ));
     }
     about

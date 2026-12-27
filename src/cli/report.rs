@@ -238,6 +238,7 @@ impl Run {
         }
         .map(|spec| TomlStrategySpec {
             references: self.spec.references.clone(),
+            may_sell_short: self.spec.may_sell_short,
             ..spec.with_symbols(&self.ids)
         })
     }
@@ -325,7 +326,7 @@ fn spec_toml(spec: &TomlStrategySpec) -> String {
     }
     for setting in spec.params_label().split(' ') {
         if let Some((key, value)) = setting.split_once('=') {
-            let value = if key == "trailing_stop_pct" {
+            let value = if ["trailing_stop_pct", "side", "borrow_rate"].contains(&key) {
                 text(value)
             } else {
                 value.to_string()
@@ -751,7 +752,7 @@ pub(super) fn short_text(output: &BacktestOutput) -> Option<String> {
     );
     match short.forced_covers.len() {
         0 => {}
-        n => text.push_str(&format!("; {n} position(s) had to be bought back")),
+        n => text.push_str(&format!("; {n} position(s) had to be closed")),
     }
     Some(text)
 }
