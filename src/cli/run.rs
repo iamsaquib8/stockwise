@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
+use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock, hours};
 use stockwise_engine::{
     Broker, ByVolume, CostModel, DEFAULT_ORDER_QTY, EngineError, LimitedBy, NewPrice, OrderSize,
     PaperBackplane, PortfolioLedger, PriceList, SplitCheck, Strategy, StrategyKind,
@@ -52,6 +52,9 @@ const DAY_NS: i64 = 24 * HOUR_NS;
 const AFTER_CLOSE_NS: i64 = 2 * HOUR_NS;
 /// How long after the close a venue's last price stands in for the official close at the earliest.
 const LAST_PRICE_SETTLED_NS: i64 = 5 * MINUTE_NS;
+/// Why `run` does not decide on an Indian day as soon as normal trading ends.
+const INDIA_WAITS: &str = "note: a day in India is decided on 30 minutes after normal trading, at 16:00 there. Its \
+     closing price can come from an auction that ends at 15:45, and free prices are up to 15 minutes late";
 /// How long after its end a bar that the rules look at is waited for, before a decision goes without
 /// it. Orders on daily bars fill at the next open, orders on minute bars right away.
 const REFERENCE_DAY_WAIT_NS: i64 = HOUR_NS;
@@ -1233,6 +1236,8 @@ struct Track {
     /// End of the bar being asked for, and how often it was not there yet.
     wanted_ns: i64,
     misses: u32,
+    /// Not asked for before: until then its close can still change.
+    first_try_ns: i64,
     next_try_ns: i64,
     failing: bool,
     /// The user knows that this bar is late.
@@ -1303,6 +1308,7 @@ async fn run(
         last_open_ns,
         wanted_ns: 0,
         misses: 0,
+        first_try_ns: 0,
         next_try_ns: 0,
         failing: false,
         told_late: false,
@@ -1720,6 +1726,10 @@ impl Runner<'_> {
             gaps.clear();
         } else {
             self.note(running);
+            let indian = |t: &Track| t.id.is_indian_market();
+            if kind == SegmentKind::Bars1d && self.tracks.iter().any(indian) {
+                self.note(INDIA_WAITS.to_string());
+            }
         }
         for (id, before_ns, after_ns) in gaps {
             self.note_missing_days(&id, before_ns, after_ns);
@@ -1762,7 +1772,7 @@ impl Runner<'_> {
             Some(if kind == SegmentKind::Bars1m {
                 open + MINUTE_NS
             } else {
-                end
+                hours::close_final_ns(id, open, end)
             })
         });
         ends.min()
@@ -1848,7 +1858,13 @@ impl Runner<'_> {
                 track.wanted_ns = end_ns;
                 track.misses = 0;
                 track.told_late = false;
-                track.next_try_ns = end_ns + if minutes { 3 * SECOND_NS } else { MINUTE_NS };
+                track.first_try_ns = if minutes {
+                    end_ns + 3 * SECOND_NS
+                } else {
+                    let settled_ns = hours::close_final_ns(&track.id, open_ns, end_ns);
+                    settled_ns.max(end_ns + MINUTE_NS)
+                };
+                track.next_try_ns = track.first_try_ns;
             }
             if now_ns < track.next_try_ns {
                 continue;
@@ -1879,7 +1895,12 @@ impl Runner<'_> {
                 leave_out_idle(&track.id, kind, &[], &odd, bars);
                 odd.retain(|o| series_key(kind, o.open_ts_ns) > last);
                 bars.retain(|b| {
-                    b.close_ts_ns <= now_ns
+                    let ended = if minutes {
+                        b.close_ts_ns <= now_ns
+                    } else {
+                        hours::is_final_day(b, now_ns)
+                    };
+                    ended
                         && series_key(kind, b.open_ts_ns) > last
                         // Yahoo stamps the minute still forming with its last trade, and adds the
                         // closing price as a minute after the session.
