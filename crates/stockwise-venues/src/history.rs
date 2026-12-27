@@ -235,7 +235,7 @@ pub fn bar_kind(resolution: &str) -> Result<SegmentKind, String> {
         "1m" => Ok(SegmentKind::Bars1m),
         "1d" | "d" => Ok(SegmentKind::Bars1d),
         other => Err(format!(
-            "unsupported vault bar resolution `{other}`: expected `1m` or `1d`"
+            "unsupported vault bar resolution `{other}`: expected `1m` or `1d`. Other sizes are not saved; `backtest` and `run` build them from these"
         )),
     }
 }

@@ -7,6 +7,7 @@ use stockwise_engine::{
     run_replay, run_replay_after, split_warmup,
 };
 use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits, Side};
+use stockwise_vault::SegmentKind;
 use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed};
 
 const DAY: i64 = 86_400_000_000_000;
@@ -72,7 +73,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         symbol: symbol.into(),
         symbols_file: None,
         source: "yahoo".into(),
-        last_bar: last_bar(SegmentKind::Bars1d, &events),
+        last_bar: last_bar(TimeFrame::D1, &events),
         missing_days: Vec::new(),
         bars: events.len(),
         unofficial_closes: Vec::new(),
@@ -105,7 +106,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         force: false,
     };
     let ids = vec![symbol.parse().unwrap()];
-    let run = Run::new(&args, ids, spec, config, SegmentKind::Bars1d, &events);
+    let run = Run::new(&args, ids, spec, config, TimeFrame::D1, &events);
     (output, run)
 }
 
@@ -547,11 +548,8 @@ fn a_minute_bar_is_named_with_its_time() {
         .map(MarketEvent::Bar)
         .collect();
     events.reverse();
-    assert_eq!(
-        last_bar(SegmentKind::Bars1m, &events),
-        "2024-01-02T14:30:00Z"
-    );
-    assert_eq!(last_bar(SegmentKind::Bars1d, &events), "2024-01-02");
+    assert_eq!(last_bar(TimeFrame::M1, &events), "2024-01-02T14:30:00Z");
+    assert_eq!(last_bar(TimeFrame::D1, &events), "2024-01-02");
 }
 
 #[test]

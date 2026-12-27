@@ -1,6 +1,7 @@
 //! What a backtest result means: how it compares with holding, how much of the cash it used,
 //! and why orders were refused or never placed.
 
+use crate::calendar::LONGEST_INTRADAY_BAR_NS;
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
@@ -218,6 +219,9 @@ fn hold(
             total_fees += fee.amount;
             held.insert(id, (qty, last));
         }
+        let within = cash_from(&book.take_within(event), held[id].0.as_decimal())?;
+        left = dividends::add(left, within)?;
+        dividends_received = dividends::add(dividends_received, within)?;
         let value = held.values().try_fold(left, |sum, (qty, price)| {
             sum.checked_add(qty.as_decimal().checked_mul(price.as_decimal())?)
         });
@@ -258,7 +262,7 @@ fn same_window(index: Vec<Bar>, events: &[MarketEvent]) -> Result<Vec<MarketEven
         return Err("there are no bars to compare with".into());
     };
     // Exchanges stamp the same session differently, so daily bars are lined up by day.
-    let minutes = bars().all(|b| b.close_ts_ns - b.open_ts_ns < 2 * MINUTE_NS);
+    let minutes = bars().all(|b| b.close_ts_ns - b.open_ts_ns < LONGEST_INTRADAY_BAR_NS);
     let (unit, slack) = if minutes {
         (MINUTE_NS, DAY_NS)
     } else {

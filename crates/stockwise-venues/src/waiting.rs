@@ -1,10 +1,11 @@
 //! Waiting paper orders and the prices they missed while no program was watching. The commands, the
 //! MCP server and the desk all fill them from here.
 
+use crate::frames::Known;
 use crate::history::{leave_out_idle, odd_texts};
 use crate::risk::ForWaiting;
 use crate::splits::{self, Found};
-use crate::{MarketFeed, OddBar, VenueError, ensure_supported, route_venue};
+use crate::{MarketFeed, OddBar, TimeFrame, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -12,8 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use stockwise_bus::hours::session_day;
 use stockwise_engine::{
-    EngineError, LimitedBy, NewPrice, OpenOrder, OrderSize, PaperBackplane, QuoteDate, SplitCheck,
-    split_since,
+    EngineError, NewPrice, OpenOrder, OrderSize, PaperBackplane, QuoteDate, SplitCheck, split_since,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, Qty, SplitRatio,
@@ -105,7 +105,8 @@ pub fn average_cost(position: &Position) -> Option<Price> {
 pub struct Missed {
     /// Finished bars since the orders were placed and then the current quotes, oldest first.
     events: Vec<MarketEvent>,
-    /// Finished days of the shares whose orders are limited by the volume of a day, oldest first.
+    /// Finished days, weeks or parts of a session of the shares whose orders are limited by the volume of
+    /// one, oldest first.
     days: Vec<Bar>,
     /// Current price of each holding and ordered instrument.
     quotes: Quotes,
@@ -266,6 +267,31 @@ fn note_left_out(id: &InstrumentId, odd: &[OddBar], notes: &mut Vec<String>) {
 }
 
 /// Finished bars since `since_ns`: daily ones as far as minutes no longer reach, then minutes.
+/// The finished bars of `frame` that `bars` hold, which are all since `since_ns`. Those longer than a minute
+/// stand in for times without minutes and are none of them.
+fn finished_parts(frame: TimeFrame, bars: &[Bar], since_ns: i64, now_ns: i64) -> Vec<Bar> {
+    let minutes = bars
+        .iter()
+        .filter(|bar| bar.close_ts_ns - bar.open_ts_ns < MINUTE_NS);
+    let known = Known {
+        from: Some(since_ns),
+        to: i64::MAX,
+        now: now_ns,
+    };
+    let built = frame.build(minutes.cloned().collect(), known);
+    built.unwrap_or_default()
+}
+
+/// The finished weeks of `days`, which are all since `since_ns`.
+fn finished_weeks(days: Vec<Bar>, since_ns: i64, now_ns: i64) -> Vec<Bar> {
+    let known = Known {
+        from: Some(since_ns),
+        to: i64::MAX,
+        now: now_ns,
+    };
+    TimeFrame::W1.build(days, known).unwrap_or_default()
+}
+
 async fn bars_since(
     feed: &dyn MarketFeed,
     id: &InstrumentId,
@@ -350,12 +376,13 @@ async fn fetch_missed(
         let first = since.entry(&o.instrument).or_insert(o.placed_ns);
         *first = o.placed_ns.min(*first);
     }
-    // Since when an order can have been waiting for the volume of a day.
-    let mut by_day: BTreeMap<&InstrumentId, i64> = BTreeMap::new();
+    // Since when an order can have been waiting for the volume of a longer bar, for each size of it.
+    let mut by_bar: BTreeMap<(&InstrumentId, TimeFrame), i64> = BTreeMap::new();
     for o in orders {
-        if let Some(by) = o.by_volume.filter(|by| by.limited_by == LimitedBy::Day) {
+        let by = o.by_volume.map(|by| (TimeFrame::of(by.limited_by), by));
+        if let Some((Some(frame), by)) = by {
             let from_ns = by.priced.map_or(o.placed_ns, |(_, ts_ns)| ts_ns);
-            let first = by_day.entry(&o.instrument).or_insert(from_ns);
+            let first = by_bar.entry((&o.instrument, frame)).or_insert(from_ns);
             *first = from_ns.min(*first);
         }
     }
@@ -366,7 +393,15 @@ async fn fetch_missed(
     for (id, since_ns) in since {
         if since_ns < now_ns {
             match bars_since(feed, id, since_ns, now_ns, notes).await {
-                Ok(bars) => events.extend(bars.into_iter().map(MarketEvent::Bar)),
+                Ok(bars) => {
+                    let sizes = by_bar
+                        .keys()
+                        .filter(|(of, frame)| *of == id && frame.is_intraday());
+                    for (_, frame) in sizes {
+                        days.extend(finished_parts(*frame, &bars, since_ns, now_ns));
+                    }
+                    events.extend(bars.into_iter().map(MarketEvent::Bar));
+                }
                 Err(e) => {
                     // A later quote on its own could fill an order at a worse price than it missed.
                     notes.push(format!("could not check the waiting orders for {id}: {e}"));
@@ -379,8 +414,16 @@ async fn fetch_missed(
             now_ns - from_ns >= SHORTEST_SESSION_NS
                 || session_day(id, *from_ns) < session_day(id, now_ns)
         };
-        if let Some(from_ns) = by_day.get(id).copied().filter(over) {
-            match finished_days(feed, id, from_ns - DAY_NS, now_ns).await {
+        for frame in [TimeFrame::D1, TimeFrame::W1] {
+            let Some(from_ns) = by_bar.get(&(id, frame)).copied().filter(over) else {
+                continue;
+            };
+            // The bar of the time before has ended, and settles nothing.
+            let from_ns = from_ns - frame.span_ns();
+            match finished_days(feed, id, from_ns, now_ns).await {
+                Ok(bars) if frame == TimeFrame::W1 => {
+                    days.extend(finished_weeks(bars, from_ns, now_ns));
+                }
                 Ok(bars) => days.extend(bars),
                 Err(e) => notes.push(format!(
                     "the volume of {id} could not be read, so its orders wait for that: {e}"
@@ -602,6 +645,7 @@ pub fn strategy_order_id(stored: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stockwise_engine::LimitedBy;
     use stockwise_engine::{CostModel, StartPrice};
     use stockwise_types::{
         Fill, Money, OrderIntent, OrderType, RiskLimits, SessionState, Side, TimeInForce,

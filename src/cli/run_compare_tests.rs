@@ -3,6 +3,7 @@ use crate::cli::run_log::{Asked, Line, Seen, Settings};
 use async_trait::async_trait;
 use rust_decimal_macros::dec;
 use stockwise_types::{Price, Tick};
+use stockwise_vault::SegmentKind;
 use stockwise_venues::VenueError;
 
 const DAY: i64 = 86_400 * 1_000_000_000;

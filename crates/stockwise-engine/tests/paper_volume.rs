@@ -554,11 +554,25 @@ fn a_small_order_does_not_wait_for_the_end_of_the_day() {
 /// A coin trades without a break: its bar of the day comes after the first prices of the next one.
 #[test]
 fn the_bar_of_a_day_settles_an_order_also_after_the_next_day_has_begun() {
+    settles_late(LimitedBy::Day, DAY_NS);
+}
+
+#[test]
+fn a_longer_bar_settles_an_order_also_after_the_next_one_has_begun() {
+    settles_late(LimitedBy::Part(60), 60 * MINUTE_NS);
+    settles_late(LimitedBy::Week, 7 * DAY_NS);
+}
+
+/// Bars of `len_ns` limit an order, and that of its own comes after the first price of the next one.
+fn settles_late(by: LimitedBy, len_ns: i64) {
     let id = "BINANCE:BTCUSDT";
+    // A Monday, for the weeks. 1970-01-05 was one.
+    let monday = 4 + (JAN_6 - 4).div_euclid(7) * 7;
+    let start = |n: i64| monday * DAY_NS + n * len_ns;
     let bar = |day: i64, volume: Decimal| Bar {
         instrument: inst(id),
-        open_ts_ns: (JAN_6 + day) * DAY_NS,
-        close_ts_ns: (JAN_6 + day + 1) * DAY_NS - 1,
+        open_ts_ns: start(day),
+        close_ts_ns: start(day + 1) - 1,
         open: px(dec!(100)),
         high: px(dec!(100)),
         low: px(dec!(100)),
@@ -569,11 +583,10 @@ fn the_bar_of_a_day_settles_an_order_also_after_the_next_day_has_begun() {
     let (usdt, none) = (inst(id).infer_currency(Currency::USD), BTreeMap::new());
     paper.deposit(Money::new(dec!(100_000), usdt)).unwrap();
     let costs = CostModel {
-        size: OrderSize::from_bars(&[bar(0, dec!(1000))]).map(|s| s.limited(LimitedBy::Day)),
+        size: OrderSize::from_bars(&[bar(0, dec!(1000))]).map(|s| s.limited(by)),
         ..CostModel::none()
     };
     // Decided a minute into day 1, when the bar of day 0 is there.
-    let start = |day: i64| (JAN_6 + day) * DAY_NS;
     let order = market("run-1-s-1", id, Buy, 300);
     let at_ns = start(1) + MINUTE_NS;
     paper
@@ -594,6 +607,14 @@ fn the_bar_of_a_day_settles_an_order_also_after_the_next_day_has_begun() {
         let event = quote(ts_ns, last);
         assert_eq!(paper.on_market(&event, &risk(), &none, ts_ns).unwrap(), []);
     }
+    // A minute of its own time is no whole bar, and lets 10 of the 300 through.
+    let minute = Bar {
+        open_ts_ns: at_ns,
+        close_ts_ns: at_ns + MINUTE_NS - 1,
+        ..bar(1, dec!(100))
+    };
+    let count = paper.on_volume([minute], false, &risk(), &none, start(2) + 2);
+    assert_eq!(count.unwrap(), []);
     let day = MarketEvent::Bar(bar(1, dec!(1000)));
     let got = paper
         .on_market(&day, &risk(), &none, start(2) + MINUTE_NS)

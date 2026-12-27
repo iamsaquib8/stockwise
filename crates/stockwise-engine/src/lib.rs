@@ -3,6 +3,7 @@
 //! quantitative validation statistics for StockWise.
 
 pub mod benchmark;
+pub mod calendar;
 pub mod comparison;
 pub mod costs;
 pub mod dividends;

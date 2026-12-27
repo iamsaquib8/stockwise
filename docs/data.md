@@ -53,7 +53,8 @@ stockwise vault verify
 stockwise vault export AAPL --out aapl.csv
 ```
 
-`pull` takes `1d` or `1m`. It downloads the range, resumes, and later fetches only what is new.
+`pull` takes `1d` or `1m`. Other [bar sizes](backtesting.md#bar-sizes) are not saved: `backtest` and `run`
+build them from these. It downloads the range, resumes, and later fetches only what is new.
 Without `--from`, a first pull takes 5 years of daily bars or 7 days of minute bars. Yahoo keeps
 about 30 days of minute bars. Prices are split-adjusted. `record` saves every streamed price (10
 seconds by default). `export` writes daily bars.
@@ -140,7 +141,8 @@ date,open,high,low,close,volume
   what had ended there by then. Where StockWise does not know the hours, and for coins, the day ends at
   midnight UTC.
 - **Minute bars.** Add `--resolution 1m` to both commands. Times need a time zone, such as
-  `2026-01-05T09:30:00-05:00`.
+  `2026-01-05T09:30:00-05:00`. `backtest --own-prices --resolution 1h` builds hours from them. That is the way
+  to test hours over more than the month that the free sources keep.
 - **Currency.** Most symbols settle it. For the others, such as `VOD.L`, add `--currency GBP` for pounds or
   `--currency GBp` for pence.
 - **Exported files.** A file from `vault export` loads without changes. Its prices are adjusted for splits

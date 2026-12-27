@@ -2,7 +2,7 @@ use super::prices::{ForSignal, Loaded, Prices, load, plain_error, progress};
 use super::{Request, Row, SignalCommand, check as check_rule, opened_since, output, request};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, json_error};
-use crate::cli::history::{DAY_NS, day_of, warmup_lead_ns};
+use crate::cli::history::{DAY_NS, day_of};
 use crate::cli::{Cli, Command};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Weekday};
@@ -18,6 +18,7 @@ use stockwise_types::{
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::Note;
+use stockwise_venues::history::warmup_lead_ns;
 use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 mod saved;

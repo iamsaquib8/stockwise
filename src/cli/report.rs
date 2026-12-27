@@ -20,9 +20,9 @@ use stockwise_engine::{
     ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
-use stockwise_vault::{SegmentKind, Vault};
+use stockwise_vault::Vault;
 use stockwise_venues::history::{day_of, session_date, unofficial_text};
-use stockwise_venues::{MarketFeed, quote_currency_known, route_venue};
+use stockwise_venues::{MarketFeed, TimeFrame, quote_currency_known, route_venue};
 
 /// Widest line of the text output, for a default terminal window.
 const WIDTH: usize = 80;
@@ -123,8 +123,8 @@ pub(super) fn prices_text(report: &BacktestOutput, run: &Run) -> String {
     )
 }
 
-/// The day of the newest bar in `events`, or when it began (UTC) for minute bars.
-pub fn last_bar(kind: SegmentKind, events: &[MarketEvent]) -> String {
+/// The day of the newest bar in `events`, or when it began (UTC) for bars shorter than a day.
+pub fn last_bar(frame: TimeFrame, events: &[MarketEvent]) -> String {
     let bars = events.iter().filter_map(|e| match e {
         MarketEvent::Bar(bar) => Some(bar),
         _ => None,
@@ -132,10 +132,10 @@ pub fn last_bar(kind: SegmentKind, events: &[MarketEvent]) -> String {
     let Some(last) = bars.max_by_key(|bar| bar.open_ts_ns) else {
         return String::new();
     };
-    if kind == SegmentKind::Bars1d {
-        session_date(&last.instrument, last.open_ts_ns)
-    } else {
+    if frame.is_intraday() {
         utc_time(last.open_ts_ns)
+    } else {
+        session_date(&last.instrument, last.open_ts_ns)
     }
 }
 
@@ -146,7 +146,7 @@ pub struct Run {
     pub(super) ids: Vec<InstrumentId>,
     pub(super) spec: TomlStrategySpec,
     pub(super) config: ReplayConfig,
-    pub(super) kind: SegmentKind,
+    pub(super) frame: TimeFrame,
     /// Open time of each bar by its close time: fills and equity carry the close, which for a
     /// saved daily bar can already be the next day.
     opens: BTreeMap<i64, i64>,
@@ -159,7 +159,7 @@ impl Run {
         ids: Vec<InstrumentId>,
         spec: TomlStrategySpec,
         config: ReplayConfig,
-        kind: SegmentKind,
+        frame: TimeFrame,
         events: &[MarketEvent],
     ) -> Self {
         let opens = events
@@ -174,13 +174,14 @@ impl Run {
             ids,
             spec,
             config,
-            kind,
+            frame,
             opens,
         }
     }
 
-    pub(super) fn is_daily(&self) -> bool {
-        self.kind == SegmentKind::Bars1d
+    /// Whether a date says which bar is meant.
+    pub(super) fn by_date(&self) -> bool {
+        !self.frame.is_intraday()
     }
 
     /// Open time of the bar that ended at `ts_ns`.
@@ -188,10 +189,10 @@ impl Run {
         self.opens.get(&ts_ns).copied().unwrap_or(ts_ns)
     }
 
-    /// Day of a fill or equity point, with the time for minute bars.
+    /// Day of a fill or equity point, with the time for bars shorter than a day.
     pub(super) fn when(&self, ts_ns: i64) -> String {
         let opened = self.opened(ts_ns);
-        if self.is_daily() {
+        if self.by_date() {
             return self.day(opened);
         }
         DateTime::from_timestamp_nanos(opened)
@@ -212,7 +213,11 @@ impl Run {
         let day = |ts: Option<&i64>| self.day(ts.copied().unwrap_or(0));
         (
             day(self.opens.values().min()),
-            day(self.opens.values().max()),
+            day(match self.frame {
+                // The day that ends the week, so that the same dates give the same weeks.
+                TimeFrame::W1 => self.opens.keys().max(),
+                _ => self.opens.values().max(),
+            }),
         )
     }
 
@@ -255,11 +260,10 @@ impl Run {
             .file_name()
             .map_or_else(|| self.spec.name.clone(), |n| n.to_string_lossy().into());
         let (from, to) = self.period();
-        let resolution = if self.is_daily() { "1d" } else { "1m" };
         let mut words = vec!["stockwise".to_string(), "backtest".into(), name];
         words.extend(["--symbols".into(), self.symbols().join(",")]);
         words.extend(["--from".into(), from, "--to".into(), to]);
-        words.extend(["--resolution".into(), resolution.into()]);
+        words.extend(["--resolution".into(), self.frame.name().into()]);
         if let Some(source) = self.args.query.source {
             words.extend(["--source".into(), source.name().into()]);
         }
@@ -374,11 +378,12 @@ pub async fn index_bars(
     feed: &dyn MarketFeed,
     vault: &Vault,
     ids: &[InstrumentId],
-    kind: SegmentKind,
+    frame: impl Into<TimeFrame>,
     events: &[MarketEvent],
     total_return: bool,
     unofficial: &mut Vec<Bar>,
 ) -> Result<Vec<Bar>, String> {
+    let frame = frame.into();
     let known = ids.iter().all(quote_currency_known);
     let Some(symbol) = market_index(ids).filter(|_| known) else {
         return Err(NO_INDEX.into());
@@ -393,16 +398,17 @@ pub async fn index_bars(
     if let Some(better) = total_return_index(symbol).filter(|_| total_return)
         && let Ok(id) = better.parse()
         && let Ok((bars, late)) =
-            history::load_from(None, feed, vault, &id, kind, opens().min(), last, 0).await
+            history::load_frame(None, None, feed, vault, &id, frame, opens().min(), last, 0).await
         && covers_window(&bars, events)
     {
         unofficial.extend(late);
         return Ok(bars);
     }
     let id = symbol.parse().map_err(|_| "bad index symbol".to_string())?;
-    let (bars, late) = history::load_from(None, feed, vault, &id, kind, opens().min(), last, 0)
-        .await
-        .map_err(|e| format!("the {} could not be loaded: {e:#}", index_name(symbol)))?;
+    let (bars, late) =
+        history::load_frame(None, None, feed, vault, &id, frame, opens().min(), last, 0)
+            .await
+            .map_err(|e| format!("the {} could not be loaded: {e:#}", index_name(symbol)))?;
     // An index that does not cover the backtest is left out of the report.
     if covers_window(&bars, events) {
         unofficial.extend(late);
