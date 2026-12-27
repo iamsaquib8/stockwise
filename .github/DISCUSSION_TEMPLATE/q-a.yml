@@ -1,0 +1,53 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask here when you are not sure how to do something. If StockWise does something wrong, open a
+        [bug report](https://github.com/iamsaquib8/stockwise/issues/new/choose) instead.
+
+        **Never paste broker credentials, API keys, account numbers or your real holdings.** Nobody here
+        can tell you what to buy or sell.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What do you want to do, what did you try, and what happened? Include the command and its output.
+      placeholder: "I ran `stockwise backtest sma-cross --symbols RELIANCE.NS` and ..."
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: StockWise version
+      description: Output of `stockwise --version`. Write "not installed" if the question is about installing.
+      placeholder: "stockwise 0.9.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - macOS
+        - Linux
+        - Windows
+        - Android (Termux)
+        - Docker
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - Install script (install.sh)
+        - Downloaded from the releases page
+        - .deb or .rpm package
+        - Scoop
+        - Docker
+        - Nix
+        - Built from source
+        - Another way, or not installed yet
+    validations:
+      required: true
