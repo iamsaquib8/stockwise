@@ -261,6 +261,13 @@ fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
     Ok(found)
 }
 
+/// Turn on write-ahead logging, also while another program does the same: with a new account, and with a copy
+/// of one, which is a plain file until it is opened.
+fn set_pragmas(conn: &Connection) -> rusqlite::Result<()> {
+    let busy = |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+    private_fs::set_up_sqlite(busy, || conn.execute_batch(PRAGMAS_SQL))
+}
+
 /// Bring the account to the format of this version. An account of an earlier one is first copied
 /// beside `path`, and without a copy it stays as it is. Returns what to tell the user about it.
 fn prepare_schema(
@@ -274,9 +281,7 @@ fn prepare_schema(
     let mut told = None;
     if schema_version(conn)? < SCHEMA_VERSION {
         if !has_tables(conn)? {
-            let busy =
-                |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
-            private_fs::set_up_sqlite(busy, || conn.execute_batch(PRAGMAS_SQL))?;
+            set_pragmas(conn)?;
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the file while this one waited for the lock.
@@ -309,7 +314,7 @@ fn prepare_schema(
             notice::warn(format!("note: {what}"));
         }
     }
-    conn.execute_batch(PRAGMAS_SQL)?;
+    set_pragmas(conn)?;
     if has_old_names(conn)? {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         merge_names(&tx)?;
