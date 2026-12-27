@@ -379,7 +379,8 @@ async fn send(
             )
             .map_err(|e| e.to_string())
     };
-    if let (Some(size), Ok(event)) = (&cost_model.size, &verdict)
+    // A preview has it among its costs.
+    if let (false, Some(size), Ok(event)) = (preview, &cost_model.size, &verdict)
         && !matches!(event, ExecutionEvent::Rejected { .. })
         && let Some(text) = waiting::size_text(size, reference_price, order.qty, currency)
     {
