@@ -6,6 +6,7 @@ use crate::indicators::AtrState;
 use crate::ledger::PortfolioLedger;
 use crate::reason::Reasons;
 use crate::short::Direction;
+use crate::sim::OpenOrder;
 use crate::strategies::event_high_low_close;
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
 use rust_decimal::Decimal;
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::str::FromStr;
-use stockwise_bus::EventEnvelope;
+use stockwise_bus::{EventEnvelope, EventPriority, MonotonicSeq};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Qty, Side, TimeInForce,
 };
@@ -282,6 +283,58 @@ impl SizedStrategy {
         };
         Ok((qty, buy))
     }
+
+    /// Set the quantity of each of `intents` that opens a position. One in `still_open` is left out, because an
+    /// earlier order for it can still fill.
+    fn sized(
+        &mut self,
+        intents: Vec<OrderIntent>,
+        still_open: Option<&InstrumentId>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let mut out = Vec::new();
+        let entry = self.direction.entry();
+        for mut intent in intents {
+            if let OrderIntent::Submit {
+                client_order_id,
+                instrument,
+                side,
+                qty,
+                tif,
+                ..
+            } = &mut intent
+                && *side == entry
+            {
+                if still_open == Some(&*instrument) {
+                    continue;
+                }
+                match self.quantity(instrument, ctx) {
+                    Ok((sized, mut buy)) => {
+                        *qty = Qty::new(sized);
+                        buy.client_order_id.clone_from(client_order_id);
+                        // One that closes a position goes on until it is closed.
+                        buy.one_fill = matches!(tif, TimeInForce::Ioc | TimeInForce::Fok)
+                            && self.direction.held(ctx, instrument) >= Decimal::ZERO;
+                        self.in_flight.insert(instrument.clone(), buy);
+                    }
+                    Err((kind, why)) => {
+                        self.warnings
+                            .entry((instrument.clone(), kind))
+                            .or_insert_with(|| {
+                                let what = match self.direction {
+                                    Direction::Long => "a buy signal",
+                                    Direction::Short => "a signal to sell short",
+                                };
+                                format!("{instrument}: {what} gave no order: {why}")
+                            });
+                        continue;
+                    }
+                }
+            }
+            out.push(intent);
+        }
+        out
+    }
 }
 
 impl Strategy for SizedStrategy {
@@ -319,48 +372,41 @@ impl Strategy for SizedStrategy {
                 .update(h, l, c);
         }
 
-        let mut out = Vec::new();
-        let entry = self.direction.entry();
-        for mut intent in self.inner.on_event(env, ctx) {
-            if let OrderIntent::Submit {
-                client_order_id,
-                instrument,
-                side,
-                qty,
-                tif,
-                ..
-            } = &mut intent
-                && *side == entry
-            {
-                if still_open && instrument == env.payload.instrument() {
-                    continue;
-                }
-                match self.quantity(instrument, ctx) {
-                    Ok((sized, mut buy)) => {
-                        *qty = Qty::new(sized);
-                        buy.client_order_id.clone_from(client_order_id);
-                        // One that closes a position goes on until it is closed.
-                        buy.one_fill = matches!(tif, TimeInForce::Ioc | TimeInForce::Fok)
-                            && self.direction.held(ctx, instrument) >= Decimal::ZERO;
-                        self.in_flight.insert(instrument.clone(), buy);
-                    }
-                    Err((kind, why)) => {
-                        self.warnings
-                            .entry((instrument.clone(), kind))
-                            .or_insert_with(|| {
-                                let what = match self.direction {
-                                    Direction::Long => "a buy signal",
-                                    Direction::Short => "a signal to sell short",
-                                };
-                                format!("{instrument}: {what} gave no order: {why}")
-                            });
-                        continue;
-                    }
-                }
+        let intents = self.inner.on_event(env, ctx);
+        let still_open = still_open.then_some(instrument);
+        self.sized(intents, still_open, ctx)
+    }
+
+    fn on_bars_end(
+        &mut self,
+        now_ns: i64,
+        waiting: &[OpenOrder],
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        loop {
+            let intents = self.inner.on_bars_end(now_ns, waiting, ctx);
+            if intents.is_empty() {
+                return intents;
             }
-            out.push(intent);
+            let ids: Vec<String> = intents.iter().map(|i| i.client_order_id().into()).collect();
+            let still_open = |i: &OrderIntent| {
+                let earlier = self.in_flight.get(i.instrument());
+                earlier.is_some_and(|buy| buy.left(i.instrument(), ctx.ledger) > Decimal::ZERO)
+            };
+            let intents = intents.into_iter().filter(|i| !still_open(i)).collect();
+            let out = self.sized(intents, None, ctx);
+            let sent = |id: &String| out.iter().any(|i| i.client_order_id() == id);
+            for client_order_id in ids.into_iter().filter(|id| !sent(id)) {
+                // What chose the order can give its place to another one, and is asked again if none is left.
+                let event = ExecutionEvent::Cancelled { client_order_id };
+                let env =
+                    EventEnvelope::new(MonotonicSeq(0), now_ns, EventPriority::Execution, event);
+                self.inner.on_execution(&env, ctx);
+            }
+            if !out.is_empty() {
+                return out;
+            }
         }
-        out
     }
 
     fn reasons(&self) -> Reasons {
@@ -409,10 +455,18 @@ impl Strategy for SizedStrategy {
         self.inner.missed_rebalance()
     }
 
+    fn bars_to_wait(&self, instrument: &InstrumentId) -> Option<usize> {
+        self.inner.bars_to_wait(instrument)
+    }
+
     fn warnings(&self) -> Vec<String> {
         let mut all = self.inner.warnings();
         all.extend(self.warnings.values().cloned());
         all
+    }
+
+    fn left_out(&self) -> Vec<String> {
+        self.inner.left_out()
     }
 
     fn clear_warnings(&mut self) {
@@ -740,6 +794,7 @@ mod tests {
             "size = '25%'",
             "risk_per_trade = '1%'\ntrailing_stop_pct = '5'",
             "risk_per_trade = '0.5%'\natr_stop_mult = 3.0",
+            "risk_per_trade = '0.5%'\nstop_loss_pct = '5'",
         ] {
             assert!(build(good).is_ok(), "{good}");
         }
@@ -751,6 +806,11 @@ mod tests {
             ("size = '101%'", "at most 100%"),
             ("size = 'half%'", "not a percentage"),
             ("risk_per_trade = '1%'", "needs a stop"),
+            // A target is no stop.
+            (
+                "risk_per_trade = '1%'\ntake_profit_pct = '5'",
+                "needs a stop",
+            ),
         ] {
             let Err(EngineError::InvalidStrategySpec(msg)) = build(bad) else {
                 panic!("{bad}: accepted");
@@ -784,9 +844,12 @@ mod tests {
         assert!(check("size = '25%'").is_ok());
         assert!(check("order_qty = '1'").is_ok());
         assert!(check("risk_per_trade = '1%'\ntrailing_stop_pct = '4'").is_ok());
+        assert!(check("risk_per_trade = '1%'\nstop_loss_pct = '4'").is_ok());
         for bad in [
             "size = '25.1%'",
             "risk_per_trade = '1%'\ntrailing_stop_pct = '3'",
+            // The closer stop counts.
+            "risk_per_trade = '1%'\ntrailing_stop_pct = '9'\nstop_loss_pct = '3'",
         ] {
             let err = check(bad).unwrap_err().to_string();
             assert!(err.contains("max_position_weight_pct"), "{err}");

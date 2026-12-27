@@ -195,6 +195,18 @@ async fn one_start_a_day_moves_a_trailing_stop_like_a_run_that_stayed_on() {
     one_start_a_day_equals_staying_on("stopped", stopped, false).await;
 }
 
+/// A stop and a target from the price paid, and a wait after each sale.
+fn fixed_exits() -> Box<dyn Strategy> {
+    let text = "name='fixed'\nkind='rules'\norder_qty='3'\nentry=['close > open']\nexit=['close < 1']\n\
+                stop_loss_pct='1'\ntake_profit_pct='1'\nwait_after_exit=2";
+    stockwise_engine::parse_toml_strategy(text).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_start_a_day_knows_the_price_paid_and_the_last_sale_like_a_run_that_stayed_on() {
+    one_start_a_day_equals_staying_on("fixed", fixed_exits, false).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_start_a_day_counts_the_bars_held_like_a_run_that_stayed_on() {
     one_start_a_day_equals_staying_on("three", after_three_bars, false).await;

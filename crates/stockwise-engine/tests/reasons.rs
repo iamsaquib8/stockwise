@@ -101,6 +101,16 @@ fn each_way_to_sell_is_named() {
             ReasonKind::Bars,
             "held for 2 bars",
         ),
+        (
+            "entry = [\"close > 100\"]\nexit = [\"close < 1\"]\nstop_loss_pct = \"10\"",
+            ReasonKind::StopLoss,
+            "stop loss 10%",
+        ),
+        (
+            "entry = [\"close > 100\"]\nexit = [\"close < 1\"]\ntake_profit_pct = \"15.0\"",
+            ReasonKind::TakeProfit,
+            "take profit 15%",
+        ),
     ] {
         let (result, parts) = test(rules, &bars("AAPL", &closes), FillTiming::NextOpen);
         assert_eq!(why(&parts.sales[0]), (kind, text), "{rules}");
@@ -120,6 +130,31 @@ fn a_stop_is_named_when_the_exit_rule_holds_as_well() {
     let closes = [100, 101, 110, 120, 90, 91];
     let (_, parts) = test(rules, &bars("AAPL", &closes), FillTiming::NextOpen);
     assert_eq!(why(&parts.sales[0]).0, ReasonKind::TrailingStop);
+}
+
+#[test]
+fn of_several_exits_on_one_bar_the_fixed_stop_comes_first_and_the_target_after_the_stops() {
+    // Bought at 101. Each list ends with the bar that sells and the one after it.
+    let all = "entry = [\"close > 100\"]\nexit = [\"close < 100\"]\nstop_loss_pct = \"10\"\n\
+               take_profit_pct = \"15\"\ntrailing_stop_pct = \"5\"";
+    let bars_too = format!("{all}\nexit_after_bars = 2");
+    for (rules, closes, kind) in [
+        // Below both stops, with the exit rule.
+        (all, vec![100, 101, 110, 90, 90], ReasonKind::StopLoss),
+        // Below the one that follows the price.
+        (all, vec![100, 101, 104, 98, 98], ReasonKind::TrailingStop),
+        // Above the target, where no stop is.
+        (all, vec![100, 101, 110, 120, 120], ReasonKind::TakeProfit),
+        (
+            &bars_too,
+            vec![100, 101, 110, 120, 120],
+            ReasonKind::TakeProfit,
+        ),
+        (&bars_too, vec![100, 101, 110, 111, 111], ReasonKind::Bars),
+    ] {
+        let (_, parts) = test(rules, &bars("AAPL", &closes), FillTiming::NextOpen);
+        assert_eq!(why(&parts.sales[0]).0, kind, "{closes:?}");
+    }
 }
 
 #[test]
@@ -218,7 +253,8 @@ fn every_fill_has_a_reason_through_all_wrappers() {
     ] {
         let text = format!(
             "name = \"t\"\n{strategy}\nsize = \"25%\"\ntrailing_stop_pct = \"6\"\natr_stop_mult = 1.5\n\
-             atr_period = 3\nexit_after_bars = 6"
+             atr_period = 3\nexit_after_bars = 6\nstop_loss_pct = \"5\"\ntake_profit_pct = \"8\"\n\
+             wait_after_exit = 1\nmax_positions = 1"
         );
         let config = ReplayConfig {
             initial_cash: Money::new(dec!(100000), Currency::USD),

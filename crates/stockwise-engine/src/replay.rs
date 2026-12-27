@@ -7,7 +7,7 @@ use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
 use crate::reason::Reason;
-use crate::session::step;
+use crate::session::{end_bars, ends_of_time, step};
 use crate::short::{ShortSummary, why_no_short};
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 use crate::stats::{deflated_sharpe, probabilistic_sharpe};
@@ -285,7 +285,11 @@ pub fn run_replay_on(
     let mut equity_curve: Vec<(i64, Decimal)> = Vec::with_capacity(events.len());
     let mut seq = 0;
     let (mut reasons, mut most_reasons) = (BTreeMap::new(), MOST_REASONS);
+    let mut in_order: Vec<&MarketEvent> = events.iter().collect();
+    in_order.sort_by_key(|event| event.ts_ns());
+    let mut ends = ends_of_time(in_order).into_iter();
     while let Some(env) = queue.pop_next(&clock) {
+        let last = ends.next() == Some(true);
         let BusEvent::Market(event) = env.payload else {
             continue;
         };
@@ -297,6 +301,9 @@ pub fn run_replay_on(
             opens = later;
         }
         step(strategy, &mut broker, &event, &clock, &mut seq)?;
+        if last {
+            end_bars(strategy, &mut broker, env.ts_ns, &clock, &mut seq)?;
+        }
         reasons.extend(strategy.reasons());
         // A strategy can ask again on every bar for what is refused, so only what filled or waits is kept.
         if reasons.len() > most_reasons {

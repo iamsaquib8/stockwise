@@ -44,14 +44,46 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `lookback` | `breakout` | Channel length |
 | `trailing_stop_pct` | all but baskets | Sell when a close is this far below the highest close since entry |
 | `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
+| `stop_loss_pct` | all but baskets | Sell when a close is this far or more below the price you paid, such as `"8"` |
+| `take_profit_pct` | all but baskets | Sell when a close is this far or more above the price you paid, such as `"20"` |
 | `exit_after_bars` | all but baskets | Sell after the shares were held for this many bars, such as `10` |
+| `wait_after_exit` | all but baskets | After a sale, ignore the buy signals of this many bars, such as `5` |
+| `max_positions`, `rank_by` | all but baskets | Hold [at most so many shares](#how-many-shares-at-once) at once, such as `8` |
 | `side`, `borrow_rate` | all but baskets | `side = "short"` [sells short](#selling-short), at this cost for a year |
 
 With both stops, the tighter one wins. `exit_after_bars` counts the finished bars of that symbol, from the
 one the shares were bought on, and sells at the next open. Whichever exit comes first sells everything. If
-the entry conditions still hold then, the next bar buys again; use a cross to avoid that.
+the entry conditions still hold then, the next bar buys again. Use a cross or `wait_after_exit` to avoid that.
+
+- **`stop_loss_pct` and `take_profit_pct` count from the average price paid**, without charges. They look at
+  closes and sell at the next open, like every stop here. So a target is no limit order, and a stop does not
+  promise its price: after a jump the sale can be better or worse.
+- **`wait_after_exit` counts the finished bars of that share** from the one it was sold on. It waits
+  after every sale of the rule, and not after one by hand. With `1`, only the signal of the day of the sale is
+  ignored. Sales are never held back. The report says after how many sales a buy was left out, and `signal check`
+  how many days are left.
 
 Unknown keys are an error. Ready files are in `examples/strategies/`.
+
+### How many shares at once
+
+A rule that watches a long list buys on its own for each share, until the cash is gone. `max_positions` sets a limit:
+
+```toml
+max_positions = 8
+rank_by = "return(126)"       # optional: who comes first
+```
+
+- Nothing is bought while so many shares are held or ordered.
+- **When more shares give a signal on one day than there is room for, the highest `rank_by` comes first.** It takes
+  what a [basket](#baskets) takes. Without it, the order of your list decides, and the report says so.
+- A sale makes room from the next bar on, as its money does. Sales are never held back.
+- The report says how many signals found no room.
+- A share that cannot be bought, because it costs too much or a risk limit refuses it, gives its place to the next one.
+- `run` waits with its purchases until it has the closing prices of all shares, for up to an hour, and for a minute on
+  bars of less than a day. Then it chooses between the others. Sales go at once. All shares must trade in one currency.
+- If you stop `run` during that wait, it buys nothing for that day and says so. `run --once` can still decide on it.
+- [`signal check`](commands.md#signal) looks at each share alone and does not count this limit.
 
 ### Size
 
@@ -145,8 +177,8 @@ trailing_stop_pct = "10"      # optional
 - **Signals are turned around.** `sma_cross` sells short when the fast average crosses below the slow one and
   buys back when it crosses above. `rsi_reversion` and `breakout` work the same way. With `rules`, `entry` and
   `filter` say when to sell short, and `exit` when to buy back.
-- **Stops are turned around too.** A trailing stop is above the lowest close since the sale. `exit_after_bars`
-  counts as before.
+- **Stops are turned around too.** A trailing stop is above the lowest close since the sale. `stop_loss_pct` is
+  above the price of the sale and `take_profit_pct` below it. `exit_after_bars` counts as before.
 - **`borrow_rate` is required**, because no rate fits all shares. Large US companies often cost less than 1% a
   year. A share that many want to sell short can cost 50% and more. Your broker shows it.
 - **You pay the dividends** of the shares you owe.
@@ -331,8 +363,9 @@ stockwise backtest sma-cross --symbols AAPL --report aapl.html
   contains prices of a data source, so keep it for your own use. Shares with prices from
   [Massive](data.md#a-second-source-for-daily-us-prices) get no chart, because its terms do not allow passing them on.
 - **Why positions were closed**: the number of sales for each reason, how many had a gain, and their result after charges.
-  The reasons are the exit rule, the trailing stop, the ATR stop, the number of bars, a rebalance, and what is still open at the
-  end. One order counts once, however many bars it took. When a stop and the exit rule meet on one bar, the stop is named.
+  The reasons are the exit rule, the trailing stop, the ATR stop, `stop_loss_pct`, `take_profit_pct`, the number of bars, a
+  rebalance, and what is still open at the end. One order counts once, however many bars it took. When several meet on one
+  bar, the fixed stop is named first, then the stop that follows the price, the target, the number of bars and the exit rule.
 - **Beside each trade** stands the condition that caused it, such as `close < lowest(10)`. A sale also says how far the
   closing prices went up and down from the average purchase price while the position was held.
 

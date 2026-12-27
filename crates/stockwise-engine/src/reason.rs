@@ -16,6 +16,10 @@ pub enum ReasonKind {
     TrailingStop,
     /// A stop that follows the price by a multiple of ATR.
     AtrStop,
+    /// A loss counted from the price paid.
+    StopLoss,
+    /// A gain counted from the price paid.
+    TakeProfit,
     /// It was held for the chosen number of bars.
     Bars,
     /// The weights of a basket.
@@ -36,6 +40,8 @@ impl ReasonKind {
             Self::ExitRule => "exit rule",
             Self::TrailingStop => "trailing stop",
             Self::AtrStop => "ATR stop",
+            Self::StopLoss => "stop loss",
+            Self::TakeProfit => "take profit",
             Self::Bars => "number of bars",
             Self::Rebalance => "rebalance",
             Self::Forced => "forced purchase",
@@ -62,7 +68,7 @@ impl Reason {
     }
 }
 
-/// The reasons of the orders that a strategy sent on its last event, by their ids.
+/// The reasons of the orders that a strategy sent since its last event, by their ids.
 pub type Reasons = Vec<(String, Reason)>;
 
 /// The reasons of `orders` that a strategy sent for a signal, whose words are `text`.
@@ -96,6 +102,9 @@ mod tests {
             serde_json::from_str(&text).unwrap()
         };
         assert_eq!(read("atr_stop").kind, ReasonKind::AtrStop);
-        assert_eq!(read("take_profit"), Reason::new(ReasonKind::NotKnown, "x"));
+        assert_eq!(
+            read("of_the_future"),
+            Reason::new(ReasonKind::NotKnown, "x")
+        );
     }
 }
