@@ -5,6 +5,7 @@
 //! knew, as after a restart of `run`; [`Strategy::save`] has the rest.
 
 use super::*;
+use crate::cli::pause::is_order_of;
 use crate::cli::run_days::{Days, Kept, Saved, dir_beside, key, keys};
 use stockwise_bus::notice::{self, Kind, Notice};
 
@@ -326,14 +327,6 @@ impl Once {
     fn last_start(&self) -> Option<&Kept> {
         self.saved.strategies.get(&self.shares)
     }
-}
-
-/// Whether `run` stored `id` for an order of this strategy: `<name>-<number>`, or `<name>-stop-<number>`.
-pub(super) fn is_order_of(strategy: &str, id: &str) -> bool {
-    let own = waiting::strategy_order_id(id).and_then(|id| id.strip_prefix(strategy));
-    let number = own.and_then(|rest| rest.strip_prefix('-'));
-    let number = number.map(|rest| rest.strip_prefix("stop-").unwrap_or(rest));
-    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The last order that the strategy placed in the two weeks before the bar that opened at `open_ns`, or

@@ -6,6 +6,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::{hours_known, local_date, next_local_day, time_zone};
+use crate::cli::pause::{self, PAUSED, Pauses};
 use crate::cli::run_days::Days;
 use crate::cli::run_log::{self, Asked, Line, RunLog, Seen};
 use crate::cli::runtime::{default_backtest_symbols_or_fallback, parse_ids};
@@ -223,8 +224,12 @@ pub(super) async fn paper(
         Report::Bar(..) | Report::Anew { .. } => {}
         Report::Execution(event) => {
             // The decision line already says what became of a new order.
-            let shown =
-                format != OutputFormat::Human || !matches!(event, ExecutionEvent::Accepted { .. });
+            let said = match event {
+                ExecutionEvent::Accepted { .. } => true,
+                ExecutionEvent::Rejected { reason, .. } => reason == PAUSED,
+                _ => false,
+            };
+            let shown = format != OutputFormat::Human || !said;
             if shown && paper::emit_execution_event(format, event, csv_header).is_ok() {
                 csv_header = false;
             }
@@ -277,6 +282,7 @@ pub(super) async fn paper(
         });
         let settings = Settings {
             once: start.transpose()?,
+            pauses: Pauses::beside(&paper::db_path()),
             days: days.clone(),
             symbols: ids.clone(),
             frame,
@@ -570,6 +576,8 @@ struct Settings {
     days: Option<Arc<Days>>,
     /// Set for `run --once`.
     once: Option<once::Once>,
+    /// The strategies that may not buy.
+    pauses: Pauses,
 }
 
 /// Regular trading hours of one instrument, taken from the session the venue names, else from its
@@ -759,6 +767,11 @@ struct RunBroker {
     charges: PriceList,
     /// Put before each of the strategy's order ids.
     prefix: String,
+    /// The name of the strategy, and where its pauses are.
+    name: String,
+    pauses: Pauses,
+    /// Why the strategy may not buy, as last read.
+    paused: Option<String>,
     prices: BTreeMap<InstrumentId, Price>,
     /// Newest quote per instrument.
     quotes: BTreeMap<InstrumentId, Tick>,
@@ -785,7 +798,7 @@ struct RunBroker {
     /// Symbols whose orders are known to have no volume to judge them by.
     unsized_orders: BTreeSet<InstrumentId>,
     /// Shown to a basket while it may not trade: without money it decides nothing, so a rebalance
-    /// stays due until its orders can be sent.
+    /// stays due until its orders can be sent. The same while it is paused.
     no_money: PortfolioLedger,
 }
 
@@ -834,6 +847,7 @@ impl RunBroker {
         risk: LiveRisk,
         fallback: Currency,
         prefix: String,
+        (name, pauses): (&str, Pauses),
         basket: bool,
     ) -> Self {
         Self {
@@ -845,6 +859,9 @@ impl RunBroker {
             fallback,
             charges: PriceList::default(),
             prefix,
+            name: name.trim().into(),
+            pauses,
+            paused: None,
             prices: BTreeMap::new(),
             quotes: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -905,16 +922,68 @@ impl RunBroker {
         self.risk_notes.extend(self.risk.refresh());
     }
 
+    /// Read again whether the strategy is paused. When a pause has begun, its waiting purchases end, and it hears of
+    /// those that the command already ended.
+    fn read_pause(&mut self) -> Result<(), EngineError> {
+        let now = self.pauses.why(&self.name);
+        if now != self.paused {
+            self.risk_notes.push(match &now {
+                Some(why) if why == PAUSED => format!(
+                    "warning: `{}` is paused. {}. `stockwise resume` lets it go on",
+                    self.name,
+                    pause::meaning(self.basket)
+                ),
+                Some(why) => format!("warning: nothing is bought: {why}"),
+                None => format!("note: `{}` is not paused any more", self.name),
+            });
+            if now.as_deref() == Some(PAUSED) {
+                self.hear_cancelled()?;
+            }
+            self.paused = now;
+        }
+        if self.paused.as_deref() != Some(PAUSED) {
+            return Ok(());
+        }
+        let open = self.paper.open_orders()?;
+        let waiting = pause::waiting_buys(&self.name, open, self.paper.ledger());
+        for order in waiting {
+            let about = ordered(&self.paper)?;
+            let ended = self.paper.cancel_order(&order.client_order_id)?;
+            self.record(&about, vec![ended]);
+            let text = pause::order_text(&order);
+            self.risk_notes
+                .push(format!("note: {text} was cancelled, because {PAUSED}"));
+        }
+        Ok(())
+    }
+
+    /// Tell the strategy which of its orders of this start were cancelled by another program.
+    fn hear_cancelled(&mut self) -> Result<(), EngineError> {
+        for (stored, instrument, _) in self.paper.orders_after(0)? {
+            let own = stored.starts_with(&format!("{}-", self.prefix));
+            let Some(id) = waiting::strategy_order_id(&stored).filter(|_| own) else {
+                continue;
+            };
+            let outcome = self.paper.outcome(&stored)?;
+            if let Some(ended @ ExecutionEvent::Cancelled { .. }) = outcome.last() {
+                let told = with_id(ended, id);
+                self.untold.entry(instrument).or_default().push(told);
+            }
+        }
+        Ok(())
+    }
+
     /// The limits for waiting orders at their next price. `None` while the prices they missed have
     /// yet to be shown, which come before any newer one.
-    fn waiting_limits(&mut self) -> Option<ForWaiting> {
+    fn waiting_limits(&mut self) -> Result<Option<ForWaiting>, EngineError> {
+        self.read_pause()?;
         self.read_limits();
         let limits = self.risk.for_waiting();
         if self.held && !limits.exits_only {
-            return None;
+            return Ok(None);
         }
         self.held |= limits.exits_only;
-        Some(limits)
+        Ok(Some(limits))
     }
 
     /// Show a price to the waiting orders.
@@ -971,7 +1040,7 @@ impl RunBroker {
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<(), EngineError> {
-        let Some(limits) = self.waiting_limits() else {
+        let Some(limits) = self.waiting_limits()? else {
             return Ok(());
         };
         let about = ordered(&self.paper)?;
@@ -1071,7 +1140,7 @@ impl RunBroker {
 
     /// Count finished minutes for the orders that have their price and wait for the volume.
     fn count_volume(&mut self, minutes: Vec<Bar>, now_ns: i64) -> Result<(), EngineError> {
-        let Some(limits) = self.waiting_limits() else {
+        let Some(limits) = self.waiting_limits()? else {
             return Ok(());
         };
         let about = ordered(&self.paper)?;
@@ -1120,6 +1189,7 @@ impl RunBroker {
         // A strategy may name a share as its file does. The name of its price says what it is quoted in.
         let priced = self.prices.get_key_value(intent.instrument());
         let instrument = &priced.map_or_else(|| intent.instrument().clone(), |(id, _)| id.clone());
+        self.read_pause()?;
         self.read_limits();
         let unknown = self.risk.unknown();
         let positions = self.paper.positions()?;
@@ -1132,6 +1202,9 @@ impl RunBroker {
                 qty,
                 ..
             } => {
+                if let Some(why) = self.paused.as_ref().filter(|_| self.basket) {
+                    bail!("{why}");
+                }
                 // Before anything is saved for the order, such as cash in the new currency.
                 if let Some(why) = self.paper.currency_conflict(instrument)? {
                     bail!(why);
@@ -1140,6 +1213,8 @@ impl RunBroker {
                 currency = instrument.booking_currency(*side, *qty, &positions, self.fallback);
                 if paper::only_reduces(&self.paper, instrument, *side, *qty)? {
                     paper::mark_at_cost(&positions, currency, &mut marks);
+                } else if let Some(why) = self.paused.as_ref().filter(|_| *side == Side::Buy) {
+                    bail!("{why}");
                 } else if let Some(why) = unknown {
                     bail!(why);
                 } else {
@@ -1231,7 +1306,7 @@ impl Broker for RunBroker {
     }
 
     fn ledger(&self) -> &PortfolioLedger {
-        if self.basket && !self.trading {
+        if self.basket && (!self.trading || self.paused.is_some()) {
             return &self.no_money;
         }
         self.paper.ledger()
@@ -1425,7 +1500,15 @@ async fn run(
     }
     let prefix = order_prefix(settings.loaded_ns);
     strategy.set_order_prefix(&prefix);
-    let mut broker = RunBroker::new(account, risk, settings.fallback, prefix, settings.basket);
+    let own = (strategy.name(), settings.pauses.clone());
+    let mut broker = RunBroker::new(
+        account,
+        risk,
+        settings.fallback,
+        prefix,
+        own,
+        settings.basket,
+    );
     broker.charges = settings.charges;
     broker.limited_by = settings.frame.limited_by();
     let mut runner = Runner {
@@ -2098,7 +2181,7 @@ impl Runner<'_> {
                 && order.side == Side::Buy
                 && order.placed_ns < bar.open_ts_ns
                 && is_one_shot(order.order_type, order.tif)
-                && once::is_order_of(name, &order.client_order_id)
+                && pause::is_order_of(name, &order.client_order_id)
         });
         if held_up.is_empty() {
             return Ok(());

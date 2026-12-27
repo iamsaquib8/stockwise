@@ -323,6 +323,32 @@ asleep or off.
 30 7 * * *  /home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once >> /home/you/run-once.log 2>&1
 ```
 
+### Pause a strategy
+
+```bash
+stockwise pause sma-cross
+stockwise resume sma-cross
+```
+
+A paused strategy buys nothing and still sells. That is not the same as stopping `run`: then its stops do not work
+either.
+
+- **Sales, stops and other exits go on.** Leave `run` on, or keep starting `run --once`.
+- **Purchases are left out.** The output names each one: `refused: the strategy is paused`.
+- **Waiting purchases are cancelled.** `pause` lists them first. `resume` does not bring them back.
+- **After `resume` it buys at its next signal.** The ones in between are not made up for.
+- **It lasts until `resume`**, also over restarts of `run` and of the computer.
+- **It goes by the name of the strategy**, so a strategy that you run on two lists of symbols is paused on both.
+- **It loosens nothing.** The kill switch and your limits count as before, also after `resume`.
+
+**A paused basket does not rebalance.** Its shares stay as they are, and none is sold, also one that its rules would
+drop. A sale that already waits still fills. To sell a share, use `stockwise order sell`. After `resume` it
+rebalances when its next bar has ended, if that was due in the meantime.
+
+`compare` gives the pause as the reason of a missing trade, and the monthly `report` names it. The file is
+`paused.json` beside `paper.db`. When it cannot be read, no strategy buys anything until it can, because nobody
+knows which ones are paused.
+
 ### Compare `run` with its backtest
 
 ```bash

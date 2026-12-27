@@ -6,6 +6,7 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
+use crate::cli::pause::{PAUSED, Pause, Pauses};
 use crate::cli::report::short;
 use crate::cli::run_log::{self, Past};
 use crate::cli::{OutputFormat, bhavcopy, csv_escape, history, paper, runtime};
@@ -238,6 +239,8 @@ pub(super) struct Chosen {
     /// The oldest first, all with the same settings.
     pub(super) starts: Vec<Past>,
     pub(super) notes: Vec<String>,
+    /// When the strategy was paused.
+    pub(super) pauses: Vec<Pause>,
 }
 
 /// Compare what `args` ask for. What there is to say about the prices goes to `report`.
@@ -253,6 +256,7 @@ async fn comparison(
     let account = Account::read(&path)?;
     let mut chosen = choose(starts, args, &account)?;
     chosen.notes.extend(charges_note(&chosen, cfg.charges));
+    chosen.pauses = Pauses::beside(&path).of(&chosen.last().settings.name)?;
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
     let loaded = load(&feed, &vault, &chosen, report).await?;
@@ -449,6 +453,7 @@ pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<C
     Ok(Chosen {
         starts: fitting,
         notes,
+        pauses: Vec::new(),
     })
 }
 
@@ -763,11 +768,15 @@ fn worth_before(ledger: &PortfolioLedger, currency: Currency, ts_ns: i64) -> Res
     Ok((cash + held.sum::<Decimal>()).round_dp(currency.minor_scale()))
 }
 
+/// Why `run` left out a trade while the strategy was paused.
+const WAS_PAUSED: &str = "the strategy was paused then";
+
 /// Everything about one currency.
 struct Pair<'a> {
     frame: TimeFrame,
     basket: bool,
     starts: &'a [Past],
+    pauses: &'a [Pause],
     account: &'a Account,
     tested: &'a [Bar],
     asked_by_run: Vec<Decision>,
@@ -844,9 +853,14 @@ impl Pair<'_> {
         if let Some(asked) = self.asked_by_run.iter().find(|a| self.key(a) == key) {
             let mut ended = self.starts.iter().filter_map(|p| p.ended.get(&asked.id));
             let filled = |f: &Fill| f.client_order_id == asked.id;
+            let reason = ended.next().cloned().flatten();
+            // A purchase that waited when the pause began ended without a reason.
+            let paused = d.side == Side::Buy && self.paused(d.close_ns, trade.filled_ns);
             return Some(if self.account.ledger.fills.iter().any(filled) {
                 "`run` made it too, but after the last bar compared".into()
-            } else if let Some(Some(reason)) = ended.next() {
+            } else if reason.as_deref() == Some(PAUSED) || (reason.is_none() && paused) {
+                WAS_PAUSED.into()
+            } else if let Some(reason) = reason {
                 format!("the paper account refused it: {reason}")
             } else if self.account.waiting.contains(&asked.id) {
                 "the order of `run` still waits for a price".into()
@@ -854,8 +868,16 @@ impl Pair<'_> {
                 "the order of `run` ended without a fill".into()
             });
         }
+        // A paused basket asks for nothing.
+        if self.basket && self.paused(d.close_ns, d.close_ns) {
+            return Some(WAS_PAUSED.into());
+        }
         let held = self.account.held(&d.instrument, d.close_ns);
         self.position_reason("the paper account", d.side, held)
+    }
+
+    fn paused(&self, from_ns: i64, to_ns: i64) -> bool {
+        self.pauses.iter().any(|p| p.meets(from_ns, to_ns))
     }
 
     fn why_not_backtest(&self, trade: &Trade) -> Option<String> {
@@ -1211,6 +1233,7 @@ impl Test<'_> {
             frame: self.frame,
             basket: self.spec.kind == StrategyKind::Rebalance,
             starts: &self.chosen.starts,
+            pauses: &self.chosen.pauses,
             account: self.account,
             tested: &tested,
             asked_by_run: asked_by_run(&self.chosen.starts, &ids)?,

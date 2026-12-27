@@ -22,6 +22,7 @@ mod orders;
 mod output;
 mod own;
 mod paper;
+mod pause;
 mod portfolio;
 mod practice_order;
 mod quotes;
@@ -498,6 +499,22 @@ pub enum Command {
         /// Deprecated: has no effect and will be removed.
         #[arg(long)]
         headless: bool,
+    },
+    /// Pause a paper strategy: it buys nothing and still sells.
+    ///
+    /// The waiting purchases of the strategy are cancelled. Sales, stops and other exits go on, so leave `run`
+    /// on, or keep starting `run --once`. A basket does not rebalance and keeps its shares. The pause lasts until
+    /// `resume`, also over restarts. The kill switch and your limits count as before.
+    #[command(after_help = "Example: stockwise pause sma-cross")]
+    Pause {
+        /// The strategy as given to `run`: a built-in name, a `.toml` rule file or the name in it.
+        strategy: String,
+    },
+    /// Let a paused paper strategy buy again.
+    #[command(after_help = "Example: stockwise resume sma-cross")]
+    Resume {
+        /// The strategy as given to `pause`.
+        strategy: String,
     },
     /// Show how far a paper `run` has drifted from its backtest.
     ///
@@ -1151,6 +1168,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 run::tell_failure(strategy, e);
             }
             ended
+        }
+        Some(Command::Pause { strategy }) => {
+            pause::run(strategy, false, cfg.risk.kill_switch_armed, format)
+        }
+        Some(Command::Resume { strategy }) => {
+            pause::run(strategy, true, cfg.risk.kill_switch_armed, format)
         }
         Some(Command::Compare {
             strategy,

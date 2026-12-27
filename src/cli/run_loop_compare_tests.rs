@@ -92,7 +92,8 @@ fn compared_with(db: &Db, starts: Vec<Past>, bars: &[Bar], more: Loaded) -> Valu
         strategy: starts[0].settings.name.clone(),
         ..Args::default()
     };
-    let chosen = choose(starts, &args, &account).unwrap();
+    let mut chosen = choose(starts, &args, &account).unwrap();
+    chosen.pauses = db.pauses().of(&args.strategy).unwrap();
     let ids = bars.iter().map(|b| b.instrument.clone()).collect();
     let prices = InstrumentId::one_per_listing(ids)
         .into_iter()
@@ -717,4 +718,53 @@ async fn weeks_are_compared_like_days() {
     let days = frames::weekly_days(60);
     let weeks = frames::weeks(&days);
     compared_by("weeks", frames::by_week(&days), &weeks, 3).await;
+}
+
+/// A purchase that was refused, one that waited when the pause came, and a basket that asked for nothing.
+#[tokio::test(start_paused = true)]
+async fn a_pause_is_the_reason_of_the_trades_it_left_out() {
+    let bars = us_days(30);
+    let bought = |out: &Value| {
+        let only = list(&out["markets"][0], "only_backtest");
+        let buys = only.into_iter().filter(|t| t["side"] == "Buy").cloned();
+        buys.collect::<Vec<_>>()
+    };
+    let want = backtest(sma(), &bars);
+    let buy = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    for waits in [false, true] {
+        let db = Db::new(&format!("compare-paused-{waits}"));
+        let session = Session1::daily(&bars);
+        let decided = after(&bars, buy - 1) + HOUR_NS;
+        let mut starts = Vec::new();
+        let mut from = after(&bars, 4);
+        if waits {
+            starts.push(start(&db, &session, SMA, from, decided).await);
+            from = decided;
+        }
+        db.pauses().pause("sma", from).unwrap();
+        starts.push(start(&db, &session, SMA, from, after(&bars, 29)).await);
+        let out = compared(&db, starts, &bars);
+        let buys = bought(&out);
+        assert!(!buys.is_empty(), "{out:#}");
+        for trade in buys {
+            assert_eq!(
+                trade["reason"], "the strategy was paused then",
+                "{waits}: {out:#}"
+            );
+        }
+    }
+
+    let db = Db::new("compare-paused-basket");
+    let bars = two_shares();
+    let mut session = Session1::daily(&bars);
+    session.basket = true;
+    let days = us_days(25);
+    db.pauses().pause("halves", 1).unwrap();
+    let only = start(&db, &session, HALVES, after(&days, 9), after(&days, 14)).await;
+    let out = compared(&db, vec![only], &bars);
+    let buys = bought(&out);
+    assert_eq!(buys.len(), 2, "{out:#}");
+    for trade in buys {
+        assert_eq!(trade["reason"], "the strategy was paused then", "{out:#}");
+    }
 }

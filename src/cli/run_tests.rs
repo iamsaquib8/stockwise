@@ -3,7 +3,7 @@ use super::*;
 use crate::cli::run_days::Days;
 use async_trait::async_trait;
 use rust_decimal_macros::dec;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use stockwise_engine::{
     CostModel, FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy,
     run_replay, run_replay_after,
@@ -14,6 +14,8 @@ use stockwise_venues::risk::ReadLimits;
 
 #[path = "run_frames_tests.rs"]
 mod frames;
+#[path = "run_pause_tests.rs"]
+mod paused;
 #[path = "same_charges_tests.rs"]
 mod same_charges;
 
@@ -440,11 +442,21 @@ impl Db {
         PaperBackplane::open(&self.0.join("paper.db")).unwrap()
     }
 
+    fn pauses(&self) -> Pauses {
+        std::fs::create_dir_all(&self.0).unwrap();
+        Pauses::beside(&self.0.join("paper.db"))
+    }
+
     fn fills(&self) -> Vec<Fill> {
         let mut fills = self.open().recent_fills(usize::MAX >> 1).unwrap();
         fills.reverse();
         fills
     }
+}
+
+/// For a broker that no strategy uses.
+fn no_pauses() -> (&'static str, Pauses) {
+    ("none", Pauses::beside(Path::new("/nonexistent/paper.db")))
 }
 
 impl Drop for Db {
@@ -697,6 +709,7 @@ impl Session1 {
             charges: self.charges,
             basket: self.basket,
             references: known.into_iter().collect(),
+            pauses: db.pauses(),
         };
         let mut said = Vec::new();
         let mut report = |r: Report<'_>| {
@@ -1532,7 +1545,14 @@ fn orders_due_at_one_open_do_not_know_the_closes_of_that_bar() {
     paper
         .deposit(Money::new(dec!(100000), Currency::USD))
         .unwrap();
-    let mut broker = RunBroker::new(paper, fixed(limits()), Currency::USD, "run-1".into(), false);
+    let mut broker = RunBroker::new(
+        paper,
+        fixed(limits()),
+        Currency::USD,
+        "run-1".into(),
+        no_pauses(),
+        false,
+    );
     broker.trading = true;
     let bars = |day: i64, prices: [(i64, i64); 2]| -> Vec<Bar> {
         let bars = [AAPL, "MSFT"].into_iter().zip(prices);
@@ -2329,6 +2349,7 @@ fn the_fill_of_another_run_does_not_free_the_cash_of_a_waiting_buy() {
             fixed(limits),
             Currency::USD,
             prefix.into(),
+            no_pauses(),
             false,
         );
         broker.trading = true;
@@ -2559,6 +2580,7 @@ fn a_price_in_another_unit_values_nothing_and_its_order_leaves_no_cash_behind() 
         fixed(limits()),
         Currency::USD,
         "run-1".into(),
+        no_pauses(),
         false,
     );
     broker.trading = true;
