@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use stockwise_bus::hours::session_day;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_engine::{
     CostModel, EngineError, OpenOrder, OrderSize, PaperBackplane, SplitCheck, price_jumped,
@@ -148,13 +149,14 @@ impl Detail {
 struct Sizes {
     market: Arc<dyn MarketFeed>,
     task: JoinSet<(InstrumentId, Result<OrderSize, String>)>,
-    asked: Option<InstrumentId>,
+    /// The share asked for and the day of its exchange then, which decides what days are over.
+    asked: Option<(InstrumentId, i64)>,
     /// An order for this share was not sent for want of an answer.
     wanted: Option<InstrumentId>,
     /// What the ticket was told then. It goes with the answer.
     told: Option<String>,
-    /// The answers are from this UTC day.
-    day: i64,
+    /// On which day of its exchange each answer was asked for.
+    days: BTreeMap<InstrumentId, i64>,
 }
 
 impl Sizes {
@@ -165,24 +167,31 @@ impl Sizes {
             asked: None,
             wanted: None,
             told: None,
-            day: 0,
+            days: BTreeMap::new(),
         }
     }
 
     /// Ask for the share of the open ticket, and take in what arrived. Returns whether `state` changed.
     fn pump(&mut self, state: &mut DeskState) -> bool {
-        let day = state.now_ns.div_euclid(86_400 * 1_000_000_000);
-        if std::mem::replace(&mut self.day, day) != day {
-            state.order_sizes.clear();
-            // An answer on its way is one for the days before.
+        let today = |id: &InstrumentId| session_day(id, state.now_ns);
+        self.days.retain(|id, day| *day == today(id));
+        let old = self
+            .asked
+            .as_ref()
+            .is_some_and(|(id, day)| *day != today(id));
+        if old {
+            // The answer on its way is one for the days before.
             self.task.abort_all();
             self.task = JoinSet::new();
             self.asked = None;
         }
+        let days = &self.days;
+        state.order_sizes.retain(|id, _| days.contains_key(id));
         let mut changed = false;
         while let Some(done) = self.task.try_join_next() {
-            self.asked = None;
-            if let Ok((id, size)) = done {
+            let asked = self.asked.take();
+            if let (Ok((id, size)), Some((_, day))) = (done, asked) {
+                self.days.insert(id.clone(), day);
                 state.order_sizes.insert(id, size);
                 changed = true;
                 // Only its own words: anything else in there was said since, and still holds.
@@ -201,11 +210,11 @@ impl Sizes {
         }
         if let Some(id) = state.sized_by_ticket().or_else(|| self.wanted.clone())
             && !state.order_sizes.contains_key(&id)
-            && self.asked.as_ref() != Some(&id)
+            && self.asked.as_ref().is_none_or(|(asked, _)| *asked != id)
         {
             self.task.abort_all();
             self.task = JoinSet::new();
-            self.asked = Some(id.clone());
+            self.asked = Some((id.clone(), session_day(&id, state.now_ns)));
             let market = Arc::clone(&self.market);
             self.task.spawn(async move {
                 let size = waiting::order_size(&*market, &id, now_ns()).await;
@@ -1233,9 +1242,10 @@ mod tests {
         state.open_order_ticket();
         // No question of its own: the limit is filled in.
         assert!(!sizes.pump(&mut state));
+        let now_ns = state.now_ns;
         let answer = |sizes: &mut Sizes| {
             let id = id.clone();
-            sizes.asked = Some(id.clone());
+            sizes.asked = Some((id.clone(), session_day(&id, now_ns)));
             sizes
                 .task
                 .spawn(async move { (id, Err("no answer".to_string())) });

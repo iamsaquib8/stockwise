@@ -67,6 +67,39 @@ struct WrittenPeriod {
     legacy: Option<(String, PathBuf)>,
 }
 
+/// Write the bars of one month to `path`, the oldest first, and describe the file for the catalog.
+fn write_month(
+    path: &Path,
+    rel_path: String,
+    instrument: &InstrumentId,
+    kind: SegmentKind,
+    period: String,
+    mut bars: Vec<Bar>,
+) -> Result<SegmentMeta, VaultError> {
+    fit_bars(&mut bars)?;
+    let (price_scale, qty_scale) = infer_bars_scales(&bars)?;
+    let (header, byte_len) = write_bars_segment(path, kind, price_scale, qty_scale, &bars)?;
+    let min_ts_ns = bars.first().map_or(0, |b| b.open_ts_ns);
+    Ok(SegmentMeta {
+        instrument: instrument.clone(),
+        kind,
+        period,
+        rel_path,
+        price_scale: header.price_scale,
+        qty_scale: header.qty_scale,
+        record_count: header.record_count,
+        min_ts_ns,
+        max_ts_ns: bars
+            .iter()
+            .map(|b| b.close_ts_ns)
+            .max()
+            .unwrap_or(min_ts_ns),
+        crc32: header.crc32,
+        byte_len,
+        updated_at_ns: now_unix_ns(),
+    })
+}
+
 /// Check `bars` and split them by UTC month.
 pub(crate) fn partition_bars(
     instrument: &InstrumentId,
@@ -265,38 +298,73 @@ impl Vault {
         for bar in incoming {
             merged_map.insert(key(&bar), bar);
         }
-        let mut merged: Vec<Bar> = merged_map.into_values().collect();
-        fit_bars(&mut merged)?;
-        let (price_scale, qty_scale) = infer_bars_scales(&merged)?;
-        let (header, byte_len) =
-            write_bars_segment(&abs_path, kind, price_scale, qty_scale, &merged)?;
-
-        let min_ts_ns = merged.first().map(|b| b.open_ts_ns).unwrap_or(0);
-        let max_ts_ns = merged
-            .iter()
-            .map(|b| b.close_ts_ns)
-            .max()
-            .unwrap_or(min_ts_ns);
-
+        let merged = merged_map.into_values().collect();
         Ok(WrittenPeriod {
-            meta: SegmentMeta {
-                instrument: instrument.clone(),
-                kind,
-                period,
-                rel_path,
-                price_scale: header.price_scale,
-                qty_scale: header.qty_scale,
-                record_count: header.record_count,
-                min_ts_ns,
-                max_ts_ns,
-                crc32: header.crc32,
-                byte_len,
-                updated_at_ns: now_unix_ns(),
-            },
+            meta: write_month(&abs_path, rel_path, instrument, kind, period, merged)?,
             path: abs_path,
             existed,
             legacy,
         })
+    }
+
+    /// Put `bars`, with prices as the files keep them, in the place of a whole series, all or nothing.
+    /// `also` changes the catalog in the same step.
+    ///
+    /// The new files go into a folder of their own, so the old series stays whole until the catalog
+    /// names the new one. A series changes between two folders, and what an interrupted call left in the
+    /// other one is removed by the next.
+    pub(crate) fn replace_series_stored(
+        &self,
+        _writer: &WriterLock<'_>,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        bars: &[Bar],
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), VaultError>,
+    ) -> Result<Vec<SegmentMeta>, VaultError> {
+        let id = &instrument.canonical();
+        let folder = format!(
+            "segments/{}/{}/{}",
+            sanitize_path_component(id.venue())?,
+            sanitize_path_component(id.symbol())?,
+            kind.as_str()
+        );
+        let mut folders = [folder.clone(), format!("{folder}-other")];
+        let in_first = format!("{}/", folders[0]);
+        let saved = self.catalog.list_segments(Some(id))?;
+        if saved
+            .iter()
+            .any(|s| s.kind == kind && s.rel_path.starts_with(&in_first))
+        {
+            folders.reverse();
+        }
+        let [new, old] = folders;
+        self.remove_folder(&new)?;
+        let written: Result<Vec<_>, VaultError> = partition_bars(instrument, kind, bars)?
+            .into_iter()
+            .map(|(period, month)| {
+                let rel_path = format!("{new}/{period}.swv");
+                let path = self.resolve_segment_path(&rel_path)?;
+                write_month(&path, rel_path, id, kind, period, month)
+            })
+            .collect();
+        let replaced = written.and_then(|written| {
+            self.catalog.replace_series(id, kind, &written, also)?;
+            Ok(written)
+        });
+        // Nothing reads the other folder now. If it cannot be removed, the next call tries again.
+        let _ = self.remove_folder(if replaced.is_ok() { &old } else { &new });
+        replaced
+    }
+
+    fn remove_folder(&self, rel_path: &str) -> Result<(), VaultError> {
+        let path = self.root.join(rel_path);
+        match fs::remove_dir_all(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(VaultError::Io {
+                context: format!("remove {}", path.display()),
+                message: err.to_string(),
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// [`Self::read_bars`] of the series saved under exactly the name `stored`, with prices as the

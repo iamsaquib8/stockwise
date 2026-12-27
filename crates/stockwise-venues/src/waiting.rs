@@ -10,6 +10,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+use stockwise_bus::hours::session_day;
 use stockwise_engine::{
     EngineError, LimitedBy, NewPrice, OpenOrder, OrderSize, PaperBackplane, QuoteDate, SplitCheck,
     split_since,
@@ -376,7 +377,7 @@ async fn fetch_missed(
         // No session that began since then can be over earlier, and a coin's day ends at midnight.
         let over = |from_ns: &i64| {
             now_ns - from_ns >= SHORTEST_SESSION_NS
-                || from_ns.div_euclid(DAY_NS) < now_ns.div_euclid(DAY_NS)
+                || session_day(id, *from_ns) < session_day(id, now_ns)
         };
         if let Some(from_ns) = by_day.get(id).copied().filter(over) {
             match finished_days(feed, id, from_ns - DAY_NS, now_ns).await {

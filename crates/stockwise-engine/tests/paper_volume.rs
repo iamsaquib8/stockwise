@@ -611,6 +611,85 @@ fn the_bar_of_a_day_settles_an_order_also_after_the_next_day_has_begun() {
     );
 }
 
+/// A summer session in Sydney runs from 23:00 to 05:12 UTC, so it has two dates and is still one day.
+#[test]
+fn a_session_through_midnight_utc_is_one_day() {
+    let id = "BHP.AX";
+    // Monday, 5 January 2026 in Sydney.
+    let open = |n: i64| (20_457 + n) * DAY_NS + 23 * 60 * MINUTE_NS;
+    let bar = |from_ns: i64, len_ns: i64, volume: i64| Bar {
+        instrument: inst(id),
+        open_ts_ns: from_ns,
+        close_ts_ns: from_ns + len_ns - 1,
+        open: px(dec!(40)),
+        high: px(dec!(40)),
+        low: px(dec!(40)),
+        close: px(dec!(40)),
+        volume: Decimal::from(volume),
+    };
+    let whole = |n: i64| bar(open(n), 372 * MINUTE_NS, 1_000);
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let (aud, none) = (inst(id).infer_currency(Currency::USD), BTreeMap::new());
+    paper.deposit(Money::new(dec!(100_000), aud)).unwrap();
+    let send = |paper: &mut PaperBackplane, order: &OrderIntent, at_ns: i64, limited: bool| {
+        let size = OrderSize::from_bars(&[whole(-1)]).unwrap();
+        let costs = CostModel {
+            size: limited.then(|| size.limited(LimitedBy::Day)),
+            ..CostModel::none()
+        };
+        paper
+            .submit_for_next_price(order, px(dec!(40)), aud, &costs, &risk(), &none, at_ns)
+            .unwrap();
+    };
+    let show = |paper: &mut PaperBackplane, bar: Bar| {
+        let now_ns = bar.close_ts_ns;
+        let event = MarketEvent::Bar(bar);
+        paper
+            .on_market(&event, &risk(), &BTreeMap::new(), now_ns)
+            .unwrap()
+    };
+    send(&mut paper, &market("b-1", id, Buy, 250), open(-1), false);
+    show(&mut paper, bar(open(-1), MINUTE_NS, 1));
+    send(
+        &mut paper,
+        &market("s-1", id, Sell, 250),
+        open(-1) + 400 * MINUTE_NS,
+        true,
+    );
+    // 600 before midnight UTC and 400 after it.
+    assert_eq!(show(&mut paper, bar(open(0), MINUTE_NS, 600)), []);
+    assert_eq!(
+        show(&mut paper, bar(open(0) + 90 * MINUTE_NS, MINUTE_NS, 400)),
+        []
+    );
+    show(&mut paper, whole(0));
+    // The rest is sold in the next session, which opens on the UTC date on which the last one ended.
+    show(&mut paper, whole(1));
+    show(&mut paper, whole(2));
+    let sold = paper.ledger().fills.iter().filter(|f| f.side == Sell);
+    let sold: Vec<_> = sold.map(|f| (f.ts_ns, f.fill_qty.as_decimal())).collect();
+    let want = [
+        (open(0), dec!(100)),
+        (open(1), dec!(100)),
+        (open(2), dec!(50)),
+    ];
+    assert_eq!(sold, want);
+
+    // An order for all that the two parts of the session let through together is booked before its end.
+    send(
+        &mut paper,
+        &market("b-2", id, Buy, 100),
+        open(3) - MINUTE_NS,
+        true,
+    );
+    assert_eq!(show(&mut paper, bar(open(3), MINUTE_NS, 600)), []);
+    let booked = show(&mut paper, bar(open(3) + 90 * MINUTE_NS, MINUTE_NS, 400));
+    assert!(
+        matches!(booked[..], [ExecutionEvent::Filled(_)]),
+        "{booked:?}"
+    );
+}
+
 /// An amended order gets a price from after the change. What was traded before still lets it through.
 #[test]
 fn an_amended_order_gets_a_new_price_and_keeps_the_volume_of_the_day() {

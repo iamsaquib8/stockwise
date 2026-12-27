@@ -17,7 +17,7 @@ use stockwise_venues::history::{self, Note, Reporter, start_of};
 use stockwise_venues::{KeylessRouter, MarketFeed, OddBar, VenueError};
 
 pub use history::Synced;
-pub(crate) use history::{DAY_NS, day_of, missing, now_ns, warmup_lead_ns};
+pub(crate) use history::{DAY_NS, day_of, missing, now_ns, range_of, session_date, warmup_lead_ns};
 
 /// Which bars a command asked for, as typed.
 #[derive(Debug, Clone)]
@@ -194,11 +194,10 @@ fn downloading_text(
     resolution: &str,
     from_ns: i64,
 ) -> String {
-    let id = id.to_string();
-    let from = day_of(from_ns);
+    let (name, from) = (id.to_string(), session_date(id, from_ns));
     format!(
         "{}: downloading {resolution} bars from {from}",
-        place.unwrap_or(&id)
+        place.unwrap_or(&name)
     )
 }
 
@@ -280,12 +279,12 @@ impl Reporter for Terminal {
             ),
             Note::Truncated { id, first_ns } => eprintln!(
                 "note: the venue no longer offers {id} bars before {}; older ones had the old prices and were removed",
-                day_of(first_ns)
+                session_date(id, first_ns)
             ),
             Note::Finished => clear_progress(),
             Note::Stale { id, last_ns, error } => eprintln!(
                 "warning: could not refresh {id}, using saved bars up to {}: {error:#}",
-                day_of(last_ns)
+                session_date(id, last_ns)
             ),
             Note::NoLead { id, from_ns, error } => {
                 eprintln!("warning: {}", history::no_lead_text(id, from_ns, error));
@@ -471,9 +470,10 @@ async fn pull_one(
     vault: &Vault,
     id: &InstrumentId,
     kind: SegmentKind,
-    (from, to): (Option<i64>, Option<i64>),
+    range: (Option<i64>, Option<i64>),
 ) -> Result<(Vec<SegmentMeta>, String)> {
     bhavcopy::refuse_raw(id)?;
+    let (from, to) = history::range_of(id, range);
     let end = to.unwrap_or_else(now_ns);
     let start = start_of(feed, vault, id, kind, from, end, &Terminal).await?;
     let synced = sync(feed, vault, id, kind, start, end.min(now_ns())).await;
@@ -485,14 +485,14 @@ async fn pull_one(
         summary.push_str(&format!(
             "; vault has {} from {} to {}",
             bars.len(),
-            day_of(first.open_ts_ns),
-            day_of(last.open_ts_ns)
+            session_date(id, first.open_ts_ns),
+            session_date(id, last.open_ts_ns)
         ));
         // A week of slack covers weekends and holidays at the start.
         if from.is_some_and(|f| first.open_ts_ns > f + 7 * DAY_NS) {
             eprintln!(
                 "note: {id} data from the venue starts on {}, later than asked",
-                day_of(first.open_ts_ns)
+                session_date(id, first.open_ts_ns)
             );
         }
     } else {

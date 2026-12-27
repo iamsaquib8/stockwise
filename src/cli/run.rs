@@ -1467,6 +1467,15 @@ fn bar_time(kind: SegmentKind, ts_ns: i64) -> String {
     }
 }
 
+/// [`bar_time`] of a bar of `id` that opened at `open_ns`: a day is that of its exchange.
+fn bar_name(id: &InstrumentId, kind: SegmentKind, open_ns: i64) -> String {
+    if kind == SegmentKind::Bars1d {
+        history::session_date(id, open_ns)
+    } else {
+        bar_time(kind, open_ns)
+    }
+}
+
 fn describe((intent, answer): &Signal) -> String {
     let what = match intent {
         OrderIntent::Submit {
@@ -1755,7 +1764,7 @@ impl Runner<'_> {
                 self.note(format!(
                     "warning: the strategy would have closed {id} on {}, before this start, and the account still \
                      holds {held}. `run` does not trade on past bars; close it yourself or wait for the next signal",
-                    bar_time(kind, asked_ns)
+                    bar_name(&id, kind, asked_ns)
                 ));
             }
         }
@@ -2120,7 +2129,7 @@ impl Runner<'_> {
         let kind = self.settings.kind;
         let head = format!(
             "{} {} close {}",
-            bar_time(kind, bar.open_ts_ns),
+            bar_name(&bar.instrument, kind, bar.open_ts_ns),
             bar.instrument,
             bar.close.as_decimal().round_dp(4).normalize()
         );
