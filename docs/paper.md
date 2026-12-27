@@ -483,7 +483,9 @@ either.
 
 - **Sales, stops and other exits go on.** Leave `run` on, or keep starting `run --once`.
 - **Purchases are left out.** The output names each one: `refused: the strategy is paused`.
-- **Waiting purchases are cancelled.** `pause` lists them first. `resume` does not bring them back.
+- **Waiting purchases are cancelled.** `pause` lists them first. `resume` does not bring them back. One that only closes
+  a short position stays, because that is an exit. If another program gives such an order a price in the same
+  moment, it can still fill.
 - **After `resume` it buys at its next signal.** The ones in between are not made up for.
 - **It lasts until `resume`**, also over restarts of `run` and of the computer.
 - **It goes by the name of the strategy**, so a strategy that you run on two lists of symbols is paused on both.

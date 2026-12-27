@@ -908,6 +908,7 @@ async fn a_pause_is_named_beside_the_numbers() {
     let pause = |from: &str, to: Option<&str>| Pause {
         from_ns: ns(day(from)),
         to_ns: to.map(|to| ns(day(to))),
+        ended: Vec::new(),
     };
     let mut paper = facts();
     paper

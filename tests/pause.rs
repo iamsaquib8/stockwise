@@ -9,8 +9,30 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use stockwise_engine::{CostModel, PaperBackplane};
 use stockwise_types::{
-    Currency, Money, OrderIntent, OrderType, Price, Qty, RiskLimits, Side, TimeInForce,
+    Currency, ExecutionEvent, Money, OrderIntent, OrderType, Price, Qty, RiskLimits, Side,
+    TimeInForce,
 };
+
+fn order(id: &str, symbol: &str, side: Side, qty: i64) -> OrderIntent {
+    OrderIntent::Submit {
+        client_order_id: id.into(),
+        instrument: symbol.parse().unwrap(),
+        side,
+        qty: Qty::new(Decimal::from(qty)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    }
+}
+
+/// A purchase of AAPL that waits for its next price.
+fn buy_later(paper: &mut PaperBackplane, id: &str, qty: i64) {
+    let price = Price::try_new(Decimal::from(100)).unwrap();
+    let marks: BTreeMap<_, _> = ["AAPL", "MSFT"].map(|s| (s.parse().unwrap(), price)).into();
+    let (intent, none) = (order(id, "AAPL", Side::Buy, qty), CostModel::none());
+    paper
+        .submit_for_next_price(&intent, price, Currency::USD, &none, &limits(), &marks, 5)
+        .unwrap();
+}
 
 struct Home(PathBuf);
 
@@ -44,14 +66,7 @@ impl Home {
         let cash = Money::new(Decimal::from(100_000), Currency::USD);
         paper.ensure_currency_cash(cash).unwrap();
         let price = Price::try_new(Decimal::from(100)).unwrap();
-        let order = |id: &str, symbol: &str, side| OrderIntent::Submit {
-            client_order_id: id.into(),
-            instrument: symbol.parse().unwrap(),
-            side,
-            qty: Qty::new(Decimal::from(2)),
-            order_type: OrderType::Market,
-            tif: TimeInForce::Day,
-        };
+        let order = |id: &str, symbol: &str, side| order(id, symbol, side, 2);
         let (none, usd) = (CostModel::none(), Currency::USD);
         let held = order("run-1-quick-1", "MSFT", Side::Buy);
         paper
@@ -190,4 +205,42 @@ fn a_strategy_that_never_ran_cannot_be_paused_by_mistake() {
     let typo = refused(&home, "quikc");
     assert!(typo.contains("it knows `quick`, `sma-cross`"), "{typo}");
     assert!(!home.0.join("paused.json").exists());
+}
+
+/// `sma` with a stop names it `sma-stop-<number>`, as another strategy called `sma-stop` names its purchases.
+#[test]
+fn a_purchase_of_a_strategy_whose_name_ends_in_stop_is_its_own() {
+    let home = Home::new("stop").with_orders();
+    let mut paper = PaperBackplane::open(&home.0.join("paper.db")).unwrap();
+    buy_later(&mut paper, "run-3-quick-stop-1", 2);
+    home.run(&["pause", "quick"]);
+    assert_eq!(
+        home.waiting(),
+        ["run-1-quick-3", "run-2-sma-cross-1", "run-3-quick-stop-1"]
+    );
+}
+
+/// A person sold two shares short. What closes that short is an exit, and what goes beyond it is a purchase.
+#[test]
+fn a_purchase_that_closes_a_short_stays_and_a_larger_one_is_cancelled() {
+    for (qty, more, left) in [(2, None, 1), (3, None, 0), (1, Some(1), 2), (1, Some(2), 1)] {
+        let home = Home::new(&format!("short-{qty}-{}", more.unwrap_or(0))).with_orders();
+        let mut paper = PaperBackplane::open(&home.0.join("paper.db")).unwrap();
+        for id in ["run-1-quick-2", "run-2-sma-cross-1"] {
+            paper.cancel_order(id).unwrap();
+        }
+        let price = Price::try_new(Decimal::from(100)).unwrap();
+        let marks: BTreeMap<_, _> = ["AAPL", "MSFT"].map(|s| (s.parse().unwrap(), price)).into();
+        let (none, usd) = (CostModel::none(), Currency::USD);
+        let short = order("cli-9", "AAPL", Side::Sell, 2);
+        let sold = paper.execute_order_with_marks(&short, price, usd, &none, &limits(), &marks);
+        assert!(matches!(sold.unwrap(), ExecutionEvent::Filled(_)));
+        for (n, qty) in (5..).zip([Some(qty), more].into_iter().flatten()) {
+            buy_later(&mut paper, &format!("run-1-quick-{n}"), qty);
+        }
+        home.run(&["pause", "quick"]);
+        let mut waiting = home.waiting();
+        waiting.retain(|id| id != "run-1-quick-3");
+        assert_eq!(waiting.len(), left, "{qty} {more:?}: {waiting:?}");
+    }
 }

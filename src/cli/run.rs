@@ -6,7 +6,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::{hours_known, local_date, next_local_day, time_zone};
-use crate::cli::pause::{self, PAUSED, Pauses};
+use crate::cli::pause::{self, PAUSED, Pause, Pauses};
 use crate::cli::run_days::{self, Days};
 use crate::cli::run_log::{self, Asked, Line, RunLog, Seen};
 use crate::cli::runtime::{default_backtest_symbols_or_fallback, parse_ids};
@@ -772,9 +772,11 @@ struct RunBroker {
     /// The name of the strategy, and where its pauses are.
     name: String,
     pauses: Pauses,
-    /// Why the strategy may not buy, as last read, and when its newest pause began.
+    /// Why the strategy may not buy, as last read, and its newest pause.
     paused: Option<String>,
-    last_pause_ns: Option<i64>,
+    last_pause: Option<Pause>,
+    /// The cancelled orders that it was told of.
+    told_cancelled: BTreeSet<String>,
     prices: BTreeMap<InstrumentId, Price>,
     /// Newest quote per instrument.
     quotes: BTreeMap<InstrumentId, Tick>,
@@ -884,7 +886,8 @@ impl RunBroker {
             name: name.trim().into(),
             pauses,
             paused: None,
-            last_pause_ns: None,
+            last_pause: None,
+            told_cancelled: BTreeSet::new(),
             prices: BTreeMap::new(),
             quotes: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -908,6 +911,9 @@ impl RunBroker {
     /// instrument of each order.
     fn record(&mut self, about: &BTreeMap<String, InstrumentId>, events: Vec<ExecutionEvent>) {
         for event in events {
+            if matches!(event, ExecutionEvent::Cancelled { .. }) {
+                self.told_cancelled.insert(event.client_order_id().into());
+            }
             if let Some(id) = waiting::strategy_order_id(event.client_order_id())
                 && let Some(about) = about.get(event.client_order_id())
             {
@@ -951,10 +957,10 @@ impl RunBroker {
         self.paused.as_deref().is_some_and(|why| why != PAUSED)
     }
 
-    /// Read again whether the strategy is paused. While it is, its waiting purchases end. After a new pause, also
-    /// one that is over already, it hears of those that the command ended.
+    /// Read again whether the strategy is paused. While it is, its waiting purchases end. It hears of those that the
+    /// command ended, also after a pause that is over already.
     fn read_pause(&mut self) -> Result<(), EngineError> {
-        let (now, last_ns) = self.pauses.look(&self.name);
+        let (now, last) = self.pauses.look(&self.name);
         if now != self.paused {
             self.risk_notes.push(match &now {
                 Some(why) if why == PAUSED => format!(
@@ -967,37 +973,56 @@ impl RunBroker {
             });
             self.paused = now;
         }
-        if last_ns.is_some() && last_ns != self.last_pause_ns {
-            self.hear_cancelled()?;
-            self.last_pause_ns = last_ns;
+        if self.paused.as_deref() == Some(PAUSED) {
+            self.end_purchases()?;
         }
-        if self.paused.is_none() || self.pause_unknown() {
+        // The command saves the pause first, then ends the orders and notes them last.
+        if last.is_some() && last != self.last_pause {
+            self.hear_cancelled()?;
+            self.last_pause = last;
+        }
+        Ok(())
+    }
+
+    /// Cancel the purchases that wait although the strategy is paused.
+    fn end_purchases(&mut self) -> Result<(), EngineError> {
+        let own = |id: &str| pause::is_purchase_of(&self.name, id);
+        let open = self.paper.open_orders()?;
+        if !open.iter().any(|order| own(&order.client_order_id)) {
             return Ok(());
         }
-        let open = self.paper.open_orders()?;
-        let waiting = pause::waiting_buys(&self.name, open, self.paper.ledger());
-        for order in waiting {
-            let about = ordered(&self.paper)?;
-            let ended = self.paper.cancel_order(&order.client_order_id)?;
-            self.record(&about, vec![ended]);
+        let about = ordered(&self.paper)?;
+        let ended = self.paper.cancel_opening_buys(own)?;
+        if let Err(why) = self.pauses.note_ended(&self.name, &ended) {
+            self.risk_notes.push(format!(
+                "warning: `compare` will not know of the purchases that the pause ended: {why:#}"
+            ));
+        }
+        for order in ended {
             let text = pause::order_text(&order);
+            let client_order_id = order.client_order_id;
+            self.record(&about, vec![ExecutionEvent::Cancelled { client_order_id }]);
             self.risk_notes
                 .push(format!("note: {text} was cancelled, because {PAUSED}"));
         }
         Ok(())
     }
 
-    /// Tell the strategy which of its orders of this start were cancelled by another program.
+    /// Tell the strategy which of its orders of this start were cancelled by another program, each once.
     fn hear_cancelled(&mut self) -> Result<(), EngineError> {
         for (stored, instrument, _) in self.paper.orders_after(0)? {
             let own = stored.starts_with(&format!("{}-", self.prefix));
             let Some(id) = waiting::strategy_order_id(&stored).filter(|_| own) else {
                 continue;
             };
+            if self.told_cancelled.contains(&stored) {
+                continue;
+            }
             let outcome = self.paper.outcome(&stored)?;
             if let Some(ended @ ExecutionEvent::Cancelled { .. }) = outcome.last() {
                 let told = Untold::new(ended, id);
                 self.untold.entry(instrument).or_default().push(told);
+                self.told_cancelled.insert(stored);
             }
         }
         Ok(())
@@ -1849,18 +1874,24 @@ impl Runner<'_> {
         // Before a price that came meanwhile fills a purchase.
         self.broker.read_pause()?;
         let about = ordered(&self.broker.paper)?;
-        let pause_unknown = self.broker.pause_unknown();
         let RunBroker {
             paper,
             risk,
             risk_notes,
             held,
+            name,
+            pauses,
+            paused,
             ..
         } = &mut self.broker;
         let limits = |_: &mut Vec<String>| {
             risk_notes.extend(risk.refresh());
             let mut limits = risk.for_waiting();
-            limits.exits_only |= pause_unknown;
+            // Again, after the prices were asked for. The purchases of a pause that began meanwhile wait until the
+            // next look cancels them, and those of an earlier one are gone.
+            let now = pauses.look(name).0;
+            limits.exits_only |=
+                now.is_some_and(|why| why != PAUSED || paused.as_ref() != Some(&why));
             *held = limits.exits_only;
             limits
         };
@@ -2221,7 +2252,7 @@ impl Runner<'_> {
                 && order.side == Side::Buy
                 && order.placed_ns < bar.open_ts_ns
                 && is_one_shot(order.order_type, order.tif)
-                && pause::is_order_of(name, &order.client_order_id)
+                && pause::is_purchase_of(name, &order.client_order_id)
         });
         if held_up.is_empty() {
             return Ok(());

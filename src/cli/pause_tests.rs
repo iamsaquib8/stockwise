@@ -34,13 +34,14 @@ fn a_pause_lasts_until_it_is_ended_and_is_remembered() {
     assert_eq!(why("a-2"), None);
     assert!(pauses.resume("a", 20).unwrap());
     assert_eq!(why("a"), None);
-    assert_eq!(pauses.look("a").1, Some(10));
+    assert_eq!(pauses.look("a").1.unwrap().from_ns, 10);
     pauses.pause("a", 30).unwrap();
     // The clock was set back.
     pauses.resume("a", 25).unwrap();
     let pause = |from_ns, to_ns| Pause {
         from_ns,
         to_ns: Some(to_ns),
+        ended: Vec::new(),
     };
     assert_eq!(pauses.of("a").unwrap(), [pause(10, 20), pause(30, 30)]);
     #[cfg(unix)]
@@ -70,10 +71,12 @@ fn a_pause_meets_a_time_only_while_it_lasts() {
     let over = Pause {
         from_ns: 10,
         to_ns: Some(20),
+        ended: Vec::new(),
     };
     let on = Pause {
         from_ns: 10,
         to_ns: None,
+        ended: Vec::new(),
     };
     for (from, to, meets) in [
         (1, 9, false),
@@ -97,5 +100,19 @@ fn a_name_that_is_the_start_of_another_does_not_match_its_orders() {
         ("sma", "cli-5", false),
     ] {
         assert_eq!(is_order_of(name, id), own, "{name} {id}");
+    }
+}
+
+#[test]
+fn a_purchase_belongs_to_the_strategy_with_the_whole_name() {
+    for (name, id, own) in [
+        ("sma", "run-5-sma-3", true),
+        ("sma", "run-5-sma-stop-3", false),
+        ("sma-stop", "run-5-sma-stop-3", true),
+        ("sma", "run-5-sma-2-3", false),
+        ("sma", "run-5-sma-x", false),
+        ("sma", "cli-5", false),
+    ] {
+        assert_eq!(is_purchase_of(name, id), own, "{name} {id}");
     }
 }

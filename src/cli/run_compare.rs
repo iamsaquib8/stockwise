@@ -877,11 +877,10 @@ impl Pair<'_> {
             let mut ended = self.starts.iter().filter_map(|p| p.ended.get(&asked.id));
             let filled = |f: &Fill| f.client_order_id == asked.id;
             let reason = ended.next().cloned().flatten();
-            // A purchase that waited when the pause began ended without a reason.
-            let paused = d.side == Side::Buy && self.paused(d.close_ns, trade.filled_ns);
+            let paused = self.pauses.iter().any(|p| p.ended.contains(&asked.id));
             return Some(if self.account.ledger.fills.iter().any(filled) {
                 "`run` made it too, but after the last bar compared".into()
-            } else if reason.as_deref() == Some(PAUSED) || (reason.is_none() && paused) {
+            } else if reason.as_deref() == Some(PAUSED) || paused {
                 WAS_PAUSED.into()
             } else if let Some(reason) = reason {
                 format!("the paper account refused it: {reason}")
@@ -891,8 +890,8 @@ impl Pair<'_> {
                 "the order of `run` ended without a fill".into()
             });
         }
-        // A paused basket asks for nothing.
-        if self.basket && self.paused(d.close_ns, d.close_ns) {
+        // A paused basket asks for nothing. `run --once` can decide long after the close.
+        if self.basket && self.paused(d.close_ns, trade.filled_ns) {
             return Some(WAS_PAUSED.into());
         }
         let held = self.account.held(&d.instrument, d.close_ns);

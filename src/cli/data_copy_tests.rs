@@ -197,8 +197,9 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
     assert_eq!(
         counts(&report),
         [
-            ("run_notes", 4),
+            ("run_notes", 3),
             ("paper_account", 1),
+            ("paused_strategies", 1),
             ("saved_signals", 1),
             ("alert_notes", 1),
             ("holdings", 1),

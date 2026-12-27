@@ -78,7 +78,11 @@ struct Venue {
     no_quotes: bool,
     /// How long an answer with a quote is on its way.
     quotes_take: Option<Duration>,
+    /// Happens while the venue is asked for a history.
+    meanwhile: Option<Meanwhile>,
 }
+
+type Meanwhile = Arc<dyn Fn() + Send + Sync>;
 
 /// Asked for the history of a share after a point in time, the venue does not answer the `times` given,
 /// counted from 0: it gives the bar, and says nothing about splits.
@@ -250,6 +254,9 @@ impl MarketFeed for Venue {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<History, VenueError> {
+        if let Some(meanwhile) = &self.meanwhile {
+            meanwhile();
+        }
         if let Some(refusal) = &self.refuses
             && refusal.id == *id
             && refusal.after_ns <= self.clock.now_ns()
@@ -530,6 +537,8 @@ struct Session1 {
     /// Seconds between two quotes, if not the usual ones.
     poll_secs: Option<u64>,
     quotes_take: Option<Duration>,
+    /// Happens while the venue is asked for a history.
+    meanwhile: Option<Meanwhile>,
     charges: PriceList,
     /// What `compare` would find.
     kept: std::cell::RefCell<Vec<Line>>,
@@ -570,6 +579,7 @@ impl Session1 {
             label: "test",
             poll_secs: None,
             quotes_take: None,
+            meanwhile: None,
             charges: PriceList::default(),
             kept: Default::default(),
         }
@@ -633,6 +643,7 @@ impl Session1 {
             early: self.early,
             no_quotes: self.no_quotes,
             quotes_take: self.quotes_take,
+            meanwhile: self.meanwhile.clone(),
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -2833,6 +2844,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         early: None,
         no_quotes: false,
         quotes_take: None,
+        meanwhile: None,
     };
     // In the prices of old shares, before a split and before the smallest reverse split there is.
     let before = |new: i64, old: i64, bar: &Bar| {

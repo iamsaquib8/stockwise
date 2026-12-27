@@ -242,17 +242,18 @@ impl Draft {
         let renames = Path::new("run-history").join(RENAMES);
         history += usize::from(self.file(&folder.join(RENAMES), &renames)?);
         let days = self.files(&run_days::dir_beside(&places.account), "run-days", "json")?;
-        // Without its pause a strategy would buy again in the copy.
-        let pauses = Pauses::beside(&places.account);
-        let paused = self.file(pauses.path(), Path::new("paused.json"))?;
-        self.add("run_notes", history + days + usize::from(paused));
+        self.add("run_notes", history + days);
         Ok(())
     }
 
-    /// The paper account, after the [notes](Self::notes).
+    /// The paper account, after the [notes](Self::notes), and then the pauses. A pause is saved before it cancels
+    /// orders, so a copy without its orders has the pause: otherwise the strategy would buy again there.
     pub(super) fn account(&mut self, places: &Places) -> Result<()> {
         let copied = self.database(&places.account, "paper.db")?;
         self.add("paper_account", usize::from(copied));
+        let pauses = Pauses::beside(&places.account);
+        let paused = self.file(pauses.path(), Path::new("paused.json"))?;
+        self.add("paused_strategies", usize::from(paused));
         Ok(())
     }
 
@@ -446,6 +447,7 @@ fn human(report: &Report) -> String {
     for piece in &report.copied {
         let (name, unit) = match piece.name {
             "run_notes" => ("notes of `run`", "files"),
+            "paused_strategies" => ("list of paused strategies", ""),
             "paper_account" => ("paper account", ""),
             "saved_signals" => ("saved signals", ""),
             "alert_notes" => ("alerts that were told", ""),

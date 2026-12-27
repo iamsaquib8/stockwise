@@ -96,11 +96,12 @@ async fn a_waiting_purchase_ends_with_the_pause() {
         let pause = || {
             db.pauses().pause("sma", 1).unwrap();
             let mut paper = db.open();
-            let open = paper.open_orders().unwrap();
-            let waiting = pause::waiting_buys("sma", open, paper.ledger());
-            assert_eq!(waiting.len(), 1, "{by}");
+            assert_eq!(paper.open_orders().unwrap().len(), 1, "{by}");
             if by != "run" {
-                paper.cancel_order(&waiting[0].client_order_id).unwrap();
+                let own = |id: &str| pause::is_purchase_of("sma", id);
+                let ended = paper.cancel_opening_buys(own).unwrap();
+                assert_eq!(ended.len(), 1, "{by}");
+                db.pauses().note_ended("sma", &ended).unwrap();
             }
         };
         let (from, decided) = (after(&days, 5), after(&days, buy - 1) + HOUR_NS);
@@ -420,4 +421,58 @@ async fn a_basket_buys_again_after_a_pause_that_run_did_not_see() {
         };
         assert_eq!(db.fills().len(), 2, "{once}: {said:#?}");
     }
+}
+
+/// The first look at the account asks for the prices that a waiting purchase missed. Meanwhile the strategy is
+/// paused, or the list of pauses breaks.
+#[tokio::test(start_paused = true)]
+async fn a_pause_that_comes_while_prices_are_asked_for_counts_too() {
+    let (days, buy, _) = bought_and_sold();
+    for breaks in [false, true] {
+        let db = Db::new(&format!("pause-meanwhile-{breaks}"));
+        let mut session = Session1::daily(&days);
+        let evening = after(&days, buy - 1) + HOUR_NS;
+        session.run(&db, sma(), after(&days, 5), evening).await;
+        let pauses = db.pauses();
+        session.meanwhile = Some(Arc::new(move || {
+            if breaks {
+                std::fs::write(pauses.path(), "{\"form").unwrap();
+            } else {
+                pauses.pause("sma", 1).unwrap();
+            }
+        }));
+        let late = days[buy].open_ts_ns + 2 * HOUR_NS;
+        let said = session.run(&db, sma(), late, late + HOUR_NS).await;
+        assert_eq!(db.fills(), [], "{breaks}: {said:#?}");
+        let waiting = db.open().open_orders().unwrap().len();
+        assert_eq!(waiting, usize::from(breaks), "{said:#?}");
+        let told = count(&said, "note: BUY 3 AAPL was cancelled");
+        assert_eq!(told, usize::from(!breaks), "{said:#?}");
+    }
+}
+
+/// The command saves the pause before it cancels the orders. Here `run` looks in between, and the pause is over
+/// by then.
+#[tokio::test(start_paused = true)]
+async fn run_hears_of_orders_that_were_cancelled_after_it_saw_the_pause() {
+    let (days, bars) = (us_days(25), two_shares());
+    let mut session = Session1::daily(&bars);
+    session.basket = true;
+    let db = Db::new("pause-between");
+    let from = after(&days, 9);
+    let decided = after(&days, 10) + 2 * HOUR_NS;
+    let pausing = async {
+        let wait = (decided - from).unsigned_abs();
+        tokio::time::sleep(Duration::from_nanos(wait)).await;
+        db.pauses().pause("basket", 1).unwrap();
+        db.pauses().resume("basket", 2).unwrap();
+        tokio::time::sleep(Duration::from_secs(1_800)).await;
+        let own = |id: &str| pause::is_purchase_of("basket", id);
+        let ended = db.open().cancel_opening_buys(own).unwrap();
+        assert_eq!(ended.len(), 2);
+        db.pauses().note_ended("basket", &ended).unwrap();
+    };
+    let last = after(&days, 14);
+    let (said, ()) = tokio::join!(session.run(&db, basket(), from, last), pausing);
+    assert_eq!(db.fills().len(), 2, "{said:#?}");
 }

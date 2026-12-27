@@ -724,6 +724,47 @@ async fn weeks_are_compared_like_days() {
     compared_by("weeks", frames::by_week(&days), &weeks, 3).await;
 }
 
+/// A purchase that a person cancelled is not the work of a pause that came later. And a basket that decides some
+/// time after the close leaves its purchases out also when the pause began in between.
+#[tokio::test(start_paused = true)]
+async fn a_pause_is_blamed_only_for_what_it_did() {
+    let bars = us_days(30);
+    let want = backtest(sma(), &bars);
+    let buy = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    let db = Db::new("compare-by-hand");
+    let session = Session1::daily(&bars);
+    let decided = after(&bars, buy - 1) + HOUR_NS;
+    let first = start(&db, &session, SMA, after(&bars, 4), decided).await;
+    let mut paper = db.open();
+    let waiting = paper.open_orders().unwrap();
+    paper.cancel_order(&waiting[0].client_order_id).unwrap();
+    db.pauses().pause("sma", decided + HOUR_NS).unwrap();
+    let last = after(&bars, buy);
+    let second = start(&db, &session, SMA, decided + 2 * HOUR_NS, last).await;
+    let out = compared(&db, vec![first, second], &bars);
+    let only = list(&out["markets"][0], "only_backtest");
+    assert_eq!(only[0]["side"], "Buy", "{out:#}");
+    assert_eq!(only[0]["reason"], "the order of `run` ended without a fill");
+
+    let (days, bars) = (us_days(25), two_shares());
+    let db = Db::new("compare-after-close");
+    let mut session = Session1::daily(&bars);
+    (session.basket, session.once) = (true, true);
+    let evening = after(&days, 9) + 2 * HOUR_NS;
+    db.pauses().pause("halves", evening - HOUR_NS).unwrap();
+    let mut starts = Vec::new();
+    for n in [9, 10] {
+        let evening = after(&days, n) + 2 * HOUR_NS;
+        starts.push(start(&db, &session, HALVES, evening, evening + HOUR_NS).await);
+    }
+    let out = compared(&db, starts, &bars);
+    let only = list(&out["markets"][0], "only_backtest");
+    assert!(!only.is_empty(), "{out:#}");
+    for trade in only {
+        assert_eq!(trade["reason"], "the strategy was paused then", "{out:#}");
+    }
+}
+
 /// A purchase that was refused, one that waited when the pause came, and a basket that asked for nothing.
 #[tokio::test(start_paused = true)]
 async fn a_pause_is_the_reason_of_the_trades_it_left_out() {
