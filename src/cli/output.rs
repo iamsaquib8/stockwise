@@ -229,6 +229,7 @@ mod tests {
         ("order cancel", "json, csv"),
         ("order status", "json, csv"),
         ("order positions", "json, csv"),
+        ("order trades", "json, csv (one row per trade)"),
         ("order check", "json, csv"),
         (
             "alert set",

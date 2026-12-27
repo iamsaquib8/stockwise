@@ -267,7 +267,7 @@ pub enum OrderTerms {
 
 impl OrderTerms {
     fn of(&self, instrument: &InstrumentId, now_ns: i64) -> (Currency, CostModel) {
-        match self {
+        let (currency, cost_model) = match self {
             Self::Fixed {
                 currency,
                 cost_model,
@@ -284,7 +284,8 @@ impl OrderTerms {
                     list.unwrap_or_default().for_instrument(instrument),
                 )
             }
-        }
+        };
+        (currency, cost_model.at(now_ns))
     }
 }
 
@@ -1212,9 +1213,11 @@ impl SimBroker {
     /// Cash that a buy at `at_ns` may spend. Sales and dividends of the same moment do not count yet:
     /// the orders of one open fill one after the other, so the answer would depend on their order.
     fn free_cash(&self, currency: Currency, at_ns: i64) -> Option<Decimal> {
-        // Fills are in the order they were made. An order that filled at a bar's open can follow one
-        // that filled at an earlier close, so look a day further back than needed.
-        let recent = |ts_ns: i64| ts_ns >= at_ns.saturating_sub(NS_PER_UTC_DAY);
+        // Fills are in the order they were booked. An order that filled at a bar's open can follow one
+        // that filled at an earlier close, so look a day further back than needed. On paper an order whose
+        // prices came days late can follow any other, so there all of them count.
+        let recent =
+            |ts_ns: i64| !self.today.complete || ts_ns >= at_ns.saturating_sub(NS_PER_UTC_DAY);
         let fills = self.ledger.fills.iter().rev();
         let cash = fills
             .take_while(|f| recent(f.ts_ns))

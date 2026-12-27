@@ -23,6 +23,7 @@ mod orders;
 mod output;
 mod own;
 mod paper;
+mod paper_trades;
 mod portfolio;
 mod practice_order;
 mod quotes;
@@ -737,6 +738,24 @@ pub enum OrderCommand {
     /// Show your paper cash and holdings.
     #[command(after_help = "Example: stockwise order positions")]
     Positions,
+    /// List every paper trade with what it earned after charges. Only reads.
+    #[command(
+        after_help = "Example: stockwise order trades --strategy sma-cross --from 2027-01-04"
+    )]
+    Trades {
+        /// Only those of this strategy, by the name that `run` was started with.
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Only these symbols, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        symbols: Vec<String>,
+        /// Only trades that ended on this day or later (`YYYY-MM-DD`). An open one counts by its first day.
+        #[arg(long)]
+        from: Option<String>,
+        /// Only trades that ended on this day or earlier (`YYYY-MM-DD`). An open one counts by its first day.
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Accept that a share you traded before is quoted in another currency now.
     #[command(after_help = "Example: stockwise order currency VOD.L GBp")]
     Currency {
@@ -1239,6 +1258,16 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 paper::status(&cfg, order_id.as_deref(), format).await
             }
             OrderCommand::Positions => paper::positions(&cfg, format).await,
+            OrderCommand::Trades {
+                strategy,
+                symbols,
+                from,
+                to,
+            } => {
+                let chosen = (strategy.as_deref(), symbols.as_slice());
+                let filter = paper_trades::Filter::new(chosen, from.as_deref(), to.as_deref())?;
+                paper_trades::show(&filter, format)
+            }
             OrderCommand::Currency { symbol, code } => {
                 listed::accept(cfg.currency, symbol, code, format).await
             }
