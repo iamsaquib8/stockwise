@@ -29,7 +29,10 @@ pub(crate) struct Notes(Mutex<Vec<String>>);
 
 impl Notes {
     pub(crate) fn push(&self, note: String) {
-        if let Ok(mut notes) = self.0.lock() {
+        if let Ok(mut notes) = self.0.lock()
+            // Several strategies can look at the same symbol.
+            && !notes.contains(&note)
+        {
             notes.push(note);
         }
     }
@@ -61,6 +64,10 @@ impl Reporter for Notes {
             Note::Unofficial { bar } => self.push(unofficial_text(bar)),
             Note::Odd { id, odd } => odd_texts(id, odd).into_iter().for_each(|t| self.push(t)),
         }
+    }
+
+    fn warn(&self, text: &str) {
+        self.push(text.into());
     }
 }
 

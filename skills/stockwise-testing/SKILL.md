@@ -13,14 +13,24 @@ license: MIT
 
 `run_backtest` first downloads missing or stale bars into the vault, then replays
 one `symbol`, or several `symbols` such as `AAPL,MSFT,JNJ,JPM` in one account. It
-takes `from`, `to`, `walkforward`, `cpcv` and `monte_carlo`, compares with buy and
-hold and the market index, and says why orders were refused or never placed.
+takes `from`, `to`, `size`, `walkforward`, `cpcv` and `monte_carlo`, compares with buy
+and hold and the market index, and says why orders were refused or never placed.
+
+To compare strategies, give all of them in one call: `compare_with` takes the others,
+such as `breakout,rsi-reversion`. The answer has one report for each under
+`strategies`. Do not test them one by one and pick the best yourself, because then
+nothing counts how many you tried. `highest_sharpe` names the best and gives
+`deflated_sharpe`, the chance that it is better than the luckiest of `tries` without
+skill. Below 0.95 say that it is no proof. With `cpcv`, `walkforward` and
+`monte_carlo`, the results `cpcv`, `walk_forward_choice` and `monte_carlo_first_pct`
+count all strategies together. The best of a few is not a recommendation.
 
 ## CLI
 
 ```bash
 stockwise backtest sma-cross --symbols RELIANCE.NS,TCS.NS --walkforward --monte-carlo 200
 stockwise backtest rsi-reversion --symbols AAPL --from 2022-01-01 --size 25% --report report.html
+stockwise backtest sma-cross breakout --symbols AAPL --cpcv
 ```
 
 - Built-in strategies: `sma-cross`, `rsi-reversion`, `breakout`. A TOML strategy

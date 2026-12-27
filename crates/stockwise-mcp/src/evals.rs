@@ -206,6 +206,15 @@ fn arg_matches(key: &str, expected: &Value, actual: &Value) -> bool {
             _ => false,
         };
     }
+    if key == "compare_with" {
+        // In any order. The server refuses a strategy named twice and does not know `Breakout`.
+        let names = |list: &str| {
+            let mut names: Vec<String> = list.split(',').map(|name| name.trim().into()).collect();
+            names.sort_unstable();
+            names
+        };
+        return names(want) == names(got);
+    }
     match (Decimal::from_str(want), Decimal::from_str(got)) {
         (Ok(want), Ok(got)) => want == got,
         _ => want.eq_ignore_ascii_case(got.trim()),
@@ -492,10 +501,10 @@ impl Ollama {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use std::collections::BTreeSet;
 
     fn case<'a>(suite: &'a Suite, id: &str) -> &'a Case {
         suite.cases.iter().find(|c| c.id == id).expect("case id")
@@ -605,6 +614,17 @@ mod tests {
         let mut unknown = ok("AAPL");
         unknown.push(call("get_price", json!({})));
         assert_eq!(failures(said(unknown, "187.42")).len(), 1);
+        let list =
+            |names: &str| arg_matches("compare_with", &json!("a.toml,breakout"), &json!(names));
+        assert!(list("breakout, a.toml"));
+        for wrong in [
+            "breakout",
+            "breakout,b.toml",
+            "Breakout,a.toml",
+            "breakout,a.toml,breakout",
+        ] {
+            assert!(!list(wrong), "{wrong}");
+        }
         assert_eq!(numbers_in("1,234.50 on 2026-12-21, down -3%").len(), 5);
         let grouped = numbers_in("\u{20b9}2,90,485.50 then 188.20,187 and 1,51000000");
         assert_eq!(

@@ -335,7 +335,7 @@ differences between `run` and a backtest did to your own strategy, use
   `order` and `backtest` work.
 - **Local taxes are charged only for India and the UK.** Those of other countries, such as France, are not.
   The [UK stamp duty](methodology.md#uk-stamp-duty) also counts for ETFs and AIM shares, which pay none.
-- **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols and baskets,
-  but it has no `--size`, `--fill close`, `--source` or `--report`.
+- **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols,
+  strategies and baskets, but it has no `--fill close`, `--source` or `--report`.
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**
