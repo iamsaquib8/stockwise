@@ -167,6 +167,23 @@ sma-cross fast=10 slow=30, checked on 240 days for 40 shares      (made-up numbe
   only shown.
 - A share that no longer has prices is listed as "no price since", counted, and never dropped silently.
 
+### Built differently
+
+Added on 27 December 2026 with the pull request for `signal score`. The first two points change what the owner
+approved, and wait for the owner's answer.
+
+- **Ordinary days instead of saved checks.** The control group above is every saved check that was not ENTER, of all
+  shares together. Built: all days of the same share since its first check on which no ENTER began, and each share weighs
+  as much as it has finished ENTER signals. Two reasons. Someone who checks only now and then would have almost nothing to compare
+  with. And when a rule gives more ENTER signals on a share that always rises, a mix of all shares makes it look good
+  although it adds nothing.
+- **At least 10 different days.** A verdict needs 30 finished ENTER signals, as above, and they must have begun on 10
+  different days. Signals of one day share the same news, so 40 of them can be one event.
+- **A suspended share.** The 20 trading days are those of the index. When the share did not trade on the last one, its
+  next price ends the period, so that a fall after a suspension is not left out.
+- **An unofficial close** does not finish a signal. It waits for the official one.
+- **The log also saves the source of the price.**
+
 ## Approaches
 
 | | What it is | For | Against |
