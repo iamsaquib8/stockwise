@@ -608,7 +608,7 @@ fn whether_the_limits_were_applied_survives_a_restart() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(status, "cancelled");
+    assert_eq!(status, "rejected");
 
     // An entry that passed the limits is not refused for a gap.
     let entry = order(aapl, "entry", Buy, dec!(100), stop(dec!(100)), Gtc);
@@ -950,6 +950,135 @@ fn a_waiting_exit_from_format_3_never_goes_short() {
     assert_eq!(held(&paper), dec!(7));
 }
 
+/// The prices of one share came days late, so its old fill was booked between a sale and a buy of the same open.
+/// The buy may still not spend what that sale brought.
+#[test]
+fn an_old_fill_booked_late_does_not_hide_a_sale_of_the_same_open() {
+    let db = TempDb::new("late-fill");
+    let mut paper = db.open();
+    let cash = Money::new(dec!(11_000), Currency::USD);
+    paper.deposit(cash).unwrap();
+    let free = CostModel::none();
+    let marks: BTreeMap<_, _> = ["MSFT", "INTC", "AAPL"]
+        .map(|symbol| (inst(symbol), px(dec!(100))))
+        .into();
+    let place = |paper: &mut PaperBackplane, id: &str, symbol: &str, side, qty, day: i64| {
+        let intent = order(symbol, id, side, qty, OrderType::Market, Gtc);
+        let (at, usd) = (px(dec!(100)), Currency::USD);
+        paper
+            .submit_for_next_price(&intent, at, usd, &free, &risk(), &marks, day * DAY_NS)
+            .unwrap();
+    };
+    let show = |paper: &mut PaperBackplane, symbol: &str, day: i64| {
+        let bar = bar(symbol, day, [dec!(100); 4]);
+        let ended_ns = bar.ts_ns();
+        paper.on_market(&bar, &risk(), &marks, ended_ns).unwrap()
+    };
+    let first = 20_000;
+    place(&mut paper, "held", "MSFT", Buy, dec!(100), first);
+    assert_eq!(show(&mut paper, "MSFT", first).len(), 1);
+    // 1,000 are left. The sale brings 10,000 at the open of day 4.
+    place(&mut paper, "old", "INTC", Buy, dec!(5), first + 1);
+    place(&mut paper, "sale", "MSFT", Sell, dec!(100), first + 4);
+    place(&mut paper, "buy", "AAPL", Buy, dec!(4), first + 4);
+    show(&mut paper, "MSFT", first + 4);
+    show(&mut paper, "INTC", first + 1);
+    place(&mut paper, "large", "AAPL", Buy, dec!(50), first + 4);
+    let bought: Decimal = show(&mut paper, "AAPL", first + 4)
+        .iter()
+        .filter_map(|event| match event {
+            ExecutionEvent::Filled(fill) => Some(fill.fill_qty.as_decimal()),
+            _ => None,
+        })
+        .sum();
+    // 500 are free: 5 shares.
+    assert_eq!(bought, dec!(5));
+}
+
+/// An order that filled in many parts leaves more fills than orders.
+#[test]
+fn orders_after_one_with_many_fills_get_numbers_of_their_own() {
+    let db = TempDb::new("numbers");
+    let mut paper = db.open();
+    funded(&mut paper);
+    let buy = order(
+        "ALPACA:AAPL",
+        "first",
+        Buy,
+        dec!(20),
+        OrderType::Market,
+        Ioc,
+    );
+    send(&mut paper, &buy, dec!(100));
+    drop(paper);
+    let raw = Connection::open(db.path()).unwrap();
+    for _ in 0..9 {
+        raw.execute_batch(
+            "INSERT INTO fills SELECT (SELECT MAX(id) + 1 FROM fills), client_order_id, venue_order_id, instrument, side,
+             fill_price, '1', fee_amount, fee_currency, ts_ns, booked_ns FROM fills WHERE id = 1",
+        )
+        .unwrap();
+    }
+    let number_of = |id: &str| -> String {
+        let sql = "SELECT venue_order_id FROM orders WHERE client_order_id = ?1";
+        raw.query_row(sql, [id], |r| r.get(0)).unwrap()
+    };
+    let mut seen = vec![number_of("first")];
+    for id in ["second", "third", "fourth"] {
+        let waits = order("ALPACA:AAPL", id, Buy, dec!(1), limit(dec!(50)), Gtc);
+        // Each from a program of its own, as `order` is.
+        send(&mut db.open(), &waits, dec!(100));
+        seen.push(number_of(id));
+    }
+    assert_eq!(seen, ["paper-1", "paper-2", "paper-3", "paper-4"]);
+}
+
+/// A repeated request must not trade twice. Only a program that made the id itself gets another one.
+#[test]
+fn a_known_id_is_refused_unless_the_sender_made_it_from_the_clock() {
+    let db = TempDb::new("free-ids");
+    let mut paper = db.open();
+    funded(&mut paper);
+    let buy = |id: &str, kind| order("ALPACA:AAPL", id, Buy, dec!(1), kind, Gtc);
+    let filled = |event: ExecutionEvent| match event {
+        ExecutionEvent::Filled(fill) => fill.client_order_id,
+        other => panic!("{other:?}"),
+    };
+    for id in ["cli-7", "cli-8", "mine"] {
+        assert_eq!(
+            filled(send(&mut paper, &buy(id, OrderType::Market), dec!(100))),
+            id
+        );
+    }
+    let again = send(&mut paper, &buy("cli-7", OrderType::Market), dec!(100));
+    assert!(
+        matches!(&again, ExecutionEvent::Rejected { client_order_id, reason }
+            if client_order_id == "cli-7" && reason.contains("already exists")),
+        "{again:?}"
+    );
+    paper.use_free_ids();
+    for (wanted, got) in [("cli-7", "cli-9"), ("cli-20", "cli-20"), ("mine", "mine-2")] {
+        assert_eq!(
+            filled(send(&mut paper, &buy(wanted, OrderType::Market), dec!(100))),
+            got
+        );
+    }
+    // One that waits is stored, shown and cancelled under its new id.
+    let waits = send(&mut paper, &buy("cli-7", limit(dec!(50))), dec!(100));
+    assert!(
+        matches!(waits, ExecutionEvent::Accepted { .. }),
+        "{waits:?}"
+    );
+    assert_eq!(waits.client_order_id(), "cli-10");
+    assert_eq!(open_ids(&paper), ["cli-10"]);
+    let ended = paper.cancel_order("cli-10").unwrap();
+    assert!(
+        matches!(ended, ExecutionEvent::Cancelled { .. }),
+        "{ended:?}"
+    );
+    assert_eq!(paper.recent_fills(100).unwrap().len(), 6);
+}
+
 #[test]
 fn a_day_order_lasts_for_a_session_that_runs_through_midnight_utc() {
     const HOUR_NS: i64 = DAY_NS / 24;
@@ -1073,7 +1202,7 @@ fn the_end_of_an_order_is_read_at_one_moment() {
                 [id(n)],
             )
             .unwrap();
-            let end = "UPDATE orders SET status = 'cancelled' WHERE client_order_id = ?1";
+            let end = "UPDATE orders SET status = 'rejected' WHERE client_order_id = ?1";
             both.execute(end, [id(n)]).unwrap();
             both.commit().unwrap();
         }
@@ -1133,4 +1262,53 @@ fn a_changed_order_keeps_the_charges_it_was_placed_with() {
     };
     // 9,500: brokerage and STT 9.50 each, exchange 0.28215, SEBI 0.0095, GST, stamp duty 1.425.
     assert_eq!(fill.fee, Money::new(dec!(22.48), inr));
+}
+
+/// BSE takes less from 1 January 2027 on. The day on which an order is placed counts, also for one program that is
+/// on over New Year, and one that waits then keeps what it was placed with.
+#[test]
+fn an_order_pays_the_exchange_charge_of_the_day_it_is_placed_on() {
+    let db = TempDb::new("new-year");
+    let (sbin, inr) = (inst("SBIN.BO"), Currency::INR);
+    let mut paper = db.open();
+    paper.deposit(Money::new(dec!(100000), inr)).unwrap();
+    // As a program makes them once, when it starts.
+    let costs = CostModel {
+        slippage_bps: Decimal::ZERO,
+        ..PriceList::Zerodha.for_instrument(&sbin)
+    };
+    // 10:00 in India on 31 December 2026, a Thursday.
+    let thursday = 1_798_691_400 * 1_000_000_000_i64;
+    let mut place = |id: &str, limit_at: Decimal, at_ns: i64| {
+        let buy = order("SBIN.BO", id, Buy, dec!(10), limit(limit_at), Gtc);
+        let sent = paper.submit_for_next_price(
+            &buy,
+            px(dec!(1000)),
+            inr,
+            &costs,
+            &risk(),
+            &BTreeMap::from([(sbin.clone(), px(dec!(1000)))]),
+            at_ns,
+        );
+        assert!(
+            matches!(sent, Ok(ExecutionEvent::Accepted { .. })),
+            "{sent:?}"
+        );
+    };
+    place("waits", dec!(900), thursday);
+    place("new", dec!(900), thursday + DAY_NS);
+    let monday = thursday + 4 * DAY_NS;
+    let reached = tick("SBIN.BO", monday, dec!(900));
+    let mut paper = db.open();
+    let events = paper
+        .on_market(&reached, &risk(), &BTreeMap::new(), monday)
+        .unwrap();
+    let paid: Vec<_> = (events.iter())
+        .map(|event| match event {
+            ExecutionEvent::Filled(fill) => (fill.client_order_id.as_str(), fill.fee.amount),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    // 9,000: STT 9, stamp duty 1.35, SEBI 0.009, exchange 0.3375 or 0.27, and 18% GST on the last two.
+    assert_eq!(paid, [("waits", dec!(10.76)), ("new", dec!(10.68))]);
 }

@@ -14,6 +14,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::Value;
 use std::time::Duration;
+use stockwise_bus::hours;
 use stockwise_types::{
     Bar, Dividend, InstrumentId, Price, Qty, SessionState, Split, SplitRatio, Tick,
 };
@@ -531,6 +532,16 @@ fn parse_history_page(
     })
 }
 
+/// Leave out the day whose closing price can still change, as if its session were still running.
+fn keep_final_days(history: &mut History, instrument: &InstrumentId, now_ns: i64) {
+    history.bars.retain(|b| hours::is_final_day(b, now_ns));
+    let unofficial = history.unofficial.take();
+    history.unofficial = unofficial.filter(|b| hours::is_final_day(b, now_ns));
+    let is_final =
+        |o: &OddBar| hours::close_final_ns(instrument, o.open_ts_ns, o.close_ts_ns) <= now_ns;
+    history.odd.retain(is_final);
+}
+
 fn interval_secs(interval: &str) -> i64 {
     match interval {
         "1m" => 60,
@@ -783,14 +794,18 @@ impl MarketFeed for YahooFeed {
         dividends.dedup_by_key(|d| d.ex_ns);
         splits.retain(|s| (from_ns..=to_ns).contains(&s.ex_ns));
         splits.dedup();
-        Ok(History {
+        let mut history = History {
             bars: finished_in_range(bars, from_ns, to_ns),
             dividends,
             splits,
             unofficial: finished_in_range(unofficial.into_iter().collect(), from_ns, to_ns).pop(),
             hours,
             odd: finished_odd_in_range(odd, from_ns, to_ns),
-        })
+        };
+        if interval == "1d" {
+            keep_final_days(&mut history, instrument, now_ts_ns());
+        }
+        Ok(history)
     }
 }
 
@@ -1079,6 +1094,50 @@ mod tests {
         assert!(text.contains("on 2026-12-23 is not"), "{text}");
         // Without the row at its open, nobody knows which session the last trade belongs to.
         assert_eq!(day(&page("", "")), None);
+    }
+
+    /// 24 December 2026 in Mumbai. The hours are Yahoo's, which know nothing of the closing auction; its last
+    /// price came at 15:38.
+    #[test]
+    fn an_indian_day_waits_for_the_closing_auction_and_the_delay_of_the_prices() {
+        const OPEN: i64 = 1_798_083_900;
+        const END: i64 = OPEN + 22_500;
+        let page = |symbol: &str, close: &str, priced: i64, start: i64| {
+            let body = format!(
+                r#"{{"chart":{{"result":[{{"meta":{{"gmtoffset":19800,"regularMarketTime":{priced},"regularMarketPrice":104,
+                "currentTradingPeriod":{{"regular":{{"start":{start},"end":{}}}}}}},"timestamp":[{},{OPEN}],
+                "indicators":{{"quote":[{{"open":[100,101],"high":[110,111],"low":[90,91],"close":[102,{close}],"volume":[5,5]}}]}}}}]}}}}"#,
+                start + 22_500,
+                OPEN - DAY_SECS
+            );
+            parse_history_page(&body, &symbol.parse().unwrap(), "1d").unwrap()
+        };
+        let evening = OPEN + 10 * 3_600;
+        for (now, close, priced, start, kept) in [
+            // 15:31, 15:39 and 15:59: the price of normal trading, or one of the auction that may not be the last.
+            (END + 60, "103", END - 1, OPEN, false),
+            (END + 60, "null", END, OPEN, false),
+            (END + 540, "103.5", END + 480, OPEN, false),
+            (END + 1_740, "null", END + 480, OPEN, false),
+            // 16:01 and the evening, when Yahoo already names the next session.
+            (END + 1_860, "104", END + 480, OPEN, true),
+            (END + 1_860, "null", END + 480, OPEN, true),
+            (evening, "104", END + 480, OPEN + DAY_SECS, true),
+            (evening, "null", END + 480, OPEN + DAY_SECS, true),
+        ] {
+            for symbol in ["INFY.NS", "INFY.BO", "^NSEI"] {
+                let mut page = page(symbol, close, priced, start);
+                keep_final_days(&mut page, &symbol.parse().unwrap(), now * 1_000_000_000);
+                assert_eq!(page.bars[0].close.as_decimal(), dec!(102), "the day before");
+                let day = page.bars.get(1).or(page.unofficial.as_ref());
+                let day = day.map(|b| b.close.as_decimal());
+                assert_eq!(day, kept.then_some(dec!(104)), "{symbol} {now} {close}");
+            }
+        }
+        // New York has its close at once, as before.
+        let mut page = page("AAPL", "103", END, OPEN);
+        keep_final_days(&mut page, &"AAPL".parse().unwrap(), END * 1_000_000_000);
+        assert_eq!(page.bars.len(), 2);
     }
 
     #[test]

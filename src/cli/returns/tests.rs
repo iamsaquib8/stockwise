@@ -321,6 +321,7 @@ async fn when_nothing_can_be_measured_no_zero_stands_for_it() {
     ] {
         assert_eq!(out[field], Value::Null, "{field}");
     }
+    assert_eq!(out["charges"]["total"], Value::Null);
 }
 
 #[tokio::test]

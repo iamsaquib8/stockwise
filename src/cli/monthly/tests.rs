@@ -844,3 +844,50 @@ async fn the_account_and_the_notes_of_run_are_only_read() {
     // While `run --once` is at work the report still reads its file, and it leaves no lock behind.
     assert_eq!(locks, locks_after);
 }
+
+#[tokio::test]
+async fn a_weekly_run_is_on_for_the_days_of_its_weeks() {
+    // Without a bar of the next week that one counts too, and with a bar that came too late it does not.
+    for (missed, last) in [(false, "2026-11-13"), (true, "2026-11-08")] {
+        weekly_days_on(missed, last);
+    }
+}
+
+fn weekly_days_on(missed: bool, last: &str) {
+    let folder = std::env::temp_dir().join(format!("sw-month-weeks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let account = folder.join("paper.db");
+    drop(PaperBackplane::open(&account).unwrap());
+    let id: InstrumentId = "TCS.NS".parse().unwrap();
+    let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(1))).unwrap();
+    let spec = spec.with_symbols(std::slice::from_ref(&id));
+    let risk = WorkspaceConfig::default().risk;
+    let began = ns(day("2026-10-30"));
+    let kept = Settings::of(began, "sma-cross", None, None, &spec, "1w", risk);
+    let log = RunLog::start(&dir_beside(&account), kept).unwrap();
+    log.add(&Line::Bar(Seen {
+        symbol: id.to_string(),
+        open_ns: ns(day("2026-11-02")),
+        close_ns: ns(day("2026-11-06")) + 1,
+        traded: true,
+        orders: Vec::new(),
+    }));
+    if missed {
+        log.add(&Line::Bar(Seen {
+            symbol: id.to_string(),
+            open_ns: ns(day("2026-11-09")),
+            close_ns: ns(day("2026-11-13")) + 1,
+            traded: false,
+            orders: Vec::new(),
+        }));
+    }
+    // It ends now, long after. No later week counts.
+    drop(log);
+    let facts = read(&account).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let on = &facts.runs.runs[0].on[&id];
+    let (first, last) = (day("2026-11-02"), day(last));
+    let want: BTreeSet<_> = first.iter_days().take_while(|d| *d <= last).collect();
+    assert_eq!(*on, want);
+}

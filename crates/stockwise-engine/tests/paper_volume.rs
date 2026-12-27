@@ -251,6 +251,7 @@ impl Setup {
                     session: SessionState::Regular,
                 }),
                 opened_ns: Some(opened),
+                whole: None,
             };
             shares.iter().map(quote).collect()
         };
@@ -554,11 +555,25 @@ fn a_small_order_does_not_wait_for_the_end_of_the_day() {
 /// A coin trades without a break: its bar of the day comes after the first prices of the next one.
 #[test]
 fn the_bar_of_a_day_settles_an_order_also_after_the_next_day_has_begun() {
+    settles_late(LimitedBy::Day, DAY_NS);
+}
+
+#[test]
+fn a_longer_bar_settles_an_order_also_after_the_next_one_has_begun() {
+    settles_late(LimitedBy::Part(60), 60 * MINUTE_NS);
+    settles_late(LimitedBy::Week, 7 * DAY_NS);
+}
+
+/// Bars of `len_ns` limit an order, and that of its own comes after the first price of the next one.
+fn settles_late(by: LimitedBy, len_ns: i64) {
     let id = "BINANCE:BTCUSDT";
+    // A Monday, for the weeks. 1970-01-05 was one.
+    let monday = 4 + (JAN_6 - 4).div_euclid(7) * 7;
+    let start = |n: i64| monday * DAY_NS + n * len_ns;
     let bar = |day: i64, volume: Decimal| Bar {
         instrument: inst(id),
-        open_ts_ns: (JAN_6 + day) * DAY_NS,
-        close_ts_ns: (JAN_6 + day + 1) * DAY_NS - 1,
+        open_ts_ns: start(day),
+        close_ts_ns: start(day + 1) - 1,
         open: px(dec!(100)),
         high: px(dec!(100)),
         low: px(dec!(100)),
@@ -569,11 +584,10 @@ fn the_bar_of_a_day_settles_an_order_also_after_the_next_day_has_begun() {
     let (usdt, none) = (inst(id).infer_currency(Currency::USD), BTreeMap::new());
     paper.deposit(Money::new(dec!(100_000), usdt)).unwrap();
     let costs = CostModel {
-        size: OrderSize::from_bars(&[bar(0, dec!(1000))]).map(|s| s.limited(LimitedBy::Day)),
+        size: OrderSize::from_bars(&[bar(0, dec!(1000))]).map(|s| s.limited(by)),
         ..CostModel::none()
     };
     // Decided a minute into day 1, when the bar of day 0 is there.
-    let start = |day: i64| (JAN_6 + day) * DAY_NS;
     let order = market("run-1-s-1", id, Buy, 300);
     let at_ns = start(1) + MINUTE_NS;
     paper
@@ -594,9 +608,17 @@ fn the_bar_of_a_day_settles_an_order_also_after_the_next_day_has_begun() {
         let event = quote(ts_ns, last);
         assert_eq!(paper.on_market(&event, &risk(), &none, ts_ns).unwrap(), []);
     }
-    let day = MarketEvent::Bar(bar(1, dec!(1000)));
+    // A minute of its own time is no whole bar, and lets 10 of the 300 through.
+    let minute = Bar {
+        open_ts_ns: at_ns,
+        close_ts_ns: at_ns + MINUTE_NS - 1,
+        ..bar(1, dec!(100))
+    };
+    let count = paper.on_volume([minute], false, &risk(), &none, start(2) + 2);
+    assert_eq!(count.unwrap(), []);
+    let whole = NewPrice::whole(bar(1, dec!(1000)), by);
     let got = paper
-        .on_market(&day, &risk(), &none, start(2) + MINUTE_NS)
+        .on_prices(vec![whole], &risk(), &none, start(2) + MINUTE_NS)
         .unwrap();
     let [
         ExecutionEvent::Filled(fill),
@@ -609,6 +631,72 @@ fn the_bar_of_a_day_settles_an_order_also_after_the_next_day_has_begun() {
         (fill.fill_qty.as_decimal(), fill.fill_price),
         (dec!(100), px(dec!(110)))
     );
+}
+
+/// Strategies on different bar sizes can trade the same share in one account. The bar of the one says nothing
+/// about the volume that limits an order of the other, whatever their lengths: a week can have one trading
+/// day, and a day can have one hour, as at Diwali.
+#[test]
+fn a_bar_settles_the_orders_of_its_own_size_only() {
+    let id = "AAPL";
+    let sizes = [
+        LimitedBy::Part(15),
+        LimitedBy::Part(60),
+        LimitedBy::Day,
+        LimitedBy::Week,
+    ];
+    for minutes in [15, 60, 390, 3 * 1440] {
+        let bar = |open_ts_ns: i64| Bar {
+            instrument: inst(id),
+            open_ts_ns,
+            close_ts_ns: open_ts_ns + minutes * MINUTE_NS - 1,
+            open: px(dec!(100)),
+            high: px(dec!(100)),
+            low: px(dec!(100)),
+            close: px(dec!(100)),
+            volume: dec!(1000),
+        };
+        for by in sizes {
+            let mut paper = PaperBackplane::open_in_memory().unwrap();
+            let (usd, none) = (Currency::USD, BTreeMap::new());
+            paper.deposit(Money::new(dec!(100_000), usd)).unwrap();
+            let costs = CostModel {
+                size: OrderSize::from_bars([&bar(open_ns(-7))]).map(|s| s.limited(by)),
+                ..CostModel::none()
+            };
+            let order = market("run-1-s-1", id, Buy, 300);
+            let (own, ended) = (bar(open_ns(0)), open_ns(4));
+            paper
+                .submit_for_next_price(
+                    &order,
+                    px(dec!(100)),
+                    usd,
+                    &costs,
+                    &risk(),
+                    &none,
+                    open_ns(0),
+                )
+                .unwrap();
+            for other in sizes.into_iter().filter(|other| *other != by) {
+                let other = NewPrice::whole(own.clone(), other);
+                let got = paper.on_volume([other], false, &risk(), &none, ended);
+                assert_eq!(got.unwrap(), [], "{by:?} {minutes}");
+            }
+            let own = NewPrice::whole(own, by);
+            let got = paper
+                .on_volume([own], false, &risk(), &none, ended)
+                .unwrap();
+            let [
+                ExecutionEvent::Filled(fill),
+                ExecutionEvent::Cancelled { .. },
+            ] = &got[..]
+            else {
+                panic!("{by:?} {minutes} {got:?}");
+            };
+            assert_eq!(fill.fill_qty.as_decimal(), dec!(100), "{by:?} {minutes}");
+            assert!(paper.open_orders().unwrap().is_empty());
+        }
+    }
 }
 
 /// A summer session in Sydney runs from 23:00 to 05:12 UTC, so it has two dates and is still one day.
@@ -915,4 +1003,162 @@ fn an_order_from_before_a_split_is_judged_in_new_shares() {
     assert_eq!(fill.fill_qty.as_decimal(), dec!(1_000));
     let paid = (fill.fill_price.as_decimal() / dec!(10) - dec!(1)) * dec!(10_000);
     assert_eq!(paid.round_dp(3), before.round_dp(3));
+}
+
+/// A basket tries the rest of a cut buy again, and does not when the cash was not enough. So whoever asks later
+/// has to hear which of the two it was.
+#[test]
+fn the_rest_of_a_cut_buy_was_cancelled_and_not_refused_also_when_asked_later() {
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let cash = Money::new(dec!(10_000_000), Currency::USD);
+    paper.deposit(cash).unwrap();
+    let past = moving(&["AAPL"], quiet, 0);
+    let size = OrderSize::from_bars(past.iter().map(|d| &d[0].whole)).unwrap();
+    let costs = CostModel {
+        size: Some(size.limited(LimitedBy::Day)),
+        ..CostModel::none()
+    };
+    let none = BTreeMap::new();
+    let (at, usd) = (px(dec!(100)), Currency::USD);
+    let order = market("big", "AAPL", Buy, 900);
+    let eligible_ns = open_ns(21) - MINUTE_NS;
+    paper
+        .submit_for_next_price(&order, at, usd, &costs, &risk(), &none, eligible_ns)
+        .unwrap();
+    // 5,000 shares are traded that day.
+    let today = day("AAPL", 21, dec!(100), dec!(90), &[1_000; 5], 0).whole;
+    let ended_ns = today.close_ts_ns;
+    let heard = paper
+        .on_volume([today], false, &risk(), &none, ended_ns)
+        .unwrap();
+    let [
+        ExecutionEvent::Filled(fill),
+        ExecutionEvent::Cancelled { .. },
+    ] = &heard[..]
+    else {
+        panic!("{heard:?}");
+    };
+    assert_eq!(fill.fill_qty.as_decimal(), dec!(500));
+    assert_eq!(paper.outcome("big").unwrap(), heard);
+}
+
+/// While the limits are not known, only exits see a price. They share its volume all the same.
+#[test]
+fn two_exits_share_the_volume_of_a_bar_also_when_only_exits_see_it() {
+    let bar = |day, minutes: i64| Bar {
+        close_ts_ns: open_ns(day) + minutes * MINUTE_NS - 1,
+        volume: dec!(1000),
+        ..quiet_at("AAPL", day, 100).whole
+    };
+    for (by, minutes) in [
+        (LimitedBy::Part(60), 60),
+        (LimitedBy::Day, 390),
+        (LimitedBy::Week, 5 * 1440),
+    ] {
+        let sold = |exits_only: bool| {
+            let (usd, none) = (Currency::USD, BTreeMap::new());
+            let mut paper = PaperBackplane::open_in_memory().unwrap();
+            paper.deposit(Money::new(dec!(100_000), usd)).unwrap();
+            let held = market("held", "AAPL", Buy, 300);
+            paper
+                .execute_order(&held, px(dec!(100)), usd, &CostModel::none(), &risk())
+                .unwrap();
+            let size = OrderSize::from_bars([&bar(-7, minutes)]).unwrap();
+            let costs = CostModel {
+                size: Some(size.limited(by)),
+                ..CostModel::none()
+            };
+            for id in ["run-1-a-1", "run-2-b-1"] {
+                let order = market(id, "AAPL", Sell, 150);
+                let at_ns = open_ns(0);
+                paper
+                    .submit_for_next_price(
+                        &order,
+                        px(dec!(100)),
+                        usd,
+                        &costs,
+                        &risk(),
+                        &none,
+                        at_ns,
+                    )
+                    .unwrap();
+            }
+            let price = NewPrice::whole(bar(0, minutes), by);
+            let now_ns = open_ns(9);
+            let got = if exits_only {
+                paper.on_price_for_exits(&price, &risk(), &none, now_ns)
+            } else {
+                paper.on_prices(vec![price], &risk(), &none, now_ns)
+            };
+            let sold = got.unwrap().into_iter().filter_map(|event| match event {
+                ExecutionEvent::Filled(fill) => Some(fill.fill_qty.as_decimal()),
+                _ => None,
+            });
+            sold.sum::<Decimal>()
+        };
+        assert_eq!(sold(false), dec!(100), "{by:?}");
+        assert_eq!(sold(true), dec!(100), "{by:?}");
+    }
+}
+
+/// Two strategies want to sell the same shares, and by hand some of them were sold before. Together they sell
+/// what is there and no more, whether all orders see the price or only exits.
+#[test]
+fn two_exits_never_sell_more_than_the_account_holds() {
+    for (by, minutes) in [
+        (LimitedBy::Bar, 1),
+        (LimitedBy::Part(60), 60),
+        (LimitedBy::Day, 390),
+        (LimitedBy::Week, 5 * 1440),
+    ] {
+        let bar = |day| Bar {
+            close_ts_ns: open_ns(day) + minutes * MINUTE_NS - 1,
+            volume: dec!(1_000_000),
+            ..quiet_at("AAPL", day, 100).whole
+        };
+        for exits_only in [false, true] {
+            let (usd, none) = (Currency::USD, BTreeMap::new());
+            let mut paper = PaperBackplane::open_in_memory().unwrap();
+            paper.deposit(Money::new(dec!(100_000), usd)).unwrap();
+            paper.set_allow_short(false);
+            let by_hand = |paper: &mut PaperBackplane, order: OrderIntent| {
+                let costs = CostModel::none();
+                let done = paper.execute_order(&order, px(dec!(100)), usd, &costs, &risk());
+                assert!(matches!(done.unwrap(), ExecutionEvent::Filled(_)));
+            };
+            by_hand(&mut paper, market("held", "AAPL", Buy, 300));
+            let size = OrderSize::from_bars([&bar(-7)]).unwrap();
+            let costs = CostModel {
+                size: Some(size.limited(by)),
+                ..CostModel::none()
+            };
+            for id in ["run-1-a-1", "run-2-b-1"] {
+                let order = market(id, "AAPL", Sell, 150);
+                let sent = paper.submit_for_next_price(
+                    &order,
+                    px(dec!(100)),
+                    usd,
+                    &costs,
+                    &risk(),
+                    &none,
+                    open_ns(0),
+                );
+                assert!(matches!(sent.unwrap(), ExecutionEvent::Accepted { .. }));
+            }
+            paper.set_allow_short(true);
+            by_hand(&mut paper, market("by-hand", "AAPL", Sell, 100));
+            for day in 0..3 {
+                let price = NewPrice::whole(bar(7 * day), by);
+                if exits_only {
+                    paper.on_price_for_exits(&price, &risk(), &none, open_ns(30))
+                } else {
+                    paper.on_prices(vec![price], &risk(), &none, open_ns(30))
+                }
+                .unwrap();
+            }
+            let held = paper.ledger().position(&inst("AAPL"));
+            let left = held.map_or(Decimal::ZERO, |p| p.net_qty());
+            assert_eq!(left, dec!(0), "{by:?} {exits_only}");
+        }
+    }
 }

@@ -88,6 +88,7 @@ fn key(notice: &Notice) -> String {
         | Kind::OrderCancelled
         | Kind::RunFailed
         | Kind::RunMissed
+        | Kind::SignalsChanged
         | Kind::Test => format!(
             "{}:{subject}:{}:{}",
             notice.kind.name(),

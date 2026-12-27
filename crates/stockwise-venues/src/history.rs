@@ -235,7 +235,7 @@ pub fn bar_kind(resolution: &str) -> Result<SegmentKind, String> {
         "1m" => Ok(SegmentKind::Bars1m),
         "1d" | "d" => Ok(SegmentKind::Bars1d),
         other => Err(format!(
-            "unsupported vault bar resolution `{other}`: expected `1m` or `1d`"
+            "unsupported vault bar resolution `{other}`: expected `1m` or `1d`. Other sizes are not saved; `backtest` and `run` build them from these"
         )),
     }
 }
@@ -946,6 +946,15 @@ pub async fn load_with_lead(
     Ok(all)
 }
 
+/// Whether a saved bar counts at `now_ns`. An older version can have saved an Indian day before its closing
+/// auction was over.
+pub(crate) fn has_ended(kind: SegmentKind, bar: &Bar, now_ns: i64) -> bool {
+    match kind {
+        SegmentKind::Bars1d => hours::is_final_day(bar, now_ns),
+        _ => bar.close_ts_ns <= now_ns,
+    }
+}
+
 /// Bars for a backtest: the saved ones, topped up first. A failed download is only a
 /// warning while the vault still has something to work with.
 pub async fn load_bars(
@@ -973,7 +982,7 @@ pub async fn load_bars(
         synced = Err(err);
     }
     let mut bars = vault.read_bars(id, kind, start, end)?;
-    bars.retain(|b| b.close_ts_ns <= now_ns());
+    bars.retain(|b| has_ended(kind, b, now_ns()));
     // Older versions saved them. The day before the first one can be a week back.
     let before = vault.read_bars(id, kind, start.saturating_sub(10 * DAY_NS), start - 1);
     leave_out_idle(id, kind, &before.unwrap_or_default(), &[], &mut bars);

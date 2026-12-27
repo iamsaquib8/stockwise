@@ -178,17 +178,22 @@ fn every_output_names_the_source_and_the_oldest_price() {
     assert_eq!(json["holdings"][0]["time"], "2023-11-14T22:13:20Z");
     assert_eq!(json["holdings"][1]["time"], "2023-11-14T21:13:20Z");
     let csv = report_csv(&report, None);
-    assert!(csv.lines().next().unwrap().ends_with(",note,source,time"));
+    assert!(
+        csv.lines()
+            .next()
+            .unwrap()
+            .ends_with(",note,source,time,pct_of_total")
+    );
     assert!(
         csv.lines()
             .nth(1)
             .unwrap()
-            .ends_with(",yahoo,2023-11-14T22:13:20Z"),
+            .ends_with(",yahoo,2023-11-14T22:13:20Z,56.44"),
         "{csv}"
     );
     // The last row quotes a note with a comma.
     let columns: Vec<usize> = csv.lines().map(|l| l.split(',').count()).collect();
-    assert_eq!(columns, [12, 12, 12, 12, 12, 13], "{csv}");
+    assert_eq!(columns, [13, 13, 13, 13, 13, 14], "{csv}");
 }
 
 #[test]
@@ -301,4 +306,57 @@ fn the_rate_of_a_counter_in_yuan_is_asked_for() {
     let positions = declared_positions(&config(&lot("80700.HK", "100", "400", "0")));
     let asked = quote_ids(&positions, Currency::USD);
     assert!(asked.contains(&"USDCNY=X".parse().unwrap()), "{asked:?}");
+}
+
+#[test]
+fn every_output_has_the_part_of_the_total() {
+    let (positions, mut rows) = holdings();
+    let all = report(&positions, &rows, Currency::USD, NOW);
+    // 2,000 and 1,543.75 dollars of 3,543.75.
+    let shown = |r: &Report| -> Vec<_> {
+        (r.holdings.iter())
+            .map(|h| h.pct_of_total.map(|p| round(p, 2)))
+            .collect()
+    };
+    assert_eq!(shown(&all), [Some(dec!(56.44)), Some(dec!(43.56))]);
+    // The same in rupees.
+    let rupees = report(&positions, &rows, Currency::INR, NOW);
+    assert_eq!(shown(&rupees), shown(&all));
+    let text = table(&all, Currency::USD, &[], &chrono::Utc);
+    assert!(text.contains(" 2000.00    56.4%"), "{text}");
+    assert!(!text.contains("OF TOTAL is"), "{text}");
+    let json = report_json(&all, Currency::USD, false, &[]);
+    assert_eq!(json["holdings"][1]["pct_of_total"], "43.56");
+
+    // Without a rate the rupees are no part, and the text says so.
+    rows.pop();
+    let no_rate = report(&positions, &rows, Currency::USD, NOW);
+    assert_eq!(shown(&no_rate), [Some(dec!(100)), None]);
+    let text = table(&no_rate, Currency::USD, &[], &chrono::Utc);
+    let note = "OF TOTAL is the part of all holdings without RELIANCE.NS\n";
+    assert!(text.contains(note), "{text}");
+    let json = report_json(&no_rate, Currency::USD, false, &[]);
+    assert_eq!(json["holdings"][1]["pct_of_total"], Value::Null);
+}
+
+#[test]
+fn lots_of_one_share_are_one_part_and_a_short_one_is_none() {
+    // The price is asked for by the first name that was typed.
+    let lots = lot("INFY.NS", "10", "100", "0")
+        + &lot("NSE:INFY", "5", "110", "0")
+        + &lot("TCS.NS", "5", "100", "0")
+        + &lot("SBIN.NS", "-7", "100", "0");
+    let price = |symbol| row(symbol, dec!(100), None);
+    let rows = ["INFY.NS", "TCS.NS", "SBIN.NS"].map(price);
+    let positions = declared_positions(&config(&lots));
+    let found = report(&positions, &rows, Currency::INR, NOW);
+    let parts: Vec<_> = found.holdings.iter().map(|h| h.pct_of_total).collect();
+    assert_eq!(parts, [Some(dec!(75)), Some(dec!(25)), None]);
+    // The total still counts what is owed.
+    assert_eq!(found.total.unwrap().value, dec!(1300));
+    let text = table(&found, Currency::INR, &[], &chrono::Utc);
+    assert!(
+        text.contains("A short position is no part of them: SBIN.NS"),
+        "{text}"
+    );
 }

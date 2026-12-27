@@ -121,3 +121,57 @@ async fn every_listed_strategy_example_is_accepted() {
         assert!(text.contains(field), "{field}");
     }
 }
+
+/// The test begins after a holiday on Monday and ends before one on Friday. The share and the index have the
+/// same weeks. Without a connection nobody knows whether that Friday had trading, so its week is in neither.
+#[tokio::test]
+async fn a_weekly_test_and_its_index_cover_the_same_weeks_around_holidays() {
+    let dir = TempDir::new("weeks");
+    let vault = Vault::open(&dir.0.join("vault")).unwrap();
+    // 5 January 2026 was a Monday. 19 January and 3 April were holidays in New York.
+    let monday = 20_458;
+    let holidays = [monday + 14, monday + 88];
+    let days = (0..89).filter(|d| d % 7 < 5).map(|d| monday + d);
+    let days: Vec<i64> = days.filter(|d| !holidays.contains(d)).collect();
+    for (symbol, first) in [("AAPL", 100), ("^GSPC", 1000)] {
+        let bars: Vec<Bar> = days
+            .iter()
+            .map(|day| {
+                let open_ts_ns = day * DAY + 14 * DAY / 24 + DAY / 48;
+                let price = Price::try_new((first + day - monday).into()).unwrap();
+                Bar {
+                    instrument: symbol.parse().unwrap(),
+                    open_ts_ns,
+                    close_ts_ns: open_ts_ns + 6 * DAY / 24,
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume: dec!(1000),
+                }
+            })
+            .collect();
+        let id = bars[0].instrument.clone();
+        vault.write_bars(&id, SegmentKind::Bars1d, &bars).unwrap();
+    }
+    // It needs no earlier weeks.
+    let file = dir.0.join("always.toml");
+    let rules = "name='a'\nkind='rules'\norder_qty='1'\nentry=['close > 1']\nexit=['close < 1']\n";
+    std::fs::write(&file, rules).unwrap();
+    let args = json!({
+        "strategy": file.to_str().unwrap(), "symbol": "AAPL", "resolution": "1w", "dividends": "off",
+        "from": "2026-01-19", "to": "2026-04-05",
+    });
+    let report = call(&server(&dir), "run_backtest", args).await;
+    // From the week of 20 January to that of 27 March.
+    assert_eq!(report["bar_count"], 10, "{report:#}");
+    let index = &report["index"];
+    // Tuesday, 20 January to Friday, 27 March.
+    let want = (1081.0 / 1015.0 - 1.0) * 100.0;
+    let got = index["total_return_pct"].as_f64().unwrap();
+    assert!(
+        (got - want).abs() < 1e-6,
+        "{got} {want} {}",
+        report["index_note"]
+    );
+}

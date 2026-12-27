@@ -824,7 +824,7 @@ async fn server(response: String) -> (String, tokio::sync::mpsc::UnboundedReceiv
 }
 
 /// Answer the connections with `responses` in turn, then with the last of them.
-async fn servers(
+pub(in crate::cli) async fn servers(
     mut responses: Vec<String>,
 ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -834,7 +834,16 @@ async fn servers(
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut request = Vec::new();
             let mut chunk = [0; 1024];
-            while !request.ends_with(b"}") {
+            // A long body comes in parts, and one of them can end like the whole.
+            let whole = |request: &[u8]| {
+                let text = String::from_utf8_lossy(request).to_lowercase();
+                let (head, _) = text.split_once("\r\n\r\n")?;
+                let (_, length) = head.split_once("content-length: ")?;
+                let length: usize = length.lines().next()?.trim().parse().ok()?;
+                let start = request.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+                (request.len() >= start + length).then_some(())
+            };
+            while whole(&request).is_none() {
                 match socket.read(&mut chunk).await {
                     Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
                     _ => break,
@@ -850,7 +859,7 @@ async fn servers(
     (url, seen)
 }
 
-fn reply(status: &str, extra: &str) -> String {
+pub(in crate::cli) fn reply(status: &str, extra: &str) -> String {
     format!("HTTP/1.1 {status}\r\n{extra}content-length: 0\r\nconnection: close\r\n\r\n")
 }
 
