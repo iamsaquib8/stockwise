@@ -2,7 +2,7 @@
 
 use crate::cli::bhavcopy::MissingDays;
 use crate::cli::error::bail_invalid;
-use crate::cli::history::{self, BarQuery};
+use crate::cli::history::{self, BarQuery, Loaded};
 use crate::cli::quotes::utc_time;
 use crate::cli::{OutputFormat, csv_escape, report_html};
 use anyhow::{Context, Result};
@@ -22,7 +22,7 @@ use stockwise_engine::{
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
 use stockwise_vault::Vault;
 use stockwise_venues::history::{day_of, session_date, unofficial_text};
-use stockwise_venues::{MarketFeed, TimeFrame, quote_currency_known, route_venue};
+use stockwise_venues::{Instead, MarketFeed, TimeFrame, quote_currency_known, route_venue};
 
 /// Widest line of the text output, for a default terminal window.
 const WIDTH: usize = 80;
@@ -80,6 +80,9 @@ pub struct BacktestOutput {
     /// Where the prices are from: the feeds, the exchange whose daily files were asked for, or
     /// `own` for the user's own file. From [`source_name`].
     pub source: String,
+    /// Symbols whose prices are all from another source, because the usual one failed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instead: Vec<Instead>,
     /// The newest bar tested, from [`last_bar`].
     pub last_bar: String,
     /// Days left out because the exchange's files are not there.
@@ -100,13 +103,16 @@ pub struct BacktestOutput {
     pub assessment: Assessment,
 }
 
-/// Name for machines of where the prices of `ids` are from.
-pub fn source_name(query: &BarQuery, ids: &[InstrumentId]) -> String {
+/// Name for machines of where the prices of `ids` are from. Those in `instead` have another source than
+/// usual.
+pub fn source_name(query: &BarQuery, ids: &[InstrumentId], instead: &[Instead]) -> String {
     if let Some(name) = query.source_name() {
         return name.into();
     }
     let mut names: Vec<&str> = Vec::new();
-    for venue in ids.iter().map(route_venue) {
+    for id in ids {
+        let other = instead.iter().find(|i| i.symbol == id.to_string());
+        let venue = other.map_or_else(|| route_venue(id), |i| i.source.as_str());
         if !names.contains(&venue) {
             names.push(venue);
         }
@@ -118,7 +124,7 @@ pub fn source_name(query: &BarQuery, ids: &[InstrumentId]) -> String {
 pub(super) fn prices_text(report: &BacktestOutput, run: &Run) -> String {
     format!(
         "{}, last bar {}",
-        report_html::source(run),
+        report_html::source(report, run),
         report.last_bar.replace('T', " ").replace('Z', " UTC")
     )
 }
@@ -397,7 +403,11 @@ pub async fn index_bars(
     let last = events.iter().map(MarketEvent::ts_ns).max();
     if let Some(better) = total_return_index(symbol).filter(|_| total_return)
         && let Ok(id) = better.parse()
-        && let Ok((bars, late)) =
+        && let Ok(Loaded {
+            bars,
+            unofficial: late,
+            ..
+        }) =
             history::load_frame(None, None, feed, vault, &id, frame, opens().min(), last, 0).await
         && covers_window(&bars, events)
     {
@@ -405,10 +415,13 @@ pub async fn index_bars(
         return Ok(bars);
     }
     let id = symbol.parse().map_err(|_| "bad index symbol".to_string())?;
-    let (bars, late) =
-        history::load_frame(None, None, feed, vault, &id, frame, opens().min(), last, 0)
-            .await
-            .map_err(|e| format!("the {} could not be loaded: {e:#}", index_name(symbol)))?;
+    let Loaded {
+        bars,
+        unofficial: late,
+        ..
+    } = history::load_frame(None, None, feed, vault, &id, frame, opens().min(), last, 0)
+        .await
+        .map_err(|e| format!("the {} could not be loaded: {e:#}", index_name(symbol)))?;
     // An index that does not cover the backtest is left out of the report.
     if covers_window(&bars, events) {
         unofficial.extend(late);
@@ -820,6 +833,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     out.push_str(&row("Prices", &prices_text(report, run)));
     for missing in &report.missing_days {
         out.push_str(&row("Missing", &missing.text()));
+    }
+    for one in &report.instead {
+        out.push_str(&row("Other source", &one.text()));
     }
     for bar in &report.unofficial_closes {
         out.push_str(&row("Last close", &unofficial_text(bar)));

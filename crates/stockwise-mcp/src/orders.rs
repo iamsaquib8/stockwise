@@ -67,6 +67,8 @@ impl Reporter for Notes {
             )),
             Note::NoLead { id, from_ns, error } => self.push(no_lead_text(id, from_ns, error)),
             Note::Unofficial { bar } => self.push(unofficial_text(bar)),
+            // The server asks no second source.
+            Note::Instead { .. } | Note::NotInstead { .. } | Note::Waiting { .. } => {}
             Note::Odd { id, odd } => odd_texts(id, odd).into_iter().for_each(|t| self.push(t)),
         }
     }

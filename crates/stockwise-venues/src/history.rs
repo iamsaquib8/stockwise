@@ -1,6 +1,7 @@
 //! Downloading bar history into the vault and loading it, shared by the commands and the MCP
 //! server. Callers word the messages themselves through a [`Reporter`].
 
+use crate::backup::{self, Instead};
 use crate::currency::{keeps_unit, learn_unit};
 use crate::{History, MarketFeed, OddBar, VenueError};
 use anyhow::Result;
@@ -8,6 +9,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 use stockwise_bus::hours;
 use stockwise_types::{Bar, Dividend, InstrumentId};
 use stockwise_vault::{Damaged, SegmentKind, SetAside, Vault, series_key};
@@ -40,6 +42,18 @@ pub enum Note<'a> {
     },
     /// The last bar has no official close yet; see [`unofficial_text`].
     Unofficial { bar: &'a Bar },
+    /// Another source gave the whole series, because the usual one failed.
+    Instead {
+        id: &'a InstrumentId,
+        instead: &'a Instead,
+    },
+    /// The usual source failed, and the second one did not help either.
+    NotInstead { id: &'a InstrumentId, why: &'a str },
+    /// The second source allows few requests a minute, so the next ones start after `wait`.
+    Waiting {
+        id: &'a InstrumentId,
+        wait: Duration,
+    },
     /// Downloaded bars whose open or close lies outside their own low and high; see [`odd_texts`].
     Odd {
         id: &'a InstrumentId,
@@ -53,6 +67,20 @@ pub fn no_lead_text(id: &InstrumentId, from_ns: i64, error: &anyhow::Error) -> S
         "could not download the bars of {id} before {}, which the averages and the cost of large orders \
          start from: {error:#}",
         session_date(id, from_ns)
+    )
+}
+
+/// What to tell the person when the second source did not help. See [`Note::NotInstead`].
+pub fn not_instead_text(id: &InstrumentId, why: &str) -> String {
+    format!("no other source took over for {id}: {why}")
+}
+
+/// What to tell the person while the second source makes them wait. See [`Note::Waiting`].
+pub fn waiting_text(id: &InstrumentId, wait: Duration) -> String {
+    format!(
+        "Massive allows {} requests a minute; {id} is next in {} seconds",
+        crate::feeds::massive::REQUESTS_A_MINUTE,
+        wait.as_secs() + 1
     )
 }
 
@@ -900,7 +928,8 @@ pub fn without_hole(bars: &[Bar], from: i64, kind: SegmentKind) -> usize {
 /// [`load_bars`] of `[from, to]`, and before them the bars of up to `lead_ns` that get a strategy ready.
 /// The days asked for come first: without the earlier ones the test still runs, and a note says so. After
 /// a failure only those earlier bars count that reach up to `from`: older ones would give averages of
-/// another time.
+/// another time. When the feed fails and has a [backup](MarketFeed::backup), the whole series comes from
+/// that instead, never a part of it, and a note says so.
 pub async fn load_with_lead(
     feed: &dyn MarketFeed,
     vault: &Vault,
@@ -910,7 +939,36 @@ pub async fn load_with_lead(
     lead_ns: i64,
     report: &dyn Reporter,
 ) -> Result<Vec<Bar>> {
-    let mut bars = load_bars(feed, vault, id, kind, from, to, report).await?;
+    let loaded = load_saved(feed, vault, id, kind, from, to, report).await;
+    let failure = match &loaded {
+        Ok((_, None)) => None,
+        Ok((_, Some(error))) | Err(error) => backup::failure(error),
+    };
+    if let (Some(error), Some(backup)) = (failure, feed.backup()) {
+        let saved = loaded.as_ref().map_or(&[][..], |(bars, _)| bars);
+        // Boxed, because the backup loads its own series with this function's parts.
+        let other = Box::pin(backup.load(error, saved, id, kind, (from, to), lead_ns, report));
+        if let Some(bars) = other.await {
+            return Ok(bars);
+        }
+    }
+    let (bars, stale) = loaded?;
+    tell_stale(id, kind, &bars, stale, report);
+    with_lead(feed, vault, id, kind, (from, to), lead_ns, bars, report).await
+}
+
+/// The bars that get a strategy ready, and then `bars`, those of `[from, to]`; see [`load_with_lead`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn with_lead(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    (from, to): (Option<i64>, Option<i64>),
+    lead_ns: i64,
+    mut bars: Vec<Bar>,
+    report: &dyn Reporter,
+) -> Result<Vec<Bar>> {
     let Some(from_ns) = from.filter(|_| lead_ns > 0) else {
         return Ok(bars);
     };
@@ -957,6 +1015,39 @@ pub async fn load_bars(
     to: Option<i64>,
     report: &dyn Reporter,
 ) -> Result<Vec<Bar>> {
+    let (bars, stale) = load_saved(feed, vault, id, kind, from, to, report).await?;
+    tell_stale(id, kind, &bars, stale, report);
+    Ok(bars)
+}
+
+/// Say why the saved `bars` could not be topped up.
+fn tell_stale(
+    id: &InstrumentId,
+    kind: SegmentKind,
+    bars: &[Bar],
+    stale: Option<anyhow::Error>,
+    report: &dyn Reporter,
+) {
+    if let (Some(error), Some(last)) = (&stale, bars.last()) {
+        warn_of_hole(id, bars, kind, report);
+        report.note(Note::Stale {
+            id,
+            last_ns: last.open_ts_ns,
+            error,
+        });
+    }
+}
+
+/// [`load_bars`] that gives the error of a failed download with the saved bars, for the caller to tell.
+pub(crate) async fn load_saved(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: Option<i64>,
+    to: Option<i64>,
+    report: &dyn Reporter,
+) -> Result<(Vec<Bar>, Option<anyhow::Error>)> {
     let end = to.unwrap_or_else(now_ns);
     let start = start_of(feed, vault, id, kind, from, end, report).await?;
     let mut synced = sync(feed, vault, id, kind, start, end.min(now_ns()), report).await;
@@ -977,17 +1068,15 @@ pub async fn load_bars(
     // Older versions saved them. The day before the first one can be a week back.
     let before = vault.read_bars(id, kind, start.saturating_sub(10 * DAY_NS), start - 1);
     leave_out_idle(id, kind, &before.unwrap_or_default(), &[], &mut bars);
-    warn_of_hole(id, &bars, kind, report);
+    if synced.is_ok() {
+        warn_of_hole(id, &bars, kind, report);
+    }
     match synced {
         Err(err) => {
             if bars.is_empty() {
                 return Err(err.context("no local vault bars"));
             }
-            report.note(Note::Stale {
-                id,
-                last_ns: bars[bars.len() - 1].open_ts_ns,
-                error: &err,
-            });
+            return Ok((bars, Some(err)));
         }
         // An official close saved earlier stays, should the venue withdraw it for a while.
         Ok(Synced {
@@ -1003,7 +1092,7 @@ pub async fn load_bars(
         }
         Ok(_) => {}
     }
-    Ok(bars)
+    Ok((bars, None))
 }
 
 /// The dividends saved for `bars`, and whether they are known for all of those dates.

@@ -2,7 +2,7 @@
 
 ## Where prices come from
 
-No API key is needed.
+No API key is needed. With one, there is a [second source](#a-second-source-for-daily-us-prices) for daily US prices.
 
 | Instrument | Source |
 |---|---|
@@ -20,7 +20,7 @@ polled, and indices are in effect polled. The desk marks each row live, polled, 
 closed. No live price means no order.
 
 `watch`, `statusbar` and `backtest` name the source and the time of their prices. With `--json` they are
-`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, or `own` for your own file) and
+`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, `massive` for the [second source](#a-second-source-for-daily-us-prices), or `own` for your own file) and
 `time`; a backtest has `last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
 with commas.
 
@@ -36,6 +36,53 @@ refused and a waiting order goes on waiting.
 The last good prices are kept in `stockwise/` in your OS cache directory (`~/.cache` on Linux,
 `~/Library/Caches` on macOS), or in `cache/` in
 [your own folder](commands.md#one-folder-for-everything). You can delete them at any time.
+
+### A second source for daily US prices
+
+When Yahoo fails, `backtest` and `signal check` can take the daily prices of US shares and funds from
+[Massive](https://massive.com) (formerly Polygon) instead, with your own API key. Without a key nothing changes,
+and Massive is only asked after Yahoo has failed. It was built from Massive's public documentation and tested
+against a local imitation. **It has not been tried with a real key.**
+
+```bash
+stockwise venue login massive    # paste {"api_key": "..."}, then Ctrl+D
+stockwise venue test massive     # reads the last close of AAPL
+```
+
+- **When it takes over.** Yahoo cannot be reached, is too slow, refuses, or answers with an error. Not when Yahoo
+  says that it does not know a symbol.
+- **What you see.** The report names Massive, the reason and the newest day. With `--json`, `source` is
+  `massive`; a backtest also has `instead`, with the symbol, the reason and the day, and a signal has
+  `source_note`.
+- **Never mixed.** All prices of a share, and its dividends, then come from Massive. They are adjusted for splits
+  and not for dividends, like Yahoo's. In a test of several shares, one can be from Massive and another from
+  Yahoo; the report says which.
+- **Daily prices only.** Weekly bars are built from them and name Massive too. Bars shorter than a day never come
+  from Massive.
+- **Two years.** StockWise asks only for what the free plan has. A test that needs older prices, also by your saved
+  ones, is not shortened: it says so and names the earliest `--from`. `signal check` tests five years unless you
+  give `--from`. When you give no `--from` and have no saved prices, a backtest uses the two years and says so.
+- **Five requests a minute**, also on a larger plan. A share needs two, so ten shares take about four
+  minutes the first time. Your other programs with the same key count at Massive too.
+- **Results can differ.** A day at Massive can include trades before and after the regular session, and since
+  7 December 2026 also at night. So its open, high and low can be others than Yahoo's.
+- **Not used** for quotes, orders, `run`, `compare`, `vault pull`, `signal score`, the reports on your holdings, the market
+  index, or by the AI server.
+
+**You need your own Massive account, and you are responsible for following its
+[terms](https://massive.com/legal/market-data-terms-of-service).** Massive has not checked or approved StockWise, and has
+not confirmed how its terms apply to it. StockWise comes with no key and no prices of Massive. Read the terms yourself;
+among other things they say this:
+
+- **Personal use only.** You may not pass its prices on. A report that you save, as HTML or with `--json`, can contain
+  them, in fills and charts. Do not publish or share such a report.
+- **Delete the prices within 30 days after your plan ends.** StockWise saves them only on your computer, in the folder
+  `massive/` of the vault folder, so delete that folder. `stockwise folder` shows where the vault is. Reports that you
+  saved yourself are where you put them.
+- **Do not train AI models with them.**
+
+For the same reason a signal that Massive's prices gave is not saved in your [signal log](commands.md#saved-signals), and
+such a backtest is not kept for the dashboard. The output says so.
 
 ## The vault
 
