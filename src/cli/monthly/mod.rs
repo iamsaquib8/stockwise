@@ -19,7 +19,7 @@ use stockwise_engine::verdict::Verdict;
 use stockwise_types::{Currency, private_fs};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
 
-pub(super) use paper_side::PaperFacts;
+pub(super) use paper_side::{PaperFacts, strategy_of};
 
 const NOT_KNOWN: &str = "not known";
 /// Titles of the two sides.
