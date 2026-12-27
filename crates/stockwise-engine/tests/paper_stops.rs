@@ -393,3 +393,61 @@ fn a_stop_fills_whole_on_a_day_with_little_volume_and_pays_for_its_size() {
     assert!(paid[0] < dec!(9990) && paid[0] > dec!(9900), "{paid:?}");
     assert!((paid[0] - paid[1]).abs() < dec!(0.1), "{paid:?}");
 }
+
+/// Every price since an order was placed is shown again with each look. One from before the stop was reached
+/// is no price for the limit that goes on waiting.
+#[test]
+fn a_limit_whose_stop_was_reached_gets_no_price_from_before_that() {
+    let limit = OrderType::Limit {
+        price: px(dec!(1040)),
+    };
+    let order = order_type_of(Some(px(dec!(1040))), Some(px(dec!(1050))));
+    // The stop is reached by a quote or in the second day, each time below the limit.
+    for by_quote in [true, false] {
+        let account = Account::new(&format!("again-{by_quote}"));
+        account.send("stop", Side::Sell, dec!(10), order, MONDAY + 1);
+        assert!(account.day(1, [1100, 1120, 1080, 1090]).is_empty());
+        let reached = [1000, 1030, 990, 1020];
+        let events = if by_quote {
+            account.tick(dec!(1000), MONDAY + 2 * DAY_NS)
+        } else {
+            account.day(2, reached)
+        };
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(account.waiting(), [(dec!(10), limit)]);
+        assert!(account.day(1, [1100, 1120, 1080, 1090]).is_empty());
+        assert!(account.day(2, reached).is_empty());
+        assert_eq!(account.waiting(), [(dec!(10), limit)]);
+        let events = account.day(3, [1030, 1060, 1010, 1055]);
+        assert_eq!(filled(&events).fill_price, px(dec!(1040)));
+    }
+}
+
+/// Also when the price has jumped over its limit, so that it would not fill yet.
+#[test]
+fn a_halt_ends_a_stop_with_a_limit_that_adds_risk_when_the_stop_is_reached() {
+    let armed = RiskLimits {
+        kill_switch_armed: true,
+        ..risk()
+    };
+    let buy = order_type_of(Some(px(dec!(1160))), Some(px(dec!(1150))));
+    let sell = order_type_of(Some(px(dec!(1040))), Some(px(dec!(1050))));
+    let account = Account::new("halt-limit");
+    account.send("buy-2", Side::Buy, dec!(5), buy, MONDAY + 1);
+    account.send("sell", Side::Sell, dec!(10), sell, MONDAY + 2);
+    // The stop is not reached yet, so the halt changes nothing.
+    let events = account.tick_within(&armed, dec!(1140), MONDAY + HOUR_NS);
+    assert!(events.is_empty(), "{events:?}");
+    let events = account.tick_within(&armed, dec!(1200), MONDAY + 2 * HOUR_NS);
+    assert!(
+        matches!(&events[..], [ExecutionEvent::Cancelled { client_order_id }] if client_order_id == "buy-2"),
+        "{events:?}"
+    );
+    // One that closes a holding goes on.
+    let events = account.tick_within(&armed, dec!(1000), MONDAY + 3 * HOUR_NS);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(account.waiting().len(), 1);
+    let events = account.tick(dec!(1155), MONDAY + 4 * HOUR_NS);
+    assert_eq!(filled(&events).client_order_id, "sell");
+    assert_eq!(account.held(), dec!(0));
+}

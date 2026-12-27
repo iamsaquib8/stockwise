@@ -376,9 +376,26 @@ impl OrderTicket {
             return;
         }
         self.qty.clear();
-        self.error = Some("A split was found: check the quantity. Enter to go on".into());
+        let prices = match self.old_prices() {
+            prices if prices.is_empty() => prices,
+            prices => format!(" and{prices}"),
+        };
+        self.error = Some(format!(
+            "A split was found: check the quantity{prices}. Enter to go on"
+        ));
         self.status = None;
         self.unread_split = true;
+    }
+
+    /// The prices of the ticket, to be checked after a split: " the limit of 80 and the stop of 90". They stay:
+    /// without its stop the order would not wait, and they may have been typed for the new shares.
+    pub(crate) fn old_prices(&self) -> String {
+        let prices = [("limit", &self.limit), ("stop", &self.stop)].into_iter();
+        let prices = prices.filter(|(_, price)| !price.trim().is_empty());
+        let prices: Vec<_> = prices
+            .map(|(name, price)| format!(" the {name} of {}", price.trim()))
+            .collect();
+        prices.join(" and")
     }
 
     fn focused_buf_mut(&mut self) -> &mut String {

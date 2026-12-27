@@ -109,8 +109,10 @@ stockwise order buy INFY.NS 10 --stop 1150
   `--limit` order without a stop ends with the day.
 - **It fills whole**, like every order that you place yourself, also on a day with little volume. A large one
   [pays for its size](#the-size-of-an-order). A real order could sell in parts and at worse prices.
-- **The kill switch and the daily loss limit** do not hold back a stop that closes a holding. A stop to buy is cancelled if
-  one of them is on when the price is there.
+- **The kill switch and the daily loss limit** do not hold back a stop that closes a holding or a short. One that adds risk is
+  cancelled if one of them is on when the price is there, also when it has a limit that is not reached yet.
+- **The limits on the size** of an order and of a position are checked when you place it, by the price of the stop. After a
+  gap a buy can cost more than they allow, but never more than the cash. An order that waits for the next open does the same.
 - **Charges and the usual volume** are those of the day on which you placed it, also when it fills weeks later.
 - **Somebody has to look.** The stop is checked while `run` or the desk is on and with each `order` command.
   - **A program that is on** sells at the first price that it sees at or below the stop. When the price falls fast, that is
@@ -292,7 +294,7 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
 - **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
   on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
 - **An order that finds the split is not sent,** and neither is one that was typed before another program, such
-  as `run` or the desk, had corrected the account. Its quantity may be for old shares: check what you hold now
+  as `run` or the desk, had corrected the account. Its quantity and prices may be for old shares: check what you hold now
   and send it again.
 - **The average cost** can be off by a tiny rounding after a split that leaves fractions of a share, such as
   899.999973 instead of 900. Cash and the number of shares are not touched by that.

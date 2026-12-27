@@ -481,9 +481,8 @@ fn opened_since(id: &InstrumentId, ts_ns: i64, looked_ns: i64) -> bool {
 /// day is over.
 ///
 /// Every price since an order was placed is shown again each time. That is harmless: a price that
-/// did not reach a market, limit or stop order does not reach it the second time.
-// ponytail: a triggered stop-limit is stored as a limit, so a bar from before the trigger could
-// fill it here. Nothing can place one; store the time last checked before something can.
+/// did not reach a market, limit or stop order does not reach it the second time. A stop-limit whose stop
+/// was reached is a limit from then on, and the account leaves out the prices from before that.
 pub fn show_missed(
     paper: &mut PaperBackplane,
     missed: Missed,

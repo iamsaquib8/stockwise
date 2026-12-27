@@ -90,7 +90,8 @@ pub(crate) struct WaitingOrder {
     pub(crate) venue_order_id: String,
     pub(crate) currency: Currency,
     pub(crate) cost_model: CostModel,
-    /// Only a price from this time on may fill it: when it was placed or last amended.
+    /// Only a price from this time on may fill it: when it was placed or last amended, or when the stop of a
+    /// stop-limit was reached.
     pub(crate) eligible_ns: i64,
     /// [`session_day`] of the first price that could have filled it. A `Day` order ends with it.
     pub(crate) first_day: Option<i64>,
@@ -842,7 +843,12 @@ impl SimBroker {
                 let day = session_day(&order.order.instrument, first_ts_ns);
                 order.first_day.get_or_insert(day);
                 let times = (s.now_ns, s.opened_ns);
+                let was = order.order.order_type;
                 waits[n] = self.meet(order, &mut s.seen, times, &mut s.executions);
+                // Its limit counts from now on, and a paper order is shown the prices from before again.
+                if matches!(was, OrderType::StopLimit { .. }) && order.order.order_type != was {
+                    order.eligible_ns = order.eligible_ns.max(s.event.ts_ns());
+                }
             }
         }
         let mut waits = waits.into_iter();
@@ -1382,9 +1388,14 @@ impl SimBroker {
                 out.push(ExecutionEvent::Cancelled { client_order_id });
                 return false;
             }
-            Ok(Match::Rest(order_type)) => {
-                order.order.order_type = order_type;
-                return true;
+            Ok(Match::Rest(rests_as)) => {
+                order.order.order_type = rests_as;
+                // The stop of a stop-limit was reached, but not its limit. A halt ends it as if it had filled.
+                let reached = rests_as != order_type;
+                return match reached.then(|| self.halts(order)).flatten() {
+                    Some(why) => self.stop_adding(order, &Blocked::Halted(why), out),
+                    None => true,
+                };
             }
             Err(e) => {
                 self.reject(&client_order_id, &e.to_string(), out);

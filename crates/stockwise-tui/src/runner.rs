@@ -1145,9 +1145,15 @@ fn submit_order(
         }
         Ok(ExecutionEvent::Accepted { venue_order_id, .. }) => {
             state.status_line = if let Some(stop) = stop_px {
-                format!(
-                    "WAITING: {venue_order_id} trades once the price is at the stop of {stop}{assumed}"
-                )
+                let then = match limit_px {
+                    Some(limit) => {
+                        format!(
+                            "waits for the stop of {stop}, then for {limit} or better, so it may not fill"
+                        )
+                    }
+                    None => format!("trades once the price is at the stop of {stop}"),
+                };
+                format!("WAITING: {venue_order_id} {then}{assumed}")
             } else if trades {
                 format!(
                     "WAITING: {venue_order_id} is off the price of {reference_price}; it fills once the price reaches it{assumed}"
@@ -1164,8 +1170,11 @@ fn submit_order(
             // Another program can have changed the account, which may be the reason.
             let _ = sync_paper_state(state, paper);
             state.status_line = format!("{REJECTED}{reason}");
-            let split = state.order_ticket.as_ref().is_some_and(|t| t.unread_split);
-            let go_on = if split { ". Enter to go on" } else { "" };
+            let split = state.order_ticket.as_ref().filter(|t| t.unread_split);
+            let go_on = split.map_or(String::new(), |ticket| match ticket.old_prices() {
+                prices if prices.is_empty() => ". Enter to go on".into(),
+                prices => format!(". Check{prices} too. Enter to go on"),
+            });
             set_ticket_error(state, format!("Rejected: {reason}{go_on}"));
         }
         Ok(ExecutionEvent::Cancelled { client_order_id }) => {
@@ -1668,6 +1677,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_with_a_limit_is_not_said_to_trade_at_the_stop() {
+        for (limit, said) in [
+            (None, "trades once the price is at the stop of 90"),
+            (
+                Some(dec!(80)),
+                "waits for the stop of 90, then for 80 or better, so it may not fill",
+            ),
+        ] {
+            let (mut state, mut paper) = quoted("NVDA", &["USD"]);
+            let prices = (limit, Some(dec!(90)));
+            let nvda = "NVDA".to_string();
+            submit_order(
+                &mut state,
+                &mut paper,
+                &LIMITS,
+                nvda,
+                Side::Sell,
+                dec!(1),
+                prices,
+                1,
+            );
+            let line = &state.status_line;
+            assert!(
+                line.starts_with("WAITING: ") && line.contains(said),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn a_waiting_order_is_quoted_and_fills_on_a_later_price() {
         let (mut state, mut paper) = quoted("NVDA", &["USD"]);
         let (qty, limit) = (dec!(1), Some(dec!(90)));
@@ -2079,7 +2118,8 @@ mod tests {
         command.book_split(&split, state.now_ns).unwrap();
 
         state.open_order_ticket();
-        state.order_ticket.as_mut().unwrap().qty = "10".into();
+        let ticket = state.order_ticket.as_mut().unwrap();
+        (ticket.qty, ticket.limit, ticket.stop) = ("10".into(), "80".into(), "90".into());
         let mut sell = |state: &mut DeskState, qty| {
             let symbol = "AAPL".to_string();
             handle_submit_order(state, &mut paper, &LIMITS, symbol, Side::Sell, qty, None, 1);
@@ -2091,7 +2131,11 @@ mod tests {
             state.status_line
         );
         let error = state.order_ticket.as_ref().unwrap().error.clone();
-        assert!(error.unwrap().contains("you hold 1"));
+        let error = error.unwrap();
+        assert!(error.contains("you hold 1"));
+        // Its prices are for an old share, too.
+        let prices = "Check the limit of 80 and the stop of 90 too. Enter to go on";
+        assert!(error.ends_with(prices), "{error}");
         // Enter once more, before anybody has read that, sends nothing, and neither does what was typed.
         let press = |state: &mut DeskState, code| {
             state.handle_key(ratatui::crossterm::event::KeyEvent::from(code))
