@@ -101,10 +101,10 @@ fn order(paper: &mut PaperBackplane, symbol: &str, client_order_id: &str, at_ns:
         order_type: OrderType::Market,
         tif: TimeInForce::Gtc,
     };
-    let (free, none) = (CostModel::none(), BTreeMap::new());
     let (price, risk) = (px(dec!(100)), WorkspaceConfig::default().risk);
+    let (free, marks) = (CostModel::none(), BTreeMap::from([(id("OLD.NS"), price)]));
     paper
-        .submit_for_next_price(&order, price, Currency::INR, &free, &risk, &none, at_ns)
+        .submit_for_next_price(&order, price, Currency::INR, &free, &risk, &marks, at_ns)
         .unwrap();
 }
 
