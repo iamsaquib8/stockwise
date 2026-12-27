@@ -25,6 +25,11 @@ skill. Below 0.95 say that it is no proof. With `cpcv`, `walkforward` and
 `monte_carlo`, the results `cpcv`, `walk_forward_choice` and `monte_carlo_first_pct`
 count all strategies together. The best of a few is not a recommendation.
 
+`tested_before` counts the other `settings` that were tested on the same symbols
+before, by the user or by you, and gives the `deflated_sharpe` for all `tries`. When
+`settings` is not 0, say both with the result. It is missing when the user turned the
+list off. `stockwise tested` shows the list.
+
 `compare_paper_run` tests a strategy that `stockwise run` has traded on paper over the
 same days, with the same settings, and lists the trades that only one of them made. Give
 it the strategy as the user gave it to `run`. When `too_few_trades` is set, say it before

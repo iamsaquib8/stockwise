@@ -238,6 +238,22 @@ impl TomlStrategySpec {
         Ok(self)
     }
 
+    /// The size of each buy in a few words, the same for `"25%"` and `"25.0%"`.
+    #[must_use]
+    pub fn size_label(&self) -> String {
+        if self.kind == StrategyKind::Rebalance {
+            return "by weights".into();
+        }
+        match self.sizing() {
+            Ok((_, Some(SizeRule::Equity(pct)))) => format!("{}% of the account", pct.normalize()),
+            Ok((_, Some(SizeRule::Risk { risk_pct, .. }))) => {
+                format!("{}% of the account at risk", risk_pct.normalize())
+            }
+            Ok((qty, None)) => qty.as_decimal().normalize().to_string(),
+            Err(why) => why.to_string(),
+        }
+    }
+
     /// Fail when `limits` would refuse every order of this size.
     pub fn check_limits(&self, limits: &RiskLimits) -> Result<(), EngineError> {
         let max = limits.max_position_weight_pct;

@@ -284,6 +284,8 @@ pub struct WorkspaceConfig {
     pub broker_holdings: bool,
     /// Whether AI apps may prepare orders for the user's Alpaca practice account.
     pub practice_orders: PracticeOrders,
+    /// Whether finished backtests are noted in the log that later ones count.
+    pub test_log: bool,
 }
 
 /// `[practice_orders]`: practice accounts that a person can send a prepared order to. None has real
@@ -337,6 +339,7 @@ impl Default for WorkspaceConfig {
             broker_quotes: false,
             broker_holdings: false,
             practice_orders: PracticeOrders::default(),
+            test_log: true,
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -535,6 +538,7 @@ impl WorkspaceConfig {
             broker_holdings: openalgo.as_ref().is_some_and(|o| o.holdings),
             openalgo_url: openalgo.map(|o| o.url),
             practice_orders: raw.practice_orders,
+            test_log: raw.test_log.unwrap_or(defaults.test_log),
         })
     }
 
@@ -664,6 +668,7 @@ struct RawWorkspaceConfig {
     brokers: Option<RawBrokers>,
     #[serde(default)]
     practice_orders: PracticeOrders,
+    test_log: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

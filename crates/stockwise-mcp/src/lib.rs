@@ -15,6 +15,7 @@ mod sessions;
 pub mod staged;
 mod strategy_file;
 mod streams;
+mod tested;
 mod tool_error;
 
 pub use connect::{

@@ -52,7 +52,7 @@ pub(super) fn human(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Stri
 
 /// `start`, then `text` wrapped under its own first word. Line breaks and other control characters
 /// in `text`, such as in the name of a strategy, count as spaces.
-pub(super) fn wrapped(start: &str, text: &str) -> String {
+pub(in crate::cli) fn wrapped(start: &str, text: &str) -> String {
     let indent = start.chars().count();
     let mut out = start.to_string();
     let mut used = indent;
@@ -623,7 +623,7 @@ pub(super) fn csv(rows: &[Row]) -> String {
     out
 }
 
-pub(super) fn csv_line(values: &[Value]) -> String {
+pub(in crate::cli) fn csv_line(values: &[Value]) -> String {
     let cells = values.iter().map(|value| match value {
         Value::Null => String::new(),
         Value::String(text) => csv_escape(text),

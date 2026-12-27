@@ -414,6 +414,7 @@ impl Ollama {
                 kill_switch_armed: true,
             },
             risk_source: None,
+            test_log: None,
             allow_short: false,
             router: None,
         })

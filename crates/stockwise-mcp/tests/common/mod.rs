@@ -44,6 +44,7 @@ pub fn offline(dir: &TempDir) -> McpContext {
             kill_switch_armed: false,
         },
         risk_source: None,
+        test_log: None,
         allow_short: false,
         router: None,
     }

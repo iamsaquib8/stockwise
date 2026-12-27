@@ -75,7 +75,8 @@ to test a `rebalance` file ([baskets](backtesting.md#baskets)). `size` sets the 
 report for each, without its fills, and says how far luck explains the best one. The checks for luck count
 all strategies together.
 
-The numbers are those of `stockwise backtest` for the same strategies, symbols, dates and settings. These
+The numbers are those of `stockwise backtest` for the same strategies, symbols, dates and settings. Each test goes
+into [the list of your backtests](commands.md#tested), and later tests count it. These
 differences are left:
 
 - With too few days for `walkforward`, the answer says so and has the rest of the test.

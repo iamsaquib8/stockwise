@@ -20,6 +20,7 @@ use clap::{ArgGroup, Args, Subcommand};
 use list::Wanted;
 pub(super) use log::log_path;
 use log::{IS_OTHER_PERIOD, NOT_ASKED, keep, leave_out};
+pub(super) use output::{csv_line, wrapped};
 use prices::{Prices, is_weekend, load};
 use std::path::PathBuf;
 use std::slice::from_ref;

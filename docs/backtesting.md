@@ -301,11 +301,29 @@ earlier bars, so without `--from` it can be later than in a test of one strategy
 | `--monte-carlo <N>` | Draws the same bars for all, and shows how often each strategy came first |
 | `--cpcv` | Puts the nearby settings of all strategies in one list. The overfitting figure and the deflated Sharpe count every one of them |
 
-It counts only what is in this command. Strategies you tried before and left out count too, but only you
-know them.
+This table counts only what is in the command. The tests you made before are counted
+[apart from it](#what-you-tested-before).
 
 Each strategy needs its own `name`. `--size` sets the size of all of them, so it does not work with a basket.
 `--report` saves one strategy only. In `--json`, `strategies` holds the full result of each.
+
+### What you tested before
+
+Try thirty settings on thirty evenings, and the best of them looks good by luck, just as if you had compared
+them in one command. So StockWise keeps a list of your backtests, and a new one says how many **other settings**
+you tested before on the same symbols and an overlapping period. It also gives the deflated Sharpe ratio for all of
+these tries. `stockwise tested` [shows the list](commands.md#tested).
+
+- **The same settings again count once.** Other rules, another size or another bar size make another try. Other
+  costs, dividends or a new name do not.
+- **The symbols have to be the same ones.** A test on `AAPL` does not count for one on `AAPL,MSFT`.
+- **Tests by an AI app count too**, when it uses the same data folder.
+- **It does not know everything.** Tests made on another computer or with another program are missing. So are the
+  nearby settings that `--cpcv` tried, which its own figures count.
+- **The figure is left out** when the strategy did not trade, or when all other tests have one-minute bars and this
+  one does not, or the reverse.
+
+It only counts. Nothing looks for better settings.
 
 ## The trap of today's list
 

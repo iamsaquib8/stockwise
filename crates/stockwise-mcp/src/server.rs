@@ -12,6 +12,7 @@ use crate::paper_run::RunComparer;
 use crate::sessions::{self, Calls, HttpSessions};
 use crate::staged::Store;
 use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
+use crate::tested::Finished;
 use crate::tool_error::{plain, saying, whole};
 use anyhow::{Context, Result};
 use rmcp::model::{
@@ -36,7 +37,8 @@ use std::time::Instant;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
     Candidate, CostModel, DividendSet, FillModel, FillTiming, MonteCarloSummary, PaperBackplane,
-    PriceList, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
+    PriceList, ReplayConfig, ReplayResult, StrategyKind, TestCommand, TestLog, TomlStrategySpec,
+    WalkForwardReport,
     benchmark::{Assessment, assess, covers_window, is_crypto, market_index, total_return_index},
     cold_symbols, compare_candidates, lead_bars, monte_carlo_bootstrap, period_count,
     resolve_strategy_spec, run_cpcv_all, run_replay_after, run_walk_forward, split_warmup,
@@ -103,6 +105,8 @@ pub struct McpContext {
     pub risk_limits: RiskLimits,
     /// Reads the limits again for each paper order and backtest (`None` keeps `risk_limits`).
     pub risk_source: Option<RiskSource>,
+    /// Where finished backtests are noted for later ones to count (`None` notes and counts nothing).
+    pub test_log: Option<TestLog>,
     /// Whether short selling is permitted in backtest replays.
     pub allow_short: bool,
     /// Optional live keyless market-data router (`None` keeps execution strictly offline).
@@ -749,7 +753,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "run_backtest",
-            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them, for one `symbol` or for several `symbols` in one account. To compare strategies, give all in one call with `compare_with`, not one call each: only then do the checks for luck count every try. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
+            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them, for one `symbol` or for several `symbols` in one account, and notes the test in the user's list of tests. To compare strategies, give all in one call with `compare_with`, not one call each: only then do the checks for luck count every try. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
             schema_obj(
                 json!({
                     "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or the path of a .toml strategy file (TOML v2); see list_strategies. A rebalance basket needs `symbols`." },
@@ -1845,7 +1849,7 @@ async fn tool_run_backtest(
         tested.push(one);
     }
 
-    let report = if compared {
+    let mut report = if compared {
         let candidates: Vec<Candidate<'_>> = tested
             .iter()
             .map(|one| Candidate {
@@ -1887,6 +1891,41 @@ async fn tool_run_backtest(
         report.insert("cpcv".into(), json!(cpcv));
         report
     };
+    if let Some(log) = &ctx.test_log {
+        let finished = Finished {
+            ids: &ids,
+            frame,
+            events: &events,
+            config: &cfg,
+            cold: if compared {
+                warmup.saturating_sub(period_count(&earlier))
+            } else {
+                0
+            },
+            options: TestCommand {
+                fill_timing: cfg.fill_timing,
+                fill_model,
+                dividends: count_dividends,
+                size: optional_str(args, "size").map(str::to_string),
+                walkforward,
+                cpcv,
+                monte_carlo: monte_carlo_iters.and_then(|n| u32::try_from(n).ok()),
+                ..TestCommand::default()
+            },
+            qty: optional_str(args, "qty"),
+        };
+        let all = specs.iter().zip(&names).zip(&tested);
+        let all: Vec<_> = all
+            .map(|((spec, name), one)| (spec, name.as_str(), &one.result, &one.assessment))
+            .collect();
+        // A backtest must not fail because of the log.
+        match crate::tested::note(log, &finished, &all) {
+            Ok(before) => {
+                report.insert("tested_before".into(), json!(before));
+            }
+            Err(why) => notes.push(format!("later backtests will not count this one: {why}")),
+        }
+    }
     let mut answer = to_object(&json!({
         "symbol": symbols,
         "resolution": if frame.is_built() { frame.name() } else { kind.as_str() },
@@ -2586,6 +2625,7 @@ mod tests {
                 kill_switch_armed: false,
             },
             risk_source: None,
+            test_log: None,
             allow_short: false,
             router: None,
         }

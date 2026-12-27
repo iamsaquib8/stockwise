@@ -12,6 +12,7 @@ use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbol_file::SymbolFile;
 use crate::cli::symbols;
+use crate::cli::tested;
 use crate::cli::{
     OutputFormat, VaultCommand, broker, csv_escape, output, own, paper, statusbar, vault_check,
 };
@@ -20,9 +21,9 @@ use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillTiming, ReplayConfig, TomlStrategySpec,
-    benchmark::assess, benchmark::is_crypto, cold_symbols, lead_bars, monte_carlo_bootstrap,
-    period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all, run_replay_after,
-    run_walk_forward, split_warmup,
+    benchmark::assess, benchmark::is_crypto, calendar::bars_per_year, cold_symbols, lead_bars,
+    monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all,
+    run_replay_after, run_walk_forward, split_warmup,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
 use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
@@ -668,21 +669,31 @@ async fn backtest(
         output.assessment.warnings.extend(about);
         outputs.push(output);
     }
-    let run = |spec| report::Run::new(args, ids, spec, replay_cfg.clone(), frame, &events);
+    let now = chrono::Utc::now().timestamp();
+    let yearly = bars_per_year(&events).sqrt();
+    let run = report::Run::new(args, ids, specs[0].clone(), replay_cfg, frame, &events);
+    let note = |outputs: &[BacktestOutput], cold| {
+        let scale = (cold, yearly);
+        let noted = || tested::note(&tested::log(), &specs, outputs, &run, scale, now);
+        cfg.test_log.then(noted).flatten()
+    };
     if !args.others.is_empty() {
         let cv = if args.cpcv {
-            let tried = run_cpcv_all(&specs, &earlier, &events, &replay_cfg);
+            let tried = run_cpcv_all(&specs, &earlier, &events, &run.config);
             Some(tried.context("cross-validation failed")?)
         } else {
             None
         };
-        let comparison = Comparison::new(outputs, warmup.saturating_sub(ready), cv);
-        return compare::emit(&comparison, &run(specs.swap_remove(0)), format);
+        let cold = warmup.saturating_sub(ready);
+        let before = note(&outputs, cold);
+        let mut comparison = Comparison::new(outputs, cold, cv);
+        comparison.tested_before = before;
+        return compare::emit(&comparison, &run, format);
     }
-    let (output, spec) = (outputs.swap_remove(0), specs.swap_remove(0));
-    let run = run(spec);
+    let before = note(&outputs, 0);
+    let mut output = outputs.swap_remove(0);
+    output.tested_before = before;
     report::emit(&output, &run, format)?;
-    let now = chrono::Utc::now().timestamp();
     last_test::save(&last_test::path(), &output, &run, now);
     Ok(())
 }
@@ -775,6 +786,7 @@ fn test_strategy(
         walk_forward: wf,
         monte_carlo: mc,
         cpcv: cv,
+        tested_before: None,
         assessment,
     })
 }
@@ -1010,6 +1022,7 @@ pub(super) fn mcp_context(
         charges: cfg.charges,
         risk_limits: cfg.risk,
         risk_source: Some(std::sync::Arc::new(move || risk.current())),
+        test_log: cfg.test_log.then(tested::log),
         allow_short: false,
         router,
     }

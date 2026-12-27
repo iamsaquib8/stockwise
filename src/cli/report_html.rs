@@ -394,6 +394,9 @@ fn refused_section(output: &BacktestOutput, run: &Run) -> String {
 
 fn checks_section(output: &BacktestOutput) -> String {
     let mut out = String::new();
+    if let Some(text) = (output.tested_before.as_ref()).and_then(report::tested_text) {
+        let _ = write!(out, "<p><b>Tested before:</b> {}</p>", esc(&text));
+    }
     if let Some(c) = &output.cpcv {
         let _ = write!(
             out,

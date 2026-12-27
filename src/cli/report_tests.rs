@@ -78,6 +78,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         bars: events.len(),
         unofficial_closes: Vec::new(),
         cpcv: run_cpcv(&spec, &[], &events, &config).ok(),
+        tested_before: None,
         result,
         walk_forward: None,
         monte_carlo: None,
@@ -536,8 +537,15 @@ fn every_format_says_the_source_and_the_last_bar() {
     assert_eq!(json["last_bar"], "2024-10-26");
     let csv = csv(&output);
     let mut rows = csv.lines();
-    assert!(rows.next().unwrap().ends_with(",source,last_bar"));
-    assert!(rows.next().unwrap().ends_with(",yahoo,2024-10-26"), "{csv}");
+    assert!(
+        rows.next()
+            .unwrap()
+            .ends_with(",source,last_bar,settings_tested_before,all_tries_dsr")
+    );
+    assert!(
+        rows.next().unwrap().ends_with(",yahoo,2024-10-26,,"),
+        "{csv}"
+    );
 }
 
 #[test]
@@ -615,6 +623,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         charges: stockwise_engine::PriceList::default(),
         risk_limits: limits,
         risk_source: None,
+        test_log: None,
         allow_short: false,
         router: None,
     });

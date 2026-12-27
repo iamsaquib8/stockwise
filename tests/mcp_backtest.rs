@@ -660,3 +660,33 @@ fn bars_of_other_sizes_give_the_numbers_of_the_command() {
         assert!(tool.contains(why), "{tool}");
     }
 }
+
+#[test]
+fn tests_of_an_ai_app_and_of_the_command_count_together() {
+    let home = Home::new("log");
+    let mut server = Server::start(&home);
+    let options = json!({ "symbol": "AAPL", "qty": "3", "max_volume": "5%" });
+    let tool = server.backtest("breakout", options).unwrap();
+    assert_eq!(tool["tested_before"]["settings"], 0);
+    let cli = home.cli("sma-cross", "AAPL", &[]).unwrap();
+    assert_eq!(cli["tested_before"]["settings"], 1);
+    let both = json!({ "symbol": "AAPL", "compare_with": "rsi-reversion" });
+    let both = server.backtest("breakout", both).unwrap();
+    // `breakout` with another size is another try.
+    assert_eq!(both["tested_before"]["settings"], 2);
+    assert_eq!(both["tested_before"]["tries"], 4);
+
+    let list = home.command().args(["--json", "tested"]).output().unwrap();
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let tests = list["tests"].as_array().unwrap();
+    let by: Vec<&str> = tests.iter().map(|t| t["by"].as_str().unwrap()).collect();
+    assert_eq!(by, ["mcp", "mcp", "cli", "mcp"]);
+    // The command gives what the AI app got.
+    let command = tests[3]["command"].as_str().unwrap();
+    assert!(command.contains("--max-volume 5% --size 3"), "{command}");
+    let words = command.split(' ').skip(1);
+    let again = home.command().arg("--json").args(words).output().unwrap();
+    let again: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again["result"]["fills"], tool["fills"]);
+    assert_eq!(again["result"]["final_equity"], tool["final_equity"]);
+}

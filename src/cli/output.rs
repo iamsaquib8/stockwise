@@ -216,6 +216,7 @@ mod tests {
         ("vault check", "json, csv"),
         ("vault export", "json, csv (selects the file format)"),
         ("backtest", "json, csv"),
+        ("tested", "json, csv"),
         ("signal check", "json, csv"),
         ("signal list", "json, csv"),
         ("signal score", "json, csv (one row per signal)"),
@@ -370,6 +371,7 @@ mod tests {
                 run_walk_forward(&events, 0, 150, 60, 60, &cfg, |_| Ok(strategy())).unwrap(),
             ),
             cpcv: Some(run_cpcv(&spec, &[], &events, &cfg).unwrap()),
+            tested_before: None,
             assessment: assess(&result, &events, &cfg, Ok(bars()), 30, 0, Vec::new()).unwrap(),
             result,
         }
