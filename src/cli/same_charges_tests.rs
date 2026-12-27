@@ -666,6 +666,31 @@ async fn a_stop_order_waits_and_fills_at_the_real_price() {
             assert!(err.to_string().contains(why), "{err:#}");
         }
     }
+    // It would wait, and intraday charges are for one day.
+    for dry_run in [true, false] {
+        let (format, prices) = (
+            OutputFormat::Json,
+            paper::Prices {
+                limit: None,
+                stop: Some("950"),
+            },
+        );
+        let (feed, file) = (desk.feed.clone(), desk.file(db));
+        let sent = paper::order_at(
+            feed,
+            file,
+            &desk.cfg,
+            Side::Sell,
+            INFY,
+            "10",
+            prices,
+            dry_run,
+            true,
+            format,
+        );
+        let err = sent.await.unwrap_err();
+        assert!(format!("{err:#}").contains("intraday"), "{err:#}");
+    }
     let shown = send(Side::Sell, "950", None, true).await.unwrap().unwrap();
     assert_eq!((shown.stop.as_deref(), shown.limit), (Some("950"), None));
     // At the stop, with 5 basis points of slippage.

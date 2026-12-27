@@ -5,7 +5,7 @@ use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_engine::fill::{order_type_of, stop_mistake};
-use stockwise_engine::{CostModel, PaperBackplane, QuoteDate, SplitOutcome};
+use stockwise_engine::{CostModel, OrderSize, PaperBackplane, QuoteDate, SplitOutcome};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
     Price, Qty, RiskLimits, SessionState, Side, Split, SplitRatio, Tick, TimeInForce,
@@ -40,6 +40,18 @@ impl Account {
 
     /// Place an order that waits, in a program of its own.
     fn send(&self, id: &str, side: Side, qty: Decimal, order_type: OrderType, at_ns: i64) {
+        self.send_at(&CostModel::none(), id, side, qty, order_type, at_ns);
+    }
+
+    fn send_at(
+        &self,
+        costs: &CostModel,
+        id: &str,
+        side: Side,
+        qty: Decimal,
+        order_type: OrderType,
+        at_ns: i64,
+    ) {
         let order = OrderIntent::Submit {
             client_order_id: id.into(),
             instrument: infy(),
@@ -48,13 +60,13 @@ impl Account {
             order_type,
             tif: TimeInForce::Gtc,
         };
-        let (free, last) = (CostModel::none(), px(dec!(1100)));
+        let last = px(dec!(1100));
         let marks = BTreeMap::from([(infy(), last)]);
         let sent = self.open().submit_for_next_price(
             &order,
             last,
             Currency::INR,
-            &free,
+            costs,
             &risk(),
             &marks,
             at_ns,
@@ -66,17 +78,26 @@ impl Account {
     }
 
     /// Show a price to the waiting orders, after a restart.
-    fn see(&self, event: &MarketEvent, at_ns: i64) -> Vec<ExecutionEvent> {
+    fn see_within(
+        &self,
+        limits: &RiskLimits,
+        event: &MarketEvent,
+        at_ns: i64,
+    ) -> Vec<ExecutionEvent> {
         let mut paper = self.open();
         let marks = BTreeMap::from([(infy(), px(dec!(1100)))]);
         if let MarketEvent::Tick(tick) = event {
             let date = QuoteDate::of(tick, None, at_ns);
             paper.set_quote_dates(&BTreeMap::from([(infy(), date)]));
         }
-        paper.on_market(event, &risk(), &marks, at_ns).unwrap()
+        paper.on_market(event, limits, &marks, at_ns).unwrap()
     }
 
     fn tick(&self, price: Decimal, at_ns: i64) -> Vec<ExecutionEvent> {
+        self.tick_within(&risk(), price, at_ns)
+    }
+
+    fn tick_within(&self, limits: &RiskLimits, price: Decimal, at_ns: i64) -> Vec<ExecutionEvent> {
         let tick = Tick {
             instrument: infy(),
             ts_ns: at_ns,
@@ -86,24 +107,16 @@ impl Account {
             ask: None,
             session: SessionState::Regular,
         };
-        self.see(&MarketEvent::Tick(tick), at_ns)
+        self.see_within(limits, &MarketEvent::Tick(tick), at_ns)
     }
 
     /// A day of trading: open, high, low and close.
-    fn day(&self, n: i64, [open, high, low, close]: [i64; 4]) -> Vec<ExecutionEvent> {
-        let open_ts_ns = MONDAY + n * DAY_NS - 5 * HOUR_NS / 4;
-        let close_ts_ns = open_ts_ns + 25 * HOUR_NS / 4 - 1;
-        let bar = Bar {
-            instrument: infy(),
-            open_ts_ns,
-            close_ts_ns,
-            open: px(open.into()),
-            high: px(high.into()),
-            low: px(low.into()),
-            close: px(close.into()),
-            volume: dec!(1000000),
-        };
-        self.see(&MarketEvent::Bar(bar), close_ts_ns)
+    fn day(&self, n: i64, prices: [i64; 4]) -> Vec<ExecutionEvent> {
+        self.day_within(&risk(), &day(n, prices, dec!(1000000)))
+    }
+
+    fn day_within(&self, limits: &RiskLimits, bar: &Bar) -> Vec<ExecutionEvent> {
+        self.see_within(limits, &MarketEvent::Bar(bar.clone()), bar.close_ts_ns)
     }
 
     fn held(&self) -> Decimal {
@@ -121,6 +134,21 @@ impl Account {
 impl Drop for Account {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn day(n: i64, prices: [i64; 4], volume: Decimal) -> Bar {
+    let open_ts_ns = MONDAY + n * DAY_NS - 5 * HOUR_NS / 4;
+    let [open, high, low, close] = prices.map(|price| px(price.into()));
+    Bar {
+        instrument: infy(),
+        open_ts_ns,
+        close_ts_ns: open_ts_ns + 25 * HOUR_NS / 4 - 1,
+        open,
+        high,
+        low,
+        close,
+        volume,
     }
 }
 
@@ -287,4 +315,81 @@ fn a_stop_that_makes_no_sense_is_explained() {
     for order_type in [OrderType::Market, order_type_of(Some(last), None)] {
         assert_eq!(stop_mistake(order_type, Side::Sell, last), None);
     }
+}
+
+/// The kill switch and the loss of the day stop what adds risk. A stop that closes a holding takes risk away.
+#[test]
+fn a_stop_that_closes_a_holding_passes_the_kill_switch_and_the_daily_loss() {
+    let armed = RiskLimits {
+        kill_switch_armed: true,
+        ..risk()
+    };
+    // Ten shares that fell from 1100 to 1000 lost 1,000.
+    let lost = RiskLimits {
+        max_daily_loss: dec!(500),
+        ..risk()
+    };
+    for (tag, limits, buys) in [("armed", armed, 0), ("lost", lost, 0), ("free", risk(), 1)] {
+        let account = Account::new(tag);
+        account.send("sell", Side::Sell, dec!(10), stop(dec!(1050)), MONDAY + 1);
+        account.send("buy-2", Side::Buy, dec!(1), stop(dec!(1150)), MONDAY + 2);
+        // On one day, so the loss of the sale counts when the price has risen to the other stop.
+        let events = account.tick_within(&limits, dec!(1000), MONDAY + HOUR_NS);
+        let fill = filled(&events);
+        assert_eq!(
+            (fill.fill_qty.as_decimal(), fill.fill_price),
+            (dec!(10), px(dec!(1000))),
+            "{tag}"
+        );
+        let events = account.tick_within(&limits, dec!(1160), MONDAY + 2 * HOUR_NS);
+        match &events[..] {
+            [ExecutionEvent::Filled(_)] => assert_eq!(buys, 1, "{tag}"),
+            [ExecutionEvent::Cancelled { .. }] => assert_eq!(buys, 0, "{tag}"),
+            other => panic!("{tag}: {other:?}"),
+        }
+        assert_eq!(account.held(), Decimal::from(buys), "{tag}");
+        assert!(account.waiting().is_empty(), "{tag}");
+    }
+}
+
+/// One placed by hand is not cut by the volume. It pays for its size, after a split as before it.
+#[test]
+fn a_stop_fills_whole_on_a_day_with_little_volume_and_pays_for_its_size() {
+    let earlier: Vec<Bar> = (-30..-5)
+        .map(|n| {
+            let close = if n % 2 == 0 { 1100 } else { 1078 };
+            day(n, [1090, 1105, 1070, close], dec!(1000))
+        })
+        .collect();
+    let costs = CostModel {
+        size: OrderSize::from_bars(&earlier),
+        ..CostModel::none()
+    };
+    let mut paid = Vec::new();
+    for split in [false, true] {
+        let account = Account::new(&format!("volume-{split}"));
+        let (sell, ten) = (Side::Sell, dec!(10));
+        account.send_at(&costs, "stop", sell, ten, stop(dec!(1050)), MONDAY + 1);
+        let (prices, qty) = if split {
+            let split = Split {
+                instrument: infy(),
+                ex_ns: MONDAY + DAY_NS - 5 * HOUR_NS / 4,
+                ratio: SplitRatio::try_new(dec!(2), dec!(1)),
+            };
+            let booked = account.open().book_split(&split, MONDAY + DAY_NS);
+            assert!(matches!(booked, Ok(SplitOutcome::Booked(_))), "{booked:?}");
+            ([500, 505, 490, 500], dec!(20))
+        } else {
+            ([1000, 1010, 980, 1000], ten)
+        };
+        // Three shares were traded on the whole day.
+        let events = account.day_within(&risk(), &day(1, prices, dec!(3)));
+        let fill = filled(&events);
+        assert_eq!(fill.fill_qty.as_decimal(), qty);
+        assert!(account.waiting().is_empty());
+        paid.push(fill.fill_price.as_decimal() * qty);
+    }
+    // Less than ten shares at the open of 1000.
+    assert!(paid[0] < dec!(9990) && paid[0] > dec!(9900), "{paid:?}");
+    assert!((paid[0] - paid[1]).abs() < dec!(0.1), "{paid:?}");
 }

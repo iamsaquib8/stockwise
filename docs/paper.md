@@ -81,6 +81,11 @@ stockwise order buy INFY.NS 10 --stop 1150
   goes on waiting at the limit, so it may not protect you.
 - **It waits until you cancel it**, also over days, a restart and a split, which moves the stop with the shares. A
   `--limit` order without a stop ends with the day.
+- **It fills whole**, like every order that you place yourself, also on a day with little volume. A large one
+  [pays for its size](#the-size-of-an-order). A real order could sell in parts and at worse prices.
+- **The kill switch and the daily loss limit** do not hold back a stop that closes a holding. A stop to buy is cancelled if
+  one of them is on when the price is there.
+- **Charges and the usual volume** are those of the day on which you placed it, also when it fills weeks later.
 - **Somebody has to look.** The stop is checked while `run` or the desk is on and with each `order` command.
   - **A program that is on** sells at the first price that it sees at or below the stop. When the price falls fast, that is
     a little worse than the stop, as at a broker.

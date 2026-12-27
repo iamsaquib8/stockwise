@@ -126,3 +126,25 @@ async fn a_stop_that_is_not_reached_waits_in_both() {
         assert_eq!(db.open().open_orders().unwrap().len(), 1, "once: {once}");
     }
 }
+
+/// Nobody placed it for a part, so a day on which hardly a share was traded sells all of it, in both.
+#[tokio::test(start_paused = true)]
+async fn a_stop_reached_on_a_day_with_little_volume_sells_everything() {
+    for once in [false, true] {
+        let mut bars = days([100, 101, 80, 82]);
+        bars[10].volume = dec!(3);
+        let db = Db::new(&format!("stop-volume-{once}"));
+        account(&db, &bars);
+        let mut session = Session1::daily(&bars);
+        if once {
+            let nights: Vec<_> = (6..14).map(|n| after(&bars, n)).collect();
+            evenings(&db, &mut session, IDLE, &nights).await;
+        } else {
+            start(&db, &session, IDLE, after(&bars, 5), after(&bars, 13)).await;
+        }
+        let fills = db.fills();
+        assert_eq!(fills.len(), 2, "once: {once}: {fills:?}");
+        assert_eq!(fills[1].fill_qty, Qty::new(dec!(10)), "once: {once}");
+        assert!(db.open().open_orders().unwrap().is_empty());
+    }
+}
