@@ -1,11 +1,16 @@
 //! Checks the arguments of a tool call against the tool's own schema. The protocol library does
 //! not, and an argument dropped in silence can turn a limit order into a market order.
 
+use crate::ToolError;
 use rmcp::model::Tool;
 use serde_json::{Map, Value};
 
 /// Refuse unknown arguments and wrong types. Ranges and formats are left to the tool.
-pub(crate) fn check(tools: &[Tool], tool: &str, args: &Map<String, Value>) -> Result<(), String> {
+pub(crate) fn check(
+    tools: &[Tool],
+    tool: &str,
+    args: &Map<String, Value>,
+) -> Result<(), ToolError> {
     let Some(tool) = tools.iter().find(|t| t.name == tool) else {
         return Ok(());
     };
@@ -22,15 +27,18 @@ pub(crate) fn check(tools: &[Tool], tool: &str, args: &Map<String, Value>) -> Re
     };
     for (key, value) in args {
         let Some(property) = known.and_then(|known| known.get(key)) else {
-            return Err(format!("unknown argument `{key}`: {}", allowed()));
+            return Err(ToolError::invalid(format!(
+                "unknown argument `{key}`: {}",
+                allowed()
+            )));
         };
         let wrong = match property["type"].as_str() {
             Some("string") => match value.as_str() {
                 Some(text) if text.trim().is_empty() => {
-                    return Err(format!(
+                    return Err(ToolError::invalid(format!(
                         "argument `{key}` is empty; leave it out if you do not need it: {}",
                         allowed()
-                    ));
+                    )));
                 }
                 Some(_) => None,
                 // A JSON number has been through binary floating point by now.
@@ -41,10 +49,10 @@ pub(crate) fn check(tools: &[Tool], tool: &str, args: &Map<String, Value>) -> Re
             _ => None,
         };
         if let Some(wanted) = wrong {
-            return Err(format!(
+            return Err(ToolError::invalid(format!(
                 "argument `{key}` must be {wanted}, got {value}; leave it out if you do not need it: {}",
                 allowed()
-            ));
+            )));
         }
     }
     Ok(())

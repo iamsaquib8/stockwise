@@ -33,8 +33,12 @@ async fn main() -> ExitCode {
         }
         Err(err) => err.exit(),
     };
+    cli::deprecated::warn(&args, false);
     match cli::dispatch(&args).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            cli::deprecated::warn(&args, true);
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             if args.json {
                 eprintln!("{}", cli::error::json_error(&err));

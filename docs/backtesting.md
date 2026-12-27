@@ -37,6 +37,7 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | Key | For | Meaning |
 |---|---|---|
 | `name`, `kind` | all | Required, with one [size](#size) key (baskets use weights). `kind` is `sma_cross`, `rsi_reversion`, `breakout`, `rules` or `rebalance` |
+| `format_version` | all | Optional, always `1` for now. See [version numbers](stability.md#version-numbers) |
 | `fast`, `slow` | `sma_cross` | Window lengths, `fast < slow` |
 | `period`, `oversold`, `overbought` | `rsi_reversion` | RSI window and thresholds |
 | `lookback` | `breakout` | Channel length |
