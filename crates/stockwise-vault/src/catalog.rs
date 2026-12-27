@@ -1039,9 +1039,19 @@ fn read_segment_header_scales(
 }
 
 pub(crate) fn sqlite_err(context: String, err: rusqlite::Error) -> VaultError {
+    let damaged = matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    );
+    let hint = if damaged {
+        ". The list of the saved prices, `catalog.db` in the vault folder, is damaged. Move it to another folder; prices \
+         are then downloaded again when they are needed"
+    } else {
+        ""
+    };
     VaultError::Sqlite {
         context,
-        message: err.to_string(),
+        message: format!("{err}{hint}"),
     }
 }
 
@@ -1077,6 +1087,17 @@ mod tests {
             byte_len: 592,
             updated_at_ns: 9_999,
         }
+    }
+
+    #[test]
+    fn a_damaged_catalog_says_what_to_do() {
+        let folder = std::env::temp_dir().join(format!("stockwise-catalog-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("catalog.db");
+        std::fs::write(&path, "no database, but longer than nothing").unwrap();
+        let err = Catalog::open(&path).err().unwrap().to_string();
+        assert!(err.contains("Move it to another folder"), "{err}");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

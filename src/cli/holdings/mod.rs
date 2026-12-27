@@ -207,8 +207,11 @@ fn load(folder: &Path, broker: Broker) -> Result<Option<Snapshot>> {
 /// The imported trades of each broker that has any, oldest first.
 pub(super) fn saved_trades(folder: &Path) -> Result<Vec<(Broker, Vec<trades::Trade>)>> {
     let mut all = Vec::new();
+    let known = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
     for &broker in Broker::value_variants() {
-        let trades = trades::saved(folder, broker)?;
+        let mut trades = trades::saved(folder, broker)?;
+        // The holdings can have been imported after them.
+        trades::name_shares(&mut trades, &known);
         if !trades.is_empty() {
             all.push((broker, trades));
         }
@@ -287,6 +290,13 @@ async fn look(
         Ok(read) => read,
         Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
     };
+    let today = trades::india(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX));
+    if let Some(day) = read.as_of.filter(|day| *day > today) {
+        bail_invalid!(
+            "cannot use `{}`: it says that it is from {day}, which is in the future",
+            file.display()
+        );
+    }
     let old = load(folder, broker)?;
     if let Some(saved) = old.as_ref().and_then(|s| s.as_of)
         && read.as_of.is_none_or(|new| new < saved)
