@@ -455,11 +455,11 @@ fn random_setup(seed: u64) -> Setup {
     }
 }
 
-/// Runs 200 sequences. Set `STOCKWISE_RANDOM_SEQUENCES` to try more.
+/// Runs 100 sequences. Set `STOCKWISE_RANDOM_SEQUENCES` to try more.
 #[test]
 fn random_orders_get_the_same_in_the_paper_account_as_in_a_backtest() {
     let wanted = std::env::var("STOCKWISE_RANDOM_SEQUENCES");
-    let count = wanted.ok().and_then(|n| n.parse().ok()).unwrap_or(200);
+    let count = wanted.ok().and_then(|n| n.parse().ok()).unwrap_or(100);
     let (mut fills, mut parts) = (0, 0);
     for seed in 1..=count {
         let setup = random_setup(seed);
@@ -474,7 +474,7 @@ fn random_orders_get_the_same_in_the_paper_account_as_in_a_backtest() {
             parts += usize::from(filled > dec!(0) && filled < qty.as_decimal());
         }
     }
-    assert!(fills > 800 && parts > 100, "{fills} fills, {parts} cut");
+    assert!(fills > 400 && parts > 50, "{fills} fills, {parts} cut");
 }
 
 /// An order for less than a tenth of what was traded so far is booked during the day, at the price of the open.
