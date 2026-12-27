@@ -10,6 +10,7 @@ mod paper_run;
 mod quote;
 mod ranges;
 mod read_only;
+pub mod real;
 mod resources;
 pub mod runs;
 pub mod server;
@@ -26,6 +27,7 @@ pub use connect::{
 };
 pub use orders::{Notes, Order, Outcome, SPLIT_IN_PREVIEW, ScratchLedger, preview_order};
 pub use paper_run::{CompareRun, Compared, RunComparer};
+pub use real::{AskReal, RealShares};
 pub use server::{
     DISCLAIMER, McpContext, RiskSource, StockWiseMcpServer, TOOL_NAMES, all_tools, serve_http,
     serve_stdio,

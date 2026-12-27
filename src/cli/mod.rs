@@ -28,6 +28,7 @@ mod pause;
 mod portfolio;
 mod practice_order;
 mod quotes;
+mod real_for_ai;
 mod record;
 mod references;
 mod rename;
@@ -1397,7 +1398,19 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             let watch = resolve_symbols(&cfg, cli.watch.as_deref())?;
             let config = cli.config.as_deref();
-            runtime::run_mcp(&cfg, config, &watch, &transport_norm, *port, *read_only).await
+            // Another program on the computer can use HTTP, so it never shows the user's real shares.
+            let real = (transport_norm == "stdio" && !read_only)
+                .then_some(used)
+                .flatten();
+            runtime::run_mcp(
+                &cfg,
+                (config, real),
+                &watch,
+                &transport_norm,
+                *port,
+                *read_only,
+            )
+            .await
         }
         Some(Command::Connect { .. } | Command::Folder { .. }) => {
             unreachable!("handled before loading config")

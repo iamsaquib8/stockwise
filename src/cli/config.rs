@@ -289,6 +289,17 @@ pub struct WorkspaceConfig {
     pub broker_holdings: bool,
     /// Whether AI apps may prepare orders for the user's Alpaca practice account.
     pub practice_orders: PracticeOrders,
+    /// What AI apps may read. Use [`Self::shows_real_holdings`].
+    pub ai_apps: AiApps,
+}
+
+/// `[ai_apps]`: what an AI app may read beside the paper account.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiApps {
+    /// The user's real holdings, dated trades and what they earned.
+    #[serde(default)]
+    pub real_holdings: bool,
 }
 
 /// `[practice_orders]`: practice accounts that a person can send a prepared order to. None has real
@@ -342,6 +353,7 @@ impl Default for WorkspaceConfig {
             broker_quotes: false,
             broker_holdings: false,
             practice_orders: PracticeOrders::default(),
+            ai_apps: AiApps::default(),
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -557,6 +569,7 @@ impl WorkspaceConfig {
             broker_holdings: openalgo.as_ref().is_some_and(|o| o.holdings),
             openalgo_url: openalgo.map(|o| o.url),
             practice_orders: raw.practice_orders,
+            ai_apps: raw.ai_apps,
         })
     }
 
@@ -572,9 +585,21 @@ impl WorkspaceConfig {
     /// only the one in the user's config folder counts, because a file in the folder a command runs
     /// in, or one named by `--config`, may have come from somebody else.
     pub(super) fn account_webhook(&self, used: Option<&Path>) -> Option<String> {
+        self.alert_webhook().filter(|_| Self::is_own(used))
+    }
+
+    /// Whether `used` is the settings file in the user's config folder.
+    fn is_own(used: Option<&Path>) -> bool {
         let own = Self::default_config_paths().into_iter().nth(1);
-        let is_own = used.is_some_and(|used| own.is_some_and(|own| used == own));
-        self.alert_webhook().filter(|_| is_own)
+        used.is_some_and(|used| own.is_some_and(|own| used == own))
+    }
+
+    /// Whether AI apps may read the user's real shares by `used`, the settings file in use, as it is now. As
+    /// for [`Self::account_webhook`], only the file in the user's config folder counts. No when it cannot be
+    /// read.
+    pub(super) fn shows_real_holdings(used: &Path) -> bool {
+        Self::is_own(Some(used))
+            && Self::load_from_path(used).is_ok_and(|cfg| cfg.ai_apps.real_holdings)
     }
 
     /// Read and validate configuration from an explicit file path.
@@ -687,6 +712,8 @@ struct RawWorkspaceConfig {
     brokers: Option<RawBrokers>,
     #[serde(default)]
     practice_orders: PracticeOrders,
+    #[serde(default)]
+    ai_apps: AiApps,
 }
 
 #[derive(Debug, Deserialize)]
@@ -795,6 +822,32 @@ mod tests {
         ] {
             assert!(on(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn real_holdings_are_shown_to_ai_apps_only_by_a_line_in_the_users_own_file() {
+        let on = |text: &str| WorkspaceConfig::load_from_str(text).map(|c| c.ai_apps.real_holdings);
+        assert!(!WorkspaceConfig::default().ai_apps.real_holdings);
+        for off in ["", "[ai_apps]", "[ai_apps]\nreal_holdings = false"] {
+            assert!(!on(off).unwrap(), "{off}");
+        }
+        for bad in [
+            "[ai_apps]\nreal_holdings = \"yes\"",
+            "[ai_apps]\nholdings = true",
+        ] {
+            assert!(on(bad).is_err(), "{bad}");
+        }
+        let text = "[ai_apps]\nreal_holdings = true";
+        assert!(on(text).unwrap());
+        let folder = std::env::temp_dir().join(format!("sw-ai-apps-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let other = folder.join("config.toml");
+        std::fs::write(&other, text).unwrap();
+        assert!(
+            !WorkspaceConfig::shows_real_holdings(&other),
+            "from somebody else"
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

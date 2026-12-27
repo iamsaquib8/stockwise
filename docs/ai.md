@@ -149,7 +149,7 @@ the rule did on that share. Name the rule and the shares, or a group of your set
 answer. The order is that of the command and never the best record first.
 
 With a group, the app learns which shares you listed in it, and a name that is no group tells it the names of your groups.
-StockWise does not tell it which of these shares you really own.
+StockWise tells it which of these shares you really own only if you [allow that](#your-real-shares).
 
 **The answers are saved in your signal log**, once for each rule, share and day, as the command does. No tool changes or
 deletes a saved signal. The app can leave the saving out with `save`, for example when it only tries something. An app
@@ -175,6 +175,45 @@ and never over HTTP. The account has no real money. See
 Only you can send one, by typing a code that `stockwise order confirm` shows in your terminal. The assistant never
 gets that code. An assistant that can also run programs on your computer can start that command itself and read
 the code: nothing in StockWise can prevent that.
+
+### Your real shares
+
+An AI app sees your paper account and not your real shares. You can allow it to read those too, with this line in the
+`config.toml` of your settings folder (`stockwise folder` shows where that is):
+
+```toml
+[ai_apps]
+real_holdings = true
+```
+
+**Think before you add it. Your AI app, and the company behind it, then see:**
+
+- your current holdings, imported or typed under `[[lots]]`: each share with quantity, cost, value and gain
+- the dated trades that you imported: day, buy or sale, quantity, price and charges
+- what your shares earned: the whole result of [`stockwise holdings returns`](returns.md), in total and for each share
+
+Only an AI model that runs on your own computer keeps these numbers there. Nobody can take back what an app has sent.
+
+| Tool | What it returns |
+|---|---|
+| `get_real_holdings` | The numbers of `stockwise watch --portfolio`, at prices of the free sources. `splits` names the shares whose number was corrected for a split or bonus issue, and those to check with your broker |
+| `get_real_trades` | The dated trades of one share, newest first, as traded |
+| `get_real_returns` | The numbers, the verdict and the notes of `stockwise holdings returns` |
+
+They only read. Your name, your client code, order ids and file names are in no answer and no error.
+
+- **It is off until you add the line,** and then the tools do not exist: an app cannot see whether you have imported
+  anything. `connect` does not ask about it and never adds it. No tool can add it.
+- **Only your own settings file counts.** The line does nothing in a `./stockwise.toml` or in another file that you name with
+  `--config`, because such a file may come from somebody else. The server prints a note then. StockWise uses one settings
+  file: if your AI app was connected with a `stockwise.toml` of a project, it does not read your `config.toml`. Connect it
+  again from a folder without one.
+- **Start your AI app again after you add the line.** When you remove it, the tools stop at once.
+- **Never over HTTP,** where any program on your computer could ask, and never with [`--read-only`](#reading-only).
+- An assistant that can also run programs or change files on your computer can read the imported files or add the line
+  itself. Nothing in StockWise can prevent that.
+
+The answers are a record of the past and no advice.
 
 ## Resources
 
@@ -219,4 +258,5 @@ position are accepted.
 
 An assistant can be wrong. Check its numbers with the CLI. StockWise gives no advice, and neither
 should an answer built on it. The assistant you connect can see your paper account, your risk limits,
-your watch list, and the strategies that `run` trades now, with their last decision, order and warning.
+your watch list, and the strategies that `run` trades now, with their last decision, order and warning. It sees your
+real shares only if you [allow it](#your-real-shares).

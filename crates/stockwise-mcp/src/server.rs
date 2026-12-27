@@ -10,6 +10,7 @@ use crate::ToolError;
 use crate::orders::{self, Notes, Order};
 use crate::paper_run::RunComparer;
 use crate::ranges::{self, Part};
+use crate::real::RealShares;
 use crate::sessions::{self, Calls, HttpSessions};
 use crate::signals::SignalReader;
 use crate::staged::Store;
@@ -138,6 +139,8 @@ pub struct StockWiseMcpServer {
     staged: Option<Store>,
     /// See [`Self::reading_only`].
     read_only: bool,
+    /// See [`Self::showing_real_shares`].
+    real: Option<RealShares>,
 }
 
 /// The subscriptions of one connection, by URI. They end with it.
@@ -186,6 +189,7 @@ impl StockWiseMcpServer {
             signals: None,
             staged: None,
             read_only: false,
+            real: None,
         }
     }
 
@@ -212,6 +216,20 @@ impl StockWiseMcpServer {
         self
     }
 
+    /// Offer the tools that read the user's real shares. Only when the user has switched them on, and only for
+    /// a connection that no other user or program can use.
+    #[must_use]
+    pub fn showing_real_shares(mut self, real: RealShares) -> Self {
+        self.real = Some(real);
+        self
+    }
+
+    /// The user's real shares, while this connection may read them.
+    fn real(&self) -> Option<&RealShares> {
+        let real = self.real.as_ref().filter(|_| !self.read_only);
+        real.filter(|real| (real.allowed)())
+    }
+
     /// Offer no tool that changes the paper account or prepares an order, also not those of
     /// [`Self::staging`]. Price history can still be downloaded, because a backtest needs it.
     #[must_use]
@@ -228,6 +246,9 @@ impl StockWiseMcpServer {
         if self.staged.is_some() {
             tools.extend(crate::staged::tools());
         }
+        if self.real().is_some() {
+            tools.extend(crate::real::tools());
+        }
         tools
     }
 
@@ -239,13 +260,15 @@ impl StockWiseMcpServer {
     }
 
     /// The same server for another HTTP connection: shared feeds, its own subscriptions. Every
-    /// program on this computer can connect, so it never offers the tools of [`Self::staging`].
+    /// program on this computer can connect, so it never offers the tools of [`Self::staging`] or
+    /// [`Self::showing_real_shares`].
     fn for_new_connection(&self, http: Arc<HttpSessions>) -> Self {
         let mut session = Session::default();
         session.http = Some(http);
         Self {
             session: Arc::new(session),
             staged: None,
+            real: None,
             ..self.clone()
         }
     }
@@ -331,6 +354,12 @@ impl StockWiseMcpServer {
             && crate::staged::TOOL_NAMES.contains(&name)
         {
             let answer = crate::staged::call(&self.ctx, store, name, args).await;
+            return answer.map_err(DispatchError::Tool);
+        }
+        if let Some(real) = self.real()
+            && crate::real::TOOL_NAMES.contains(&name)
+        {
+            let answer = crate::real::call(real, name, args).await;
             return answer.map_err(DispatchError::Tool);
         }
         let mut answer = self.run_tool(name, args).await;
@@ -429,6 +458,12 @@ impl ServerHandler for StockWiseMcpServer {
         } else {
             "No tool sends an order to a broker."
         };
+        let real = if self.real().is_some() {
+            " The user allows you to read their real shares with the get_real_ tools. Use them only when the \
+             user asks about those, and never advise on them."
+        } else {
+            ""
+        };
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -441,7 +476,7 @@ impl ServerHandler for StockWiseMcpServer {
             "StockWise local algorithmic trading MCP server. All outputs are deterministic \
                  market data, historical backtest simulations, or paper-account operations for \
                  educational and research use only — never buy/sell recommendations or price \
-                 targets. {broker}"
+                 targets. {broker}{real}"
         ))
     }
 

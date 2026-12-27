@@ -375,6 +375,19 @@ where
     }
 }
 
+/// Quotes of now, without the saved ones and without saving them. Also whether all of them came.
+pub(super) async fn load_now(
+    feed: impl MarketFeed + 'static,
+    ids: &[InstrumentId],
+    now: i64,
+) -> (Vec<Row>, bool) {
+    let quotes = fetch_all(&Arc::new(feed), ids).await;
+    let whole = quotes.iter().all(Result::is_ok);
+    let rows = ids.iter().zip(quotes);
+    let rows = rows.filter_map(|(id, quote)| Some(Row::shown(id, &quote.ok()?, now)));
+    (rows.collect(), whole)
+}
+
 /// The last saved rows, however old.
 pub(super) fn saved(path: &Path) -> Vec<Row> {
     read_cache(path).unwrap_or_default().rows

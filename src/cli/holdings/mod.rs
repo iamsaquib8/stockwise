@@ -10,7 +10,9 @@ mod table;
 pub(super) mod trades;
 mod zerodha;
 
-pub(super) use splits::{imported, imported_so_far};
+#[cfg(test)]
+pub(super) use splits::ImportDay;
+pub(super) use splits::{Shown, imported, imported_for_ai, imported_so_far};
 
 use super::config::{ConfigLot, WorkspaceConfig};
 use super::error::bail_invalid;

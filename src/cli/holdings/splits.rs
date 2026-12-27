@@ -339,14 +339,26 @@ fn undated(
     })
 }
 
+/// What an AI app may know of an import, whose own notes name what the file has.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::cli) struct ImportDay {
+    pub(in crate::cli) as_of: Option<NaiveDate>,
+    /// Shares without a symbol, which are not shown.
+    pub(in crate::cli) left_out: usize,
+}
+
 /// The settings with every imported share, and what the user has to know.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::cli) struct Shown {
     pub(in crate::cli) cfg: WorkspaceConfig,
     /// How old each import is, and what no total counts.
     pub(in crate::cli) dates: Vec<String>,
+    /// The same without words.
+    pub(in crate::cli) days: Vec<ImportDay>,
     /// What was corrected, and what was not and why.
     pub(in crate::cli) splits: Vec<String>,
+    /// The shares that these lines are about, and whether their number was corrected.
+    pub(in crate::cli) split: Vec<(InstrumentId, bool)>,
     /// Shares of which it is not known whether they were split since.
     pub(in crate::cli) unknown: Vec<String>,
 }
@@ -388,7 +400,9 @@ pub(super) fn shown(
     let mut out = Shown {
         cfg: cfg.clone(),
         dates: Vec::new(),
+        days: Vec::new(),
         splits: Vec::new(),
+        split: Vec::new(),
         unknown: Vec::new(),
     };
     let today = |id: &InstrumentId| local_date(id, now_ns);
@@ -397,6 +411,10 @@ pub(super) fn shown(
     for mut import in imports {
         let broker = import.broker;
         out.dates.push(note(&import));
+        out.days.push(ImportDay {
+            as_of: import.as_of,
+            left_out: import.left_out.len(),
+        });
         for held in &mut import.holdings {
             let damaged = || format!("`{}` is damaged", snapshot_path(folder, broker).display());
             let mut lot = lot(held).with_context(damaged)?;
@@ -409,9 +427,11 @@ pub(super) fn shown(
                 out.unknown.push(plain_name(id));
             }
             let splits = splits(id).unwrap_or_default();
+            let mut corrected = false;
             let said = if let Some(day) = import.as_of {
                 let own = (held.quantity, held.average_price);
                 let (now, said) = correct(id, broker, day, own, splits);
+                corrected = now.is_some();
                 if let Some((quantity, average)) = now {
                     (held.quantity, held.average_price) = (quantity, average);
                 }
@@ -420,6 +440,9 @@ pub(super) fn shown(
                 let whose = format!("Your {} file has", broker.name());
                 undated(id, recent(id), &whose, "import a new one", splits)
             };
+            if said.is_some() {
+                out.split.push((id.clone(), corrected));
+            }
             out.splits.extend(said);
             lot = super::lot(held).with_context(damaged)?;
             out.cfg.lots.push(lot);
@@ -432,14 +455,16 @@ pub(super) fn shown(
         let whose = "Your typed `[[lots]]` entry has";
         let said = undated(id, recent(id), whose, todo, splits);
         // Several lots of one share need one line.
-        out.splits
-            .extend(said.filter(|said| !out.splits.contains(said)));
+        if let Some(said) = said.filter(|said| !out.splits.contains(said)) {
+            out.split.push((id.clone(), false));
+            out.splits.push(said);
+        }
     }
     Ok(out)
 }
 
-/// [`shown`] with answers of today from `feed`, which are kept in the file `cache`. `tell` is called before the
-/// feed is asked for anything.
+/// [`shown`] with answers of today from `feed`, which are kept in the file `cache`, and why some are missing.
+/// `tell` is called before the feed is asked for anything.
 async fn asked(
     feed: &dyn MarketFeed,
     folder: &Path,
@@ -447,7 +472,7 @@ async fn asked(
     cfg: &WorkspaceConfig,
     now_ns: i64,
     tell: impl FnOnce(),
-) -> Result<Imported> {
+) -> Result<(Shown, Option<String>)> {
     let imports = saved(folder)?;
     let mut known = cache.map(Known::saved).unwrap_or_default();
     let mut shares: Vec<_> = wanted(cfg, &imports, now_ns).into_iter().collect();
@@ -459,9 +484,7 @@ async fn asked(
     if let Some(cache) = cache.filter(|_| changed) {
         known.save(cache);
     }
-    let shown = shown(folder, cfg, imports, &known, now_ns)?;
-    let changes = shown.changes(failure.as_deref());
-    Ok((shown.cfg, shown.dates, changes))
+    Ok((shown(folder, cfg, imports, &known, now_ns)?, failure))
 }
 
 /// The settings with every imported share added to the typed `[[lots]]`, in the shares of today, and what the
@@ -475,7 +498,18 @@ pub(in crate::cli) async fn imported(cfg: &WorkspaceConfig, quiet: bool) -> Resu
         }
     };
     let cache = Known::path();
-    asked(&feed, &folder()?, cache.as_deref(), cfg, now_ns(), tell).await
+    let folder = folder()?;
+    let (shown, failure) = asked(&feed, &folder, cache.as_deref(), cfg, now_ns(), tell).await?;
+    let changes = shown.changes(failure.as_deref());
+    Ok((shown.cfg, shown.dates, changes))
+}
+
+/// [`imported`] from `folder` for an AI app.
+pub(in crate::cli) async fn imported_for_ai(folder: &Path, cfg: &WorkspaceConfig) -> Result<Shown> {
+    let feed = KeylessRouter::new().context("failed to initialize the price feed")?;
+    let cache = Known::path();
+    let (shown, _) = asked(&feed, folder, cache.as_deref(), cfg, now_ns(), || ()).await?;
+    Ok(shown)
 }
 
 /// The same with the answers that are saved already, for a view that must not wait.

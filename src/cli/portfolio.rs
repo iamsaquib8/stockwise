@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::insights::{parts_of_whole, share_text};
 use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Money, Position, Price, fmt_age};
-use stockwise_venues::route_venue;
+use stockwise_venues::{KeylessRouter, route_venue};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 /// A price the feed stopped answering for longer than this is not added to a total.
@@ -408,6 +408,16 @@ pub(super) async fn load_report(
     Ok((report, cash, now))
 }
 
+/// The user's holdings for an AI app, and whether every price could be loaded. The prices are those of the free
+/// sources, never of the user's broker, and nothing is saved or printed.
+pub(super) async fn for_ai(cfg: &WorkspaceConfig) -> Result<(Report, bool)> {
+    let positions = declared_positions(cfg);
+    let now = chrono::Utc::now().timestamp();
+    let ids = quote_ids(&positions, cfg.currency);
+    let (rows, whole) = statusbar::load_now(KeylessRouter::new()?, &ids, now).await;
+    Ok((report(&positions, &rows, cfg.currency, now), whole))
+}
+
 fn round(v: Decimal, places: u32) -> Decimal {
     v.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero)
 }
@@ -570,7 +580,7 @@ pub(super) fn left_out_json(report: &Report) -> Value {
         .collect()
 }
 
-fn report_json(report: &Report, base: Currency, paper: bool, cash: &[Money]) -> Value {
+pub(super) fn report_json(report: &Report, base: Currency, paper: bool, cash: &[Money]) -> Value {
     let holdings: Vec<Value> = report
         .holdings
         .iter()

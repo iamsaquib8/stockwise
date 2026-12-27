@@ -1025,10 +1025,11 @@ pub(super) fn desk_state(
 
 /// Launch the 19-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
 ///
-/// `config` is the `--config` file, which is read again for each order.
+/// `config` is the `--config` file, which is read again for each order. `real` is the settings file in use, if
+/// this server may show the user's real shares when that says so.
 pub async fn run_mcp(
     cfg: &WorkspaceConfig,
-    config: Option<&std::path::Path>,
+    (config, real): (Option<&std::path::Path>, Option<std::path::PathBuf>),
     watch: &[String],
     transport: &str,
     port: Option<u16>,
@@ -1063,6 +1064,16 @@ pub async fn run_mcp(
     if cfg.practice_orders.alpaca && transport == "stdio" {
         server = server.staging();
     }
+    if let Some(file) = real.filter(|_| cfg.ai_apps.real_holdings) {
+        if WorkspaceConfig::shows_real_holdings(&file) {
+            server = server.showing_real_shares(real_shares(cfg, file));
+        } else {
+            eprintln!(
+                "note: `real_holdings` under `[ai_apps]` counts only in the `config.toml` of your settings folder, \
+                 so it is off here"
+            );
+        }
+    }
     if read_only {
         server = server.reading_only();
     }
@@ -1070,6 +1081,20 @@ pub async fn run_mcp(
         "stdio" => stockwise_mcp::serve_stdio(server).await,
         "http" => stockwise_mcp::serve_http(server, port.unwrap_or(8787)).await,
         other => bail_invalid!("unsupported MCP transport `{other}`: expected `stdio` or `http`"),
+    }
+}
+
+/// The user's real shares for an AI app, for as long as `file` allows it.
+fn real_shares(cfg: &WorkspaceConfig, file: std::path::PathBuf) -> stockwise_mcp::RealShares {
+    let (cfg, used) = (cfg.clone(), file.clone());
+    stockwise_mcp::RealShares {
+        allowed: std::sync::Arc::new(move || WorkspaceConfig::shows_real_holdings(&file)),
+        read: std::sync::Arc::new(move |asked| -> stockwise_mcp::Compared {
+            // Holdings can be typed in the settings, so those of now.
+            let now = WorkspaceConfig::load_from_path(&used);
+            let cfg = now.unwrap_or_else(|_| cfg.clone());
+            Box::pin(async move { super::real_for_ai::answer(&cfg, asked).await })
+        }),
     }
 }
 

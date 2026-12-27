@@ -76,7 +76,7 @@ mod side {
 
 impl Trade {
     /// The symbol without its exchange, as in the broker's file.
-    fn stem(&self) -> &str {
+    pub(in crate::cli) fn stem(&self) -> &str {
         stem(&self.symbol)
     }
 }

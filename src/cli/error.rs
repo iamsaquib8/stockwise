@@ -45,7 +45,7 @@ macro_rules! bail_invalid {
 pub(crate) use {bail_invalid, bail_rejected};
 
 /// Stable code from the first typed error in the chain; untyped failures are `"error"`.
-fn error_code(err: &anyhow::Error) -> &'static str {
+pub(super) fn error_code(err: &anyhow::Error) -> &'static str {
     err.chain()
         .find_map(|e| {
             if let Some(e) = e.downcast_ref::<CliError>() {

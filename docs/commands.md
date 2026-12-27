@@ -990,6 +990,10 @@ cash = { INR = "500000", USD = "10000" }
 
 [practice_orders]             # off unless you add it
 alpaca = true                 # AI apps may prepare orders for your Alpaca practice account
+
+[ai_apps]                     # off unless you add it; counts only in the config.toml of your settings folder
+real_holdings = false         # true: your AI app, and the company behind it, see your real holdings, your dated
+                              # trades and what your shares earned
 ```
 
 Write money and quantities as strings or whole numbers, not decimals such as `1.5`.
