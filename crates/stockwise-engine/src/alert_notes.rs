@@ -102,24 +102,33 @@ impl AlertNotes {
     /// The oldest message after `after` to `target` about one of `alerts` that did not go out yet. It is this
     /// program's to send: no other one gets it until [`Self::settle`], or for some minutes when this one
     /// is stopped.
+    ///
+    /// `clock` is read only when no other program can claim. A time from before this one had to wait would be
+    /// earlier than a claim made meanwhile.
     pub fn claim(
         &self,
         target: &str,
         alerts: &[String],
         after: i64,
-        now_ns: i64,
+        clock: impl Fn() -> i64,
     ) -> Result<Option<QueuedAlert>, EngineError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let now_ns = clock();
         let mut found = None;
         {
-            // A claim from the future is from before the clock was set back.
+            // A claim from far in the future is from before the clock was set back. One of the next minutes counts:
+            // the clock can have been corrected by a little in between.
             let mut query = tx.prepare(
                 "SELECT id, event, queued_ns, alert FROM messages
                  WHERE target = ?1 AND told_ns IS NULL AND id > ?2
                    AND (claimed_ns IS NULL OR claimed_ns NOT BETWEEN ?3 AND ?4)
                  ORDER BY id",
             )?;
-            let limits = params![target, after, now_ns.saturating_sub(CLAIM_NS), now_ns];
+            let (from_ns, to_ns) = (
+                now_ns.saturating_sub(CLAIM_NS),
+                now_ns.saturating_add(CLAIM_NS),
+            );
+            let limits = params![target, after, from_ns, to_ns];
             let mut rows = query.query(limits)?;
             while let Some(row) = rows.next()? {
                 if alerts.contains(&row.get(3)?) {
@@ -218,6 +227,7 @@ fn format(conn: &Connection) -> Result<i64, EngineError> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicI64, Ordering};
 
     const NOW: i64 = 1_772_712_000_000_000_000;
 
@@ -267,6 +277,32 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_made_while_a_program_waits_for_its_turn_counts() {
+        let folder = Folder::new("waits");
+        let one = folder.notes();
+        let check = one.check().unwrap();
+        check.queue("a", "slack", "only", NOW).unwrap();
+        check.save().unwrap();
+        let time = AtomicI64::new(NOW);
+        // More than the clock can be off, so that only the time after the wait is right.
+        let later = NOW + 2 * CLAIM_NS;
+        std::thread::scope(|scope| {
+            let tx = Transaction::new_unchecked(&one.conn, TransactionBehavior::Immediate).unwrap();
+            let waits = scope.spawn(|| {
+                let clock = || time.load(Ordering::SeqCst);
+                let two = folder.notes();
+                two.claim("slack", &["a".to_string()], 0, clock).unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            tx.execute("UPDATE messages SET claimed_ns = ?1", [later])
+                .unwrap();
+            time.store(later + 1, Ordering::SeqCst);
+            tx.commit().unwrap();
+            assert_eq!(waits.join().unwrap(), None);
+        });
+    }
+
+    #[test]
     fn a_message_belongs_to_one_program_and_waits_until_it_is_taken() {
         let folder = Folder::new("claim");
         let (one, two) = (folder.notes(), folder.notes());
@@ -277,7 +313,7 @@ mod tests {
         check.save().unwrap();
         let mine = ["a".to_string()];
         let claim = |notes: &AlertNotes, after, ns| {
-            let found = notes.claim("slack", &mine, after, ns).unwrap();
+            let found = notes.claim("slack", &mine, after, || ns).unwrap();
             found.map(|message| (message.id, message.event))
         };
         let (id, event) = claim(&one, 0, NOW).unwrap();
@@ -294,7 +330,10 @@ mod tests {
         // That program was stopped before it could say what became of it.
         assert_eq!(claim(&one, 0, NOW + 4), None);
         assert_eq!(claim(&one, 0, NOW + 5 + CLAIM_NS).unwrap().0, id);
-        assert_eq!(one.claim("discord", &mine, 0, NOW).unwrap(), None);
+        // The clock was corrected by a little, and then set back by more than a claim lasts.
+        assert_eq!(claim(&two, 0, NOW + 5), None);
+        assert_eq!(claim(&two, 0, NOW + 4).unwrap().0, id);
+        assert_eq!(one.claim("discord", &mine, 0, || NOW).unwrap(), None);
     }
 
     #[test]

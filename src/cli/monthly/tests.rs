@@ -1,4 +1,4 @@
-use super::paper_side::{judged, read, strategy_of};
+use super::paper_side::{judged, read};
 use super::watch::{Run, Runs};
 use super::*;
 use crate::cli::config::WorkspaceConfig;

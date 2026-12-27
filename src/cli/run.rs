@@ -7,7 +7,7 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::{hours_known, local_date, next_local_day, time_zone};
 use crate::cli::pause::{self, PAUSED, Pauses};
-use crate::cli::run_days::Days;
+use crate::cli::run_days::{self, Days};
 use crate::cli::run_log::{self, Asked, Line, RunLog, Seen};
 use crate::cli::runtime::{default_backtest_symbols_or_fallback, parse_ids};
 use crate::cli::{OutputFormat, history, orders, paper, references, symbols};
@@ -181,6 +181,8 @@ pub(super) async fn paper(
         bail_invalid!("all symbols of a basket must trade in the same currency");
     }
     let label = once::label(&spec, &ids);
+    let run_days = run_days::dir_beside(&paper::db_path());
+    let _shares = once::hold_shares(&run_days, strategy.name(), &ids, frame);
     let once::Claim::Days(days) = once::claim(once, strategy.name(), &ids, frame).await? else {
         eprintln!(
             "nothing to do: `run` is on for `{}` and decides itself, or another `run --once` is at work",

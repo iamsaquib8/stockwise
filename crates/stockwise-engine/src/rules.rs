@@ -87,6 +87,17 @@ pub enum RuleCondition {
     Any(AnyOf),
 }
 
+impl RuleCondition {
+    pub(crate) fn each(&mut self, change: impl FnMut(&mut String)) {
+        match self {
+            Self::One(text) => std::slice::from_mut(text),
+            Self::Any(any) => any.any_of.as_mut_slice(),
+        }
+        .iter_mut()
+        .for_each(change);
+    }
+}
+
 /// `{ any_of = [...] }`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -931,6 +942,20 @@ impl Rules {
 /// when it does not use that one.
 pub(crate) fn warmup_bars(text: &RuleText) -> Result<usize, EngineError> {
     Rules::parse(text).map(|r| r.warmup(false))
+}
+
+/// A condition that looks at `new` where it looked at `old`. One that cannot be read stays as it is.
+pub(crate) fn renamed(text: &str, old: &InstrumentId, new: &InstrumentId) -> String {
+    let mut out = text.to_string();
+    let found = tokens(text).unwrap_or_default().into_iter().rev();
+    for (at, token) in found {
+        if let Token::Name(name) = token
+            && name.parse().is_ok_and(|id: InstrumentId| id == *old)
+        {
+            out.replace_range(at, &new.to_string());
+        }
+    }
+    out
 }
 
 /// The other symbols that the rules look at, and how many of their bars are needed before every

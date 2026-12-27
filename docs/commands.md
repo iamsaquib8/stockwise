@@ -78,10 +78,27 @@ quotes once instead.
 | `Enter` | Chart for the selected symbol |
 | `s` | Change sort order |
 | `o` | Paper order ticket (`Esc` closes it). Needs a live price |
+| `m` | On the chart: [mark your buys and sells](#buys-and-sells-on-the-chart), or not |
 | `a` | Switch between your holdings (typed `[[lots]]` and [imported](#holdings) ones) and the paper account; they are never added together |
 | `!` | Halt or allow new trades (the kill switch) |
 | `r` | Refresh now |
 | `q`, `Ctrl+C` | Quit |
+
+### Buys and sells on the chart
+
+The chart marks each trade of its share on its day, at its price: `▲` bought, `▼` sold, `◆` both on one day. A number
+beside a mark says how many trades it stands for, `+` when there are ten or more. In a narrow window, days that share a
+column share a mark.
+
+- **Whose trades:** first those of the paper account. `a` switches the chart to the trades you
+  [imported](#holdings), and back. The two are never mixed. On the other tabs `a` switches the lists instead.
+- **The line below the chart** names the newest trade in view: quantity, price, day, and the strategy that made it, or you. It
+  also counts the trades that have no mark: older or newer than the chart, or on a day without a candle.
+- **After a split** older trades are shown in today's shares, at today's price. For imported trades the desk asks the price
+  source for splits. Until it has an answer it draws none of them and says so.
+- **`m`** switches the marks off and on.
+
+It only reads: neither the paper account nor your files change.
 
 ### Find a share
 
@@ -762,6 +779,7 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 | `stockwise order positions` | Cash and open positions |
 | `stockwise order trades` | `--strategy <NAME>`, `--symbols <LIST>`, `--from <DAY>`, `--to <DAY>`. Every paper trade and what it earned. See [Paper trades](paper.md#what-each-trade-earned) |
 | `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
+| `stockwise order rename <OLD> <NEW>` | Moves a share to its new symbol, after you agree. `--yes` does not ask. See [New symbols](paper.md#new-symbols) |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
 | `stockwise order confirm [ID]` | Shows an order that an AI app prepared and sends it to your [Alpaca practice account](brokers.md#your-alpaca-practice-account) after you type a code. Without an ID it lists the waiting ones |
 

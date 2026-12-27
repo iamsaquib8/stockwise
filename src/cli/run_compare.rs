@@ -434,7 +434,8 @@ pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<C
         ));
     }
     if let (Some(then), Some(now)) = (&settings.file, &loaded)
-        && toml::from_str::<TomlStrategySpec>(then).is_ok_and(|then| then != *now)
+        && toml::from_str::<TomlStrategySpec>(then)
+            .is_ok_and(|then| settings.of_today(then) != *now)
     {
         notes.push(
             "The strategy file has changed since. The backtest uses the text that `run` used."
