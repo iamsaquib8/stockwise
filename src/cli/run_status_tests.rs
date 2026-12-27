@@ -164,6 +164,7 @@ impl Drop for Home {
 struct Start<'a> {
     name: &'a str,
     symbols: &'a [&'a str],
+    resolution: &'a str,
     once: bool,
     at: &'a str,
     traded: &'a [&'a str],
@@ -179,6 +180,7 @@ impl Default for Start<'_> {
         Self {
             name: "sma-cross",
             symbols: &["AAPL"],
+            resolution: "1d",
             once: true,
             at: "",
             traded: &[],
@@ -221,7 +223,15 @@ impl Home {
         let spec = spec.with_symbols(&ids);
         let risk = WorkspaceConfig::default().risk;
         let started_ns = at(start.at);
-        let mut settings = Settings::of(started_ns, start.name, None, None, &spec, "1d", risk);
+        let mut settings = Settings::of(
+            started_ns,
+            start.name,
+            None,
+            None,
+            &spec,
+            start.resolution,
+            risk,
+        );
         settings.once = start.once;
         let mut lines = vec![Line::Start(settings)];
         for (days, traded) in [(start.late, false), (start.traded, true)] {
@@ -799,6 +809,33 @@ async fn an_indian_day_is_over_when_run_can_decide_on_it() {
         json!(monday),
         "{json:#}"
     );
+}
+
+/// A minute from just before the start is not one that it let pass. The 30 minutes are for days.
+#[tokio::test]
+async fn a_minute_before_the_start_in_india_makes_no_missed_day() {
+    let home = Home::with_account("india-minutes");
+    let minute = Line::Bar(Seen {
+        symbol: "AUTO:INFY.NS".into(),
+        open_ns: at("2026-12-28T05:19:00Z"),
+        close_ns: at("2026-12-28T05:20:00Z") - 1,
+        traded: false,
+        orders: Vec::new(),
+    });
+    // From 11:00 to 11:10 in India.
+    home.start(Start {
+        symbols: &["INFY.NS"],
+        resolution: "1m",
+        once: false,
+        at: "2026-12-28T05:30:00Z",
+        stopped: Some("2026-12-28T05:40:00Z"),
+        more: vec![minute],
+        ..Start::default()
+    });
+    let (json, text) = home.see(&Feed::at("2026-12-28T06:20:00Z")).await;
+    let s = &json["strategies"][0];
+    assert_eq!(s["missed_days"], json!([]), "{text}");
+    assert_eq!(s["behind"], false, "{text}");
 }
 
 #[test]

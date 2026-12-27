@@ -352,7 +352,12 @@ fn share(
             if bar.traded {
                 decided.insert(day);
             } else {
-                let end_ns = hours::close_final_ns(id, bar.open_ns, bar.close_ns);
+                // Only the close of a day can still change.
+                let end_ns = if daily(past) {
+                    hours::close_final_ns(id, bar.open_ns, bar.close_ns)
+                } else {
+                    bar.close_ns
+                };
                 late.insert(day, (end_ns, past.settings.once));
             }
         }
