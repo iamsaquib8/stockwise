@@ -661,6 +661,7 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
+| `stockwise order trades` | `--strategy <NAME>`, `--symbols <LIST>`, `--from <DAY>`, `--to <DAY>`. Every paper trade and what it earned. See [Paper trades](paper.md#what-each-trade-earned) |
 | `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
 | `stockwise order confirm [ID]` | Shows an order that an AI app prepared and sends it to your [Alpaca practice account](brokers.md#your-alpaca-practice-account) after you type a code. Without an ID it lists the waiting ones |
