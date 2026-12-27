@@ -3696,7 +3696,7 @@ mod tests {
         assert_eq!(cash(&paper, inr), now);
         let note = paper.starting_cash_note(inr).unwrap().unwrap();
         assert!(
-            note.contains("5,00,000") && note.contains("9,00,000"),
+            note.contains("500,000.00") && note.contains("900,000.00"),
             "{note}"
         );
         assert_eq!(paper.starting_cash_note(usd).unwrap(), None);
