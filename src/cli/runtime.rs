@@ -632,7 +632,7 @@ async fn backtest(
         let loaded = references::load(spec.clone(), &router, &vault, frame, &events)
             .await
             .with_context(|| format!("failed to load strategy `{name}`"))?;
-        kept.push(loaded.may_be_kept(&instead));
+        kept.push(loaded.may_be_saved(&instead));
         *spec = loaded.spec;
         for bar in loaded.unofficial {
             // Several strategies can look at the same symbol.

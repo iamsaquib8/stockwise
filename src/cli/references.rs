@@ -24,7 +24,7 @@ pub(super) struct Ready {
 impl Ready {
     /// Whether results with these prices may be kept outside the folder of the second source. `traded` are the
     /// prices of the tested symbols that came from it.
-    pub(super) fn may_be_kept(&self, traded: &[Instead]) -> bool {
+    pub(super) fn may_be_saved(&self, traded: &[Instead]) -> bool {
         traded.is_empty() && self.instead.is_empty()
     }
 }
