@@ -215,7 +215,8 @@ the day before.
 
 - **For Indian shares, `run --once` is the safest way**, started at 16:00 or later. An earlier start after 15:30
   waits until 16:00 and says so.
-- **A `run` that stays on decides at 16:00.** One that is stopped before has not decided on the day.
+- **A `run` that stays on decides at 16:00.** One that is stopped before has not decided on the day. Started again
+  before 16:00 it still does.
 - **Bars shorter than a day** leave the auction out. The last one of a day ends at 15:30 and does not wait for it.
 - **An order that `run` decides on that day fills at the next open,** never at the price of the auction.
 - **If you used a build from before this rule,** the prices saved in the afternoon can have an early close for the

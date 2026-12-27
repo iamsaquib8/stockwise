@@ -562,15 +562,16 @@ async fn a_start_on_friday_evening_trades_no_week_that_had_ended() {
 /// waits for it, and the last hour of a day, which leaves the auction out, does not.
 #[tokio::test(start_paused = true)]
 async fn a_week_in_india_waits_for_the_official_close_and_an_hour_does_not() {
-    let first = at("2026-12-07T03:45:00Z");
+    let first = at("2026-11-23T03:45:00Z");
     let length = 375 * MINUTE_NS;
-    let opens = (0..26).filter(|d| d % 7 < 5).map(|d| first + d * DAY_NS);
-    let days = swinging(walk(RELIANCE, 1, opens, length), 5, 0);
+    let opens = (0..40).filter(|d| d % 7 < 5).map(|d| first + d * DAY_NS);
+    let days = swinging(walk(RELIANCE, 1, opens, length), 5, 4);
     let weeks = weeks(&days);
-    assert_eq!(weeks.len(), 4);
+    assert_eq!(weeks.len(), 6);
     let mut session = by_week(&days);
     session.poll_secs = Some(60);
-    let end = weeks[1].close_ts_ns + 1;
+    // The strategy buys after the fourth week.
+    let end = weeks[3].close_ts_ns + 1;
     assert_eq!(end, at("2026-12-18T10:00:00Z"));
     let last_ns = hours::close_final_ns(&inst(RELIANCE), end - length, end);
     assert!(last_ns > end);
@@ -587,6 +588,20 @@ async fn a_week_in_india_waits_for_the_official_close_and_an_hour_does_not() {
             "{said:#?}"
         );
     }
+    // Started again while the auction runs, it is still in time for the week. After that it is too late.
+    let mut orders = Vec::new();
+    for (from, in_time) in [
+        (end - HOUR_NS, true),
+        (end + 15 * MINUTE_NS, true),
+        (last_ns + 1, false),
+    ] {
+        let db = Db::new(&format!("mumbai-week-again-{from}"));
+        let said = session.run(&db, quick(), from, last_ns + HOUR_NS).await;
+        assert_eq!(decisions(&said).len(), usize::from(in_time), "{said:#?}");
+        assert_eq!(said[0].contains(&first_end), in_time, "{said:#?}");
+        orders.push(db.open().open_orders().unwrap().len());
+    }
+    assert_eq!(orders, [1, 1, 0]);
 
     let opens = (0..375).map(|m| at("2026-12-18T03:45:00Z") + m * MINUTE_NS);
     let minutes = swinging(walk(RELIANCE, 1, opens, MINUTE_NS), 60, 0);
