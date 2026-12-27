@@ -8,6 +8,45 @@ is the output of a strategy you chose. See the [disclaimer](disclaimer.md).
 The three [built-in strategies](backtesting.md#built-in-strategies) are fixed rules on prices.
 The same input gives the same orders.
 
+## What your rule says today
+
+`stockwise signal check` makes each answer in three steps:
+
+1. It updates the daily prices of the share and takes finished days only: those whose session ended at least 20
+   minutes ago, and for coins every day that is over. When the official close is not out yet, it uses Yahoo's last
+   price of that day and says so.
+2. It runs your rule on that one share with the engine of `backtest`: orders fill at the next open, with charges,
+   dividends and the volume limit.
+3. It reads the end of that test. A waiting order to buy is ENTER, and a waiting order to sell is EXIT. Otherwise a
+   holding is HOLD, and no holding is OUT. When the engine refused an order of the last day, there is NO ANSWER, with
+   the reason.
+
+The record beside the answer comes from the same test.
+
+- **Period.** The last 5 years (1,826 days) for every share, or from the day in `--from`. Earlier prices get the
+  averages ready. A share with a shorter history starts later and shows its own first day. This differs from
+  `backtest`, which without `--from` uses whatever is saved.
+- **Account.** The whole account goes into the share, so that the result can be compared with holding it. The account
+  is 100,000 in the share's currency, or 100 times the share's highest price in the period if that is more. 5% of the
+  cash is kept back, as for every size in percent.
+- **Not used.** Nothing in `[risk]` applies, the kill switch included, and neither does the size in the strategy file.
+  A signal places no order. `backtest`, `run` and `order` keep all their limits.
+- **Volume limit.** Orders fill as in a [backtest](backtesting.md#large-orders): at most 10% of what is traded on a day.
+  An order that wanted more is cut. The rest of a buy is dropped, and the rest of a sale goes on. Holding is bought whole,
+  without this limit. So when a falling share trades little, a rule that could hardly buy it looks better than it was.
+  The answer says so. A list does not count a share when more than 10% of the value your rule wanted to buy did not fill:
+  the missing part of the cut buys at the open that cut them, divided by that and all buys that filled.
+- **Too expensive to test.** A share that fell so far that the account would be over 1,000,000,000,000 has no answer.
+- **Compared with** holding the same share over the same days after costs. US shares are also compared with the
+  S&P 500, and Indian shares with the Nifty 50. The Nifty 50 is without dividends, so it did better than it looks.
+- **Too few to judge** means fewer than 20 closed trades. 20 or more are no proof either: that is what the timing
+  score is for.
+- **Timing** is the score described under [Statistics](#statistics).
+
+A rule is known by its kind, numbers, conditions and stops, which `settings` in the JSON output shows. Its name and
+its size do not matter: change them and it is still the same rule. Change a number and it is another rule with
+another record.
+
 ## Money
 
 Prices, quantities, cash and fees use exact decimals. Indicators, chart positions and ratios use
@@ -20,16 +59,78 @@ The model follows the instrument. Percentages are of the order value.
 | Model | Used for | Charges | Slippage |
 |---|---|---|---|
 | `us-zero` | US stocks, ETFs and indices | none | 5 basis points |
+| `uk-shares` | London (`VOD.L`, `LON:VOD`) | 0.25% each way (an assumption, not a broker's tariff) and 0.5% UK stamp duty on buys | 10 basis points |
 | `generic-bps` | Other exchanges (an assumption, not a broker's tariff) | 0.25% each way, no local taxes | 10 basis points |
 | `crypto-bps` | Crypto | 10 basis points | 10 basis points |
 | `in-delivery` | NSE/BSE | Brokerage (lower of 20 or 0.1%), STT 0.1% each side, exchange, SEBI, stamp duty, GST 18%, DP charge 15.93 per sell | 5 basis points |
 | `in-intraday` | NSE/BSE with `--intraday` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, exchange, SEBI, stamp duty, GST | 5 basis points |
-| `zerodha-delivery` | `order check`, CNC | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
-| `zerodha-intraday` | `order check`, MIS | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
+| `zerodha-delivery` | NSE/BSE with `charges = "zerodha"`, and `order check` | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
+| `zerodha-intraday` | The same with `--intraday`, or MIS in `order check` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
+| `groww-delivery` | NSE/BSE with `charges = "groww"` | Brokerage (lower of 20 or 0.1%, at least 5, or 2.5% of an order under 200), STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 23.60 on every sell, or 4.13 under 100 | 5 basis points |
+| `groww-intraday` | The same with `--intraday` | The same brokerage, STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
 
 The Zerodha rates are from [its price list](https://zerodha.com/charges), read on 23 December 2026.
-BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST; `order check` cannot see the group and
-says so. Only `order check` uses these rates; backtests and paper orders keep the `in-` models.
+The Groww rates are from [its price page](https://groww.in/pricing) and a
+[help page](https://groww.in/help/brokerage-and-taxes/charges-for-delivery/what-are-the-different-charges-mentioned-in-the-report),
+read on 26 December 2026. See [what is assumed](#what-is-assumed-for-groww).
+BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST. The symbol does not tell the group, so
+the price lists of brokers always use 0.00375%; `order check` says so. The `in-` models use 0.00297% for
+both exchanges.
+
+### Your broker's charges
+
+One line in the [settings file](commands.md#configuration) picks the price list of your broker:
+
+```toml
+charges = "zerodha"     # or "groww"
+```
+
+- It counts for `order`, `run`, `compare`, the desk, the AI server, `backtest` and `signal check`, so the same
+  delivery trade costs the same in all of them. Only an `order` can pay the intraday charges, with
+  `--intraday`. There are lists for Zerodha and Groww. `order check` always uses Zerodha's.
+- Without the line, NSE and BSE keep the `in-` models. Other markets are not affected by it.
+- An order that already waits keeps the charges it was placed with, also when you change it.
+- `run`, the desk and the AI server read the line when they start. Restart them after a change.
+- NSE and BSE have different rates, so one backtest with a price list cannot mix shares of both.
+- An older StockWise refuses a settings file with this line.
+
+### What is assumed for Groww
+
+- **Brokerage is the same for delivery and intraday.** The price page says only "equity"; the help page
+  gives the same rule for both.
+- **The smallest brokerage** is 5 rupees on the price page. The help page adds that it is 2.5% of the order
+  when that is less, and StockWise counts it that way. It matters only for orders under 200 rupees.
+- **A delivery sell costs 23.60 rupees**: 3.50 for the depository, 16.50 for Groww, and 18% GST. Under 100
+  rupees only the depository's part counts, 4.13 with GST. Groww's pages say "per sell transaction", so
+  each sell order pays it, once a day. An order that needs several days to fill pays it on each of them, and
+  the smallest brokerage too. Several fills on one day count as one order.
+- **Women who are the first holder of the account pay 0.25 rupees less** for each sell, before GST.
+  StockWise does not ask, so it counts the higher charge.
+- **NSE takes 0.00307%**, with its investor protection fund. The help page gives 0.00297% and 0.0001%, which
+  is the same together. The price page lists the fund next to 0.00307%; it is not added twice.
+- **Paying from a UPI mandate balance costs more.** Groww then takes 1% of the order as brokerage, without a
+  largest amount. StockWise does not know how you pay, so it does not count this: an order of 100,000 rupees
+  pays 1,000 rupees and not 20.
+- **Not counted either**: the prices for people who live abroad, and the fee when Groww closes an intraday
+  position.
+
+### UK stamp duty
+
+[Buying shares in London costs 0.5% tax](https://www.gov.uk/tax-buy-shares/buy-shares-electronically) (Stamp
+Duty Reserve Tax), and selling costs none. StockWise counts it for every buy in London, because the symbol
+does not tell what kind of share it is. These pay none, so their cost is shown too high:
+
+- [ETFs](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm101060) that are UCITS funds,
+  which most ETFs in London are;
+- [shares that trade only on a growth market](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm041270)
+  such as AIM;
+- [companies first listed since 27 November 2025](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm042600),
+  for three years;
+- [foreign companies](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm041080) without a
+  share register in the UK.
+
+Orders, dry runs, `run`, the desk, the AI server and backtests say so when they count it. A backtest uses
+today's rules for all years. The 1.5% rate for moving shares into depositary receipts is not counted.
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 

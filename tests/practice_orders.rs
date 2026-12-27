@@ -11,6 +11,7 @@ fn confirm(home: &Path, args: &[&str]) -> Output {
         "XDG_CONFIG_HOME",
         "LOCALAPPDATA",
         "APPDATA",
+        "STOCKWISE_DATA_DIR",
     ] {
         command.env_remove(name);
     }

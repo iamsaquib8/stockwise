@@ -30,6 +30,7 @@ fn server(dir: &TempDir) -> StockWiseMcpServer {
         vault_dir: dir.0.join("vault"),
         paper_db_path: dir.0.join("paper.db"),
         default_currency: Currency::USD,
+        charges: stockwise_engine::PriceList::default(),
         risk_limits: RiskLimits {
             max_order_notional: dec!(100000),
             max_position_weight_pct: dec!(25),
@@ -108,7 +109,14 @@ async fn every_listed_strategy_example_is_accepted() {
         spec.build().expect(name);
     }
     let text = schema.to_string();
-    for field in ["size", "risk_per_trade", "atr_stop_mult", "--symbols"] {
+    for field in [
+        "size",
+        "risk_per_trade",
+        "atr_stop_mult",
+        "exit_after_bars",
+        "of SYMBOL",
+        "--symbols",
+    ] {
         assert!(text.contains(field), "{field}");
     }
 }

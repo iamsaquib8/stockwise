@@ -43,9 +43,11 @@ with you.
   they can be recognised, which is easy to get around. Because of this, orders
   only go to a practice account.
 - **Local data.** `paper.db` (cash, orders and fills), `runs` (what each running
-  strategy did last), `staged` (practice orders that wait for you, and what became
+  strategy did last), `run-days` (which days each strategy decided on), `run-history` (settings, strategy text and orders of each start of `run`), `reports` (your monthly pages), `staged` (practice orders that wait for you, and what became
   of earlier ones) and the market vault (`catalog.db` and `.swv` files) are in the `stockwise` folder of your user data
-  directory; `statusbar` keeps a small quote cache in your user cache directory.
+  directory; imported holdings and trades (`holdings`) are in the `stockwise` folder of your user settings
+  directory; `statusbar` keeps a small quote cache in your user cache directory. With
+  `STOCKWISE_DATA_DIR` all of it is in the folder you name.
   On Linux and macOS, StockWise creates these folders owner-only (0700) and these
   files owner-only (0600), and tightens a readable file when it next opens it. It
   does not change folders that already exist. On Windows, access follows the

@@ -1,0 +1,534 @@
+//! `stockwise holdings`: the user's real shares, read from the file a broker lets people download.
+//!
+//! They are kept in the user's settings folder, one file for each broker, and join the typed
+//! `[[lots]]` wherever holdings are shown. No broker is contacted and no order can be sent.
+
+mod groww;
+pub(super) mod isin;
+mod table;
+pub(super) mod trades;
+
+use super::config::{ConfigLot, WorkspaceConfig};
+use super::error::bail_invalid;
+use super::{OutputFormat, csv_escape};
+use anyhow::{Context, Result};
+use chrono::NaiveDate;
+use clap::{Subcommand, ValueEnum};
+use rust_decimal::Decimal;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use stockwise_engine::PriceList;
+use stockwise_types::{InstrumentId, Price, Qty, private_fs};
+use stockwise_venues::YahooFeed;
+
+/// The symbol of each ISIN that was matched.
+const SYMBOLS: &str = "symbols.json";
+
+/// Version of the saved files.
+const FORMAT: u32 = 1;
+
+/// A broker whose files can be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Broker {
+    Groww,
+}
+
+impl Broker {
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Groww => "groww",
+        }
+    }
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Groww => "Groww",
+        }
+    }
+
+    /// Whose charges the trades of its file paid.
+    pub(super) const fn price_list(self) -> PriceList {
+        match self {
+            Self::Groww => PriceList::Groww,
+        }
+    }
+}
+
+/// Holdings subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum HoldingsCommand {
+    /// Read your shares from the holdings file of your broker, `.xlsx` or CSV.
+    ///
+    /// Shows what the file holds and saves only after you agree. The file names shares by ISIN; each
+    /// ISIN is sent to Yahoo's search once to find its symbol, and nothing else is.
+    #[command(after_help = "Example: stockwise holdings import holdings.xlsx --broker groww")]
+    Import {
+        /// The file you downloaded.
+        file: PathBuf,
+        /// Broker the file is from.
+        #[arg(long, value_enum)]
+        broker: Broker,
+        /// Symbol of a share that was left out, such as `INE021A01026=ASIANPAINT.NS`. Repeatable.
+        #[arg(long = "match", value_name = "ISIN=SYMBOL", value_parser = isin::parse_match)]
+        matches: Vec<(String, String)>,
+        /// Save without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Read your dated buys and sells from the order history file of your broker, `.xlsx` or CSV.
+    ///
+    /// Shows a summary and saves only after you agree. A trade that is saved already is not added again.
+    /// With imported holdings it also names every share whose number does not follow from the trades.
+    #[command(after_help = "Example: stockwise holdings trades orders.xlsx --broker groww")]
+    Trades {
+        /// The file you downloaded.
+        file: PathBuf,
+        /// Broker the file is from.
+        #[arg(long, value_enum)]
+        broker: Broker,
+        /// Save without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show what your imported trades earned after charges, next to the same money in a Nifty 50 fund.
+    ///
+    /// It also lists the dividends you received. It is a record of the past and gives no advice.
+    #[command(after_help = "Example: stockwise holdings returns --to 2026-03-31")]
+    Returns {
+        /// Last day to count (`YYYY-MM-DD`). Default: the last day with a closing price.
+        #[arg(long)]
+        to: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Holding {
+    isin: String,
+    symbol: String,
+    name: String,
+    quantity: Decimal,
+    average_price: Decimal,
+}
+
+/// A share the user holds that no total can count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LeftOut {
+    isin: String,
+    name: String,
+    quantity: Decimal,
+    reason: String,
+}
+
+/// The shares at one broker on one day, as saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Snapshot {
+    format: u32,
+    broker: Broker,
+    as_of: Option<NaiveDate>,
+    holdings: Vec<Holding>,
+    left_out: Vec<LeftOut>,
+}
+
+/// Where imports are kept: in the settings folder of the user, never in the current one.
+pub(super) fn folder() -> Result<PathBuf> {
+    // A test must never see the holdings of the person who runs it.
+    #[cfg(test)]
+    return Ok(super::paper::db_path().with_file_name("holdings"));
+    #[cfg(not(test))]
+    stockwise_types::folders::settings_dir()
+        .map(|dir| dir.join("holdings"))
+        .context("cannot find your settings folder")
+}
+
+fn snapshot_path(folder: &Path, broker: Broker) -> PathBuf {
+    folder.join(format!("{}.json", broker.id()))
+}
+
+/// `None` when there is no such file.
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(body) => serde_json::from_slice(&body).map(Some).with_context(|| {
+            format!(
+                "cannot read `{}`; delete it and import your file again",
+                path.display()
+            )
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("cannot read `{}`", path.display())),
+    }
+}
+
+/// Readable only by the user, and never half written.
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let body = serde_json::to_vec_pretty(value)?;
+    let new = path.with_extension(format!("{}.tmp", std::process::id()));
+    path.parent()
+        .map_or(Ok(()), private_fs::create_dir_all)
+        .and_then(|()| private_fs::write(&new, &body))
+        .and_then(|()| std::fs::rename(&new, path))
+        .with_context(|| format!("cannot save `{}`", path.display()))
+}
+
+fn load(folder: &Path, broker: Broker) -> Result<Option<Snapshot>> {
+    let path = snapshot_path(folder, broker);
+    let snapshot: Option<Snapshot> = read_json(&path)?;
+    if snapshot.as_ref().is_some_and(|s| s.format > FORMAT) {
+        bail_invalid!(
+            "`{}` was saved by a newer StockWise; update this one",
+            path.display()
+        );
+    }
+    Ok(snapshot)
+}
+
+/// The imported trades of each broker that has any, oldest first.
+pub(super) fn saved_trades(folder: &Path) -> Result<Vec<(Broker, Vec<trades::Trade>)>> {
+    let mut all = Vec::new();
+    for &broker in Broker::value_variants() {
+        let trades = trades::saved(folder, broker)?;
+        if !trades.is_empty() {
+            all.push((broker, trades));
+        }
+    }
+    Ok(all)
+}
+
+/// Every share whose number does not follow from `trades`; `None` without imported holdings of `broker`.
+pub(super) fn differences(
+    folder: &Path,
+    broker: Broker,
+    trades: &[trades::Trade],
+    splits: &trades::Splits,
+    today: NaiveDate,
+) -> Result<Option<Vec<trades::Difference>>> {
+    let holdings = load(folder, broker)?;
+    Ok(holdings.map(|h| trades::compare(trades, splits, &h, today)))
+}
+
+/// The settings with every imported share added to the typed `[[lots]]`.
+pub(super) fn with_imported(cfg: &WorkspaceConfig) -> Result<WorkspaceConfig> {
+    Ok(imported(cfg)?.0)
+}
+
+/// [`with_imported`], and one line for each import: how old it is and what no total counts. Both are
+/// from one read of the files, so that the notes belong to the shares.
+pub(super) fn imported(cfg: &WorkspaceConfig) -> Result<(WorkspaceConfig, Vec<String>)> {
+    imported_from(&folder()?, cfg)
+}
+
+fn imported_from(folder: &Path, cfg: &WorkspaceConfig) -> Result<(WorkspaceConfig, Vec<String>)> {
+    let (mut cfg, mut notes) = (cfg.clone(), Vec::new());
+    for &broker in Broker::value_variants() {
+        let Some(snapshot) = load(folder, broker)? else {
+            continue;
+        };
+        notes.push(note(&snapshot));
+        for held in snapshot.holdings {
+            let lot = lot(&held).with_context(|| {
+                format!("`{}` is damaged", snapshot_path(folder, broker).display())
+            })?;
+            cfg.lots.push(lot);
+        }
+    }
+    Ok((cfg, notes))
+}
+
+fn note(s: &Snapshot) -> String {
+    let mut note = format!("your {} holdings are {}", s.broker.name(), day(s.as_of));
+    if !s.left_out.is_empty() {
+        let names: Vec<&str> = s.left_out.iter().map(|l| l.name.as_str()).collect();
+        note += &format!("; left out: {}", names.join(", "));
+    }
+    note
+}
+
+fn lot(held: &Holding) -> Result<ConfigLot> {
+    Ok(ConfigLot {
+        symbol: held.symbol.parse()?,
+        qty: Qty::new(held.quantity),
+        unit_cost: Price::try_new(held.average_price)?,
+        fee: Decimal::ZERO,
+    })
+}
+
+fn day(as_of: Option<NaiveDate>) -> String {
+    as_of.map_or_else(
+        || "from a file without a date".into(),
+        |d| format!("as of {d}"),
+    )
+}
+
+/// What an import would save, next to what is there.
+#[derive(Debug)]
+struct Found {
+    new: Snapshot,
+    old: Option<Snapshot>,
+    /// Shares that are also typed under `[[lots]]`.
+    typed: Vec<String>,
+}
+
+impl Found {
+    fn changed(&self) -> bool {
+        self.old.as_ref() != Some(&self.new)
+    }
+}
+
+async fn look(
+    feed: &YahooFeed,
+    folder: &Path,
+    cfg: &WorkspaceConfig,
+    broker: Broker,
+    file: &Path,
+    matches: &[(String, String)],
+) -> Result<Found> {
+    let tables = table::read(file)?;
+    let read = match broker {
+        Broker::Groww => groww::holdings(&tables),
+    };
+    let read = match read {
+        Ok(read) => read,
+        Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
+    };
+    let old = load(folder, broker)?;
+    if let Some(saved) = old.as_ref().and_then(|s| s.as_of)
+        && read.as_of.is_none_or(|new| new < saved)
+    {
+        let this = match read.as_of {
+            Some(new) => format!("is from {new}"),
+            None => "has no date that StockWise can read".into(),
+        };
+        bail_invalid!(
+            "this file {this}, but the saved holdings are from {saved}; download a new file. \
+             To use this one all the same, delete `{}` first",
+            snapshot_path(folder, broker).display()
+        );
+    }
+    if let Some((isin, _)) = matches
+        .iter()
+        .find(|(isin, _)| read.held.iter().all(|h| h.isin != *isin))
+    {
+        bail_invalid!("`--match {isin}=...`: this ISIN is not in the file");
+    }
+    // Without a cost there is no gain to show, so its symbol is not asked for.
+    let shares: Vec<(&str, &str)> = read
+        .held
+        .iter()
+        .filter(|h| h.average_price.is_some())
+        .map(|h| (h.isin.as_str(), h.name.as_str()))
+        .collect();
+    let symbols = isin::resolve(feed, &folder.join(SYMBOLS), &shares, matches).await?;
+    let mut new = Snapshot {
+        format: FORMAT,
+        broker,
+        as_of: read.as_of,
+        holdings: Vec::new(),
+        left_out: Vec::new(),
+    };
+    for held in read.held {
+        let symbol = symbols.get(&held.isin).cloned();
+        match (held.average_price, symbol) {
+            (Some(average_price), Some(Ok(symbol))) => new.holdings.push(Holding {
+                isin: held.isin,
+                symbol,
+                name: held.name,
+                quantity: held.quantity,
+                average_price,
+            }),
+            (_, symbol) => new.left_out.push(LeftOut {
+                isin: held.isin,
+                name: held.name,
+                quantity: held.quantity,
+                reason: symbol
+                    .and_then(Result::err)
+                    .unwrap_or_else(|| "the file has no average buy price".into()),
+            }),
+        }
+    }
+    let typed = |held: &&Holding| {
+        let id = held.symbol.parse::<InstrumentId>().ok();
+        cfg.lots.iter().any(|lot| Some(&lot.symbol) == id.as_ref())
+    };
+    let typed = new.holdings.iter().filter(typed).map(|h| h.symbol.clone());
+    Ok(Found {
+        typed: typed.collect(),
+        new,
+        old,
+    })
+}
+
+fn preview(found: &Found) -> String {
+    let new = &found.new;
+    let mut out = format!(
+        "{} holdings {}\n{:<14} {:>12} {:>14} {:>16}  NAME",
+        new.broker.name(),
+        day(new.as_of),
+        "SYMBOL",
+        "QTY",
+        "AVG PRICE",
+        "COST"
+    );
+    let mut total = Some(Decimal::ZERO);
+    for h in &new.holdings {
+        let cost = h.quantity.checked_mul(h.average_price);
+        total = total
+            .zip(cost)
+            .and_then(|(sum, cost)| sum.checked_add(cost));
+        out += &format!(
+            "\n{:<14} {:>12} {:>14} {:>16}  {}",
+            h.symbol,
+            h.quantity.to_string(),
+            h.average_price.to_string(),
+            cost.map_or_else(|| "n/a".into(), |c| format!("{:.2}", c.round_dp(2))),
+            h.name
+        );
+    }
+    if let Some(total) = total {
+        out += &format!(
+            "\n{} shares, bought for {:.2} INR before charges",
+            new.holdings.len(),
+            total.round_dp(2)
+        );
+    }
+    for l in &new.left_out {
+        out += &format!(
+            "\nLeft out: {} of {} ({}): {}",
+            l.quantity, l.name, l.isin, l.reason
+        );
+    }
+    if let Some(l) = new.left_out.iter().find(|l| l.reason.starts_with("Yahoo")) {
+        out += &format!(
+            "\nIf you know the symbol of one, add `--match {}=` and the symbol, such as `ASIANPAINT.NS`.",
+            l.isin
+        );
+    }
+    if !found.typed.is_empty() {
+        out += &format!(
+            "\nAlso typed under [[lots]]: {}. Both are counted, so remove the typed ones if they are \
+             the same shares.",
+            found.typed.join(", ")
+        );
+    }
+    if let Some(old) = found.old.as_ref().filter(|_| found.changed()) {
+        out += &format!(
+            "\nThis replaces {} saved shares {}.",
+            old.holdings.len() + old.left_out.len(),
+            day(old.as_of)
+        );
+    }
+    out
+}
+
+fn preview_csv(new: &Snapshot) -> String {
+    let mut out = String::from("isin,symbol,name,quantity,average_price,left_out");
+    let mut push = |cells: [&str; 6]| {
+        out.push('\n');
+        out += &cells.map(csv_escape).join(",");
+    };
+    for h in &new.holdings {
+        let (quantity, price) = (h.quantity.to_string(), h.average_price.to_string());
+        push([&h.isin, &h.symbol, &h.name, &quantity, &price, ""]);
+    }
+    for l in &new.left_out {
+        push([&l.isin, "", &l.name, &l.quantity.to_string(), "", &l.reason]);
+    }
+    out
+}
+
+/// Whether to save: `--yes`, or a yes on the terminal. Anything else means no.
+fn agreed(format: OutputFormat, yes: bool, question: &str) -> Result<bool> {
+    let ask = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if yes || format != OutputFormat::Human || !ask {
+        return Ok(yes);
+    }
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    let answer = answer.trim().to_ascii_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes"))
+}
+
+/// How it ended.
+fn outcome(changed: bool, saved: bool, path: &Path) -> String {
+    match (changed, saved) {
+        (false, _) => "Nothing changed: all of it is saved already.".into(),
+        (true, true) => format!("Saved in {}", path.display()),
+        (true, false) => "Nothing was saved. Add `--yes` to save without a question.".into(),
+    }
+}
+
+/// Save what the user agreed to, unless another import saved something since the preview.
+fn save(folder: &Path, found: &Found) -> Result<()> {
+    let broker = found.new.broker;
+    if load(folder, broker)? != found.old {
+        bail_invalid!(
+            "your saved {} holdings changed while this import was waiting, so nothing was saved; \
+             run the command again",
+            broker.name()
+        );
+    }
+    write_json(&snapshot_path(folder, broker), &found.new)
+}
+
+/// Execute `stockwise holdings`.
+pub(super) async fn run(
+    action: &HoldingsCommand,
+    cfg: &WorkspaceConfig,
+    format: OutputFormat,
+) -> Result<()> {
+    let (file, broker, matches, yes) = match action {
+        HoldingsCommand::Import {
+            file,
+            broker,
+            matches,
+            yes,
+        } => (file, *broker, matches, *yes),
+        HoldingsCommand::Trades { file, broker, yes } => {
+            return trades::run(file, *broker, *yes, format).await;
+        }
+        HoldingsCommand::Returns { to } => {
+            return super::returns::run(&folder()?, to.as_deref(), format).await;
+        }
+    };
+    let folder = folder()?;
+    let found = look(&YahooFeed::new()?, &folder, cfg, broker, file, matches).await?;
+    let path = snapshot_path(&folder, broker);
+    if format == OutputFormat::Human {
+        println!("{}", preview(&found));
+    }
+    let saved = !found.changed() || agreed(format, yes, "Save these holdings?")?;
+    if found.changed() && saved {
+        save(&folder, &found)?;
+    }
+    match format {
+        OutputFormat::Human => println!("{}", outcome(found.changed(), saved, &path)),
+        OutputFormat::Json => {
+            let new = &found.new;
+            let out = json!({
+                "broker": new.broker,
+                "as_of": new.as_of,
+                "holdings": new.holdings,
+                "left_out": new.left_out,
+                "also_typed": found.typed,
+                "changed": found.changed(),
+                "saved": saved,
+                "path": path,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        OutputFormat::Csv => {
+            println!("{}", preview_csv(&found.new));
+            if !saved {
+                eprintln!("note: nothing was saved; add `--yes`");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

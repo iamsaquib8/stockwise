@@ -276,6 +276,10 @@ impl InstrumentId {
             _ => "EUR",
         };
         let mut all: Vec<Currency> = home.parse().into_iter().collect();
+        if home == "HKD" {
+            // Its counters in the 80000s.
+            all.extend("CNY".parse::<Currency>());
+        }
         all.extend([Currency::EUR, Currency::USD]);
         all.dedup();
         all
@@ -491,6 +495,9 @@ mod tests {
         assert_eq!(codes(id("MC.PA")), ["EUR", "USD"]);
         assert_eq!(codes(id("VOD.L").with_unit(unit("GBp"))), ["GBP"]);
         assert_eq!(codes(id("AAPL")), ["USD"]);
+        // Tencent's counter in yuan.
+        assert_eq!(codes(id("80700.HK")), ["HKD", "CNY", "EUR", "USD"]);
+        assert_eq!(codes(id("0700.HK")), ["HKD"]);
     }
 
     #[test]

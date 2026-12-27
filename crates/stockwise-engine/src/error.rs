@@ -198,6 +198,31 @@ pub enum EngineError {
         current: i64,
     },
 
+    /// An account of an earlier format is only changed once a copy of it is saved.
+    #[error(
+        "the paper account has format {format} and this version needs {current}, but a copy could \
+         not be saved first at {path}: {why}. The account was not changed"
+    )]
+    PaperCopy {
+        /// Format of the account.
+        format: i64,
+        /// Format this version writes.
+        current: i64,
+        /// Where the copy was to be.
+        path: String,
+        /// What went wrong.
+        why: String,
+    },
+
+    /// SQLite cannot create its files beside the account.
+    #[error("the folder {path} cannot be written: {source}. The paper account was not changed")]
+    PaperFolder {
+        /// The folder of the account.
+        path: String,
+        /// Underlying OS error.
+        source: std::io::Error,
+    },
+
     /// JSON serialization/deserialization failure.
     #[error("JSON serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -248,6 +273,13 @@ pub enum EngineError {
         /// Units held.
         qty: Decimal,
     },
+
+    /// The price of a holding can be one of a new share while the account still has the old ones, or the other way
+    /// round, so it does not say what the holding is worth.
+    #[error(
+        "its price has jumped, and it is not known yet whether it was split. Try again in a moment"
+    )]
+    SplitUnknown,
 
     /// Adverse slippage produced a non-positive or overflowing execution price.
     #[error("invalid fill price after {slippage_bps} bps slippage on {side:?} at {price}")]

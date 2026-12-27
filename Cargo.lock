@@ -2421,9 +2421,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.0"
+version = "3.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc4fa9a7558c480e1817c0f02e9a73782001ac1f47fb9d26cc073915963282ea"
+checksum = "7c873a454021a27fbfcb2f04c63f8d1fae9998d3f0b3eff277795ed78794ffcf"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2442,7 +2442,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2",
  "sse-stream",
  "thiserror",
  "tokio",
@@ -2903,7 +2902,7 @@ dependencies = [
  "chrono",
  "clap",
  "clap_complete",
- "dirs",
+ "flate2",
  "getrandom 0.4.3",
  "reqwest",
  "rusqlite",
@@ -2941,12 +2940,14 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "rayon",
  "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
  "serde_json",
+ "sha2",
  "stockwise-bus",
  "stockwise-types",
  "thiserror",
@@ -2981,7 +2982,9 @@ name = "stockwise-tui"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "ratatui",
+ "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",
  "stockwise-bus",
@@ -2997,6 +3000,7 @@ name = "stockwise-types"
 version = "0.9.0"
 dependencies = [
  "chrono",
+ "dirs",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
@@ -3010,7 +3014,6 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",
- "dirs",
  "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",

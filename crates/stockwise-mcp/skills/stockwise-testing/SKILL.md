@@ -9,18 +9,36 @@ license: MIT
 ## MCP Tools
 
 - Only read: `list_strategies`
-- Change local data: `run_backtest`
+- Change local data: `run_backtest`, `compare_paper_run`
 
 `run_backtest` first downloads missing or stale bars into the vault, then replays
-one symbol. It takes `from`, `to`, `walkforward`, `cpcv` and `monte_carlo`,
-compares with buy and hold and the market index, and says why orders were refused
-or never placed.
+one `symbol`, or several `symbols` such as `AAPL,MSFT,JNJ,JPM` in one account. It
+takes `from`, `to`, `size`, `walkforward`, `cpcv` and `monte_carlo`, compares with buy
+and hold and the market index, and says why orders were refused or never placed.
+
+To compare strategies, give all of them in one call: `compare_with` takes the others,
+such as `breakout,rsi-reversion`. The answer has one report for each under
+`strategies`. Do not test them one by one and pick the best yourself, because then
+nothing counts how many you tried. `highest_sharpe` names the best and gives
+`deflated_sharpe`, the chance that it is better than the luckiest of `tries` without
+skill. Below 0.95 say that it is no proof. With `cpcv`, `walkforward` and
+`monte_carlo`, the results `cpcv`, `walk_forward_choice` and `monte_carlo_first_pct`
+count all strategies together. The best of a few is not a recommendation.
+
+`compare_paper_run` tests a strategy that `stockwise run` has traded on paper over the
+same days, with the same settings, and lists the trades that only one of them made. Give
+it the strategy as the user gave it to `run`. When `too_few_trades` is set, say it before
+the numbers. Name the `reason` of a difference as it is given, and say that it is not
+known when it is `null`. A run that did better than its backtest is no sign that it goes
+on.
 
 ## CLI
 
 ```bash
+stockwise compare sma-cross --symbols AAPL,MSFT --json
 stockwise backtest sma-cross --symbols RELIANCE.NS,TCS.NS --walkforward --monte-carlo 200
 stockwise backtest rsi-reversion --symbols AAPL --from 2022-01-01 --size 25% --report report.html
+stockwise backtest sma-cross breakout --symbols AAPL --cpcv
 ```
 
 - Built-in strategies: `sma-cross`, `rsi-reversion`, `breakout`. A TOML strategy
@@ -41,8 +59,8 @@ stockwise backtest rsi-reversion --symbols AAPL --from 2022-01-01 --size 25% --r
 
 `kind` is `sma_cross`, `rsi_reversion`, `breakout`, `rules` (your own `entry`,
 `exit` and `filter` conditions, such as `close > sma(200)`) or `rebalance` (a
-basket held at target weights; run it from the CLI). `list_strategies` returns
-the schema.
+basket held at target weights; give it `symbols`, at least four with the default
+limits). `list_strategies` returns the schema.
 
 ```toml
 name = "my-sma"

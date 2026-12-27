@@ -95,6 +95,13 @@ impl FromStr for Currency {
         if trimmed.is_empty() {
             return Err(TypesError::InvalidCurrency(s.to_string()));
         }
+        // Hundredths of a currency are no currency, see `QuoteUnit`.
+        let code = trimmed.split(':').next().unwrap_or(trimmed);
+        if QuoteUnit::is_small(code)
+            || matches!(code.to_ascii_uppercase().as_str(), "GBX" | "ZAC" | "ILA")
+        {
+            return Err(TypesError::InvalidCurrency(s.to_string()));
+        }
         if let Some((code_part, scale_part)) = trimmed.split_once(':') {
             if code_part.is_empty()
                 || scale_part.is_empty()
@@ -109,10 +116,6 @@ impl FromStr for Currency {
             Self::try_new(code_part, scale).map_err(|_| TypesError::InvalidCurrency(s.to_string()))
         } else {
             let upper = trimmed.to_ascii_uppercase();
-            // Hundredths of a currency are no currency, see `QuoteUnit`.
-            if QuoteUnit::is_small(trimmed) || matches!(upper.as_str(), "GBX" | "ZAC" | "ILA") {
-                return Err(TypesError::InvalidCurrency(s.to_string()));
-            }
             let scale = Self::default_minor_scale(&upper);
             Self::try_new(&upper, scale).map_err(|_| TypesError::InvalidCurrency(s.to_string()))
         }

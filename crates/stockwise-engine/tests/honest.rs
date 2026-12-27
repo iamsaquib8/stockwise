@@ -126,12 +126,38 @@ fn later_prices_never_change_earlier_trades() {
     events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
     let past = &events[..CUT * symbols.len()];
     let end_ns = past.last().unwrap().ts_ns();
+    // The index that rules look at began 220 days sooner, and still trades when the shares close. Its
+    // 300 days come twice.
+    let index: Vec<Bar> = [-220, 80]
+        .into_iter()
+        .flat_map(|day| {
+            let later = day * DAY_NS + 3 * HOUR_NS;
+            prices("^NSEI", 0)
+                .into_iter()
+                .map(move |event| match event {
+                    MarketEvent::Bar(bar) => Bar {
+                        open_ts_ns: bar.open_ts_ns + later,
+                        close_ts_ns: bar.close_ts_ns + later,
+                        ..bar
+                    },
+                    _ => unreachable!(),
+                })
+        })
+        .collect();
+    let index_past: Vec<Bar> = index
+        .iter()
+        .filter(|b| b.close_ts_ns <= end_ns)
+        .cloned()
+        .collect();
 
     let mut traded = 0;
     for spec in specs {
         let spec = spec.with_symbols(&ids);
-        let short = replay(&spec, past).fills;
-        let mut long = replay(&spec, &events).fills;
+        let short = replay(&spec.clone().with_references(index_past.clone()), past).fills;
+        let mut long = replay(&spec.clone().with_references(index.clone()), &events).fills;
+        if spec.name == "market_filter" {
+            assert!(!short.is_empty(), "the filter let nothing through");
+        }
         long.retain(|f| f.ts_ns <= end_ns);
         traded += usize::from(!short.is_empty());
         assert_eq!(short, long, "{} used later prices", spec.name);

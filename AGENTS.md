@@ -1,6 +1,6 @@
 # Guide for coding agents
 
-StockWise is a local trading engine in Rust 1.97 (edition 2024): a market-data vault, a strategy
+StockWise is a local trading engine in Rust 1.89 or newer (edition 2024): a market-data vault, a strategy
 engine, paper trading, a terminal desk and an MCP server in one binary. It replaced an older
 finance and tax app in December 2026. If an issue or an old file mentions tax, funds, IPOs or
 "actions", that code is gone.
@@ -19,8 +19,9 @@ Trust the source, then `README.md`, `ROADMAP.md` and the
 - `crates/stockwise-tui`: the terminal desk.
 - `crates/stockwise-mcp`: MCP server and `connect`.
 
-Commands: `tui`, `watch`, `statusbar`, `vault`, `backtest`, `run`, `order`, `venue`, `mcp`
-(`connect` registers it). Details are in [docs/commands.md](docs/commands.md).
+Commands: `tui`, `watch`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
+`signal`, `run`, `compare`, `order`, `venue`, `mcp` (`connect` registers it), `folder`. Details are in
+[docs/commands.md](docs/commands.md).
 
 ## Build and test
 
@@ -32,13 +33,15 @@ python3 scripts/changelog.py check
 ```
 
 Without `--workspace`, cargo skips the crates. To try the binary without touching your own data,
-run it with `HOME` set to a scratch directory.
+run it with `STOCKWISE_DATA_DIR` set to the full path of a scratch directory. Broker keys are still the real ones.
 
 ## Rules
 
 - **Money.** Prices, quantities, cash and fees use `rust_decimal::Decimal`. `f64` is only for
   indicators, charts and ratios.
 - **Tests run offline.** No live venue, no real keyring. Use local mock servers.
+- **Folders.** Only `stockwise_types::folders` chooses where files go, so that `STOCKWISE_DATA_DIR` moves all of
+  them. `tests/one_folder.rs` fails on any other use of `dirs` or `HOME`.
 - **Errors.** `anyhow` with context in the binary, typed errors in crates. In the CLI use
   `bail_invalid!` and `bail_rejected!` so `--json` codes stay right.
 - **Changelog.** Each user-visible change adds a fragment in `changelog.d/`
@@ -50,8 +53,10 @@ run it with `HOME` set to a scratch directory.
 
 ## Safety
 
-- Paper is the default. Live needs `--live --yes-live`, and `run --live` does not trade yet.
-- AI never places live orders. MCP has no live order tool; do not add one.
+- Paper is the default. No command trades with real money, and `run --live` is refused. Only
+  `order confirm` sends an order to a broker: to an Alpaca practice account, after a person typed a code.
+- AI never places live orders. MCP has no live order tool; do not add one. It can prepare a practice
+  order and must never be able to confirm one.
 - Never weaken the risk gate or a confirmation without the owner's decision.
 - Signals are educational output of rules the user chose. No tips, price targets or promised
   returns. See [DISCLAIMER.md](DISCLAIMER.md).

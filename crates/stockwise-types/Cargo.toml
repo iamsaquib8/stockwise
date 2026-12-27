@@ -10,6 +10,7 @@ description = "Exact Decimal financial primitives, instrument specifications, ma
 
 [dependencies]
 chrono = { workspace = true }
+dirs = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 serde = { workspace = true }

@@ -42,14 +42,15 @@ stockwise order status
 - `--dry-run` writes nothing, but it checks less than a real order: a dry run
   that passes can still be refused for position weight or daily loss.
 - `stockwise run sma-cross --symbols AAPL` runs a strategy on live prices with
-  paper money until stopped. Start it only when the user asks.
+  paper money until stopped. Start it only when the user asks. How far it has drifted
+  from its backtest: `compare_paper_run`, see `stockwise-testing`.
 
 ## Orders and Waiting Orders
 
 - Send `qty` and `limit` to the tools as strings, such as `"10"`.
 - A paper order needs a current quote: a limit price or a saved close is not one.
-  While the market is closed that quote is the last price, however old. Say so
-  when you report such a fill.
+  While the market is closed the order waits for the first price of the next
+  session, and a note says so. Do not report it as filled.
 - A buy must be covered by the paper cash in the share's currency, charges
   included, or it is refused as "not enough cash". A waiting buy that no longer
   fits is cut to what the cash pays for. An order that only reduces a position

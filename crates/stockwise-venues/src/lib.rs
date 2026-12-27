@@ -6,9 +6,11 @@ pub mod feeds;
 pub mod history;
 pub mod http;
 pub mod instruments;
+pub mod references;
 pub mod risk;
 pub mod secrets;
 pub mod session;
+pub mod splits;
 pub mod traits;
 pub mod waiting;
 
@@ -22,9 +24,9 @@ pub use brokers::{
 };
 pub use currency::with_currency;
 pub use feeds::{
-    BinanceFeed, CoinbaseFeed, KeylessRouter, Listing, LiveConfig, LiveFeed, MIN_POLL_INTERVAL,
-    Source, SymbolState, SymbolStatus, YahooFeed, ensure_bookable, ensure_supported,
-    quote_currency_known, route_venue,
+    BinanceFeed, CoinbaseFeed, IndianListing, KeylessRouter, Listing, LiveConfig, LiveFeed,
+    MIN_POLL_INTERVAL, Source, SymbolState, SymbolStatus, YahooFeed, ensure_bookable,
+    ensure_supported, quote_currency_known, route_venue, venue_label,
 };
 pub use http::{USER_AGENT, build_http_client, sha256_hex};
 pub use secrets::{
@@ -32,7 +34,7 @@ pub use secrets::{
     is_real, venue_account_key,
 };
 pub use session::{Login, LoginState};
-pub use traits::{ExecutionVenue, History, MarketFeed, ReconnectPolicy, VenueError};
+pub use traits::{ExecutionVenue, History, MarketFeed, OddBar, ReconnectPolicy, VenueError};
 
 /// A previous close is used only for prices this near the quote it came with, so one left over from
 /// the session before is not.

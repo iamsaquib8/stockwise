@@ -185,6 +185,9 @@ mod tests {
         // Upper case would hide what these are.
         assert!("ZAC".parse::<Currency>().is_err());
         assert!(Currency::try_new("GBp", 2).is_err());
+        for scaled in ["GBX:2", "gbx:2", "ZAC:2", "ILA:0"] {
+            assert!(scaled.parse::<Currency>().is_err(), "{scaled}");
+        }
         assert_eq!("gbp".parse::<Currency>().unwrap(), Currency::GBP);
     }
 

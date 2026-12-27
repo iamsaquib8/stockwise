@@ -1,7 +1,8 @@
 # Commands
 
-Ten commands: `tui`, `watch`, `dashboard`, `statusbar`, `vault`, `backtest`, `run`, `order`,
-`venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
+Fifteen commands: `tui`, `watch`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
+`signal`, `run`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and
+`folder`, which shows where your data is. `stockwise <command> --help` is the
 full reference.
 
 ## Options for every command
@@ -10,6 +11,7 @@ full reference.
 |---|---|
 | `-w, --watch <LIST>` | Comma-separated symbols, such as `-w AAPL,BTC-USD` |
 | `--config <FILE>` | Use this [`stockwise.toml`](#configuration) |
+| `--data-dir <FOLDER>` | Save everything in [this folder](#one-folder-for-everything) |
 | `--json` | JSON output |
 | `--csv` | CSV output (not together with `--json`) |
 | `-h, --help` | Help. `stockwise -V` prints the version |
@@ -18,6 +20,29 @@ With `--json`, a failed command prints `{"error": {"code": "...", "message": "..
 Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`,
 `rate_limited`, `venue`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
 failure.
+
+## Symbols from a file
+
+`backtest`, `run`, `vault pull` and `signal check` take `--file <LIST>` instead of symbols on the command line:
+
+```bash
+stockwise backtest sma-cross --file my-basket.txt
+stockwise vault pull --file my-basket.txt --from 2021-01-01
+```
+
+```text
+# my-basket.txt
+AAPL
+MSFT, JNJ      # several on one line, with commas
+```
+
+Everything after `#` is a comment, and empty lines are skipped. Company names work as they do on the command
+line, with spaces too. A symbol that cannot be read, or that is there twice under any of its names, stops the
+command before it starts, and the message names each line. When a price source does not have a symbol, the
+message names its line too. The report names the file (`symbols_file` with `--json`), without its folder.
+
+The path counts from the folder you are in, also with [`--data-dir`](#one-folder-for-everything). A computer
+that starts `stockwise` by itself may do so in another folder, so give it the full path of the file.
 
 ## Tab completion
 
@@ -51,7 +76,7 @@ quotes once instead.
 | `Enter` | Chart for the selected symbol |
 | `s` | Change sort order |
 | `o` | Paper order ticket (`Esc` closes it). Needs a live price |
-| `a` | Switch between your holdings (`[[lots]]`) and the paper account; they are never added together |
+| `a` | Switch between your holdings (typed `[[lots]]` and [imported](#holdings) ones) and the paper account; they are never added together |
 | `!` | Halt or allow new trades (the kill switch) |
 | `r` | Refresh now |
 | `q`, `Ctrl+C` | Quit |
@@ -67,10 +92,18 @@ stockwise watch --portfolio
 One-shot quotes. `--stream` keeps updating until `Ctrl+C`. Without symbols it uses `-w`, then the
 config groups, then a built-in list.
 
-Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For a symbol or name it does not
-know, `watch` searches Yahoo once and suggests up to three matches. `order` takes exact symbols only.
+Each row names the source of the price and when the market made it, in your local time: the hour for a
+price of today, the date for an older one. Binance and Coinbase prices carry the time you asked.
+`--json` and `--csv` have `source` and `time` (UTC).
 
-`--portfolio` shows what your `[[lots]]` are worth, today's change and total gain, per currency and
+When a source does not answer, the row shows the last good price that `watch` or `statusbar` saw, with its
+age. In `--json` it is under `last_good`, and `last` stays empty. If no symbol has a current price, the
+command still ends with exit code 1. [Orders never use such a price](data.md#when-a-source-fails).
+
+Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For other names see
+[Symbols](#names-stockwise-does-not-know).
+
+`--portfolio` shows what your holdings (typed `[[lots]]` and [imported](#holdings) ones) are worth, today's change and total gain, per currency and
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
 without a price or a current exchange rate is named and left out of the total. It takes no symbols.
 
@@ -110,6 +143,8 @@ notify = ["desktop", "slack"]
 - a paper order filled, partly filled, refused or cancelled
 - an order blocked by a risk limit, and the daily loss limit reached
 - the kill switch turned on, while `run` or the desk is open
+- a start of `run --once` that failed, or that came too late for a day (a missed day is not told to
+  PagerDuty)
 - a price feed lost, and back, while prices stream (`watch --stream`, `vault record`, `run`, the
   desk). A feed is lost when it answers for none of the symbols you follow. One symbol that keeps
   failing while others have prices is told by its name, and not to PagerDuty
@@ -142,7 +177,7 @@ on your own computer.
 A `./stockwise.toml` may come with a folder from somebody else, so its `alert_webhook` is used for
 your `--alert` and `[[alerts]]` conditions only. Orders, risk limits and price feeds go to an address
 you saved with `alert set`, set in `STOCKWISE_ALERT_…`, or wrote in the `config.toml` in your OS
-config directory. A `notify` in any file only chooses among those. A file named with `--config`
+config directory or in [your own folder](#one-folder-for-everything). A `notify` in any file only chooses among those. A file named with `--config`
 counts like `./stockwise.toml`, unless it is that `config.toml`.
 
 - Messages carry no account number and no balance.
@@ -171,7 +206,7 @@ stockwise dashboard
 stockwise dashboard --port 9000 --no-open
 ```
 
-Opens a page in your browser: how your `[[lots]]` did today, which of them did it, and what needs
+Opens a page in your browser: how your holdings (typed `[[lots]]` and [imported](#holdings) ones) did today, which of them did it, and what needs
 attention. It refreshes every 5 seconds while its tab is visible. `--json` prints the same once.
 
 | Option | Meaning |
@@ -191,6 +226,33 @@ attention. It refreshes every 5 seconds while its tab is visible. `--json` print
   start makes a new key, so a bookmark does not work: run the command again. The page cannot place
   orders or change anything, and it loads nothing from outside.
 
+## report
+
+```bash
+stockwise report
+stockwise report --month 2026-11 --no-open
+```
+
+Writes one page about a month: your real shares, each paper strategy, and the index, after charges. Each one
+gets a verdict: ahead of the index, behind it, or too early to tell. The rules are in
+[What your shares earned](returns.md#ahead-behind-or-too-early-to-tell).
+
+| Option | Meaning |
+|---|---|
+| `--month <YYYY-MM>` | Month to report on. Default: the last one that is over |
+| `--no-open` | Save the page without opening the browser |
+
+- **Real and paper money are never added together.** Each has its own part.
+- **It names what is missing or not certain,** such as days on which a paper strategy was off, a price that is
+  not known, or charges that are an estimate.
+- **The page is private.** It is saved in `reports/` beside the paper account: in `stockwise/` in your OS data
+  directory, or in [your own folder](#one-folder-for-everything). It is readable only by you on Linux and macOS. It has no scripts and loads nothing. The same month again replaces it,
+  unless prices could not be loaded this time.
+- **When prices cannot be loaded** for your shares or for the strategies, the other side is still reported.
+- **A month is over** once its last day has ended in UTC, so that the market in New York has closed too.
+- `--json` prints the same, and saves and opens nothing.
+- It only reads the paper account and your imported trades.
+
 ## statusbar
 
 ```bash
@@ -202,6 +264,95 @@ A one-line quote summary with the change since the previous close. `--format` ta
 `waybar`, `sketchybar` or `starship`; leave it out for plain text. `--pct-only` hides prices and
 amounts. `--portfolio` prints your total and today's change; add `--paper` for the paper account.
 
+Plain text ends with the source and the time of the oldest price. In a status bar there is no room for
+it, except in the tooltip of `waybar`. `--json` and `--csv` always have `source`, `time` (UTC) and, without
+`--portfolio`, `age_seconds`.
+
+When a source does not answer, the last good price stays, marked with its age: `(stale, 3h old)`. `--json` has
+`"stale": true`.
+
+## holdings
+
+```bash
+stockwise holdings import holdings.xlsx --broker groww
+stockwise holdings trades orders.xlsx --broker groww
+stockwise holdings returns
+```
+
+`import` reads your real shares from the file your broker lets you download, so that you do not have to type
+them. Groww is the first broker. There is no login, no key and no order.
+
+1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks.
+2. If the file asks for a password, open it in a spreadsheet program (Groww's help says the password is
+   your PAN in capitals) and save a copy without one.
+3. Run the command. It shows what it found and asks before it saves anything. Without a terminal it saves
+   only with `--yes`.
+
+| Option | Meaning |
+|---|---|
+| `--broker <NAME>` | Broker the file is from: `groww` |
+| `--match <ISIN=SYMBOL>` | Symbol of a share that was left out. Repeatable |
+| `--yes` | Save without asking |
+
+The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show these shares.
+
+- **What leaves your computer.** The file has ISINs and no symbols. StockWise sends each ISIN to Yahoo's
+  search and remembers the match, also when you do not save, so that it asks only once. If the answer is a
+  BSE symbol, it looks for the same one on NSE. Nothing else of the file is sent: no names, quantities,
+  amounts or client codes. After that, prices are asked for by symbol, as for every holding.
+- **No guessing.** A match counts only if it is a single share on NSE, or else on BSE, and its name fits
+  the one in the file. Every other share is named and left out. If you know its symbol, import again with
+  `--match INE021A01026=ASIANPAINT.NS`. The same option corrects a symbol that has changed.
+- **Shares without a cost,** such as ones moved in from another broker, are left out too. Type them under
+  `[[lots]]`.
+- **Where it is saved.** In `stockwise/holdings/` in your OS config directory, or `holdings/` in
+  [your own folder](#one-folder-for-everything). It is readable only by you on Linux and macOS, and never in
+  the current folder. Your name and client code are not read or saved.
+- **Importing again.** The same file changes nothing. A newer one replaces the shares of that broker and
+  nothing else. An older one is refused, and so is one without a date if the saved shares have one.
+- **Typed `[[lots]]` stay.** If you typed the same shares before, both are counted. The import tells you
+  which ones.
+- **Splits and bonus issues** after the date of the file are not applied. Download a new file.
+- A row that cannot be read is named by its number, and then nothing is imported. A file in which a needed
+  column is missing or there twice is refused too: Groww does not document its file, so StockWise reads
+  only the names it knows. Columns it does not need are ignored.
+- Mutual funds are not read.
+
+To forget an import, delete `groww.json` in that folder.
+
+### Dated trades
+
+A holdings file does not say when you bought. `holdings trades` reads your buys and sells with their dates
+from Groww's "Stocks Order History":
+[Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history).
+It shows a summary and asks before it saves. `--broker` and `--yes` work as for `import`.
+
+- **No charges.** Groww's file has none, so StockWise says that they are not known. It does not count them
+  as zero and does not estimate them here. The price is the order's value divided by its quantity.
+- **Several files.** Import one for each period, also overlapping ones. An order that is saved already is
+  not added again. If a file was made while an order was still being filled, the larger quantity counts,
+  whichever file you import first, and the summary says so. A file that has a saved order as another share
+  or with the other side is refused.
+- **Compared with your holdings.** After `holdings import`, the summary names every share whose number does
+  not follow from the trades. Splits and bonus issues after a trade are counted, with the ratios Yahoo
+  names; for that, the symbols of your trades are asked for. Shares from an IPO, a gift, a demerger or
+  another broker are in no order history, so they show up as a difference. Run the command with the same
+  file again to compare again.
+- **Refused** are files without the columns it needs, or with one of them twice, and rows that are not certain, such as an unknown order status,
+  a date a spreadsheet has rewritten, or an order that is there twice. Use the file as downloaded.
+- Cancelled, rejected and failed orders are left out and counted. Futures and options are not read.
+- Saved as traded, not adjusted for splits, in `groww-trades.json` in the same folder.
+
+### What your shares earned
+
+`holdings returns` shows what your imported trades earned after charges, next to the same money in a Nifty 50
+index fund on the same days, and the dividends you received. It says when it is too early to tell. How it
+counts is in [What your shares earned](returns.md).
+
+| Option | Meaning |
+|---|---|
+| `--to <DATE>` | Last day to count. Default: the last day with a closing price |
+
 ## vault
 
 Local market data. See [Data and vault](data.md).
@@ -209,10 +360,12 @@ Local market data. See [Data and vault](data.md).
 | Command | Options |
 |---|---|
 | `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m`, `--from`, `--to` (`YYYY-MM-DD`), `--source nse` or `bse` |
+| `stockwise vault pull --file <LIST>` | The [symbols in a file](#symbols-from-a-file), with `--resolution`, `--from`, `--to`. A symbol that fails does not stop the others |
 | `stockwise vault pull --market nse` | `--from`, `--to`: the whole market's daily files |
 | `stockwise vault record [SYMBOLS]...` | `--duration-secs <N>` (default 10) |
-| `stockwise vault ls` | |
-| `stockwise vault verify` | `--symbol <SYMBOL>` |
+| `stockwise vault import <SYMBOL> <FILE>` | Load [your own prices](data.md#your-own-prices) from a CSV file. `--split-adjusted yes` or `no` (required), `--resolution`, `--currency <CODE>`, `--replace` |
+| `stockwise vault ls` | `--own`: the prices from your own files |
+| `stockwise vault verify` | `--symbol <SYMBOL>`, `--own` |
 | `stockwise vault export <SYMBOL>` | `--format csv` (default) or `json`, `--out <FILE>` |
 
 ## backtest
@@ -221,11 +374,13 @@ Local market data. See [Data and vault](data.md).
 stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo 500 --cpcv
 ```
 
-`<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file.
+`<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file. Give several to
+[compare them](backtesting.md#compare-several-strategies) on the same prices and costs.
 
 | Option | Meaning |
 |---|---|
 | `--symbols` | Symbols to test. Else `-w`, then the config groups, then `AAPL,NVDA` |
+| `--file <LIST>` | The [symbols in a file](#symbols-from-a-file), instead of `--symbols` |
 | `--from`, `--to` | First and last day (`YYYY-MM-DD`) |
 | `--resolution` | `1d` (default) or `1m` |
 | `--size` | `25%` of the account, or a quantity |
@@ -234,8 +389,74 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
 | `--source` | `nse` or `bse`: the exchange's own files, without dividends |
+| `--own-prices` | Prices you loaded with `vault import`, without dividends. Downloaded ones are not used |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
 | `--walkforward`, `--monte-carlo <N>`, `--cpcv` | [Checks for luck](backtesting.md#checking-for-luck) |
+
+## signal
+
+```bash
+stockwise signal check sma-cross --symbols INFY.NS
+stockwise signal check ./my-sma.toml --group india
+```
+
+What the rule you choose says about each share after its last finished day, and how good that rule has been
+on it. One share prints a card, more print a table. It places no order.
+
+`<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file. There is no default.
+Name the shares in one of three ways, at most 100 in one check:
+
+| Option | Meaning |
+|---|---|
+| `--symbols` | Shares, comma separated |
+| `--group <NAME>` | A `[[groups]]` entry of `stockwise.toml` |
+| `--file <LIST>` | The [symbols in a file](#symbols-from-a-file) |
+| `--from` | First day to test (`YYYY-MM-DD`). Default: 5 years ago |
+
+| Answer | Meaning |
+|---|---|
+| ENTER | Your rule gave a buy signal, and the order has not filled yet. It would buy at the next open |
+| HOLD | Your rule bought earlier and has not sold. **This is not a signal to buy now** |
+| EXIT | Your rule gave a sell signal, and the order has not filled yet. It would sell at the next open |
+| OUT | Your rule holds nothing and waits |
+| NO ANSWER | StockWise cannot tell. The reason follows, such as `no price for 23 Dec 2026` |
+
+- **The list is never sorted by the best record.** In a long list some shares look good by luck. The order is
+  ENTER, EXIT, HOLD, OUT, NO ANSWER, then the order in which you gave the shares.
+- **The first line of a list** counts the shares on which your rule beat holding. A share with less than the whole
+  period shows its first day and is not counted. "Middle result" is the median, without shares on which your rule never
+  traded. The line below names your rule, the tested period and the last day of prices.
+- **Cut orders.** An order gets at most 10% of what is traded on a day, so in a share with little trading your rule can
+  get less than it wanted. The answer then says how many orders were cut and how much of what your rule wanted to buy
+  did not fill, and the card shows the average part of the account that was in the share. Holding is shown without this
+  limit, so your rule can look better than it was. When more than 10% of what it wanted to buy did not fill, the share
+  "trades too little" and is not counted.
+- **A day counts as finished 20 minutes after the close**, because free prices can be late and the closing auction can
+  still move them. Until then the answer is that of the day before. Coins do not wait: their day ends at midnight UTC.
+- **Old prices give no answer.** A share that lacks the last trading day of its market gets NO ANSWER, and so does
+  every share whose prices could not be updated or whose market has no price from the last 5 days.
+- **Markets without an index here**, which are all but the US and India, need a price from the last weekday before today,
+  because nothing tells a holiday from a missing price. So after a holiday there is no answer until the next session is
+  finished. Coins need yesterday's price.
+  An Indian share that did not trade on that day has no price for it, and so no answer.
+- **Futures get NO ANSWER, and so do indices that StockWise does not know**, because their currency is not known.
+- Baskets (`rebalance`) are refused: they compare shares with each other. So are rules that look at
+  [another symbol](backtesting.md#rules-that-look-at-another-symbol), for now.
+- When the market has opened since the signal, ENTER and EXIT say so: the price your rule would get is gone. On a
+  market holiday StockWise can say this too early.
+- An order can wait for days when too little is traded. ENTER and EXIT then keep the day on which your rule gave the
+  signal, and say that the order is still waiting.
+- The first check of a share downloads its history. After that a check is much faster.
+
+`--json` has `strategy`, `settings`, `period_from`, `shares`, `beat_holding`, `counted` and `median_points`. The
+answer of a share is in `signal`: `enter`, `hold`, `exit`, `out` or `no_answer`. `since` is the day of the signal, buy
+or sale, and `day` the last finished day. `opened_since` says whether the market has opened since `day`, and is `null`
+where StockWise does not know the hours of the exchange, as in Tel Aviv. `counted_share` says whether the share is in
+`counted`: it is `false` for a short history, for too little trading and for `no_answer`. `warnings` lists what to know
+about the test, such as cut orders or why your rule never traded. `--csv` prints one row for each share, with the same
+names as columns. The exit code is 1 when no share has an answer.
+
+[How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.
 
 ## run
 
@@ -244,8 +465,31 @@ stockwise run sma-cross --symbols AAPL --resolution 1d
 ```
 
 Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
-[Paper trading](paper.md#run). `--paper` is the default. `--live` is
+[Paper trading](paper.md#run). `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
+`--symbols`. `--once` decides on the finished day and ends, so that the computer can start
+it [once a day](paper.md#once-a-day). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` is accepted and has no effect.
+
+## compare
+
+```bash
+stockwise compare sma-cross --symbols AAPL,MSFT
+```
+
+Shows how far `run` has drifted from its backtest: both results next to each other, and the trades that
+only one of them made. See [Paper trading](paper.md#compare-run-with-its-backtest). To compare several
+strategies with each other, give them all to [`backtest`](backtesting.md#compare-several-strategies).
+
+`<STRATEGY>` is what you gave to `run`, or the name in the strategy file. Without options, the settings that
+`run` used last count.
+
+| Option | Meaning |
+|---|---|
+| `--symbols` | The symbols `run` traded. Else `-w` |
+| `--resolution`, `--size` | As given to `run` |
+| `--from` | Leave out starts of `run` before this day (`YYYY-MM-DD`) |
+
+`--json` prints everything. `--csv` has one row per trade that only one of them made.
 
 ## order
 
@@ -325,20 +569,83 @@ Registers the MCP server with an AI host. Without a host, or with `--list`, it c
 | Crypto | `BTC-USD`, `COINBASE:ETH-USD`, `BINANCE:BTCUSDT`, `ETHUSDT` |
 | Other exchanges | `LON:VWRL`, `HKEX:700`, or a Yahoo ticker such as `VOD.L` |
 
-`watch` accepts names such as `TCS`, `NIFTY`, `BANKNIFTY`, `SENSEX` and `SPX`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
+`watch`, `backtest`, `run` and `vault` accept names such as `TCS`, `NIFTY`, `BANKNIFTY`, `SENSEX` and
+`SPX`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
+
+### Names StockWise does not know
+
+`watch`, `backtest`, `run`, `vault pull` and `order` search Yahoo and suggest up to three matches. The
+search takes four seconds at most.
+
+In a terminal, `watch`, `backtest` and `vault pull` show the matches as a numbered list:
+
+```text
+no instrument called `SUZLON` was found. Did you mean one of these?
+  1  SUZLON.NS  SUZLON ENERGY LIMITED
+  2  SUZLON.BO  SUZLON ENERGY LTD.
+Type a number from 1 to 2, or press Enter for none:
+```
+
+They ask only about symbols you type, not about those in `stockwise.toml`. With `--json` or `--csv`, or
+when input or output is not a terminal, nothing waits for an answer: the matches are in the error.
+`order` and `run` place paper orders, so they never offer a list. They stop and name the symbols to type.
+
+`backtest --own-prices` searches nothing and suggests only shares whose prices you loaded.
+
+`vault verify` and `vault export` read what is saved and search nothing. They offer a list only for
+built-in names with several listings, such as `HDFC`. An export stops if nothing is saved for the share
+you pick.
+
+## folder
+
+```bash
+stockwise folder
+```
+
+Shows where the paper account, saved prices, imported holdings, settings and cache are, and whether a setting chose the place.
+The settings line has the file in use, or `none`.
+
+### One folder for everything
+
+By default these are in the usual folders of your computer. To put everything into one folder instead, name it
+in the environment, or with `--data-dir` for one command:
+
+```bash
+export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
+stockwise folder
+```
+
+- **What goes there:** `paper.db`, `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+  shares and trades), `reports/`, `run-history/`, `run-days/`, `cache/`, and everything else that StockWise
+  saves by itself, such as the last backtest and the lists of brokers.
+- **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
+- **It needs a full path.** An empty value, a path such as `data` or `~/data` in quotes, or a folder that cannot
+  be written is an error. StockWise never uses the usual folder instead.
+- **A new folder is created**, readable only by you, and the first command says so. Look at that line: a typing
+  mistake makes a new folder too. A folder that is there keeps its permissions.
+- **Existing data stays where it is.** Nothing is copied or moved.
+- **`./stockwise.toml` still comes first**, before the `config.toml` in the folder. Start your commands where
+  there is none, or name a file with `--config`.
+- **Broker keys are not in it.** They stay in the keyring of your system, which all folders share.
+- **Other programs have an environment of their own.** For cron, launchd or systemd, write `--data-dir` into
+  the command. For AI apps, see [AI apps](ai.md#connect).
+
+`STOCKWISE_HOME`, from version 0.8.2, does nothing any more. Its folder had other files in it, so StockWise does
+not open it. While it is set and `STOCKWISE_DATA_DIR` is not, each command prints a warning.
 
 ## Configuration
 
 Optional. StockWise reads `./stockwise.toml`, or else `stockwise/config.toml` in your OS config
-directory (`~/.config` on Linux, `~/Library/Application Support` on macOS). Unknown keys are an
-error, so a 0.8.2 config file is refused.
+directory (`~/.config` on Linux, `~/Library/Application Support` on macOS), or `config.toml` in
+[your own folder](#one-folder-for-everything). Unknown keys are an error, so a 0.8.2 config file is refused.
 
 ```toml
 refresh_ms = 1000
 currency = "USD"
 default_mode = "paper"        # "live" is refused
+# charges = "zerodha"         # or "groww": your broker's price list for NSE and BSE
 # alert_webhook = "https://..."
-# notify = ["desktop"]        # paper orders, risk limits and price feeds
+# notify = ["desktop"]        # paper orders, risk limits, price feeds and `run --once`
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]
@@ -351,7 +658,7 @@ orderbook = true
 name = "core"
 watch = ["AAPL", "BTC-USD", "RELIANCE.NS"]
 
-[[lots]]                      # holdings to show profit and loss for
+[[lots]]                      # holdings you type yourself
 symbol = "NVDA"
 qty = "25"
 unit_cost = "118.40"           # in the main currency: 1.25 for a London share at 125 pence

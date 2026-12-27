@@ -43,15 +43,22 @@ pub(crate) async fn learn_unit(
     Ok(())
 }
 
-/// Whether the feed quotes `page` in the unit the saved prices of `id` are in. An error when it is
-/// another currency altogether, so that nothing saved is compared with them or replaced.
+/// Whether the feed quotes all of `page` in the unit the saved prices of `id` are in. An error when
+/// some of it is in another currency altogether, so that nothing saved is compared with it or
+/// replaced.
 pub(crate) fn keeps_unit(vault: &Vault, id: &InstrumentId, page: &History) -> anyhow::Result<bool> {
-    // A page can have nothing but a day without its official close.
-    let first = page.bars.first().or(page.unofficial.as_ref());
-    let Some(said) = first.map(|b| &b.instrument) else {
-        return Ok(true);
-    };
     let saved = vault.unit(id)?;
-    vault.learn_unit(said)?;
-    Ok(saved.is_none() || said.unit().is_none() || saved == said.unit())
+    // A page can have nothing but a day without its official close.
+    let bars = page.bars.iter().chain(&page.unofficial);
+    let paid = page.dividends.iter().map(|d| &d.instrument);
+    let (mut keeps, mut before) = (true, None);
+    for said in bars.map(|b| &b.instrument).chain(paid) {
+        let unit = said.unit();
+        if before.replace(unit) == Some(unit) {
+            continue;
+        }
+        vault.learn_unit(said)?;
+        keeps &= saved.is_none() || unit.is_none() || saved == unit;
+    }
+    Ok(keeps)
 }

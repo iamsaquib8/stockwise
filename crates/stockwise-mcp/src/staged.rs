@@ -575,7 +575,7 @@ async fn stage(
     store: &Store,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
-    let asked = parse_order(args, String::new())?;
+    let asked = parse_order(ctx.charges, args, String::new())?;
     let Some(limit) = asked.limit else {
         return Err("an order for the Alpaca practice account needs a `limit` price".into());
     };

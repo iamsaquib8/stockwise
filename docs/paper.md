@@ -17,19 +17,71 @@ It is a SQLite file, `stockwise/paper.db`, in your OS data directory (`~/.local/
 `~/Library/Application Support` on macOS). Each currency starts with 100,000 the first time you
 trade in it. There is no reset command; remove the file to start again.
 
+## Going back to an older version
+
+A new version can store the account in a new format, which older versions cannot open. Before it changes
+the format it saves a complete copy beside the account, such as `paper-format-6-2027-01-04.db`: 6 is the
+format from before, followed by the date. The first command that opens the account names the copy once.
+
+- If the copy cannot be saved, for example because the disk is full or the folder cannot be written, the
+  account is not changed. The error says why.
+- Copies are never overwritten or deleted. Remove them yourself when you no longer want them.
+- A preview of an order makes no copy, unless it is the first command that opens the account.
+
+To go back, stop `run`, close the desk and quit your AI apps first. Then, in the folder of the account:
+
+1. Move `paper.db` to another folder, and `paper.db-wal` and `paper.db-shm` too if they are there. These two
+   belong to the account of now and would damage the older one.
+2. Copy the older file and name the copy `paper.db`:
+
+   ```bash
+   cp paper-format-6-2027-01-04.db paper.db
+   ```
+
+3. Install and start the older version.
+
+Orders from after the date of the copy are not in it.
+
 ## Orders and fills
 
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
-  charges from the [cost model](methodology.md#costs). It fills whole, whatever its size: only a
+  charges from the [cost model](methodology.md#costs). The volume traded does not matter: only a
   [backtest](backtesting.md#large-orders) limits large orders and makes them cost more.
 - With `--limit`, it fills at once only if the live price allows it. Otherwise it waits.
+- **While the market is closed, every order waits** for the first price of the next session, and the
+  output says so. A market counts as closed when the last regular price is older than 30 minutes, so a
+  share that hardly trades can wait too. In New York and India the usual closing time counts as well.
+  Elsewhere an order can still fill at the closing price for up to 30 minutes after the close. Prices from
+  before and after regular trading fill nothing. Crypto never closes.
 - A waiting order fills while `run` or the desk is open, or the next time you use an `order`
   command; it is then checked against the prices since. `order status` lists it.
-- `--intraday` uses intraday charges for NSE and BSE orders that fill at once.
+- Your settings can name [your broker's charges](methodology.md#your-brokers-charges). A waiting order keeps
+  the charges it was placed with.
+- `--intraday` uses intraday charges for NSE and BSE orders that fill at once. It is refused while the
+  market is closed.
 - `--dry-run` shows the expected fill, slippage, charges and breakeven price. It writes nothing.
 - Selling more than you hold goes short.
 - A buy that the cash in its currency does not pay for, charges included, is refused, unless it only
   closes a short. A waiting buy is cut to what the cash pays for when it fills.
+
+## A test in its own folder
+
+To try a strategy with a clean account, and keep your own account and settings as they are, give the test
+[a folder of its own](commands.md#one-folder-for-everything):
+
+```bash
+export STOCKWISE_DATA_DIR="$HOME/stockwise-january"
+stockwise folder
+stockwise run sma-cross --symbols AAPL,MSFT
+```
+
+`stockwise folder` shows which account the next commands use. The variable counts only in this terminal. Set it
+again in each new one, or a command goes to your usual account. Prices are downloaded once more, because
+the folder has its own.
+
+To end the test, close the terminal or run `unset STOCKWISE_DATA_DIR`. The folder stays until you remove it.
+
+**Not apart:** broker keys are in the keyring of your system, which every folder shares.
 
 ## Currencies
 
@@ -59,6 +111,45 @@ so and refuses orders in that share. Nothing already booked changes, and waiting
 
 `run` works with all of these except Tel Aviv, whose trading days and clock changes it does not know.
 
+## Splits and bonus issues
+
+When a share you hold or have ordered is split, the paper account follows it: after a 10-for-1 split, 10
+shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A bonus issue of 1:1 counts as
+2 for 1, and a reverse split works the other way.
+
+- **When:** with the first price of a new share. `order` commands, `run`, the desk and the AI server look for
+  splits at Yahoo and say what they changed. A split from before you updated StockWise is corrected too.
+- **Once:** each split is saved in the account and never counts twice, also after a restart.
+- **Waiting orders** from before the split are corrected: a buy of 2 at 900 becomes 20 at 90. One that does
+  not come to whole shares is cancelled, unless it sells what you hold. Corrected orders do not see prices
+  from before the split.
+- **Fractions:** a reverse split can leave part of a share, such as 1.25. You can sell it.
+- **No clear ratio:** then StockWise says so and changes no quantity or limit. Waiting orders in that share
+  only stop seeing prices from before it. A spin-off is such a case: Yahoo lists it with a ratio such as
+  1281:1000, and your number of shares stays the same.
+- **No answer from Yahoo:** while it is not known whether a share was split, its waiting orders see no price,
+  and new orders for it are refused. If you hold it and its price has moved by more than about 15%, which can
+  be a split, your buys of other shares in the same currency wait too, and new ones are refused: the loss and
+  weight limits need to know what it is worth. Sales of what you hold go on. `run --once` asks again for up to
+  an hour. While the market is closed, the desk may ask you to send an order again a moment later, because it
+  looks first.
+- **Today's loss** after a split counts from the price of the day before in new shares, so a split is neither a
+  loss nor a gain.
+- **Yahoo may name a split late.** Until it does, the account shows a loss or gain that is none, and the daily
+  loss limit can refuse a buy because of it. An order sent before that is not corrected, so on the day of a split
+  check the quantity yourself.
+- **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
+  on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
+- **An order that finds the split is not sent,** and neither is one that was typed before another program, such
+  as `run` or the desk, had corrected the account. Its quantity may be for old shares: check what you hold now
+  and send it again.
+- **The average cost** can be off by a tiny rounding after a split that leaves fractions of a share, such as
+  899.999973 instead of 900. Cash and the number of shares are not touched by that.
+- `order status` lists fills as they were made, in old shares. The dashboard, `watch --portfolio --paper` and
+  `statusbar --paper` only read the account, so they show old shares until another command has corrected it.
+- **`run`** loads its prices again and starts the strategy anew, because its averages were made of old
+  prices. It does so too when a share is split that the rules only look at. Positions and orders carry on.
+
 ## Run
 
 ```bash
@@ -68,10 +159,151 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 `run` paper-trades a strategy on the same finished bars that `backtest` uses (`--resolution 1d` or
 `1m`) and fills on live quotes.
 
+- It says at once how many symbols it loads. A terminal then shows the place of each symbol. Without a
+  terminal, a load that takes longer than a few seconds prints a line now and then. All of this goes to
+  stderr, so `--json` and `--csv` output stays clean.
 - It first shows the strategy its past bars, without placing orders. A strategy that would already
   hold a position starts flat and waits for its next signal.
+- When the cash does not pay for every buy at an open, the buys placed first get it, as in a backtest.
+  For this the first quotes wait up to a minute for each other. Money from a sale counts from the next bar.
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
-- It decides when a bar ends, so a daily run must be on at the market's close.
+- It decides when a bar ends, so a daily run must be on at the market's close, or be started
+  [once a day](#once-a-day).
+
+### Once a day
+
+```bash
+stockwise run sma-cross --symbols AAPL,MSFT --once
+```
+
+With `--once` nothing has to stay open. Each start fills the orders of the day before, decides on the
+day that has just finished, places the orders for the next open and ends. Start it once between each close
+and the next open, at any time. It then makes the same orders as a `run` that stayed on, also over weekends
+and holidays.
+
+- **A second start in the same evening does nothing.** Neither does one next to a `run` of the same strategy
+  that is on, or two at the same moment. A strategy is known by its name, so give two rule files that
+  trade the same share different names.
+- **A start after the next open is too late.** It says which day was missed and trades nothing on it, because
+  the price that the orders would have had is gone. Every later start lists the missed days again.
+- **A basket** keeps its rebalance dates from start to start. When it missed one, it says so and makes up for
+  it on the next day that it decides on in time. A `run` that is started again rebalances at once instead.
+  In a few cases `--once` does that too, also in the middle of a period, and says why: after a split of one of
+  its shares, when you changed its settings, when a `run` was on in between, and after a start that was interrupted.
+- **When a closing price is late** or there is no connection, it tries for up to an hour. Then it fails and names
+  the share, and you can start it again until the market opens. The other shares are traded, but a basket needs
+  the prices of all.
+- **For a long list** use [`--file`](commands.md#symbols-from-a-file), with the full path of the file when the
+  computer starts it. A changed list is a changed setting for a basket, so it rebalances at once.
+- **When a `run` is on for only some of the symbols**, it fails and decides nothing. Start it without those.
+- It works with daily bars and with shares. Coins trade without a break, so leave `run` on for them.
+
+**What can differ from a `run` that stays on.** The next start sees the fills of an open hours later:
+
+- It uses the first price of the first minute that each share traded in, and `run` uses the first live
+  quote. They are usually the same or very close. After more than 29 days it uses the open of the day.
+- It checks the daily loss limit, the kill switch and the position limit with the settings and the prices of
+  your other holdings at that time, not those of the open. So a limit can refuse an order that `run` would
+  have filled, or the other way round. The output says when an order ended without filling whole.
+- When the cash does not pay for all buys, those whose shares first traded in the same minute share it in the
+  order in which they were placed. `run` waits up to a minute for a late one.
+
+[`compare`](#compare-run-with-its-backtest) counts all starts with the same settings as one run, and names the
+trades of missed days.
+
+It keeps what it needs in the folder `run-days` beside `paper.db`. If you delete that, it forgets the missed days
+and a basket begins again. To start again with a new account, remove both.
+
+#### Let the computer start it
+
+StockWise installs nothing by itself. Ready files with made-up paths are in
+[`examples/run-once`](../examples/run-once). Use full paths, and times that are after the close and before
+the next open all year, also when the clocks change. Two times a day, one in the evening and one in the
+morning, give it a second chance.
+
+These start in no particular folder, so put your settings into `stockwise/config.toml` in the
+[config directory](commands.md#configuration), or name the file with `--config`. With `notify` in there you
+[hear of it](commands.md#what-stockwise-tells-you-by-itself) when a start fails or a day was missed. Two things
+send no message: a settings file that cannot be read, and a computer that is off. After the second, the next
+start names the days it missed.
+
+They do not see `STOCKWISE_DATA_DIR` from your shell either. If you use
+[your own folder](commands.md#one-folder-for-everything), write `--data-dir` and its full path into the command,
+or the orders go to the usual paper account. The `config.toml` in that folder is then the settings file. In the
+Mac file these are two more `<string>` lines after `--once`:
+
+```xml
+<string>--data-dir</string>
+<string>/Users/you/stockwise-test</string>
+```
+
+For systemd and cron, add `--data-dir /home/you/stockwise-test` after `--once`.
+
+**Mac, with launchd.** Put your paths into `com.example.stockwise.run-once.plist`, then:
+
+```bash
+cp com.example.stockwise.run-once.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.stockwise.run-once.plist
+```
+
+- **Asleep at that time:** launchd starts it once when the Mac wakes up. Before the next open nothing is
+  lost. After it, that day is missed.
+- **Off, or you were not logged in:** that start is left out. The next one is at the next time in the file. So a
+  morning time saves the evening before.
+- To stop it: `launchctl bootout gui/$(id -u)/com.example.stockwise.run-once`.
+
+**Linux, with systemd.** Put your paths into the two files, copy them to `~/.config/systemd/user/`, then:
+
+```bash
+systemctl --user enable --now stockwise-run-once.timer
+loginctl enable-linger
+```
+
+The second command lets it start while you are not logged in. After the computer was asleep or off, it starts at
+once.
+
+**Linux, with cron.** The times are those of the computer. cron leaves out what fell on a time when it was
+asleep or off.
+
+```text
+0 18 * * *  /home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once >> /home/you/run-once.log 2>&1
+30 7 * * *  /home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once >> /home/you/run-once.log 2>&1
+```
+
+### Compare `run` with its backtest
+
+```bash
+stockwise compare sma-cross
+```
+
+After some weeks of `run`, this tests the same strategy again on the same days, with the same symbols,
+settings and money, and shows both side by side: return, trades, average prices and charges. It only reads
+the paper account.
+
+- **A trade** is an order that filled, at least in part. Two trades are the same when the strategy asked for
+  them on the same bar.
+- **Trades that only one of them made** are listed with the reason, such as "`run` was not on at the close".
+  Where StockWise does not know the reason, it says so.
+- **Charges.** The backtest pays the [charges](methodology.md#your-brokers-charges) that each start of `run`
+  paid. When your settings name others now, the output says so.
+- **Fewer than 30 trades** on either side prove nothing, and the output says that.
+- **Restarts** with the same settings count as one run, from the first start to the last sign of life. A
+  bar that has not ended yet is left out.
+- **The backtest** uses the default options of `backtest`: dividends, and the volume limit, which paper
+  trading does not have. The notes say when one of them made a difference. The strategy file and the risk limits
+  are those of the last start; a limit that you changed while `run` was on is not known.
+- **The return** counts only what `run` traded itself. Both begin with what the account was worth at the first
+  start, holdings at cost. Trades by hand or by another strategy change what `run` can do, and are counted
+  in a note.
+- **Splits** are no difference: trades from before one are shown in new shares, and a note names it. A strategy
+  that buys a fixed number of shares buys old ones in the backtest too until that day. If the price source
+  cannot be asked, a note says that a split would show as a difference.
+- **Several currencies** give one result each, because each has its own cash. Symbols of one currency share its
+  cash and pay their own charges, such as AAPL and BTC-USD.
+
+For this, `run` keeps one small file per start in the folder `run-history` beside `paper.db`: its settings with the
+text of the strategy file, the bars it saw, and its orders. Runs from before this command have none and cannot be
+compared. You can delete the folder when `run` is off; only `compare` uses it.
 
 ## Risk limits
 

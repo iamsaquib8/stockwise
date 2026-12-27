@@ -47,7 +47,15 @@ pub(super) async fn listen(port: u16) -> Result<TcpListener> {
 
 /// Opens the page through a private file, because other users can see the arguments of programs.
 pub(super) fn open_browser(door: &Path, url: &str) -> Result<()> {
-    let mut command = prepare_browser(door, url)?;
+    start(prepare_browser(door, url)?)
+}
+
+/// Opens a saved page.
+pub(in crate::cli) fn open_file(page: &Path) -> Result<()> {
+    start(opener(page))
+}
+
+fn start(mut command: std::process::Command) -> Result<()> {
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -68,6 +76,10 @@ pub(super) fn prepare_browser(door: &Path, url: &str) -> Result<std::process::Co
     );
     private_fs::write(door, html.as_bytes())
         .with_context(|| format!("failed to write {}", door.display()))?;
+    Ok(opener(door))
+}
+
+fn opener(file: &Path) -> std::process::Command {
     let program = if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(windows) {
@@ -76,8 +88,8 @@ pub(super) fn prepare_browser(door: &Path, url: &str) -> Result<std::process::Co
         "xdg-open"
     };
     let mut command = std::process::Command::new(program);
-    command.arg(door);
-    Ok(command)
+    command.arg(file);
+    command
 }
 
 pub(super) async fn serve(

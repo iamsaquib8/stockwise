@@ -163,6 +163,49 @@ pub fn mantissa_to_decimal(
     })
 }
 
+/// Prices are saved with at least this many decimals.
+const LEAST_DECIMALS: u8 = 4;
+
+/// Round `prices` to as many decimals as fit in a file beside the most expensive of them, and to no
+/// fewer than [`LEAST_DECIMALS`]. Prices that fit as they are stay as they are.
+fn fit_prices<'a>(prices: impl Iterator<Item = &'a mut Price>) -> Result<(), VaultError> {
+    let prices: Vec<&mut Price> = prices.collect();
+    let decimals = |p: &&mut Price| p.as_decimal().normalize().scale();
+    let (Some(most), Some(wanted)) = (
+        prices.iter().map(|p| p.as_decimal()).max(),
+        prices.iter().map(decimals).max(),
+    ) else {
+        return Ok(());
+    };
+    // The largest price that a file can hold with `scale` decimals.
+    let fits = |scale: u32| most <= Decimal::from_i128_with_scale(i128::from(i64::MAX), scale);
+    if fits(wanted) {
+        return Ok(());
+    }
+    let least = u32::from(LEAST_DECIMALS);
+    let scale = (least..wanted).rev().find(|s| fits(*s)).unwrap_or(least);
+    for price in prices {
+        *price = Price::try_new(price.as_decimal().round_dp(scale))?;
+    }
+    Ok(())
+}
+
+/// [`fit_prices`] for the bars of one file.
+pub(crate) fn fit_bars(bars: &mut [Bar]) -> Result<(), VaultError> {
+    fit_prices(
+        bars.iter_mut()
+            .flat_map(|b| [&mut b.open, &mut b.high, &mut b.low, &mut b.close]),
+    )
+}
+
+/// [`fit_prices`] for the ticks of one file.
+pub(crate) fn fit_ticks(ticks: &mut [Tick]) -> Result<(), VaultError> {
+    fit_prices(ticks.iter_mut().flat_map(|t| {
+        let quotes = t.bid.iter_mut().chain(&mut t.ask);
+        std::iter::once(&mut t.last).chain(quotes)
+    }))
+}
+
 /// Infer the minimal lossless `(price_scale, qty_scale)` pair for encoding a slice of bars.
 pub fn infer_bars_scales(bars: &[Bar]) -> Result<(u8, u8), VaultError> {
     let mut price_scale = 0_u32;

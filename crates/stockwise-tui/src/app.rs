@@ -10,7 +10,7 @@ use std::str::FromStr;
 use stockwise_engine::{OpenOrder, QuoteDate, StartPrice};
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, RiskLimits,
-    SessionState, Side, Tick,
+    SessionState, Side, SplitRatio, Tick,
 };
 use stockwise_venues::{SymbolState, SymbolStatus, close_for, route_venue};
 
@@ -274,6 +274,12 @@ impl WatchRow {
             .filter(|(_, mark)| !self.avg_cost.is_some_and(|cost| typed_small(cost, *mark)))
             .and_then(|(pos, mark)| pos.checked_unrealized_pnl(mark).ok());
     }
+
+    /// Show no value and no P&L: the last price is in another unit than the holding.
+    fn leave_unvalued(&mut self) {
+        self.market_value = None;
+        self.unrealized_pnl = None;
+    }
 }
 
 /// Named watchlist group holding ordered target instruments and their live rows.
@@ -318,6 +324,9 @@ pub struct OrderTicket {
     pub error: Option<String>,
     /// Informational submission status shown inside the modal.
     pub status: Option<String>,
+    /// A split of this share was found while the ticket was open. Until Enter says that this was read, no
+    /// other key counts: one typed before could make a wrong quantity.
+    pub(crate) unread_split: bool,
 }
 
 impl OrderTicket {
@@ -337,7 +346,21 @@ impl OrderTicket {
             focused_field: 1,
             error: None,
             status: None,
+            unread_split: false,
         }
+    }
+
+    /// Empty the quantity when it was typed for the shares from before a split of `id`.
+    pub(crate) fn note_split(&mut self, id: &InstrumentId) {
+        // One that is not typed yet can become any share.
+        let other = InstrumentId::from_str(self.symbol.trim());
+        if other.is_ok_and(|other| other.canonical() != id.canonical()) {
+            return;
+        }
+        self.qty.clear();
+        self.error = Some("A split was found: check the quantity. Enter to go on".into());
+        self.status = None;
+        self.unread_split = true;
     }
 
     fn focused_buf_mut(&mut self) -> &mut String {
@@ -429,6 +452,8 @@ pub struct DeskState {
     pub sort: SortOrder,
     /// Default display and order currency.
     pub currency: Currency,
+    /// Whose charges the desk's orders pay.
+    pub charges: stockwise_engine::PriceList,
     /// Periodic live refresh interval in milliseconds.
     pub refresh_ms: u64,
     /// The desk's own halt key, `!`. See [`Self::halted_by`] for whether trading is halted.
@@ -443,8 +468,13 @@ pub struct DeskState {
     pub last_updated: Option<String>,
     /// Rows for paper positions in symbols that no group lists, so that they are priced too.
     pub(crate) unlisted: Vec<WatchRow>,
+    /// Paper holdings whose newest price is in another unit than they were booked in, and why that
+    /// price does not value them.
+    pub(crate) changed_units: BTreeMap<InstrumentId, String>,
     /// Why there are no bars to draw.
     pub bars_note: String,
+    /// The days of `bars` that were left out or got a wider range, below the chart.
+    pub bars_odd: String,
     /// Why there is no order book to draw.
     pub book_note: String,
     /// Historical OHLCV bars loaded for the selected instrument.
@@ -457,6 +487,8 @@ pub struct DeskState {
     pub paper_positions: Vec<Position>,
     /// Paper orders waiting for a price, whose symbols need live quotes too.
     pub waiting_orders: Vec<OpenOrder>,
+    /// The last split of each share that was booked when the holdings on screen were read.
+    pub(crate) known_splits: BTreeMap<InstrumentId, (i64, SplitRatio)>,
     /// Holdings the user declared with `[[lots]]`, shown instead of the paper positions.
     pub declared_positions: Vec<Position>,
     /// The user asked for the paper account although holdings are declared.
@@ -486,6 +518,7 @@ impl DeskState {
             selected_row: 0,
             sort: SortOrder::ChangePct,
             currency,
+            charges: Default::default(),
             refresh_ms,
             kill_switch_armed: false,
             settings_halt: None,
@@ -493,13 +526,16 @@ impl DeskState {
             status_line: String::new(),
             last_updated: None,
             unlisted: Vec::new(),
+            changed_units: BTreeMap::new(),
             bars_note: String::new(),
+            bars_odd: String::new(),
             book_note: String::new(),
             bars: Vec::new(),
             book: None,
             paper_cash: Vec::new(),
             paper_positions: Vec::new(),
             waiting_orders: Vec::new(),
+            known_splits: BTreeMap::new(),
             declared_positions: Vec::new(),
             show_paper: false,
             holdings_group: None,
@@ -576,7 +612,8 @@ impl DeskState {
     /// Switch between the declared holdings and the paper account.
     fn toggle_account(&mut self) -> Option<DeskCommand> {
         if self.account() == Account::Paper && !self.show_paper {
-            self.status_line = "No [[lots]] declared: there is only the paper account".into();
+            self.status_line =
+                "No holdings typed or imported: there is only the paper account".into();
             return None;
         }
         let selected = self.selected_instrument();
@@ -684,12 +721,47 @@ impl DeskState {
     pub fn apply_quote(&mut self, tick: &Tick) {
         self.fx.record(tick, self.now_ns);
         let held = self.holding(&tick.instrument);
+        let unusable = self.unusable().contains(&tick.instrument);
         for row in self.rows_mut() {
             if row.instrument == tick.instrument {
                 row.apply_tick(tick);
                 row.apply_position(held.as_ref());
+                if unusable {
+                    row.leave_unvalued();
+                }
             }
         }
+    }
+
+    /// Holdings on screen that their newest price does not value.
+    fn unusable(&self) -> BTreeSet<InstrumentId> {
+        match self.account() {
+            Account::Paper => self.changed_units.keys().cloned().collect(),
+            Account::Holdings => BTreeSet::new(),
+        }
+    }
+
+    /// Paper holdings as their newest price names them.
+    pub(crate) fn priced_holdings(&self) -> BTreeSet<InstrumentId> {
+        let held = self.rows().filter(|row| self.is_open(&row.instrument));
+        held.map(|row| row.instrument.clone()).collect()
+    }
+
+    /// Set the paper holdings whose price is in another unit now, each with the reason to show.
+    /// Returns whether they are others than before.
+    pub(crate) fn set_changed_units(&mut self, changed: BTreeMap<InstrumentId, String>) -> bool {
+        if changed == self.changed_units {
+            return false;
+        }
+        let new = changed
+            .iter()
+            .find(|(id, why)| self.changed_units.get(*id) != Some(*why));
+        if let Some((_, why)) = new {
+            self.status_line.clone_from(why);
+        }
+        self.changed_units = changed;
+        self.sync_positions();
+        true
     }
 
     /// Set the price that a symbol's change is measured from, which came with `tick`.
@@ -705,7 +777,7 @@ impl DeskState {
 
     /// Copy how each symbol is being fed into its rows. Rows that `feed` does not know keep
     /// their last price but are no longer quoted.
-    pub(crate) fn sync_feed(&mut self, feed: impl Fn(&InstrumentId) -> Option<SymbolState>) {
+    pub fn sync_feed(&mut self, feed: impl Fn(&InstrumentId) -> Option<SymbolState>) {
         for row in self.rows_mut() {
             let state = feed(&row.instrument);
             let state = state.as_ref();
@@ -758,7 +830,7 @@ impl DeskState {
         }
     }
 
-    fn rows(&self) -> impl Iterator<Item = &WatchRow> {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &WatchRow> {
         self.groups
             .iter()
             .flat_map(|g| &g.rows)
@@ -823,8 +895,12 @@ impl DeskState {
             .rows()
             .filter_map(|row| Some((row.instrument.clone(), self.holding(&row.instrument)?)))
             .collect();
+        let unusable = self.unusable();
         for row in self.rows_mut() {
             row.apply_position(held.get(&row.instrument));
+            if unusable.contains(&row.instrument) {
+                row.leave_unvalued();
+            }
         }
         self.select(selected.as_ref());
     }
@@ -894,6 +970,7 @@ impl DeskState {
                     focused_field: 0,
                     error: None,
                     status: None,
+                    unread_split: false,
                 },
             },
         };
@@ -1014,6 +1091,10 @@ impl DeskState {
         let ctrl_or_alt = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if ticket.unread_split && key.code != KeyCode::Esc {
+            ticket.unread_split = key.code != KeyCode::Enter;
+            return None;
+        }
 
         match key.code {
             KeyCode::Esc => {
