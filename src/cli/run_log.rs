@@ -144,10 +144,17 @@ impl Settings {
         };
         let symbols = || Some(self.ids().ok()? == other.ids().ok()?);
         // The text of one can name a share by the symbol that it had, and that of the other by the new one.
-        let as_now = |s: &Self| Some((s.spec().ok()?, s.size.clone(), s.resolution.clone()));
-        let renamed = !(self.renamed.is_empty() && other.renamed.is_empty());
+        let changed = || self.renamed.iter().chain(&other.renamed);
+        let as_now = |s: &Self| {
+            // Written alike in both.
+            let names = changed().map(|(_, new)| new.canonical());
+            let spec = names.fold(s.spec().ok()?, |spec, id| spec.renamed(&id, &id));
+            Some((spec, s.size.clone(), s.resolution.clone()))
+        };
         let alike = || key(self) == key(other);
-        let alike_now = || renamed && as_now(self).is_some_and(|now| Some(now) == as_now(other));
+        let alike_now = || {
+            changed().next().is_some() && as_now(self).is_some_and(|now| Some(now) == as_now(other))
+        };
         symbols() == Some(true) && (alike() || alike_now())
     }
 }
