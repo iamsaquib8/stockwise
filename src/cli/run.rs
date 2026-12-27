@@ -1438,6 +1438,8 @@ struct Runner<'a> {
     left_out: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Strategy warnings and notes on odd bars already shown.
     warned: BTreeSet<String>,
+    /// What [`Strategy::left_out`] said last.
+    kept_back: Vec<String>,
     report: &'a mut dyn FnMut(Report<'_>),
 }
 
@@ -1500,6 +1502,7 @@ async fn run(
         split: false,
         left_out: BTreeSet::new(),
         warned: BTreeSet::new(),
+        kept_back: Vec::new(),
         report,
     };
     let mut stop = pin!(stop);
@@ -1671,6 +1674,11 @@ impl Runner<'_> {
             if self.warned.insert(warning.clone()) {
                 self.note(format!("warning: {warning}"));
             }
+        }
+        let before = std::mem::replace(&mut self.kept_back, self.strategy.left_out());
+        let new = self.kept_back.iter().filter(|text| !before.contains(text));
+        for text in new.cloned().collect::<Vec<_>>() {
+            self.note(format!("note: {text}"));
         }
     }
 
@@ -1912,6 +1920,8 @@ impl Runner<'_> {
             // All it can say so far is that nothing was decided, which is by design.
             self.warned.extend(self.strategy.warnings());
         }
+        // Those of the past are no news.
+        self.kept_back = self.strategy.left_out();
         self.note_warnings();
         let open = self.broker.paper.open_orders()?;
         for (id, asked_ns) in broker.exits {

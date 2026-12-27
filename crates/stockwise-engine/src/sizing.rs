@@ -449,6 +449,10 @@ impl Strategy for SizedStrategy {
         all
     }
 
+    fn left_out(&self) -> Vec<String> {
+        self.inner.left_out()
+    }
+
     fn clear_warnings(&mut self) {
         self.inner.clear_warnings();
         self.warnings.clear();

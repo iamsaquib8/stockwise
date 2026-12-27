@@ -62,7 +62,7 @@ fn test(
     let mut strategy = spec(lines).with_symbols(&symbols).build().unwrap();
     events.sort_by_key(MarketEvent::ts_ns);
     let result = run_replay(strategy.as_mut(), &events, &cfg).unwrap();
-    (result, strategy.warnings())
+    (result, [strategy.warnings(), strategy.left_out()].concat())
 }
 
 /// `(day, side, symbol)` of every fill.

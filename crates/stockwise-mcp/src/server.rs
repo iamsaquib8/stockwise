@@ -2008,7 +2008,7 @@ fn test_strategy(
         let returns = result.period_returns();
         monte_carlo_bootstrap(returns.get(1..).unwrap_or_default(), iters, 42)
     });
-    let warnings = strategy.warnings();
+    let warnings = [strategy.warnings(), strategy.left_out()].concat();
     drop(strategy);
     let (warmup, ready) = (spec.warmup_bars(), period_count(earlier));
     let assessment = assess(&result, events, cfg, index, warmup, ready, warnings)

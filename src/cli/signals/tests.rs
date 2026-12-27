@@ -1235,6 +1235,32 @@ async fn an_armed_kill_switch_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_rule_that_waits_after_its_sale_says_for_how_long() {
+    let vault = TempVault::new("waits");
+    let bars = [
+        ending("INFY.NS", "2026-03-05", &[]),
+        ending("^NSEI", "2026-03-05", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    // Buys and sells in the first days, and then waits for longer than the period.
+    let text = "name = 'w'\nkind = 'rules'\nsize = '10%'\nentry = ['close > 0']\nexit = ['close < 0']\n\
+                exit_after_bars = 1\nwait_after_exit = 300\nmax_positions = 5";
+    let rows = rows(&feed, &vault, text, &["INFY.NS"]).await;
+    let json = output::json(&rows, &rule(text), midnight(FROM));
+    let share = &json["shares"][0];
+    let days = share["waits_days"].as_u64().unwrap();
+    assert_eq!(share["signal"], "out", "{share:#}");
+    assert!((200..300).contains(&days), "{share:#}");
+    let card = output::human(&rows, &rule(text), midnight(FROM));
+    let words = card.split_whitespace().collect::<Vec<_>>().join(" ");
+    let waits = format!("waits until {days} more days have ended before it buys again");
+    assert!(words.contains(&waits), "{card}");
+    assert!(words.contains("each share is looked at alone"), "{card}");
+    let left_out = "wait_after_exit = 300 left out a buy after 1 sale";
+    assert!(words.contains(left_out), "{card}");
+}
+
+#[tokio::test]
 async fn json_has_the_documented_keys() {
     let vault = TempVault::new("json");
     let bars = [
@@ -1330,7 +1356,7 @@ async fn json_has_the_documented_keys() {
             .starts_with("AUTO:INFY.NS,hold,,2026-03-03,2026-03-05,113,INR,true,false,true,true,"),
         "{csv}"
     );
-    let (before, after) = (",".repeat(8), ",".repeat(12));
+    let (before, after) = (",".repeat(8), ",".repeat(13));
     assert_eq!(
         lines[2],
         format!("AUTO:SBIN.NS,no_answer,no price for 5 Mar 2026{before}false{after}")

@@ -507,13 +507,13 @@ async fn a_restart_keeps_the_stop_and_the_wait_after_a_sale() {
                          wait_after_exit = 3\n";
     let days = us_days(20);
     let mut prices = vec![(100, 100); 20];
-    // Bought at 100 on day 6. Day 8 reaches the target, so it is sold on day 9.
-    prices[8] = (100, 110);
+    // Bought on day 7, at 100 and the slippage. Day 8 is above the target, so it is sold on day 9.
+    prices[8] = (100, 111);
     // Days 9, 10 and 11 do not count, so the next buy is on day 13. Day 15 breaks its stop.
-    prices[15] = (100, 95);
+    prices[15] = (100, 94);
     let bars = priced(AAPL, &days, &prices, 0);
     let session = Session1::daily(&bars);
-    let want = [6, 9, 13, 16].map(|day| days[day].open_ts_ns);
+    let want = [7, 9, 13, 16].map(|day| days[day].open_ts_ns);
     // With a start after every day, and with one that stays on.
     for (tag, starts) in [("each", (5..19).collect::<Vec<_>>()), ("one", vec![5])] {
         let db = Db::new(&format!("compare-fixed-{tag}"));

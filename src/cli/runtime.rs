@@ -710,7 +710,8 @@ fn test_strategy(
         .with_context(|| format!("failed to load strategy `{name}`"))?;
     let result = run_replay_after(strat.as_mut(), earlier, events, replay_cfg)
         .with_context(|| format!("backtest replay failed for `{name}`"))?;
-    for warning in strat.warnings() {
+    let warnings = [strat.warnings(), strat.left_out()].concat();
+    for warning in &warnings {
         if alone {
             eprintln!("warning: {warning}");
         } else {
@@ -759,7 +760,7 @@ fn test_strategy(
         index,
         warmup,
         period_count(earlier),
-        strat.warnings(),
+        warnings,
     )?;
     let cold = cold_symbols(earlier, events, warmup);
     assessment.warnings.extend(cold.iter().map(|(id, bars)| {

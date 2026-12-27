@@ -218,7 +218,11 @@ impl Strategy for RoomStrategy {
     }
 
     fn warnings(&self) -> Vec<String> {
-        let mut all = self.inner.warnings();
+        self.inner.warnings()
+    }
+
+    fn left_out(&self) -> Vec<String> {
+        let mut all = self.inner.left_out();
         if self.left_out > 0 {
             let (max, n) = (self.max, self.left_out);
             let signals = if n == 1 { "signal" } else { "signals" };

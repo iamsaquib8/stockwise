@@ -685,6 +685,10 @@ impl Strategy for Noted<'_> {
         self.strategy.set_order_prefix(prefix);
     }
 
+    fn left_out(&self) -> Vec<String> {
+        self.strategy.left_out()
+    }
+
     fn warnings(&self) -> Vec<String> {
         self.strategy.warnings()
     }

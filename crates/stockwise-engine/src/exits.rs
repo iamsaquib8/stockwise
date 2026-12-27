@@ -323,7 +323,11 @@ impl Strategy for TrailingStopStrategy {
     }
 
     fn warnings(&self) -> Vec<String> {
-        let mut all = self.inner.warnings();
+        self.inner.warnings()
+    }
+
+    fn left_out(&self) -> Vec<String> {
+        let mut all = self.inner.left_out();
         if let (Some(wait), 1..) = (self.wait_after, self.left_out) {
             let (order, closed) = match self.direction {
                 Direction::Long => ("buy", "sale"),
@@ -894,8 +898,8 @@ mod tests {
         assert_eq!(rig.close(&a, dec!(100)).len(), 3);
         assert_eq!(rig.strat.bars_to_wait(&a), None);
         let said = "wait_after_exit = 2 left out a buy after 2 sales";
-        assert_eq!(rig.strat.warnings(), [said]);
+        assert_eq!(rig.strat.left_out(), [said]);
         rig.strat.clear_warnings();
-        assert!(rig.strat.warnings().is_empty());
+        assert!(rig.strat.left_out().is_empty());
     }
 }

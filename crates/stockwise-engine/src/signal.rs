@@ -151,6 +151,10 @@ impl Strategy for LastDay {
         self.inner.warnings()
     }
 
+    fn left_out(&self) -> Vec<String> {
+        self.inner.left_out()
+    }
+
     fn clear_warnings(&mut self) {
         self.inner.clear_warnings();
     }
@@ -368,7 +372,7 @@ pub fn test_share(
         index,
         warmup,
         period_count(&earlier),
-        last_day.warnings(),
+        [last_day.warnings(), last_day.left_out()].concat(),
     )
     .map_err(|e| e.to_string())?;
     let cold = cold_symbols(&earlier, &events, warmup);

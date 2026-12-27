@@ -147,6 +147,12 @@ pub trait Strategy: Send {
         Vec::new()
     }
 
-    /// Forget the warnings so far, such as those about bars before the first day.
+    /// Signals that gave no order because the file says so, counted for each reason. A test shows them beside the
+    /// warnings. A wrapper adds that of its strategy.
+    fn left_out(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Forget the warnings and the counts so far, such as those about bars before the first day.
     fn clear_warnings(&mut self) {}
 }
