@@ -17,8 +17,8 @@ use stockwise_engine::{
     CostModel, EngineError, OpenOrder, OrderSize, PaperBackplane, SplitCheck, price_jumped,
 };
 use stockwise_types::{
-    Bar, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent,
-    OrderType, Price, Qty, RiskLimits, SessionState, Side, Split, StartingCash, Tick, TimeInForce,
+    Bar, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderBookL2, OrderIntent, OrderType,
+    Price, Qty, RiskLimits, SessionState, Side, Split, StartingCash, Tick, TimeInForce,
 };
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::waiting::{self, Missed};
@@ -1179,6 +1179,7 @@ mod tests {
     use super::*;
     use ratatui::crossterm::event::KeyCode;
     use rust_decimal_macros::dec;
+    use stockwise_types::Money;
 
     #[test]
     fn odd_days_are_named_newest_first() {
