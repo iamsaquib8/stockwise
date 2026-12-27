@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
-use stockwise_engine::{EngineError, PaperBackplane, SplitCheck};
+use stockwise_engine::{EngineError, PaperBackplane, SplitCheck, price_jumped};
 use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent, OrderType,
-    Price, Qty, RiskLimits, Side, Tick, TimeInForce,
+    Price, Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
 };
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::waiting::{self, Missed};
@@ -151,6 +151,16 @@ struct WaitingOrders {
     /// When the newest price of each held or ordered share was made. After a longer pause the next one
     /// can be the first of new shares after a split.
     priced_ns: BTreeMap<InstrumentId, i64>,
+    /// And that price.
+    priced: BTreeMap<InstrumentId, Price>,
+    /// The last price from before the doubt, of each share in `unchecked` or `early`. `None` when the desk had none:
+    /// its first price can be one of a new share already.
+    before: BTreeMap<InstrumentId, Option<Price>>,
+    /// Shares that trade before their session opens. After a split those are new shares, and nobody names it before
+    /// the open.
+    early: BTreeSet<InstrumentId>,
+    /// Those of them whose price jumped. No order of theirs uses it.
+    jumped: BTreeSet<InstrumentId>,
     /// Shares at the start of a session of which it is not known yet whether they were split. Their
     /// prices reach no order until then.
     unchecked: BTreeSet<InstrumentId>,
@@ -170,6 +180,10 @@ impl WaitingOrders {
             task: JoinSet::new(),
             held: false,
             priced_ns: BTreeMap::new(),
+            priced: BTreeMap::new(),
+            before: BTreeMap::new(),
+            early: BTreeSet::new(),
+            jumped: BTreeSet::new(),
             unchecked: BTreeSet::new(),
             kept: Vec::new(),
             asked_at: None,
@@ -213,8 +227,9 @@ impl WaitingOrders {
         Ok(())
     }
 
-    /// Note the held and ordered shares whose first price of a session has come. No order uses such a price
-    /// before it is known whether they were split.
+    /// Note the held and ordered shares whose first price of a session has come, or one as far from the last as
+    /// a split makes it: new shares can trade before the session opens. No order uses such a price before it is
+    /// known whether they were split.
     fn note_new_sessions(&mut self, state: &DeskState) {
         let held = state.paper_positions.iter().map(|p| &p.instrument);
         let ordered = state.waiting_orders.iter().map(|o| &o.instrument);
@@ -232,6 +247,51 @@ impl WaitingOrders {
                 self.unchecked.insert(id);
             }
         }
+        // What was sold or cancelled is of no interest any more.
+        self.early.retain(|id| own.contains(id));
+        self.jumped.retain(|id| own.contains(id));
+        for row in state.rows() {
+            let (id, Some(price)) = (&row.instrument, row.last) else {
+                continue;
+            };
+            if !own.contains(id) || id.is_crypto_pair() {
+                continue;
+            }
+            let before = self.priced.insert(id.clone(), price);
+            let jumped = before.is_some_and(|before| price_jumped(before, price));
+            let was_early = self.early.contains(id);
+            if row.session == SessionState::PreMarket {
+                self.early.insert(id.clone());
+                if jumped {
+                    self.jumped.insert(id.clone());
+                }
+            } else {
+                self.early.remove(id);
+                self.jumped.remove(id);
+                if row.session == SessionState::Regular && (jumped || was_early) {
+                    self.asked.remove(id);
+                    self.unchecked.insert(id.clone());
+                }
+            }
+            if self.unchecked.contains(id) || self.early.contains(id) {
+                self.before.entry(id.clone()).or_insert(before);
+            }
+        }
+    }
+
+    /// Whether no order of a share may use its price now.
+    fn is_unknown(&self, id: &InstrumentId) -> bool {
+        self.unchecked.contains(id) || self.jumped.contains(id)
+    }
+
+    /// Tell `paper` which prices can be of new shares.
+    fn tell_unknown(&mut self, paper: &mut PaperBackplane) {
+        let (unchecked, early) = (&self.unchecked, &self.early);
+        self.before
+            .retain(|id, _| unchecked.contains(id) || early.contains(id));
+        let all = unchecked.union(early);
+        let all = all.map(|id| (id.clone(), self.before.get(id).copied().flatten()));
+        paper.set_unknown_splits(all.collect());
     }
 
     /// Ask for splits of the shares of which it is not known. Returns whether a look has just begun, which
@@ -274,7 +334,7 @@ impl WaitingOrders {
                 Err(e) => return Some(format!("No order placed: {e}")),
             }
         }
-        self.unchecked.contains(&id).then(|| {
+        self.is_unknown(&id).then(|| {
             format!(
                 "No order placed: still looking whether {} was split. Try again in a moment.",
                 id.symbol()
@@ -292,6 +352,7 @@ impl WaitingOrders {
     ) -> bool {
         let mut changed = false;
         self.note_new_sessions(state);
+        self.tell_unknown(paper);
         if self.held {
             changed |= read_limits(state, risk);
             if risk.unknown().is_none() {
@@ -324,7 +385,8 @@ impl WaitingOrders {
                 self.unchecked.remove(id);
             }
             // Those of a session that opened during the look can be of new shares.
-            missed.without(&self.unchecked);
+            missed.without(&self.unchecked.union(&self.jumped).cloned().collect());
+            self.tell_unknown(paper);
             notes.extend(missed.currency_conflicts(paper).unwrap_or_default());
             // Asked for every few seconds, the same answer is no news.
             notes.retain(|note| self.told.as_ref() != Some(note));
@@ -342,13 +404,13 @@ impl WaitingOrders {
         if self.task.is_empty() {
             match self.look_for_splits(paper) {
                 Ok(true) => return changed,
-                Ok(false) => {}
+                Ok(false) => self.tell_unknown(paper),
                 Err(e) => return report_waiting(state, paper, Err(e)),
             }
             let mut ticks = std::mem::take(&mut self.kept);
             ticks.extend(feeds.take_ticks());
             for tick in ticks {
-                if self.unchecked.contains(&tick.instrument) {
+                if self.is_unknown(&tick.instrument) {
                     self.kept.push(tick);
                     continue;
                 }
@@ -1694,6 +1756,7 @@ mod tests {
         let start = Some(stockwise_engine::StartPrice {
             price: Price::try_new(dec!(71)).unwrap(),
             day: now_ns().div_euclid(86_400_000_000_000),
+            made_ns: 0,
         });
         for by_order in [true, false] {
             let (mut state, mut paper) = old_holding();
@@ -1842,5 +1905,132 @@ mod tests {
         let dates = state.quote_dates();
         let ts = |symbol: &str| dates[&symbol.parse::<InstrumentId>().unwrap()].ts_ns;
         assert_eq!((ts("AAPL"), ts("NVDA")), (None, Some(state.now_ns)));
+    }
+
+    fn trade(symbol: &str, price: rust_decimal::Decimal, ts_ns: i64) -> Tick {
+        let price = Price::try_new(price).unwrap();
+        let quote = stockwise_engine::fill::price_quote(symbol.parse().unwrap(), price, ts_ns);
+        let MarketEvent::Tick(tick) = quote else {
+            unreachable!()
+        };
+        tick
+    }
+
+    /// 100 AAPL bought at 100 are split 10 for 1, and cost 10 each. That is no loss of 9,000, for which a buy of
+    /// NVDA that waits would be ended. Without an answer about the split it goes on waiting.
+    #[tokio::test]
+    async fn a_split_of_one_share_does_not_end_the_order_of_another() {
+        const TIGHT: RiskLimits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        };
+        const DAY_NS: i64 = 86_400_000_000_000;
+        // Before the open new shares trade already, and a source that answers names no split yet. A desk that starts
+        // then has never seen the price of an old one.
+        for (answers, early, starts) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let (mut state, mut paper) = old_holding();
+            let (usd, free) = (stockwise_types::Currency::USD, CostModel::none());
+            let px = |price| Price::try_new(price).unwrap();
+            let marks = BTreeMap::from([("AAPL".parse().unwrap(), px(dec!(100)))]);
+            let yesterday = state.now_ns - DAY_NS;
+            for (id, symbol, qty, order_type, price) in [
+                ("more", "AAPL", dec!(90), OrderType::Market, dec!(100)),
+                (
+                    "waits",
+                    "NVDA",
+                    dec!(1),
+                    OrderType::Limit {
+                        price: px(dec!(69)),
+                    },
+                    dec!(70),
+                ),
+            ] {
+                let order = OrderIntent::Submit {
+                    client_order_id: id.into(),
+                    instrument: symbol.parse().unwrap(),
+                    side: Side::Buy,
+                    qty: Qty::new(qty),
+                    order_type,
+                    tif: TimeInForce::Gtc,
+                };
+                paper
+                    .submit_for_next_price(&order, px(price), usd, &free, &TIGHT, &marks, yesterday)
+                    .unwrap();
+                let event = MarketEvent::Tick(trade(symbol, price, yesterday));
+                paper.on_market(&event, &TIGHT, &marks, yesterday).unwrap();
+            }
+            sync_paper_state(&mut state, &mut paper).unwrap();
+            let open_ns = state.now_ns - 60_000_000_000;
+            let market: Arc<dyn MarketFeed> = if answers && early {
+                Arc::new(NoSplit(open_ns))
+            } else {
+                Arc::new(AfterSplit(open_ns, (!answers).into()))
+            };
+            let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+            let mut orders = WaitingOrders::new(market);
+            let mut risk = LiveRisk::new(TIGHT, Arc::new(|| Ok(TIGHT)));
+            // Before the open the desk read that the day began at the last close, per old share.
+            let row = &mut state.groups[0].rows[0];
+            row.price_ts_ns = open_ns - 17 * 3_600_000_000_000;
+            row.last = Some(px(dec!(100)));
+            row.start = Some(stockwise_engine::StartPrice {
+                price: px(dec!(100)),
+                day: now_ns().div_euclid(DAY_NS),
+                made_ns: row.price_ts_ns,
+            });
+            if starts {
+                let row = &mut state.groups[0].rows[0];
+                (row.last, row.start) = (None, None);
+                orders.catch_up(&paper).unwrap();
+            } else {
+                orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            }
+            // The first price of a new share.
+            let mut first = trade("AAPL", dec!(10), open_ns + 1);
+            if early {
+                first.session = SessionState::PreMarket;
+            }
+            state.apply_quote(&first);
+            for _ in 0..40 {
+                orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let held = paper.positions().unwrap()[0].net_qty();
+            let split = answers && !early;
+            assert_eq!(held, if split { dec!(1000) } else { dec!(100) });
+            // One sent by hand is refused for the right reason.
+            if !split {
+                submit_with_live_limits(
+                    &mut state,
+                    &mut paper,
+                    &mut risk,
+                    "NVDA".into(),
+                    Side::Buy,
+                    dec!(1),
+                    None,
+                    1,
+                );
+                let said = &state.status_line;
+                assert!(said.contains("AAPL") && !said.contains("loss of"), "{said}");
+            }
+            // The price reaches the buy of the other share.
+            let price = trade("NVDA", dec!(68.9), state.now_ns);
+            state.apply_quote(&price);
+            orders.kept.push(price);
+            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            let filled = paper.fills_for_order("waits").unwrap().len();
+            let open = paper.open_orders().unwrap().len();
+            let want = if split { (1, 0) } else { (0, 1) };
+            assert_eq!((filled, open), want, "{}", state.status_line);
+        }
     }
 }

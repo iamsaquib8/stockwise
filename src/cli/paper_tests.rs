@@ -93,7 +93,7 @@ impl MarketFeed for Feed {
 /// Opening an account can upgrade its file, which older versions then refuse.
 #[test]
 fn no_test_can_open_the_account_of_the_person_who_runs_it() {
-    let own = dirs::data_local_dir().unwrap();
+    let own = stockwise_types::folders::data_dir();
     assert!(!db_path().starts_with(own), "{}", db_path().display());
 }
 
@@ -999,6 +999,45 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
     settle_first(&feed, &mut paper, &limits(), &msft, None)
         .await
         .unwrap();
+    // Without an answer a price that fits still values the 10 AAPL, bought at 100, and one that a split can be
+    // the reason of does not. Then only exits go on.
+    for (price, side, sent) in [
+        (dec!(90), Side::Buy, true),
+        (dec!(500), Side::Buy, false),
+        (dec!(20), Side::Buy, false),
+        (dec!(20), Side::Sell, true),
+    ] {
+        let mut paper = bought();
+        settle_first(&down, &mut paper, &limits(), &msft, None)
+            .await
+            .unwrap();
+        // An exit is one from the share itself, whose sender knows of no split either.
+        let id = if side == Side::Buy { &msft } else { &aapl() };
+        let intent = OrderIntent::Submit {
+            client_order_id: "new".into(),
+            instrument: id.clone(),
+            side,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        let feed = Feed {
+            quotes: vec![quote(&aapl(), price, now), quote(&msft, dec!(50), now)],
+            ..Feed::default()
+        };
+        let own = quote(id, if side == Side::Buy { dec!(50) } else { price }, now);
+        let date = QuoteDate::of(&own, None, now);
+        let cfg = WorkspaceConfig {
+            risk: limits(),
+            ..WorkspaceConfig::default()
+        };
+        let (free, mut notes) = (CostModel::none(), Vec::new());
+        let found = Some((own, date));
+        let event = submit(&feed, &mut paper, &cfg, &intent, &free, found, &mut notes).await;
+        let said = format!("{event:?}");
+        assert_eq!(said.contains("Filled"), sent, "{price} {side}: {said}");
+        assert!(sent || said.contains("whether it was split"), "{said}");
+    }
     let mut paper = bought();
     let gone = Feed {
         gone: vec![aapl()],

@@ -274,6 +274,13 @@ pub enum EngineError {
         qty: Decimal,
     },
 
+    /// The price of a holding can be one of a new share while the account still has the old ones, or the other way
+    /// round, so it does not say what the holding is worth.
+    #[error(
+        "its price has jumped, and it is not known yet whether it was split. Try again in a moment"
+    )]
+    SplitUnknown,
+
     /// Adverse slippage produced a non-positive or overflowing execution price.
     #[error("invalid fill price after {slippage_bps} bps slippage on {side:?} at {price}")]
     InvalidSlippage {

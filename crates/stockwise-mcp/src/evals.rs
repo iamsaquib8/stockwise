@@ -4,7 +4,6 @@
 //! Cases live in `evals/cases.json`. The model is sent the server's real tool
 //! schemas, but every tool result is canned: no tool is ever executed.
 
-use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -208,9 +207,11 @@ fn arg_matches(key: &str, expected: &Value, actual: &Value) -> bool {
         };
     }
     if key == "compare_with" {
-        let names = |list: &str| -> BTreeSet<String> {
-            let names = list.split(',').map(|name| name.trim().to_ascii_lowercase());
-            names.collect()
+        // In any order. The server refuses a strategy named twice and does not know `Breakout`.
+        let names = |list: &str| {
+            let mut names: Vec<String> = list.split(',').map(|name| name.trim().into()).collect();
+            names.sort_unstable();
+            names
         };
         return names(want) == names(got);
     }
@@ -503,6 +504,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use std::collections::BTreeSet;
 
     fn case<'a>(suite: &'a Suite, id: &str) -> &'a Case {
         suite.cases.iter().find(|c| c.id == id).expect("case id")
@@ -614,7 +616,15 @@ mod tests {
         assert_eq!(failures(said(unknown, "187.42")).len(), 1);
         let list =
             |names: &str| arg_matches("compare_with", &json!("a.toml,breakout"), &json!(names));
-        assert!(list("Breakout, a.toml") && !list("breakout") && !list("breakout,b.toml"));
+        assert!(list("breakout, a.toml"));
+        for wrong in [
+            "breakout",
+            "breakout,b.toml",
+            "Breakout,a.toml",
+            "breakout,a.toml,breakout",
+        ] {
+            assert!(!list(wrong), "{wrong}");
+        }
         assert_eq!(numbers_in("1,234.50 on 2026-12-21, down -3%").len(), 5);
         let grouped = numbers_in("\u{20b9}2,90,485.50 then 188.20,187 and 1,51000000");
         assert_eq!(

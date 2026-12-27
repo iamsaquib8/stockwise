@@ -202,7 +202,7 @@ pub fn run_replay_after(
 ) -> Result<ReplayResult, EngineError> {
     let terms = OrderTerms::Fixed {
         currency: cfg.initial_cash.currency,
-        cost_model: cfg.cost_model.clone(),
+        cost_model: Box::new(cfg.cost_model.clone()),
     };
     run_replay_on(strategy, earlier, events, cfg, terms)
 }

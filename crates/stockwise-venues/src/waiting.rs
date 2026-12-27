@@ -390,6 +390,7 @@ pub async fn catch_up(
     let checks = paper.split_checks(now_ns)?;
     let mut missed = missed_prices(feed, &orders, &positions, &checks, now_ns, notes).await;
     notes.extend(missed.book_splits(paper, now_ns)?);
+    paper.set_looked_for_splits(now_ns);
     notes.extend(missed.currency_conflicts(paper)?);
     let limits = limits(notes);
     show_missed(paper, missed, limits, now_ns)
@@ -569,6 +570,7 @@ mod tests {
         let start = StartPrice {
             price: px(70),
             day: now_ns.div_euclid(DAY_NS),
+            made_ns: 0,
         };
         let date = QuoteDate {
             ts_ns: Some(now_ns),
@@ -689,6 +691,7 @@ mod tests {
             instrument: "AAPL".parse().unwrap(),
             since_ns: open_ts_ns,
             seen: Some((px(100), open_ts_ns)),
+            looked: None,
         };
         notes.clear();
         let feed = OddMinute(odd);

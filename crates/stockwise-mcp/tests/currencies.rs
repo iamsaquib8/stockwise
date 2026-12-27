@@ -251,6 +251,54 @@ async fn an_order_in_a_held_share_is_refused_while_a_split_is_not_ruled_out() {
     assert!(sold["event"]["Filled"].is_object(), "{sold}");
 }
 
+/// VOD.L was split 5 for 1, and nobody answers whether it was. Its price would value the old number of shares.
+#[tokio::test]
+async fn a_buy_waits_until_it_is_known_whether_another_holding_was_split() {
+    let dir = TempDir::new();
+    let (silent, split) = (Arc::new(Mutex::new(true)), Arc::new(Mutex::new(false)));
+    let (shared, fallen) = (Arc::clone(&silent), Arc::clone(&split));
+    let ctx = online(&dir, move |path| {
+        let symbol = if path.contains("VWRL") {
+            "VWRL.L"
+        } else {
+            "VOD.L"
+        };
+        let silent = symbol == "VOD.L" && path.contains("period1") && *shared.lock().unwrap();
+        let mut answer = trading(recorded(symbol));
+        if symbol == "VOD.L" && *fallen.lock().unwrap() {
+            let price = answer["meta"]["regularMarketPrice"].as_f64().unwrap();
+            answer["meta"]["regularMarketPrice"] = json!(price / 5.0);
+        }
+        Some(if silent { json!({}) } else { answer })
+    })
+    .await;
+    let server = StockWiseMcpServer::new(ctx);
+    let order =
+        |side: &str, symbol: &str, qty: &str| json!({ "side": side, "symbol": symbol, "qty": qty });
+    let place = async |side: &str, symbol: &str, qty: &str| {
+        call(&server, "place_paper_order", order(side, symbol, qty)).await
+    };
+    place("buy", "VWRL.L", "10").await.unwrap();
+    place("buy", "VOD.L", "10").await.unwrap();
+    // As long as its price fits, nothing waits.
+    let bought = place("buy", "VWRL.L", "1").await.unwrap();
+    assert!(bought["event"]["Filled"].is_object(), "{bought}");
+    *split.lock().unwrap() = true;
+    let refused = place("buy", "VWRL.L", "1").await.unwrap_err();
+    assert!(
+        refused.contains("VOD.L") && refused.contains("whether it was split"),
+        "{refused}"
+    );
+    let preview = call(&server, "preview_order", order("buy", "VWRL.L", "1")).await;
+    assert_eq!(preview.unwrap()["allowed"], false);
+    let sold = place("sell", "VWRL.L", "5").await.unwrap();
+    assert!(sold["event"]["Filled"].is_object(), "{sold}");
+    // An answer that names no split: then it is a loss like any other.
+    *silent.lock().unwrap() = false;
+    let bought = place("buy", "VWRL.L", "1").await.unwrap();
+    assert!(bought["event"]["Filled"].is_object(), "{bought}");
+}
+
 /// The command that corrects the account was typed by somebody who knew of the old shares only.
 #[tokio::test]
 async fn an_order_is_not_sent_by_the_command_that_finds_the_split() {
@@ -336,6 +384,8 @@ async fn an_order_is_not_sent_when_another_program_books_a_split_meanwhile() {
         refused.contains("you hold 2") && refused.contains("not sent"),
         "{refused}"
     );
+    // A quote has whole seconds, and the next one has to be from after the split.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     let sold = place("sell", "2").await.unwrap();
     assert!(sold["event"]["Filled"].is_object(), "{sold}");
 }

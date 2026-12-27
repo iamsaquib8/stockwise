@@ -32,10 +32,7 @@ pub(super) fn db_path() -> PathBuf {
         .join(format!("stockwise-no-account-{}", std::process::id()))
         .join("paper.db");
     #[cfg(not(test))]
-    dirs::data_local_dir()
-        .map(|d| d.join("stockwise").join("paper.db"))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".stockwise").join("paper.db")))
-        .unwrap_or_else(|| PathBuf::from(".stockwise").join("paper.db"))
+    stockwise_types::folders::data_dir().join("paper.db")
 }
 
 /// The folder of the saved prices. Tests get one beside their account, for the same reason.
@@ -402,10 +399,11 @@ pub async fn order(
     order_on(
         feed, path, cfg, side, symbol_raw, qty_raw, limit_raw, dry_run, intraday, format,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
-/// [`order`] with the prices of `feed` and the account at `path`.
+/// [`order`] with the prices of `feed` and the account at `path`. Returns what a dry run has printed.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn order_on(
     feed: KeylessRouter,
@@ -418,7 +416,7 @@ pub(super) async fn order_on(
     dry_run: bool,
     intraday: bool,
     format: OutputFormat,
-) -> Result<()> {
+) -> Result<Option<OrderPreview>> {
     symbols::refuse_for_order(symbol_raw)?;
     // Nobody is asked: an order takes only what was typed.
     symbols::settle(&[symbol_raw.to_string()], None).await?;
@@ -498,7 +496,7 @@ pub(super) async fn order_on(
         if let Some(note) = short_note(When::DryRun, side, qty_dec, had, selling, &id) {
             eprintln!("{note}");
         }
-        return Ok(());
+        return Ok(Some(preview));
     }
 
     let mut notes = Vec::new();
@@ -557,7 +555,7 @@ pub(super) async fn order_on(
     {
         bail_rejected!("order {client_order_id} rejected: {reason}");
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Execute `stockwise order cancel`.

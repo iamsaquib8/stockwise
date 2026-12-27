@@ -11,6 +11,7 @@ mod quote;
 mod resources;
 pub mod runs;
 pub mod server;
+mod sessions;
 mod strategy_file;
 mod streams;
 

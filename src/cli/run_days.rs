@@ -95,6 +95,29 @@ fn open_lock(path: &Path) -> std::io::Result<File> {
     }
 }
 
+/// What is known of `strategy`, without the right to change it. Creates nothing.
+pub(super) fn look(dir: &Path, strategy: &str) -> Result<Saved> {
+    read_file(&file_of(dir, strategy))
+}
+
+fn file_of(dir: &Path, strategy: &str) -> PathBuf {
+    dir.join(format!("{}.json", file_name(strategy.trim())))
+}
+
+fn read_file(file: &Path) -> Result<Saved> {
+    let cannot = || {
+        format!(
+            "cannot read {}, which says which days were decided on",
+            file.display()
+        )
+    };
+    match std::fs::read(file) {
+        Ok(text) => serde_json::from_slice(&text).with_context(cannot),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Saved::default()),
+        Err(e) => Err(e).with_context(cannot),
+    }
+}
+
 /// The file of one strategy, and the right to work on some shares with it. Dropping it, or the end of
 /// the program in any way, gives that right back.
 pub(super) struct Days {
@@ -151,24 +174,14 @@ impl Days {
             }
         }
         let days = Self {
-            file: dir.join(format!("{name}.json")),
+            file: file_of(dir, strategy),
             _held: held,
         };
         Ok((taken.is_empty().then_some(days), taken))
     }
 
     pub(super) fn read(&self) -> Result<Saved> {
-        let cannot = || {
-            format!(
-                "cannot read {}, which says which days were decided on",
-                self.file.display()
-            )
-        };
-        match std::fs::read(&self.file) {
-            Ok(text) => serde_json::from_slice(&text).with_context(cannot),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Saved::default()),
-            Err(e) => Err(e).with_context(cannot),
-        }
+        read_file(&self.file)
     }
 
     /// Change the file, one program at a time. After a failure it is as it was.

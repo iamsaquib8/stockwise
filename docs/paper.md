@@ -64,6 +64,25 @@ Orders from after the date of the copy are not in it.
 - A buy that the cash in its currency does not pay for, charges included, is refused, unless it only
   closes a short. A waiting buy is cut to what the cash pays for when it fills.
 
+## A test in its own folder
+
+To try a strategy with a clean account, and keep your own account and settings as they are, give the test
+[a folder of its own](commands.md#one-folder-for-everything):
+
+```bash
+export STOCKWISE_DATA_DIR="$HOME/stockwise-january"
+stockwise folder
+stockwise run sma-cross --symbols AAPL,MSFT
+```
+
+`stockwise folder` shows which account the next commands use. The variable counts only in this terminal. Set it
+again in each new one, or a command goes to your usual account. Prices are downloaded once more, because
+the folder has its own.
+
+To end the test, close the terminal or run `unset STOCKWISE_DATA_DIR`. The folder stays until you remove it.
+
+**Not apart:** broker keys are in the keyring of your system, which every folder shares.
+
 ## Currencies
 
 Each currency has its own cash. Orders work for US, NSE and BSE, crypto, Xetra, Milan, Madrid,
@@ -109,10 +128,16 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
   only stop seeing prices from before it. A spin-off is such a case: Yahoo lists it with a ratio such as
   1281:1000, and your number of shares stays the same.
 - **No answer from Yahoo:** while it is not known whether a share was split, its waiting orders see no price,
-  and new orders for it are refused. This concerns only shares you hold or have ordered. While the market is
-  closed, the desk may ask you to send an order again a moment later, because it looks first.
-- **Yahoo may name a split late.** An order sent before that is not corrected, so on the day of a split check
-  the quantity yourself.
+  and new orders for it are refused. If you hold it and its price has moved by more than about 15%, which can
+  be a split, your buys of other shares in the same currency wait too, and new ones are refused: the loss and
+  weight limits need to know what it is worth. Sales of what you hold go on. `run --once` asks again for up to
+  an hour. While the market is closed, the desk may ask you to send an order again a moment later, because it
+  looks first.
+- **Today's loss** after a split counts from the price of the day before in new shares, so a split is neither a
+  loss nor a gain.
+- **Yahoo may name a split late.** Until it does, the account shows a loss or gain that is none, and the daily
+  loss limit can refuse a buy because of it. An order sent before that is not corrected, so on the day of a split
+  check the quantity yourself.
 - **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
   on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
 - **An order that finds the split is not sent,** and neither is one that was typed before another program, such
@@ -199,6 +224,18 @@ These start in no particular folder, so put your settings into `stockwise/config
 [hear of it](commands.md#what-stockwise-tells-you-by-itself) when a start fails or a day was missed. Two things
 send no message: a settings file that cannot be read, and a computer that is off. After the second, the next
 start names the days it missed.
+
+They do not see `STOCKWISE_DATA_DIR` from your shell either. If you use
+[your own folder](commands.md#one-folder-for-everything), write `--data-dir` and its full path into the command,
+or the orders go to the usual paper account. The `config.toml` in that folder is then the settings file. In the
+Mac file these are two more `<string>` lines after `--once`:
+
+```xml
+<string>--data-dir</string>
+<string>/Users/you/stockwise-test</string>
+```
+
+For systemd and cron, add `--data-dir /home/you/stockwise-test` after `--once`.
 
 **Mac, with launchd.** Put your paths into `com.example.stockwise.run-once.plist`, then:
 

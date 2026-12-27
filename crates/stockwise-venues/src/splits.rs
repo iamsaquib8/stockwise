@@ -8,7 +8,7 @@ use rust_decimal_macros::dec;
 use std::collections::BTreeSet;
 use std::time::Duration;
 use stockwise_engine::{EngineError, PaperBackplane, SplitCheck, SplitOutcome};
-use stockwise_types::{Bar, InstrumentId, Price, Split};
+use stockwise_types::{Bar, InstrumentId, Price, Split, SplitRatio};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 
@@ -36,6 +36,10 @@ pub struct Found {
     /// Shares whose earlier prices were restated although no split is named, and from when on their prices
     /// are current.
     pub restated: Vec<(InstrumentId, i64)>,
+    /// The newest price of those with an answer, and a moment in its session.
+    pub prices: Vec<(InstrumentId, (Price, i64))>,
+    /// Those of them whose price can be one of new shares, although no split is named.
+    pub unclear: BTreeSet<InstrumentId>,
     /// Shares that took too long, or gave no answer that settles it. The next look begins with others.
     pub attempted: Vec<InstrumentId>,
     /// The first failure, for the user.
@@ -46,12 +50,17 @@ impl Found {
     /// Correct the account. Returns what the user has to know.
     pub fn book(self, paper: &mut PaperBackplane, now_ns: i64) -> Result<Vec<String>, EngineError> {
         let mut notes = Vec::new();
+        let mut unclear = self.unclear;
         for split in &self.splits {
             match paper.book_split(split, now_ns)? {
                 SplitOutcome::Nothing => {}
                 SplitOutcome::Booked(booked) => notes.push(booked.to_string()),
-                SplitOutcome::Unclear(why) if notes.contains(&why) => {}
-                SplitOutcome::Unclear(why) => notes.push(why),
+                SplitOutcome::Unclear(why) => {
+                    unclear.insert(split.instrument.clone());
+                    if !notes.contains(&why) {
+                        notes.push(why);
+                    }
+                }
             }
         }
         for (id, from_ns) in &self.restated {
@@ -60,8 +69,20 @@ impl Found {
         for id in &self.attempted {
             paper.note_split_attempt(id, now_ns)?;
         }
+        for id in self.unsure {
+            paper.set_split_unknown(id);
+        }
         for id in &self.looked_up {
             paper.note_split_check(id, now_ns)?;
+        }
+        // After the splits are booked: these are of new shares.
+        for (id, (price, ts_ns)) in &self.prices {
+            // Another program can have booked a split that this look did not see yet.
+            let named = self.splits.iter().any(|split| split.instrument == *id);
+            let old = |last: (i64, SplitRatio)| *ts_ns < last.0;
+            if named || !paper.last_split(id)?.is_some_and(old) {
+                paper.note_look_price(id, (*price, *ts_ns), !unclear.contains(id))?;
+            }
         }
         Ok(notes)
     }
@@ -131,6 +152,15 @@ pub async fn find(
                 .extend(left.iter().map(|c| c.instrument.clone()));
             break;
         };
+        let looked = looked.map(|(looked, newest, moved)| {
+            if let (Some(newest), false) = (newest, matches!(looked, Look::TooEarly)) {
+                found.prices.push((id.clone(), newest));
+            }
+            if matches!(looked, Look::None(Some(_)) | Look::NotCompared(_)) || moved {
+                found.unclear.insert(id.clone());
+            }
+            looked
+        });
         match looked {
             Ok(Look::Splits(mut splits)) => {
                 found.splits.append(&mut splits);
@@ -174,23 +204,34 @@ pub async fn find(
     found
 }
 
+/// What is known of the share in `check`, with the newest price of its history, and whether the price of the last look
+/// was restated without a split that is named.
 async fn look(
     feed: &dyn MarketFeed,
     check: &SplitCheck,
     priced_ns: Option<i64>,
     now_ns: i64,
-) -> Result<Look, VenueError> {
+) -> Result<(Look, Option<(Price, i64)>, bool), VenueError> {
     let id = &check.instrument;
     let seen_ns = check.seen.map_or(check.since_ns, |(_, ts_ns)| ts_ns);
     let from = check.since_ns.min(seen_ns).saturating_sub(DAY_NS);
     let history = feed.fetch_history(id, "1d", from, now_ns).await?;
+    let newest = history.bars.last();
+    // Yahoo's daily bars end 24 hours after they open. This is after every trade of that session, and still one of its
+    // times for `made_in`.
+    let newest = newest.map(|bar| {
+        let last_ns = bar.close_ts_ns.min(bar.open_ts_ns + SESSION_NS - 1);
+        (bar.close, last_ns.min(now_ns))
+    });
     let mut splits = history.splits;
     splits.retain(|s| s.ex_ns > check.since_ns && s.ex_ns <= now_ns);
     let Some(last) = splits.last() else {
-        return Ok(match left_out(check.seen, &history.odd) {
+        let look = match left_out(check.seen, &history.odd) {
             Some(day) => Look::NotCompared(day),
             None => Look::None(restated(check.seen, &history.bars)),
-        });
+        };
+        let moved = restated(check.looked, &history.bars).is_some();
+        return Ok((look, newest, moved));
     };
     // Until the first trade in new shares, the last price is one of an old share.
     let priced = match priced_ns {
@@ -200,11 +241,12 @@ async fn look(
             quote.ok().map(|(tick, _)| tick.ts_ns)
         }
     };
-    Ok(if priced.is_some_and(|ts_ns| ts_ns >= last.ex_ns) {
+    let look = if priced.is_some_and(|ts_ns| ts_ns >= last.ex_ns) {
         Look::Splits(splits)
     } else {
         Look::TooEarly
-    })
+    };
+    Ok((look, newest, false))
 }
 
 /// Whether a price from `ts_ns` was made in the session of the bar that opened at `open_ns`. Not by the UTC

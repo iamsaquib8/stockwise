@@ -85,10 +85,11 @@ pence are in pounds: 126.7 pence is `1.267` with currency `GBP`. Never divide by
 100, and give limits in pounds. If an order is refused because the feed names no
 currency or another one than before, tell the user; do not work around it.
 
-Currency and cost model follow the instrument. With `charges = "zerodha"` in the
-settings file, NSE and BSE shares use Zerodha's price list (`zerodha-delivery`,
-`zerodha-intraday`) in orders and backtests alike. One backtest cannot mix them, so
-test each market separately.
+Currency and cost model follow the instrument. With `charges = "zerodha"` or
+`charges = "groww"` in the settings file, NSE and BSE shares use that broker's price
+list: `zerodha-delivery` or `groww-delivery` in backtests and orders alike, and
+`zerodha-intraday` or `groww-intraday` only for an order with `--intraday` (MCP:
+`intraday: true`). One backtest cannot mix NSE and BSE then, so test each separately.
 
 ```bash
 stockwise watch RELIANCE.NS TCS.NS ^NSEI AAPL BINANCE:BTCUSDT --json
@@ -99,11 +100,13 @@ stockwise watch RELIANCE.NS TCS.NS ^NSEI AAPL BINANCE:BTCUSDT --json
 - Config: `./stockwise.toml`, else `stockwise/config.toml` under `~/.config`
   (Linux) or `~/Library/Application Support` (macOS). `--config <FILE>` picks
   another; unknown keys are rejected. The `[risk]` table holds the user's risk
-  limits and kill switch: never edit it, or pass a `--config` that skips it, to
-  get an order through.
+  limits and kill switch: never edit it, or pass a `--config` or `--data-dir`
+  that skips it, to get an order through.
 - Data: `stockwise/` under the OS local-data directory (`~/.local/share` or
   `$XDG_DATA_HOME` on Linux, `~/Library/Application Support` on macOS,
   `%LOCALAPPDATA%` on Windows) holds the vault and the paper account `paper.db`.
+- With `STOCKWISE_DATA_DIR` or `--data-dir`, all of this is in that one folder.
+  `stockwise folder` says where everything is: run it before you name a place.
 - Venue credentials live in the OS keyring (`service = "stockwise"`), never in
   plain-text config files.
 

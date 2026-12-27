@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use stockwise_engine::PriceList;
 use stockwise_types::{InstrumentId, Price, Qty, private_fs};
 use stockwise_venues::YahooFeed;
 
@@ -46,6 +47,13 @@ impl Broker {
     pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Groww => "Groww",
+        }
+    }
+
+    /// Whose charges the trades of its file paid.
+    pub(super) const fn price_list(self) -> PriceList {
+        match self {
+            Self::Groww => PriceList::Groww,
         }
     }
 }
@@ -126,13 +134,13 @@ struct Snapshot {
 }
 
 /// Where imports are kept: in the settings folder of the user, never in the current one.
-fn folder() -> Result<PathBuf> {
+pub(super) fn folder() -> Result<PathBuf> {
     // A test must never see the holdings of the person who runs it.
     #[cfg(test)]
     return Ok(super::paper::db_path().with_file_name("holdings"));
     #[cfg(not(test))]
-    dirs::config_dir()
-        .map(|dir| dir.join("stockwise").join("holdings"))
+    stockwise_types::folders::settings_dir()
+        .map(|dir| dir.join("holdings"))
         .context("cannot find your settings folder")
 }
 

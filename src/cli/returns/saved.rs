@@ -5,7 +5,7 @@ use anyhow::Result;
 use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use stockwise_engine::CostModel;
+use stockwise_engine::PriceList;
 use stockwise_engine::returns::{Charge, DatedTrade, LeftOut, plain_name};
 use stockwise_types::InstrumentId;
 
@@ -17,7 +17,8 @@ pub(super) struct Saved {
 }
 
 impl Saved {
-    pub(super) fn add(&mut self, trade: &Trade) -> Result<()> {
+    /// Add a trade. Charges that its file does not name are estimated from `list`.
+    pub(super) fn add(&mut self, trade: &Trade, list: PriceList) -> Result<()> {
         /// Far above any real trade, and far below where the arithmetic ends.
         const LARGEST: Decimal = dec!(1_000_000_000_000);
         let usable = trade.quantity > Decimal::ZERO
@@ -42,8 +43,13 @@ impl Saved {
         let charge = match trade.charges {
             Some(known) => Charge::Known(known),
             None => {
-                let usual = CostModel::for_instrument(&instrument);
-                Charge::Estimated(usual.charges(trade.side, trade.value).total().round_dp(2))
+                let delivery = list.for_instrument(&instrument);
+                Charge::Estimated(
+                    delivery
+                        .charges(trade.side, trade.value)
+                        .total()
+                        .round_dp(2),
+                )
             }
         };
         self.trades.push(DatedTrade {

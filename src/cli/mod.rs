@@ -8,11 +8,13 @@ pub mod config;
 mod dashboard;
 pub mod error;
 mod exchange_time;
+mod folder;
 pub mod history;
 mod holdings;
 mod kite_order;
 mod last_test;
 mod listed;
+mod monthly;
 mod openalgo;
 mod orders;
 mod output;
@@ -47,6 +49,7 @@ use std::str::FromStr;
 use stockwise_engine::{CostEstimate, FillModel, FillTiming};
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
+use stockwise_types::folders;
 use stockwise_venues::{Login, LoginState, OsKeyring, SecretBackend, is_real, session};
 
 /// Descriptor for a planned open retail venue adapter.
@@ -201,6 +204,11 @@ pub struct Cli {
     #[arg(long = "config", global = true)]
     pub config: Option<PathBuf>,
 
+    /// Save everything in this folder: the paper account, prices, settings and caches.
+    /// `STOCKWISE_DATA_DIR` does the same for every command.
+    #[arg(long = "data-dir", global = true, value_name = "FOLDER")]
+    pub data_dir: Option<PathBuf>,
+
     /// Print JSON instead of text.
     #[arg(long = "json", global = true, conflicts_with = "csv")]
     pub json: bool,
@@ -265,7 +273,7 @@ pub enum YesNo {
     No,
 }
 
-/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Signal`, `Run`, `Compare`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Report`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Signal`, `Run`, `Compare`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -309,6 +317,19 @@ pub enum Command {
         #[arg(long, default_value_t = dashboard::DEFAULT_PORT)]
         port: u16,
         /// Print the address without opening the browser.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Write one page about a month: your real shares, each paper strategy, and the index.
+    ///
+    /// Prints the report and saves it as a private page that opens in your browser. Real and paper money are never
+    /// added together. It is a record of the past and gives no advice.
+    #[command(after_help = "Example: stockwise report --month 2026-11")]
+    Report {
+        /// Month to report on (`YYYY-MM`). Default: the last one that is over.
+        #[arg(long)]
+        month: Option<String>,
+        /// Save the page without opening the browser.
         #[arg(long)]
         no_open: bool,
     },
@@ -495,6 +516,9 @@ pub enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
+    /// Show where the paper account, saved prices and settings are.
+    #[command(after_help = "Example: stockwise folder")]
+    Folder,
     /// Add StockWise to an AI assistant on this computer.
     #[command(after_help = "Example: stockwise connect claude-desktop")]
     Connect {
@@ -735,6 +759,7 @@ pub fn run_connect_with_home(
     home: &Path,
     bin_path: &Path,
     config: Option<&Path>,
+    data_dir: Option<&Path>,
 ) -> Result<Vec<ConnectReport>> {
     let all = clients(home);
     if list || client_id.is_none() {
@@ -770,7 +795,7 @@ pub fn run_connect_with_home(
                 "unknown MCP client `{target}`; run `stockwise connect --list` to inspect supported hosts"
             )
         })?;
-    Ok(vec![register_client(client, bin_path, config)?])
+    Ok(vec![register_client(client, bin_path, config, data_dir)?])
 }
 
 /// `--portfolio` is about the holdings, so a watch list would be silently ignored.
@@ -784,12 +809,14 @@ fn reject_watch_list(cli: &Cli) -> Result<()> {
 /// Dispatch the parsed CLI command.
 pub async fn dispatch(cli: &Cli) -> Result<()> {
     let format = cli.output_format();
+    // Before anything looks for a file.
+    folder::choose(cli.data_dir.as_deref())?;
 
     // Config- and watchlist-independent commands must work even when `./stockwise.toml`
     // is malformed or `-w` contains an invalid symbol.
     match &cli.command {
         Some(Command::Connect { client, list }) => {
-            let home = dirs::home_dir()
+            let home = folders::user_home()
                 .context("cannot determine home directory for `connect` command")?;
             let bin_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("stockwise"));
             let config = config::WorkspaceConfig::path_in_use(cli.config.as_deref())
@@ -804,9 +831,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 &home,
                 &bin_path,
                 config.as_deref(),
+                folders::chosen().map(|(_, folder)| folder),
             )?;
             return emit_connect_reports(format, &reports);
         }
+        Some(Command::Folder) => return folder::show(cli.config.as_deref(), format),
         Some(Command::Venue {
             action: VenueCommand::Ls,
         }) => {
@@ -1109,6 +1138,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 runtime::run_venue_test(venue, cli.config.as_deref(), format).await
             }
         },
+        Some(Command::Report { month, no_open }) => {
+            monthly::run(month.as_deref(), !no_open, format).await
+        }
         Some(Command::Dashboard { port, no_open }) => {
             dashboard::run(cli.config.as_deref(), cfg, *port, !no_open, format).await
         }
@@ -1128,7 +1160,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let watch = resolve_symbols(&cfg, cli.watch.as_deref())?;
             runtime::run_mcp(&cfg, cli.config.as_deref(), &watch, &transport_norm, *port).await
         }
-        Some(Command::Connect { .. }) => unreachable!("handled before loading config"),
+        Some(Command::Connect { .. } | Command::Folder) => {
+            unreachable!("handled before loading config")
+        }
         Some(Command::Alert { .. }) => unreachable!("handled after loading config"),
     }
 }
@@ -1671,7 +1705,8 @@ mod tests {
     fn connect_registers_client_in_isolated_temp_home() {
         let tmp = TempDir::new("connect");
         let bin = PathBuf::from("/usr/local/bin/stockwise");
-        let reports = run_connect_with_home(Some("cursor"), false, &tmp.0, &bin, None).unwrap();
+        let reports =
+            run_connect_with_home(Some("cursor"), false, &tmp.0, &bin, None, None).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].client, "cursor");
         assert_eq!(reports[0].status, "connected");
@@ -1683,7 +1718,7 @@ mod tests {
             "/usr/local/bin/stockwise"
         );
 
-        let all = run_connect_with_home(None, true, &tmp.0, &bin, None).unwrap();
+        let all = run_connect_with_home(None, true, &tmp.0, &bin, None, None).unwrap();
         assert_eq!(all.len(), stockwise_mcp::CLIENT_IDS.len());
     }
 

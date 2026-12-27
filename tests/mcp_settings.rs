@@ -9,7 +9,13 @@ use std::process::{Command, Stdio};
 fn stockwise(home: &Path, folder: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
     command.current_dir(folder).env("HOME", home);
-    for name in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "CODEX_HOME", "APPDATA"] {
+    for name in [
+        "STOCKWISE_DATA_DIR",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "CODEX_HOME",
+        "APPDATA",
+    ] {
         command.env_remove(name);
     }
     command

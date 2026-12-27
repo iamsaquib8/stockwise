@@ -821,6 +821,7 @@ fn row_to_waiting(
         first_day,
         limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
         closes_only: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
+        charged: None,
     };
     Ok((waiting, incomplete))
 }
@@ -1065,7 +1066,7 @@ pub struct PaperBackplane {
     fill_seq: u64,
     allow_short: bool,
     not_current: BTreeSet<InstrumentId>,
-    quote_times: BTreeMap<InstrumentId, i64>,
+    pub(crate) quote_times: BTreeMap<InstrumentId, i64>,
     /// Priced outside regular trading.
     off_hours: BTreeSet<InstrumentId>,
     starts: BTreeMap<InstrumentId, StartPrice>,
@@ -1074,6 +1075,8 @@ pub struct PaperBackplane {
     plain_file: Option<(std::path::PathBuf, Option<FileState>)>,
     /// Whether this is the account whose orders the alert targets hear about.
     told: bool,
+    /// Whose splits are not known; see [`Self::set_unknown_splits`].
+    pub(crate) split_unknown: paper_splits::Unknown,
     /// The last split of a share that the sender of an order knows of; see [`Self::expect_split`].
     known_split: Option<(InstrumentId, Option<(i64, SplitRatio)>)>,
     /// See [`Self::format_change`].
@@ -1100,19 +1103,32 @@ fn file_state(path: &Path) -> Option<FileState> {
 }
 
 /// Tell `ledger` and `today` what the holdings are worth now and what the day began with.
+///
+/// `splits` has the first moment of the last split of each share. A price made before it is one of an old
+/// share, whoever hands it in.
 fn note_prices<'a>(
     (ledger, today): (&mut PortfolioLedger, &mut TradingDay),
     prices: impl Iterator<Item = (&'a InstrumentId, Price)>,
     times: &BTreeMap<InstrumentId, i64>,
     starts: &BTreeMap<InstrumentId, StartPrice>,
+    splits: &BTreeMap<InstrumentId, (i64, SplitRatio)>,
     (day, now_ns): (i64, i64),
 ) {
+    let of_old_share = |instrument: &InstrumentId, made_ns: i64| {
+        paper_splits::is_of_old_share(Some(made_ns), splits.get(instrument))
+    };
     for (instrument, start) in starts {
-        if start.day == day {
+        if start.day == day && !of_old_share(instrument, start.made_ns) {
             ledger.set_start_price(instrument, start.price, true);
         }
     }
     for (instrument, price) in prices {
+        if times
+            .get(instrument)
+            .is_some_and(|made_ns| of_old_share(instrument, *made_ns))
+        {
+            continue;
+        }
         let date = times.get(instrument).map_or(PriceDate::unknown(day), |ts| {
             PriceDate::seen_at(*ts, now_ns)
         });
@@ -1176,6 +1192,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file: None,
             told: notice::is_watched(path),
+            split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change,
         };
@@ -1212,6 +1229,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file: None,
             told: false,
+            split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change: None,
         })
@@ -1271,6 +1289,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file,
             told: false,
+            split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change: None,
         };
@@ -1300,9 +1319,10 @@ impl PaperBackplane {
     ) -> Result<(), EngineError> {
         let times: Vec<_> = self.quote_times.iter().map(|(i, ts)| (i, *ts)).collect();
         let day = utc_day_index(now_ns);
-        let mut loaded = {
+        let (mut loaded, splits) = {
             let tx = self.conn.transaction()?;
-            load_ledger_from_conn(&tx, day, true, now_ns, &times)?
+            let loaded = load_ledger_from_conn(&tx, day, true, now_ns, &times)?;
+            (loaded, paper_splits::last_splits(&tx)?)
         };
         let current = prices
             .iter()
@@ -1313,6 +1333,7 @@ impl PaperBackplane {
             current.map(|(i, price)| (i, *price)),
             &self.quote_times,
             &self.starts,
+            &splits,
             at,
         );
         self.take(loaded);
@@ -1357,16 +1378,48 @@ impl PaperBackplane {
     /// Without this a price may be from any time before the order. Then it does not tell what the
     /// next day began with, and the daily loss limit counts from the cost or an older price.
     pub fn set_quote_dates(&mut self, dates: &BTreeMap<InstrumentId, QuoteDate>) {
-        let times = dates
-            .iter()
-            .filter_map(|(i, d)| Some((i.clone(), d.ts_ns?)));
-        self.quote_times = times.collect();
-        let undated = dates.iter().filter(|(_, d)| d.ts_ns.is_none());
-        self.off_hours = undated.map(|(i, _)| i.clone()).collect();
-        let starts = dates
-            .iter()
-            .filter_map(|(i, d)| Some((i.clone(), d.start?)));
-        self.starts = starts.collect();
+        self.quote_times.clear();
+        self.off_hours.clear();
+        self.starts.clear();
+        for (instrument, date) in dates {
+            self.set_quote_date(instrument.clone(), *date);
+        }
+    }
+
+    /// [`Self::set_quote_dates`] for one instrument. What was said of the others stays.
+    pub fn set_quote_date(&mut self, instrument: InstrumentId, date: QuoteDate) {
+        match date.ts_ns {
+            Some(ts_ns) => {
+                self.off_hours.remove(&instrument);
+                self.quote_times.insert(instrument.clone(), ts_ns);
+            }
+            None => {
+                self.quote_times.remove(&instrument);
+                self.off_hours.insert(instrument.clone());
+            }
+        }
+        match date.start {
+            Some(start) => self.starts.insert(instrument, start),
+            None => self.starts.remove(&instrument),
+        };
+    }
+
+    /// Say when the newest price of `instrument` was made, for a caller that goes on giving it as a mark.
+    pub fn set_quote_time(&mut self, instrument: InstrumentId, ts_ns: i64) {
+        self.off_hours.remove(&instrument);
+        self.quote_times.insert(instrument, ts_ns);
+    }
+
+    /// Whether to ask for a quote of `instrument` and give its date to [`Self::set_quote_date`]: nobody has yet,
+    /// or it is from before the last split. Then it was one of an old share and counts no more.
+    pub fn needs_quote_date(&self, instrument: &InstrumentId) -> Result<bool, EngineError> {
+        let made_ns = self.quote_times.get(instrument).copied();
+        let start_ns = self.starts.get(instrument).map(|start| start.made_ns);
+        let Some(oldest) = made_ns.into_iter().chain(start_ns).min() else {
+            return Ok(!self.off_hours.contains(instrument));
+        };
+        let last = paper_splits::last_split(&self.conn, instrument)?;
+        Ok(last.is_some_and(|(ex_ns, _)| oldest < ex_ns))
     }
 
     /// Deposit exact `money` into the persistent paper cash ledger.
@@ -1579,7 +1632,7 @@ impl PaperBackplane {
             limits: risk,
             terms: OrderTerms::Fixed {
                 currency,
-                cost_model: cost_model.clone(),
+                cost_model: Box::new(cost_model.clone()),
             },
             last_prices,
             prices: quote.into_iter().map(NewPrice::from).collect(),
@@ -1800,7 +1853,33 @@ impl PaperBackplane {
                 }
             }
         }
+        // Nor does one count that can be of a new share while the holding is still in old ones, or the other
+        // way round. That of the order itself was settled by its sender.
+        let splits = paper_splits::last_splits(&tx)?;
+        let mut looked = paper_splits::look_prices(&tx)?;
+        let own = submitted.map(OrderIntent::instrument);
+        let mut in_doubt = BTreeSet::new();
+        usable.retain(|instrument, price| {
+            let seen = today.seen.get(instrument);
+            let seen = seen.map(|seen| (seen.price, seen.date.ts_ns));
+            let seen =
+                paper_splits::last_known(&ledger, instrument, seen, looked.remove(instrument));
+            let counts = own == Some(instrument)
+                || !self.split_unknown.is_of_other_shares(
+                    instrument,
+                    (seen.map(|(price, _)| price), *price),
+                    self.quote_times.get(instrument).copied(),
+                    splits.get(instrument),
+                    now_ns,
+                );
+            if !counts {
+                changed.insert(instrument.clone(), EngineError::SplitUnknown);
+                in_doubt.insert(instrument.clone());
+            }
+            counts
+        });
         operation.last_prices = usable;
+        let by_clock = operation.by_clock;
         // Nor do orders meet such a price. See `Self::currency_conflict`, which callers show to the user.
         let mut prices = Vec::with_capacity(operation.prices.len());
         for price in operation.prices {
@@ -1830,9 +1909,11 @@ impl PaperBackplane {
             quoted.filter_map(|i| Some((i, *operation.last_prices.get(i)?))),
             &self.quote_times,
             &self.starts,
+            &splits,
             (day, now_ns),
         );
         sim.last_prices = operation.last_prices;
+        sim.in_doubt = in_doubt;
         sim.current = prices.last().map(|price| price.event.clone());
         sim.waiting = before.iter().map(|(w, _)| w.clone()).collect();
 
@@ -1856,8 +1937,24 @@ impl PaperBackplane {
             }
             _ => None,
         };
+        // Its own quote does not have to fit, but it has to be one of the shares that are held. An order decided
+        // on a finished bar has no quote.
+        let old_price = own.filter(|own| {
+            if !by_clock {
+                return false;
+            }
+            let made_ns = self.quote_times.get(*own).copied();
+            paper_splits::is_of_old_share(made_ns, splits.get(*own))
+        });
         let acted = if unusable {
             Ok(Vec::new())
+        } else if let (Some(own), None) = (old_price, &split_since) {
+            Ok(vec![ExecutionEvent::Rejected {
+                client_order_id: submitted.map_or("", OrderIntent::client_order_id).into(),
+                reason: format!(
+                    "the last price of {own} is from before its split. Try again when there is a new one"
+                ),
+            }])
         } else if let Some(what) = split_since {
             Ok(vec![ExecutionEvent::Rejected {
                 client_order_id: submitted.map_or("", OrderIntent::client_order_id).into(),
@@ -2380,6 +2477,7 @@ mod tests {
         let start = StartPrice {
             price: px(dec!(90)),
             day: today,
+            made_ns: 0,
         };
         // Known to have begun at 90 the day has lost 100; unknown, it counts from the last price seen.
         for (name, start, lost) in [("known", Some(start), dec!(100)), ("last", None, dec!(200))] {
