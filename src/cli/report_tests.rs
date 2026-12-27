@@ -95,6 +95,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         fill_model: FillModel::Fixed,
         dividends: true,
         size: None,
+        cash: None,
         query: BarQuery {
             symbols: Vec::new(),
             file: None,
@@ -375,6 +376,9 @@ fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
     assert!(run.command().contains(" --slippage fixed"));
     run.args.fill_model = FillModel::default();
     assert!(!run.command().contains("slippage") && !run.command().contains("volume"));
+    assert!(!run.command().contains("--cash"));
+    run.config.initial_cash.amount = dec!(500000);
+    assert!(run.command().contains(" --cash 500000"));
 }
 
 #[test]
@@ -654,6 +658,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         vault_dir: dir.join("vault"),
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
+        starting_cash: Default::default(),
         charges: stockwise_engine::PriceList::default(),
         risk_limits: limits,
         risk_source: None,

@@ -23,8 +23,6 @@ use stockwise_venues::{
     KeylessRouter, MarketFeed, VenueError, ensure_bookable, ensure_supported, waiting,
 };
 
-pub(super) const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
-
 pub(super) fn db_path() -> PathBuf {
     // A test must never see the account of the person who runs it.
     #[cfg(test)]
@@ -43,28 +41,29 @@ pub(super) fn vault_dir() -> PathBuf {
     stockwise_vault::Vault::default_dir()
 }
 
-pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane> {
-    open_account_at(&db_path(), default_currency)
+pub(super) fn open_account(cfg: &WorkspaceConfig) -> Result<PaperBackplane> {
+    open_account_at(&db_path(), cfg)
 }
 
 /// The account as it is now, for a view that must not create or change it, and its cash. Without an
 /// account that is what a new one starts with.
-pub(super) fn look_at_account(default_currency: Currency) -> Result<(PaperBackplane, Vec<Money>)> {
+pub(super) fn look_at_account(cfg: &WorkspaceConfig) -> Result<(PaperBackplane, Vec<Money>)> {
     let path = db_path();
     let paper = PaperBackplane::look(&path)
         .with_context(|| format!("failed to read paper ledger at {}", path.display()))?;
     let paper = paper.map_or_else(PaperBackplane::open_in_memory, Ok)?;
     let mut cash = paper.cash_balances()?;
     if cash.is_empty() {
-        cash.push(Money::new(DEFAULT_PAPER_CASH, default_currency));
+        cash.push(cfg.starting_cash.of(cfg.currency));
     }
     Ok((paper, cash))
 }
 
-fn open_account_at(path: &Path, default_currency: Currency) -> Result<PaperBackplane> {
+fn open_account_at(path: &Path, cfg: &WorkspaceConfig) -> Result<PaperBackplane> {
     let mut paper = PaperBackplane::open(path)
         .with_context(|| format!("failed to open paper ledger at {}", path.display()))?;
-    start_with_cash(&mut paper, default_currency)?;
+    paper.set_starting_cash(cfg.starting_cash.clone());
+    start_with_cash(&mut paper, cfg.currency)?;
     Ok(paper)
 }
 
@@ -72,7 +71,7 @@ fn open_account_at(path: &Path, default_currency: Currency) -> Result<PaperBackp
 /// there once.
 fn start_with_cash(paper: &mut PaperBackplane, default_currency: Currency) -> Result<()> {
     if paper.cash_balances()?.is_empty() {
-        paper.ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, default_currency))?;
+        paper.begin_currency(default_currency)?;
     }
     Ok(())
 }
@@ -263,7 +262,9 @@ async fn submit(
         _ => bail_rejected!("{id} has no market price, and this order would not only close it"),
     };
     let currency = id.booking_currency(*side, *qty, &held, cfg.currency);
-    paper.ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))?;
+    if !paper.begin_currency(currency)? {
+        notes.extend(paper.starting_cash_note(currency)?);
+    }
     if reduces {
         // The risk checks do not value the other holdings for an exit, so they must not block it.
         mark_at_cost(&held, currency, &mut quotes.prices);
@@ -491,6 +492,7 @@ pub(super) async fn order_on(
             vault_dir: vault_dir(),
             paper_db_path: path,
             default_currency: cfg.currency,
+            starting_cash: cfg.starting_cash.clone(),
             charges: cfg.charges,
             risk_limits: cfg.risk,
             risk_source: None,
@@ -537,7 +539,7 @@ pub(super) async fn order_on(
         Err(err) if !reduces => symbols::suggest(&id, Err(err)).await?,
         quote => quote?,
     };
-    let mut paper = open_account_at(&path, cfg.currency)?;
+    let mut paper = open_account_at(&path, cfg)?;
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
     warn(&notes);
@@ -601,7 +603,7 @@ pub(super) async fn order_on(
 
 /// Execute `stockwise order cancel`.
 pub async fn cancel(cfg: &WorkspaceConfig, order_id: &str, format: OutputFormat) -> Result<()> {
-    let mut paper = open_account(cfg.currency)?;
+    let mut paper = open_account(cfg)?;
     refresh(&KeylessRouter::new()?, &mut paper, &cfg.risk).await?;
     let event = paper.cancel_order(order_id)?;
     emit_execution_event(format, &event, true)?;
@@ -621,7 +623,7 @@ pub async fn status(
     order_id: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    let mut paper = open_account(cfg.currency)?;
+    let mut paper = open_account(cfg)?;
     refresh(&KeylessRouter::new()?, &mut paper, &cfg.risk).await?;
     let fills = paper.recent_fills_filtered(order_id, 25)?;
     let mut waiting = paper.open_orders()?;
@@ -730,7 +732,7 @@ fn status_csv(fills: &[Fill], waiting: &[OpenOrder]) -> String {
 
 /// Execute `stockwise order positions`.
 pub async fn positions(cfg: &WorkspaceConfig, format: OutputFormat) -> Result<()> {
-    let mut paper = open_account(cfg.currency)?;
+    let mut paper = open_account(cfg)?;
     refresh(&KeylessRouter::new()?, &mut paper, &cfg.risk).await?;
     let positions = paper.positions()?;
     let cash = paper.cash_balances()?;

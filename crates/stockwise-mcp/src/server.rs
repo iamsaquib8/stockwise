@@ -43,7 +43,7 @@ use stockwise_engine::{
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, Price, Qty,
-    RiskLimits, Side,
+    RiskLimits, Side, StartingCash,
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::TimeFrame;
@@ -97,6 +97,8 @@ pub struct McpContext {
     pub paper_db_path: PathBuf,
     /// Default settlement currency for paper execution and backtests.
     pub default_currency: Currency,
+    /// What each currency of a new paper account, and a backtest, begins with.
+    pub starting_cash: StartingCash,
     /// Whose charges paper orders and backtests pay.
     pub charges: PriceList,
     /// Risk limits at the start. The tools use [`Self::limits`].
@@ -756,7 +758,7 @@ pub fn all_tools() -> Vec<Tool> {
                     "symbol": { "type": "string", "description": "Instrument identifier. Give either `symbol` or `symbols`." },
                     "symbols": { "type": "string", "description": "Several instrument identifiers, separated by commas, such as AAPL,MSFT,JNJ,JPM. They share one account and must trade in one currency. An equal-weight basket needs enough of them to keep each below max_position_weight_pct (25% by default)." },
                     "compare_with": { "type": "string", "description": "More strategies to test on the same bars, cash and costs, separated by commas, such as breakout,rsi-reversion. The answer then has one report for each under `strategies`, and `highest_sharpe` says how far luck explains the best of them." },
-                    "initial_cash": { "type": "string", "description": "Exact decimal starting cash, for each strategy. Default: 100000." },
+                    "initial_cash": { "type": "string", "description": "Exact decimal starting cash, for each strategy. Default: the amount in the user's settings, else 100000." },
                     "qty": { "type": "string", "description": "Exact decimal per-trade quantity of a built-in strategy. Default: 1." },
                     "size": { "type": "string", "description": "Size of each buy: a share of the account such as 20%, or a quantity such as 10. Replaces the size in a strategy file. Not with `qty`, and not for a rebalance basket." },
                     "resolution": { "type": "string", "enum": ["bars_1d", "bars_1m", "1d", "1m", "5m", "15m", "30m", "1h", "1w"], "description": "Bar size. 5m to 1h reach back about a month only. Default: bars_1d." },
@@ -1594,7 +1596,6 @@ async fn tool_run_backtest(
     let (mut ids, listed) = backtest_symbols(args)?;
     // Only a test of one strategy on one `symbol` has some rules of its own.
     let several = listed || compared;
-    let initial_cash_raw = optional_str(args, "initial_cash").unwrap_or("100000");
     if args.contains_key("qty") && args.contains_key("size") {
         return Err(ToolError::invalid("give either `qty` or `size`"));
     }
@@ -1631,7 +1632,9 @@ async fn tool_run_backtest(
     .map_err(plain)?
     .with_price_limits(is_on(args, "price_limits")?);
 
-    let initial_cash = parse_positive_decimal(initial_cash_raw, "initial_cash")?;
+    let initial_cash = optional_str(args, "initial_cash")
+        .map(|raw| parse_positive_decimal(raw, "initial_cash"))
+        .transpose()?;
     let order_qty = Qty::new(parse_positive_decimal(qty_raw, "qty")?);
 
     // Exchange files are stored as traded: a split in them would look like a crash.
@@ -1785,7 +1788,10 @@ async fn tool_run_backtest(
         about_references.push(about);
     }
     let cfg = ReplayConfig {
-        initial_cash: Money::new(initial_cash, currency),
+        initial_cash: match initial_cash {
+            Some(cash) => Money::new(cash, currency),
+            None => ctx.starting_cash.of(currency),
+        },
         cost_model,
         risk_limits: limits()?,
         allow_short: ctx.allow_short,
@@ -2597,6 +2603,7 @@ mod tests {
             vault_dir: dir.0.join("vault"),
             paper_db_path: dir.0.join("paper.db"),
             default_currency: Currency::USD,
+            starting_cash: Default::default(),
             charges: stockwise_engine::PriceList::default(),
             risk_limits: RiskLimits {
                 max_order_notional: dec!(50000),
@@ -2848,6 +2855,22 @@ mod tests {
             .unwrap();
         assert_eq!(bars["source"], "vault");
         assert_eq!(bars["count"], 10);
+    }
+
+    #[tokio::test]
+    async fn run_backtest_begins_with_the_cash_of_the_settings_unless_told() {
+        let dir = TempDir::new("backtest-cash");
+        let mut ctx = test_ctx(&dir);
+        let chosen = Money::new(dec!(20000), Currency::USD);
+        ctx.starting_cash.choose(chosen).unwrap();
+        seed_bars(&ctx, "AAPL", 60);
+        let server = StockWiseMcpServer::new(ctx);
+        let mut params = args(json!({ "strategy": "sma-cross", "symbol": "AAPL" }));
+        let own = server.dispatch_tool("run_backtest", &params).await.unwrap();
+        assert_eq!(own["initial_cash"], json!(chosen));
+        params.insert("initial_cash".into(), json!("50000"));
+        let told = server.dispatch_tool("run_backtest", &params).await.unwrap();
+        assert_eq!(told["initial_cash"]["amount"], "50000");
     }
 
     #[tokio::test]

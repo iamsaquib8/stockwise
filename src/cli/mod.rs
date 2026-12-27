@@ -285,6 +285,17 @@ fn parse_tui_size(raw: &str) -> std::result::Result<(u16, u16), String> {
     parse_size(raw).map_err(|e| e.to_string())
 }
 
+/// `backtest --cash`.
+fn parse_cash(raw: &str) -> std::result::Result<Decimal, String> {
+    let amount = Decimal::from_str(raw.trim()).map_err(|_| {
+        "give an amount such as 500000, without separators or a currency".to_string()
+    })?;
+    if amount <= Decimal::ZERO {
+        return Err("it must be more than zero".into());
+    }
+    Ok(amount)
+}
+
 /// `backtest --fill` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum FillPrice {
@@ -443,6 +454,9 @@ pub enum Command {
         /// Size of each buy, instead of the strategy's own: a share of the account (`25%`) or a quantity (`10`).
         #[arg(long)]
         size: Option<String>,
+        /// Starting cash in the currency of the symbols, such as `500000`. Default: `[paper] cash` of your settings, else 100000.
+        #[arg(long, value_name = "AMOUNT", value_parser = parse_cash)]
+        cash: Option<Decimal>,
         /// Symbols to test, comma separated.
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
@@ -1110,6 +1124,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             price_limits,
             dividends,
             size,
+            cash,
             symbols,
             file,
             from,
@@ -1151,6 +1166,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 .with_price_limits(*price_limits == Switch::On),
                 dividends: *dividends == Switch::On,
                 size: size.clone(),
+                cash: *cash,
                 query: history::BarQuery {
                     symbols: watch_list,
                     file,
@@ -1302,7 +1318,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 paper_trades::show(&filter, format)
             }
             OrderCommand::Currency { symbol, code } => {
-                listed::accept(cfg.currency, symbol, code, format).await
+                listed::accept(&cfg, symbol, code, format).await
             }
             OrderCommand::Rename { old, new, yes } => {
                 rename::run(&cfg, old, new, *yes, format).await
