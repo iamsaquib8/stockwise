@@ -87,8 +87,13 @@ async fn saved_data_of_a_newer_version_is_refused_like_a_newer_file() {
         let db = rusqlite::Connection::open(path).unwrap();
         db.execute_batch("PRAGMA user_version = 99").unwrap();
     }
-    for tool in ["vault_list", "get_paper_positions"] {
-        let why = failure(&ctx, tool, json!({})).await;
+    for (tool, args) in [
+        ("vault_list", json!({})),
+        // It has no other bars here, so it must not only say that it is offline.
+        ("get_bars", json!({ "symbol": "AAPL" })),
+        ("get_paper_positions", json!({})),
+    ] {
+        let why = failure(&ctx, tool, args).await;
         assert_eq!(why.code, "invalid_input", "{tool}: {why}");
         assert!(why.message.contains("has format 99"), "{tool}: {why}");
         assert!(why.message.contains("update stockwise"), "{tool}: {why}");

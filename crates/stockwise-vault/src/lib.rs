@@ -296,6 +296,14 @@ impl TryFrom<u8> for SegmentKind {
     }
 }
 
+impl VaultError {
+    /// Whether a newer StockWise wrote the file, so that it is not damaged and must be kept.
+    #[must_use]
+    pub const fn is_newer(&self) -> bool {
+        matches!(self, Self::NewerSegment(_) | Self::NewerCatalog { .. })
+    }
+}
+
 fn check_magic(magic: [u8; 4]) -> Result<(), VaultError> {
     match magic {
         SWV_MAGIC => Ok(()),

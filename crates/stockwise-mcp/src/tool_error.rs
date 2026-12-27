@@ -101,11 +101,7 @@ pub fn error_code(err: &(dyn Error + 'static)) -> Option<&'static str> {
         Some(engine_code(e))
     } else if let Some(e) = err.downcast_ref::<VaultError>() {
         // Like any other file of a newer version.
-        let newer = matches!(
-            e,
-            VaultError::NewerSegment(_) | VaultError::NewerCatalog { .. }
-        );
-        newer.then_some("invalid_input")
+        e.is_newer().then_some("invalid_input")
     } else if let Some(e) = err.downcast_ref::<std::io::Error>() {
         Some(io_code(e))
     } else if let Some(e) = err.downcast_ref::<FolderError>() {

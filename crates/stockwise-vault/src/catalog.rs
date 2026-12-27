@@ -12,7 +12,9 @@ use stockwise_types::{Dividend, InstrumentId, private_fs};
 
 /// Newest layout of the tables that this version knows, kept in the file as `PRAGMA user_version`.
 /// Catalogs from before it was kept have 0 and the same tables as 1. Raise it only for a change that
-/// an older version would misread, because an older version refuses the file then.
+/// an older version would misread, because an older version refuses the file then. A new format of the
+/// `.swv` files is such a change: an older version then stops before it takes in new prices or looks
+/// for damaged files.
 const SCHEMA_VERSION: i64 = 1;
 
 const SETTINGS_SQL: &str = "

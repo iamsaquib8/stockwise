@@ -1045,9 +1045,12 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             "disclaimer": DISCLAIMER,
         })
     };
+    // Why the saved bars cannot be read, for when there are no others.
+    let mut unread = None;
     if let Ok(kind) = parse_bar_kind(resolution)
-        && let Ok(vault) = Vault::open(&ctx.vault_dir)
-        && let Ok(mut bars) = vault.read_bars(&instrument, kind, i64::MIN, i64::MAX)
+        && let Ok(mut bars) = Vault::open(&ctx.vault_dir)
+            .and_then(|vault| vault.read_bars(&instrument, kind, i64::MIN, i64::MAX))
+            .map_err(|why| unread = Some(why))
         && let Some(last) = bars.last()
     {
         let latest = crate::bars::is_latest(kind, last, now);
@@ -1097,9 +1100,12 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             let note = crate::bars::old_bars_note(last, now, &why.message);
             Ok(answer("vault", &old, Some(note)))
         }
-        (Err(why), None) => Err(why.reworded(|why| {
-            format!("no local vault bars found for {instrument} ({resolution}): {why}")
-        })),
+        (Err(why), None) => Err(match unread {
+            Some(newer) if newer.is_newer() => plain(newer),
+            _ => why.reworded(|why| {
+                format!("no local vault bars found for {instrument} ({resolution}): {why}")
+            }),
+        }),
     }
 }
 

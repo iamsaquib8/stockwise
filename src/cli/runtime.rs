@@ -274,12 +274,23 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                 .map(|(id, _)| id);
             let results = vault.verify_all(filter.as_ref())?;
             emit_verify(format, &results)?;
-            let newer = results.iter().filter(|r| r.newer).count();
-            let failed = results.iter().filter(|r| !r.ok).count() - newer;
+            let series = |r: &VerifyResult| (r.segment.instrument.clone(), r.segment.kind);
+            let kept: Vec<_> = results.iter().filter(|r| r.newer).map(series).collect();
+            let newer = kept.len();
+            let damaged = results.iter().filter(|r| !r.ok && !r.newer);
+            // Loading or downloading a series again would replace its newer files too.
+            let (later, now): (Vec<_>, Vec<_>) = damaged.partition(|r| kept.contains(&series(r)));
+            let failed = now.len();
             if newer > 0 {
-                let keep = format!(
+                let mut keep = format!(
                     "{newer} price file(s) are from a newer StockWise; keep them, and update stockwise to read them"
                 );
+                if !later.is_empty() {
+                    keep.push_str(&format!(
+                        ". After that you can repair {} damaged file(s) of the same prices",
+                        later.len()
+                    ));
+                }
                 if failed == 0 {
                     bail_invalid!("{keep}");
                 }

@@ -340,6 +340,9 @@ impl Vault {
         {
             folders.reverse();
         }
+        for folder in &folders {
+            self.refuse_newer(folder)?;
+        }
         let [new, old] = folders;
         self.remove_folder(&new)?;
         let written: Result<Vec<_>, VaultError> = partition_bars(instrument, kind, bars)?
@@ -357,6 +360,28 @@ impl Vault {
         // Nothing reads the other folder now. If it cannot be removed, the next call tries again.
         let _ = self.remove_folder(if replaced.is_ok() { &old } else { &new });
         replaced
+    }
+
+    /// An error when a newer StockWise wrote one of the files in this folder, which must not be deleted.
+    fn refuse_newer(&self, rel_path: &str) -> Result<(), VaultError> {
+        let folder = self.root.join(rel_path);
+        let io = |err: std::io::Error| VaultError::Io {
+            context: format!("list {}", folder.display()),
+            message: err.to_string(),
+        };
+        let entries = match std::fs::read_dir(&folder) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            entries => entries.map_err(io)?,
+        };
+        for entry in entries {
+            // Any other fault is why the file gets replaced.
+            if let Err(err @ VaultError::NewerSegment(_)) =
+                verify_segment_file(&entry.map_err(io)?.path())
+            {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     fn remove_folder(&self, rel_path: &str) -> Result<(), VaultError> {

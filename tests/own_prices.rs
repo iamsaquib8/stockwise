@@ -254,13 +254,46 @@ fn prices_from_a_newer_version_are_kept_and_not_called_damaged() {
             assert!(!err.contains(wrong), "{args:?}: {err}");
         }
     }
-    // A damaged file beside it still gets its advice, and the count is right.
+    // The whole series would be replaced, and the newer file with it.
+    let again = [&["--json"], &import[..], &["yes", "--replace"]].concat();
+    let err = home.fails(&again);
+    assert!(err.contains("update stockwise"), "{err}");
+    assert!(err.contains("\"invalid_input\""), "{err}");
     std::fs::write(&own[0], "junk").unwrap();
     std::fs::write(&saved[0], "junk").unwrap();
-    for (args, advice) in [
-        (&["vault", "verify", "--own"][..], "1 file(s) with your own"),
-        (&["vault", "verify"], "1 vault segment(s) failed"),
+    for args in [&["vault", "verify", "--own"][..], &["vault", "verify"]] {
+        let err = home.fails(args);
+        assert!(err.contains("After that you can repair 1 damaged"), "{err}");
+        for wrong in ["--replace", "vault pull"] {
+            assert!(!err.contains(wrong), "{args:?}: {err}");
+        }
+    }
+    // Another share is not held back by it.
+    save_downloaded(&home.vault(), "MSFT", 40);
+    home.ok(&[
+        "vault",
+        "import",
+        "MSFT",
+        "mine.csv",
+        "--split-adjusted",
+        "yes",
+    ]);
+    for (root, args, advice) in [
+        (
+            home.vault().join("own"),
+            &["vault", "verify", "--own"][..],
+            "1 file(s) with your own",
+        ),
+        (
+            home.vault(),
+            &["vault", "verify"],
+            "1 vault segment(s) failed",
+        ),
     ] {
+        let vault = Vault::open(&root).unwrap();
+        let id: InstrumentId = "MSFT".parse().unwrap();
+        let other = &vault.list_segments(Some(&id)).unwrap()[0];
+        std::fs::write(root.join(&other.rel_path), "junk").unwrap();
         let err = home.fails(args);
         assert!(err.contains(advice), "{args:?}: {err}");
         assert!(
