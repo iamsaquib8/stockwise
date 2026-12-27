@@ -216,6 +216,7 @@ mod tests {
         ("vault export", "json, csv (selects the file format)"),
         ("backtest", "json, csv"),
         ("signal check", "json, csv"),
+        ("signal list", "json, csv"),
         ("run", "json, csv (one record per execution event)"),
         (
             "compare",

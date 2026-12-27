@@ -17,6 +17,7 @@ in any release, and the changelog will say so.
 | `--json` and `--csv` output | Existing JSON keys and CSV column names, on the commands that offer them | New keys and columns, and their order: ignore keys you do not know and find columns by name. Free-text fields |
 | `.swv` files (vault) | A newer StockWise reads files written since 1.0 | A new format would get a new marker (today `SWV1`). Older versions need not read it |
 | `paper.db` (paper ledger) | A newer StockWise opens a ledger written since 1.0, converting it if needed | The tables inside. Use `order` commands, not SQL |
+| `signals.db` (saved signals) | A newer StockWise opens a log written since 1.0, converting it if needed. A saved signal never changes | The tables inside. Use `signal list`, not SQL |
 | TOML strategy files | A file that works keeps loading and means the same | New optional settings. An older StockWise refuses a file that uses them |
 | `stockwise.toml` | Same as strategy files | Same as strategy files |
 | MCP (`stockwise mcp`) | Tool and resource names, their arguments, and existing result fields | New tools, resources, arguments and fields; descriptions and error text; the bundled agent skills |
