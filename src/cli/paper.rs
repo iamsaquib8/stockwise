@@ -47,6 +47,20 @@ pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane>
     open_account_at(&db_path(), default_currency)
 }
 
+/// The account as it is now, for a view that must not create or change it, and its cash. Without an
+/// account that is what a new one starts with.
+pub(super) fn look_at_account(default_currency: Currency) -> Result<(PaperBackplane, Vec<Money>)> {
+    let path = db_path();
+    let paper = PaperBackplane::look(&path)
+        .with_context(|| format!("failed to read paper ledger at {}", path.display()))?;
+    let paper = paper.map_or_else(PaperBackplane::open_in_memory, Ok)?;
+    let mut cash = paper.cash_balances()?;
+    if cash.is_empty() {
+        cash.push(Money::new(DEFAULT_PAPER_CASH, default_currency));
+    }
+    Ok((paper, cash))
+}
+
 fn open_account_at(path: &Path, default_currency: Currency) -> Result<PaperBackplane> {
     let mut paper = PaperBackplane::open(path)
         .with_context(|| format!("failed to open paper ledger at {}", path.display()))?;
@@ -322,6 +336,7 @@ async fn preview_own_price(
     let outcome = Outcome {
         reference_price,
         currency,
+        cost_model: costs.clone(),
         verdict: Ok(event),
         settled,
     };
@@ -342,7 +357,7 @@ pub(super) async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPrev
     }
     let (id, qty) = (&order.instrument, order.qty.as_decimal());
     let price = order.limit.unwrap_or(outcome.reference_price);
-    let costs = order.cost_model.estimate_order(
+    let costs = outcome.cost_model.estimate_order(
         order.side,
         price,
         order.qty,
@@ -500,6 +515,14 @@ pub(super) async fn order_on(
     }
 
     let mut notes = Vec::new();
+    // Only a market order pays for its size.
+    let mut cost_model = cost_model;
+    if limit.is_none() {
+        match waiting::order_size(&feed, &id, now_ns).await {
+            Ok(size) => cost_model.size = Some(size),
+            Err(why) => notes.push(why),
+        }
+    }
     let quote = market_price(&feed, &id, order_type, reduces, now_ns, &mut notes).await;
     warn(&notes);
     let quote = match quote {
@@ -514,6 +537,16 @@ pub(super) async fn order_on(
     let held = paper.positions()?;
     ensure_bookable(&id, side, qty, &held)?;
     let selling = waiting_sells(&paper.open_orders()?, &id);
+    if let (Some(size), Some((tick, _))) = (&cost_model.size, &quote)
+        && let Some(text) = waiting::size_text(
+            size,
+            tick.last,
+            qty,
+            id.booking_currency(side, qty, &held, cfg.currency),
+        )
+    {
+        eprintln!("note: {text}");
+    }
     let intent = OrderIntent::Submit {
         client_order_id: new_order_id("cli"),
         instrument: id.clone(),
@@ -645,6 +678,7 @@ fn status_json(fills: &[Fill], waiting: &[OpenOrder]) -> Result<Vec<serde_json::
             "trigger_price": trigger,
             "tif": o.tif,
             "placed_ns": o.placed_ns,
+            "by_volume": o.by_volume,
             "status": "waiting",
         }));
     }

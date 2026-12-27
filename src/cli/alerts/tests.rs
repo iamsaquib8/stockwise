@@ -775,6 +775,49 @@ fn an_indicator_fires_on_a_finished_bar() {
     assert!(Alerts::new(&[spec("AAPL nonsense(3) > 1")], None).is_err());
 }
 
+/// Yahoo lists some Indian holidays with the close of the day before and no volume.
+#[test]
+fn an_indian_day_without_trading_is_no_bar_for_an_indicator() {
+    const DAY_NS: i64 = 86_400 * 1_000_000_000;
+    let fired = |symbol: &str, when: &str, last: (&str, i64)| {
+        let id: InstrumentId = symbol.parse().unwrap();
+        let bar = |(day, (price, volume)): (i64, (&str, i64))| {
+            let price = Price::try_new(price.parse().unwrap()).unwrap();
+            Bar {
+                instrument: id.clone(),
+                open_ts_ns: NOW + (day - 10) * DAY_NS,
+                close_ts_ns: NOW + (day - 10) * DAY_NS + DAY_NS / 4,
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: volume.into(),
+            }
+        };
+        let mut alerts = alert(&format!("{symbol} {when}"));
+        let traded = [("100", 5_000), ("90", 6_000), ("110", 5_500)];
+        let mut look = |days: &[(&str, i64)]| {
+            let history = stockwise_venues::History {
+                bars: (0..).zip(days.iter().copied()).map(bar).collect(),
+                ..Default::default()
+            };
+            let bars = alerts.list[0].indicator.as_ref().unwrap();
+            let bars = bars.bars(&id, history);
+            alerts.list[0].check_data(&Data::Bars(bars)).is_some()
+        };
+        assert!(!look(&traded), "{symbol} {when}");
+        look(&[&traded[..], &[last]].concat())
+    };
+    let idle = ("110", 0);
+    assert!(!fired("INFY.NS", "volume < 100", idle));
+    // The day before was 110 against an average of 100, and the holiday is no second day like it.
+    assert!(!fired("INFY.NS", "sma(2) > 105", idle));
+    // A price that moved was traded at, and minutes and other markets are left as they are.
+    assert!(fired("INFY.NS", "volume < 100", ("111", 0)));
+    assert!(fired("INFY.NS", "1m volume < 100", idle));
+    assert!(fired("AAPL", "volume < 100", idle));
+}
+
 /// Answer each connection with `response`; hand back what was asked.
 async fn server(response: String) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
     servers(vec![response]).await
@@ -858,6 +901,35 @@ async fn webhook_posts_json_and_refuses_redirects() {
         .unwrap_err();
     assert!(!err.why.contains("sekrit"), "{}", err.why);
     assert!(err.passing);
+}
+
+#[test]
+fn an_indicator_level_in_pence_never_fires_on_bars_in_pounds() {
+    let pence = stockwise_types::QuoteUnit::from_feed("GBp").unwrap();
+    let price = Price::try_new(dec!(1.2705)).unwrap();
+    let id: InstrumentId = "VOD.L".parse().unwrap();
+    let bar = Bar {
+        instrument: id.with_unit(pence),
+        open_ts_ns: NOW - 86_400 * 1_000_000_000,
+        close_ts_ns: NOW - 1,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: dec!(50),
+    };
+    for (when, fires) in [
+        ("VOD.L close < 126", false),
+        ("VOD.L 126 > sma(1)", false),
+        ("VOD.L close < 1.3", true),
+        // Not a price, so the number means what it says.
+        ("VOD.L volume < 126", true),
+    ] {
+        let mut alerts = alert(when);
+        let fired = alerts.list[0].check_data(&Data::Bars(vec![bar.clone()]));
+        assert_eq!(fired.is_some(), fires, "{when}");
+        assert_eq!(alerts.list[0].small_said, !fires, "{when}");
+    }
 }
 
 #[test]

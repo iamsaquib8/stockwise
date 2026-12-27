@@ -390,6 +390,7 @@ mod unix {
         for (key, name) in [
             ("paper_account", "paper.db"),
             ("saved_prices", "vault"),
+            ("signal_log", "signals.db"),
             ("holdings", "holdings"),
             ("cache", "cache"),
         ] {

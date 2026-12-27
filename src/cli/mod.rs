@@ -22,6 +22,7 @@ mod output;
 mod own;
 mod paper;
 mod portfolio;
+mod practice_order;
 mod quotes;
 mod record;
 mod references;
@@ -468,7 +469,7 @@ pub enum Command {
         /// Trade with paper money (the default).
         #[arg(long, conflicts_with = "live")]
         paper: bool,
-        /// Check the setup for real trading (needs `--yes-live`); no real orders are sent yet.
+        /// Not available: StockWise does not trade with real money.
         #[arg(long, conflicts_with = "paper")]
         live: bool,
         /// Symbols to trade, such as `AAPL,MSFT`. Default: the ones in stockwise.toml.
@@ -483,7 +484,7 @@ pub enum Command {
         /// Size of each buy, instead of the strategy's own: a share of the account (`25%`) or a quantity (`10`).
         #[arg(long)]
         size: Option<String>,
-        /// Confirm that you mean `--live`.
+        /// Has no effect, because `--live` is not available.
         #[arg(long)]
         yes_live: bool,
         /// Decide on the finished day, place the orders for the next open and end. Start it once between
@@ -726,6 +727,15 @@ pub enum OrderCommand {
     /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
     #[command(after_help = "Example: stockwise order check")]
     Check,
+    /// Send an order that an AI app prepared to your Alpaca practice account (no real money).
+    ///
+    /// Shows the order and your account, then asks you to type a code. Without an ID it lists the
+    /// waiting orders. Needs `alpaca = true` under `[practice_orders]` in the settings file.
+    #[command(after_help = "Example: stockwise order confirm")]
+    Confirm {
+        /// ID that the AI app gave you.
+        id: Option<String>,
+    },
 }
 
 /// Venue subcommands.
@@ -1065,7 +1075,6 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             resolution,
             size,
             live,
-            yes_live,
             once,
             ..
         }) => {
@@ -1073,17 +1082,10 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 .validate()
                 .context("risk configuration is invalid")?;
             if *live {
-                if !*yes_live {
-                    bail_rejected!(
-                        "live run blocked: pass `--yes-live` to confirm live execution intent"
-                    );
-                }
-                if cfg.risk.kill_switch_armed {
-                    bail_rejected!("live run blocked: kill switch is armed in risk configuration");
-                }
-            }
-            if *live {
-                return run::live(&cfg, strategy, *yes_live);
+                bail_rejected!(
+                    "`run --live` does not trade: StockWise does not trade with real money. Run it \
+                     without `--live` to use the paper account"
+                );
             }
             let running = async {
                 let file = SymbolFile::given(file.as_deref())?;
@@ -1181,6 +1183,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 listed::accept(cfg.currency, symbol, code, format).await
             }
             OrderCommand::Check => kite_order::run(&cfg, format).await,
+            OrderCommand::Confirm { id } => {
+                practice_order::run(&cfg, cli.config.as_deref(), id.as_deref(), format).await
+            }
         },
         Some(Command::Venue { action }) => match action {
             VenueCommand::Ls | VenueCommand::Status { .. } => {
@@ -1455,20 +1460,21 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
         }
         OutputFormat::Csv => {
             println!(
-                "side,symbol,qty,limit,estimated_notional,status,dry_run,cost_model,currency,fill_price,slippage,fees,exit_fees,breakeven_price"
+                "side,symbol,qty,limit,estimated_notional,status,dry_run,cost_model,currency,fill_price,slippage,fees,exit_fees,breakeven_price,size_cost"
             );
             let costs = preview.costs.as_ref().map_or_else(
-                || ",,,,,,".to_string(),
+                || ",,,,,,,".to_string(),
                 |c| {
                     format!(
-                        "{},{},{},{},{},{},{}",
+                        "{},{},{},{},{},{},{},{}",
                         csv_escape(&c.model),
                         c.currency.code(),
                         c.fill_price,
                         c.slippage,
                         c.fees,
                         c.exit_fees,
-                        c.breakeven_price.map(|p| p.to_string()).unwrap_or_default()
+                        c.breakeven_price.map(|p| p.to_string()).unwrap_or_default(),
+                        c.size_cost.map(|c| c.to_string()).unwrap_or_default()
                     )
                 },
             );
@@ -1515,7 +1521,14 @@ fn format_costs(side: &str, c: &CostEstimate) -> String {
     };
     let mut out = format!("  {fill} : {} {ccy}\n", c.fill_price);
     if !c.slippage.is_zero() {
-        out.push_str(&format!("  Slippage      : {} {ccy}\n", c.slippage));
+        let size = match c.size_cost {
+            Some(size) => format!(
+                "{} of it for the size of the order",
+                size.round_dp(4).normalize()
+            ),
+            None => "the size of the order was not checked".into(),
+        };
+        out.push_str(&format!("  Slippage      : {} {ccy}, {size}\n", c.slippage));
     }
     out.push_str(&format!(
         "  Charges       : {} {ccy} ({})\n",

@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck packaging/render.sh packaging/npm/publish.sh
+      - run: shellcheck packaging/*.sh packaging/{aur,crates,homebrew,npm}/*.sh
       - run: python3 scripts/test_packaging.py
       - name: Render with placeholder checksums
         run: |
@@ -146,29 +146,17 @@ jobs:
       - run: shellcheck packaging/linux/build-packages.sh
       - run: cargo build --release --locked --target x86_64-unknown-linux-gnu
       - run: packaging/linux/build-packages.sh x86_64-unknown-linux-gnu dist
-      - name: Pack the npm packages from this build
+      # Not under target/: the Rust cache brings that folder back in the next run.
+      - name: Pack this build like a release
         run: |
-          target=x86_64-unknown-linux-gnu
-          staging="$RUNNER_TEMP/release/stockwise-$target"
-          mkdir -p "$staging" "$RUNNER_TEMP/tarballs" "$RUNNER_TEMP/try"
-          cp "target/$target/release/stockwise" LICENSE DISCLAIMER.md "$staging/"
-          python3 packaging/notices.py "$staging/THIRD-PARTY-LICENSES.txt" --target "$target"
-          tar czf "$staging.tar.gz" -C "$RUNNER_TEMP/release" "stockwise-$target"
-          (cd "$RUNNER_TEMP/release" && sha256sum "stockwise-$target.tar.gz" > "stockwise-$target.tar.gz.sha256")
-          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          python3 packaging/npm/build.py "$version" "$RUNNER_TEMP/release" "$RUNNER_TEMP/npm" --only linux-x64
-          for package in "$RUNNER_TEMP/npm/platform/linux-x64" "$RUNNER_TEMP/npm/stockwise"; do
-            npm pack "$package" --pack-destination "$RUNNER_TEMP/tarballs"
-          done
-          echo "NPM_VERSION=$version" >> "$GITHUB_ENV"
-      # Only the tarballs packed above. They change with every build, so no lockfile can hold their
-      # checksums. Offline: the other platform packages must never be fetched from the public registry.
-      - name: Install the npm packages
-        working-directory: ${{ runner.temp }}/try
-        run: npm install --ignore-scripts --offline "$RUNNER_TEMP"/tarballs/*.tgz # zizmor: ignore[adhoc-packages]
-      - name: Run the installed npm package
-        working-directory: ${{ runner.temp }}/try
-        run: test "$(npx --no-install stockwise --version)" = "stockwise $NPM_VERSION"
+          packaging/archive.sh target/x86_64-unknown-linux-gnu/release/stockwise x86_64-unknown-linux-gnu try
+          echo "VERSION=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_ENV"
+      - name: Pack, install and run the npm packages
+        run: packaging/npm/try.sh "$VERSION" linux-x64 try try/npm
+      - name: Audit, install and test the Homebrew formula
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          packaging/homebrew/try.sh "$VERSION" x86_64-unknown-linux-gnu try try/brew
       - name: Install the .deb
         run: |
           dpkg-deb --info dist/stockwise_amd64.deb
@@ -192,6 +180,60 @@ jobs:
         with:
           name: linux-packages
           path: dist/
+
+  # The same packages on the other desktop systems, from a debug build.
+  desktop:
+    name: npm, Homebrew and winget (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin-arm64
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            platform: win32-x64
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked --target "$TARGET"
+      # Not under target/: the Rust cache brings that folder back in the next run.
+      - name: Pack this build like a release
+        run: |
+          binary=target/$TARGET/debug/stockwise
+          if [ "$RUNNER_OS" = Windows ]; then binary=$binary.exe; fi
+          packaging/archive.sh "$binary" "$TARGET" try
+          echo "VERSION=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_ENV"
+      - name: Pack, install and run the npm packages
+        run: packaging/npm/try.sh "$VERSION" "$PLATFORM" try try/npm
+      - name: Audit, install and test the Homebrew formula
+        if: runner.os == 'macOS'
+        run: packaging/homebrew/try.sh "$VERSION" "$TARGET" try try/brew
+      - name: Validate the winget files
+        if: runner.os == 'Windows'
+        run: |
+          mkdir try/sums
+          for asset in x86_64-unknown-linux-gnu.tar.gz aarch64-unknown-linux-gnu.tar.gz \
+            x86_64-apple-darwin.tar.gz aarch64-apple-darwin.tar.gz x86_64-pc-windows-msvc.zip; do
+            cp "try/stockwise-$TARGET.zip.sha256" "try/sums/stockwise-$asset.sha256"
+          done
+          packaging/render.sh "$VERSION" try/sums try/dist
+          winget validate --manifest "try/dist/winget/manifests/i/iamsaquib8/StockWise/$VERSION"
 
   android:
     name: Android (Termux) build

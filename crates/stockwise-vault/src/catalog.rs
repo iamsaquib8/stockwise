@@ -1,7 +1,7 @@
 //! SQLite WAL catalog indexing instruments and `.swv` segment metadata.
 
 use crate::{SegmentKind, VaultError};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -165,7 +165,8 @@ impl Catalog {
     fn init(mut conn: Connection, vault_root: Option<&Path>) -> Result<Self, VaultError> {
         // Before anything is changed in it.
         schema_version(&conn)?;
-        conn.execute_batch(SETTINGS_SQL)
+        let busy = |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+        private_fs::set_up_sqlite(busy, || conn.execute_batch(SETTINGS_SQL))
             .map_err(|err| sqlite_err("set up catalog".to_string(), err))?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -479,31 +480,29 @@ impl Catalog {
         kind: SegmentKind,
     ) -> Result<(), VaultError> {
         let conn = self.lock_conn()?;
-        let dividend_coverage = dividend_kind(kind);
-        for (table, kind) in [
-            ("coverage", kind.as_str()),
-            ("coverage", dividend_coverage.as_str()),
-            ("dividends", kind.as_str()),
-            ("segments", kind.as_str()),
-        ] {
-            conn.execute(
-                &format!("DELETE FROM {table} WHERE venue = ?1 AND symbol = ?2 AND kind = ?3"),
-                params![instrument.venue(), instrument.symbol(), kind],
-            )
-            .map_err(|err| sqlite_err("delete series".to_string(), err))?;
-        }
-        Ok(())
+        delete_series(&conn, instrument, kind)
     }
 
-    /// Forget what a listing is quoted in. Only right when nothing is saved in that unit any more.
-    pub(crate) fn forget_unit(&self, instrument: &InstrumentId) -> Result<(), VaultError> {
-        self.lock_conn()?
-            .execute(
-                "DELETE FROM listings WHERE venue = ?1 AND symbol = ?2",
-                params![instrument.venue(), instrument.symbol()],
-            )
-            .map(|_| ())
-            .map_err(|err| sqlite_err("forget the currency of a listing".to_string(), err))
+    /// Put `metas` in the place of everything known about a series, with the changes of `also`, all or
+    /// nothing.
+    pub(crate) fn replace_series(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        metas: &[SegmentMeta],
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|err| sqlite_err("begin replacing a series".to_string(), err))?;
+        delete_series(&tx, instrument, kind)?;
+        for meta in metas {
+            Self::upsert_in(&tx, meta)?;
+        }
+        also(&tx)?;
+        tx.commit()
+            .map_err(|err| sqlite_err("commit replacing a series".to_string(), err))
     }
 
     /// Forget everything about a listing, also what it is quoted in, all or nothing.
@@ -859,6 +858,27 @@ struct RawSegmentRow {
     crc32: i64,
     byte_len: i64,
     updated_at_ns: i64,
+}
+
+fn delete_series(
+    conn: &Connection,
+    instrument: &InstrumentId,
+    kind: SegmentKind,
+) -> Result<(), VaultError> {
+    let dividend_coverage = dividend_kind(kind);
+    for (table, kind) in [
+        ("coverage", kind.as_str()),
+        ("coverage", dividend_coverage.as_str()),
+        ("dividends", kind.as_str()),
+        ("segments", kind.as_str()),
+    ] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE venue = ?1 AND symbol = ?2 AND kind = ?3"),
+            params![instrument.venue(), instrument.symbol(), kind],
+        )
+        .map_err(|err| sqlite_err("delete series".to_string(), err))?;
+    }
+    Ok(())
 }
 
 /// Name of a series' dividends in the `coverage` table.
@@ -1354,6 +1374,27 @@ mod tests {
             .unwrap();
         assert_eq!(tables, 1);
         drop(newer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn programs_that_create_the_same_catalog_wait_for_each_other() {
+        let name = format!("stockwise-vault-first-open-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        for round in 0..5 {
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("catalog.db");
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        start.wait();
+                        let opened = Catalog::open(&path);
+                        assert!(opened.is_ok(), "round {round}: {opened:?}");
+                    });
+                }
+            });
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

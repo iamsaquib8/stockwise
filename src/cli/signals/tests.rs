@@ -1,5 +1,5 @@
 use super::prices::{ForSignal, Loaded, Prices, load, plain_error, progress};
-use super::{Request, Row, check as check_rule, opened_since, output, request};
+use super::{Request, Row, SignalCommand, check as check_rule, opened_since, output, request};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, json_error};
 use crate::cli::history::{DAY_NS, day_of, warmup_lead_ns};
@@ -12,13 +12,15 @@ use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use stockwise_engine::volume::CutOrder;
-use stockwise_engine::{Answer, PriceList, TomlStrategySpec, lead_bars};
+use stockwise_engine::{Answer, PriceList, Saved, TomlStrategySpec, lead_bars};
 use stockwise_types::{
     Bar, Dividend, InstrumentId, Price, Qty, QuoteUnit, SessionState, Side, Tick, private_fs,
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::Note;
 use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
+
+mod saved;
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const WARMUP: usize = 10;
@@ -732,10 +734,13 @@ async fn rows_paying(
 /// What `stockwise <line>` asks for, with the settings `cfg`.
 fn asked(cfg: &WorkspaceConfig, line: &[&str]) -> anyhow::Result<Request> {
     let cli = Cli::try_parse_from([&["stockwise", "signal", "check"], line].concat())?;
-    let Some(Command::Signal { action }) = &cli.command else {
+    let Some(Command::Signal {
+        action: SignalCommand::Check(args),
+    }) = &cli.command
+    else {
         panic!("{line:?}");
     };
-    request(cfg, action, at(NOW))
+    request(cfg, args, at(NOW))
 }
 
 fn refusal(cfg: &WorkspaceConfig, line: &[&str]) -> String {
@@ -854,6 +859,7 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
             signal: Ok(signal),
             unofficial: false,
             opened_since: None,
+            saved: None,
         }
     };
     let failed = || Row {
@@ -1178,6 +1184,24 @@ async fn a_signal_pays_the_charges_of_the_chosen_broker() {
     }
 }
 
+/// The session of 1 January opens in Sydney at 23:00 UTC on 31 December.
+#[tokio::test]
+async fn a_test_in_sydney_begins_on_the_first_day_asked_for() {
+    let vault = TempVault::new("sydney-start");
+    let bars = [
+        ending("BHP.AX", "2026-03-04", &rising(3)),
+        ending("^AXJO", "2026-03-04", &[]),
+        ending("INFY.NS", "2026-03-04", &rising(3)),
+        ending("^NSEI", "2026-03-04", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    for row in rows(&feed, &vault, RULE, &["BHP.AX", "INFY.NS"]).await {
+        let first_ns = row.signal.unwrap().first_ns;
+        let day = stockwise_bus::hours::session_date(&row.id, first_ns);
+        assert_eq!(day.to_string(), FROM, "{}", row.id);
+    }
+}
+
 #[tokio::test]
 async fn an_armed_kill_switch_changes_nothing() {
     let vault = TempVault::new("switch");
@@ -1259,6 +1283,9 @@ async fn json_has_the_documented_keys() {
         "enough_trades",
         "timing_confidence",
         "warnings",
+        "saved",
+        "saved_signal",
+        "not_saved",
     ];
     let (held, failed) = (&json["shares"][0], &json["shares"][1]);
     assert_eq!(keys(held), share_keys);
@@ -1298,7 +1325,7 @@ async fn json_has_the_documented_keys() {
             .starts_with("AUTO:INFY.NS,hold,,2026-03-03,2026-03-05,113,INR,true,false,true,true,"),
         "{csv}"
     );
-    let (before, after) = (",".repeat(8), ",".repeat(9));
+    let (before, after) = (",".repeat(8), ",".repeat(12));
     assert_eq!(
         lines[2],
         format!("AUTO:SBIN.NS,no_answer,no price for 5 Mar 2026{before}false{after}")
@@ -1438,6 +1465,7 @@ async fn orders_that_the_volume_cut_are_told_everywhere() {
         id,
         unofficial: false,
         opened_since: None,
+        saved: None,
     };
     let json = output::json(&[row], &rule(RULE), 0);
     let said = "2 orders got less than they wanted on their day, because too little was traded. \

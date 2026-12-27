@@ -96,6 +96,35 @@ async fn saved_data_of_a_newer_version_is_refused_like_a_newer_file() {
 }
 
 #[tokio::test]
+async fn practice_orders_fail_with_the_same_codes() {
+    let dir = TempDir::new();
+    let mut ctx = online(&dir, |path| path.contains("AAPL").then(|| priced(100))).await;
+    let order = |symbol: &str, limit: &str| json!({ "side": "buy", "symbol": symbol, "qty": "1", "limit": limit });
+    let failure = async |ctx: &McpContext, tool: &str, args: Value| {
+        let server = StockWiseMcpServer::new(ctx.clone()).staging();
+        let args = args.as_object().cloned().unwrap();
+        match server.dispatch_tool(tool, &args).await {
+            Err(DispatchError::Tool(why)) => why,
+            other => panic!("{tool}: {other:?}"),
+        }
+    };
+    let stage = "stage_practice_order";
+    for (tool, args, code) in [
+        (stage, order("INFY.NS", "100"), "invalid_input"),
+        (stage, order("ZZZZ", "100"), "not_found"),
+        // Too far from the last price.
+        (stage, order("AAPL", "150"), "rejected"),
+        ("cancel_practice_order", json!({ "id": "none" }), "rejected"),
+    ] {
+        let why = failure(&ctx, tool, args).await;
+        assert_eq!(why.code, code, "{tool}: {why}");
+    }
+    ctx.router = None;
+    let why = failure(&ctx, stage, order("AAPL", "100")).await;
+    assert_eq!(why.code, "network", "{why}");
+}
+
+#[tokio::test]
 async fn an_order_that_cannot_be_checked_is_rejected_and_an_unknown_share_not_found() {
     let dir = TempDir::new();
     let mut ctx = online(&dir, |path| path.contains("AAPL").then(|| priced(100))).await;

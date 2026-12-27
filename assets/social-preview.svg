@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="StockWise — stock market toolkit for your terminal">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="StockWise: know if your trading idea beats doing nothing. Watch, backtest and paper-trade US and Indian shares in your terminal.">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#2d3045"/>
@@ -9,16 +9,15 @@
       <stop offset="1" stop-color="#50fa7b"/>
     </linearGradient>
     <style>
-      text { font-family: 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'DejaVu Sans Mono', monospace; }
+      text { font-family: Menlo, 'DejaVu Sans Mono', Consolas, monospace; }
+      .big { font-family: 'Helvetica Neue', Arial, 'Liberation Sans', sans-serif; }
     </style>
   </defs>
   <rect width="1280" height="640" fill="url(#bg)"/>
-
-  <!-- accent bar along the bottom edge -->
   <rect x="0" y="628" width="1280" height="12" fill="url(#line)" opacity="0.85"/>
 
-  <!-- icon -->
-  <g transform="translate(100 150) scale(0.9)">
+  <!-- icon, from logo.svg -->
+  <g transform="translate(80 64) scale(0.42)">
     <rect width="256" height="256" rx="56" fill="#191a24" opacity="0.7"/>
     <path d="M52 62 l22 18 -22 18" fill="none" stroke="#8be9fd" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
     <rect x="86" y="90" width="34" height="10" rx="5" fill="#8be9fd"/>
@@ -38,15 +37,22 @@
     </g>
   </g>
 
-  <text x="390" y="250" font-size="92" font-weight="700" fill="#f8f8f2">StockWise</text>
-  <text x="394" y="312" font-size="34" fill="#8be9fd">Stock market toolkit for your terminal</text>
-  <text x="394" y="372" font-size="24" fill="#9aa0bf">NSE · BSE · NYSE · NASDAQ</text>
-  <text x="394" y="410" font-size="24" fill="#9aa0bf">quotes · charts · screeners · backtests</text>
-  <text x="394" y="448" font-size="24" fill="#9aa0bf">SIP math · paper trading · portfolio &amp; tax</text>
+  <text class="big" x="212" y="138" font-size="66" font-weight="700" fill="#f8f8f2">StockWise</text>
 
-  <rect x="394" y="490" width="560" height="56" rx="12" fill="#191a24" opacity="0.8"/>
-  <text x="418" y="527" font-size="24" fill="#50fa7b">$</text>
-  <text x="446" y="527" font-size="24" fill="#f8f8f2">cargo install stockwise</text>
+  <text class="big" x="80" y="252" font-size="60" font-weight="700" fill="#8be9fd">Know if your trading idea</text>
+  <text class="big" x="80" y="322" font-size="60" font-weight="700" fill="#8be9fd">beats doing nothing.</text>
 
-  <text x="1180" y="600" font-size="20" fill="#6272a4" text-anchor="end">github.com/iamsaquib8/stockwise</text>
+  <!-- real commands: check them against the help text when they change -->
+  <rect x="80" y="362" width="1120" height="190" rx="14" fill="#191a24" opacity="0.85"/>
+  <text x="108" y="404" font-size="23" fill="#f8f8f2"><tspan fill="#50fa7b">$</tspan> stockwise watch AAPL RELIANCE.NS</text>
+  <text x="1172" y="404" font-size="21" fill="#a9afcc" text-anchor="end">live prices</text>
+  <text x="108" y="446" font-size="23" fill="#f8f8f2"><tspan fill="#50fa7b">$</tspan> stockwise backtest sma-cross --symbols AAPL</text>
+  <text x="1172" y="446" font-size="21" fill="#a9afcc" text-anchor="end">next to buy and hold</text>
+  <text x="108" y="488" font-size="23" fill="#f8f8f2"><tspan fill="#50fa7b">$</tspan> stockwise run sma-cross --symbols AAPL</text>
+  <text x="1172" y="488" font-size="21" fill="#a9afcc" text-anchor="end">paper trading</text>
+  <text x="108" y="530" font-size="23" fill="#f8f8f2"><tspan fill="#50fa7b">$</tspan> stockwise connect</text>
+  <text x="1172" y="530" font-size="21" fill="#a9afcc" text-anchor="end">your AI app, paper orders only</text>
+
+  <text class="big" x="80" y="596" font-size="25" fill="#c3c7dd">US and Indian shares, on your computer. No account, no API key.</text>
+  <text class="big" x="1200" y="596" font-size="22" fill="#a9afcc" text-anchor="end">Not financial advice</text>
 </svg>

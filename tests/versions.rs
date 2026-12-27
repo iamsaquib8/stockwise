@@ -106,6 +106,30 @@ fn settings_and_strategies_of_a_newer_version_are_refused() {
 }
 
 #[test]
+fn saved_data_of_a_newer_version_is_refused_with_the_same_code() {
+    let place = Place::new("data");
+    let data = place.file("data");
+    std::fs::create_dir_all(data.join("vault")).unwrap();
+    for (file, args) in [
+        ("signals.db", &["--json", "signal", "list"][..]),
+        ("paper.db", &["--json", "order", "positions"]),
+        ("vault/catalog.db", &["--json", "vault", "ls"]),
+    ] {
+        let path = data.join(file);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE later (x); PRAGMA user_version = 99;")
+            .unwrap();
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        let (code, message) = error(&place.run(args));
+        assert_eq!(code, "invalid_input", "{file}: {message}");
+        assert!(message.contains("format 99"), "{file}: {message}");
+        assert!(message.contains("update stockwise"), "{file}: {message}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{file}");
+    }
+}
+
+#[test]
 fn a_deprecated_option_warns_on_stderr_and_never_in_the_output() {
     let place = Place::new("old");
     // Ends at once: the strategy does not exist.

@@ -17,6 +17,7 @@ in any release, and the changelog will say so.
 | `--json` and `--csv` output | Existing JSON keys and CSV column names, on the commands that offer them, within one [output version](#version-numbers) | New keys and columns, and their order: ignore keys you do not know and find columns by name. Free-text fields |
 | `.swv` files and their index `catalog.db` (vault) | A newer StockWise reads files written since 1.0, converting them if needed | A new format gets a new [number](#version-numbers). Older versions need not read it |
 | `paper.db` (paper ledger) | A newer StockWise opens a ledger written since 1.0, converting it if needed | The tables inside. Use `order` commands, not SQL |
+| `signals.db` (saved signals) | A newer StockWise opens a log written since 1.0, converting it if needed. A saved signal never changes | The tables inside. Use `signal list`, not SQL |
 | TOML strategy files | A file that works keeps loading and means the same | New optional settings. An older StockWise refuses a file that uses them |
 | `stockwise.toml` | Same as strategy files | Same as strategy files |
 | MCP (`stockwise mcp`) | Tool and resource names, their arguments, and existing result fields | New tools, resources, arguments and fields; descriptions and error text, but not the error `code`; the bundled agent skills |
@@ -36,7 +37,7 @@ command or option of this list is gone.
 - `tui`, `watch`, `dashboard`, `report`, `statusbar`, `backtest`, `run`, `compare`, `mcp`, `connect`, `folder`
 - `holdings import`, `holdings trades`, `holdings returns`
 - `vault pull`, `vault record`, `vault import`, `vault ls`, `vault verify`, `vault export`
-- `signal check`
+- `signal check`, `signal list`
 - `order buy`, `order sell`, `order cancel`, `order status`, `order positions`, `order currency`, `order check`
 - `alert set`, `alert forget`, `alert test`
 - `venue ls`, `venue login`, `venue status`, `venue test`
@@ -55,6 +56,7 @@ unchanged, with a message to update.**
 | `--json` and `--csv` output | Your script asks for it: `--output-version 1` | You get the version that this StockWise writes |
 | `.swv` files | The first four bytes, `SWV1` | Not a price file |
 | `catalog.db` | SQLite's `user_version` | Read as 1, and then numbered |
+| `signals.db` | SQLite's `user_version` | An empty log |
 | `paper.db` | SQLite's `user_version`, already higher than 1 | [Converted after a copy is saved](paper.md#going-back-to-an-older-version) |
 
 The output does not carry its number. Many commands print a list or one line for each event, where a number has
@@ -67,7 +69,9 @@ that are gone.
 ## Experimental: may change or be removed in any release
 
 - **Broker connectors.** They have not been checked against real accounts.
-- **`run --live`.** It stops before trading, with an error.
+- **`run --live`.** It is refused.
+- **Practice orders.** `order confirm`, `[practice_orders]` and the three MCP tools for an Alpaca practice
+  account.
 - **WASM strategies.** They do not load.
 - **Rust crates** (`stockwise-*`). The supported interface is the `stockwise`
   program. The crate APIs carry no promise, so pin an exact version.

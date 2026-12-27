@@ -18,15 +18,16 @@ Two ways to get StockWise on an Android phone with
   [termux/termux-packages](https://github.com/termux/termux-packages).
 
 `build.sh` builds the `v0.8.2` source tarball with the Termux toolchain and
-installs the binary. It overrides the default make/install steps because that
+installs the binary. **Do not submit 0.8.2:** it is the older finance app. Submit 0.9.0 or
+newer. It overrides the default make/install steps because that
 source tree has a `pyproject.toml`, which the default install step would treat
 as a Python package.
 
 ## Submitting (one time)
 
 1. Fork `termux/termux-packages` and copy `build.sh` to
-   `packages/stockwise/build.sh`. If a newer tag is out, set
-   `TERMUX_PKG_VERSION` to it and `TERMUX_PKG_SHA256` to
+   `packages/stockwise/build.sh`. Set
+   `TERMUX_PKG_VERSION` to the latest release and `TERMUX_PKG_SHA256` to
    `curl -sL https://github.com/iamsaquib8/stockwise/archive/refs/tags/v<version>.tar.gz | sha256sum`.
 2. Build it with the official builder (Docker on an x86_64 Linux machine; on
    Apple silicon use the `termux` job's artifact from packaging.yml instead):
@@ -38,7 +39,7 @@ as a Python package.
 
    Install the `.deb` from `output/` on a phone (`apt install ./stockwise_*.deb`)
    and run `stockwise --version`.
-3. Commit as `addpkg(main/stockwise): 0.8.2` and open a pull request. Termux
+3. Commit as `addpkg(main/stockwise): <version>` and open a pull request. Termux
    asks that new packages are reasonably popular and actively maintained; link
    the release page and the Android build in the description.
 

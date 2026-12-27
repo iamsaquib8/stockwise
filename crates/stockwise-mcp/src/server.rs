@@ -10,6 +10,7 @@ use crate::ToolError;
 use crate::orders::{self, Notes, Order};
 use crate::paper_run::RunComparer;
 use crate::sessions::{self, Calls, HttpSessions};
+use crate::staged::Store;
 use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
 use crate::tool_error::{plain, saying, whole};
 use anyhow::{Context, Result};
@@ -34,8 +35,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    Candidate, CostModel, DividendSet, FillModel, FillTiming, MonteCarloSummary, PriceList,
-    ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
+    Candidate, CostModel, DividendSet, FillModel, FillTiming, MonteCarloSummary, PaperBackplane,
+    PriceList, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
     benchmark::{Assessment, assess, covers_window, is_crypto, market_index, total_return_index},
     cold_symbols, compare_candidates, lead_bars, monte_carlo_bootstrap, period_count,
     resolve_strategy_spec, run_cpcv_all, run_replay_after, run_walk_forward, split_warmup,
@@ -122,6 +123,8 @@ pub struct StockWiseMcpServer {
     hub: Arc<Hub>,
     session: Arc<Session>,
     compare_run: Option<RunComparer>,
+    /// Where orders for the Alpaca practice account wait; `None` unless the user turned that on.
+    staged: Option<Store>,
 }
 
 /// The subscriptions of one connection, by URI. They end with it.
@@ -167,6 +170,7 @@ impl StockWiseMcpServer {
             hub,
             session: Arc::default(),
             compare_run: None,
+            staged: None,
         }
     }
 
@@ -177,6 +181,23 @@ impl StockWiseMcpServer {
         self
     }
 
+    /// Offer the tools that prepare an order for the Alpaca practice account, which a person has to
+    /// send. Only for a connection that no
+    /// other user or program can use.
+    #[must_use]
+    pub fn staging(mut self) -> Self {
+        self.staged = Some(Store::beside(&self.ctx.paper_db_path));
+        self
+    }
+
+    fn tools(&self) -> Vec<Tool> {
+        let mut tools = all_tools();
+        if self.staged.is_some() {
+            tools.extend(crate::staged::tools());
+        }
+        tools
+    }
+
     /// Feed the live resources with `settings`.
     #[must_use]
     pub fn streaming(mut self, settings: StreamSettings) -> Self {
@@ -184,12 +205,14 @@ impl StockWiseMcpServer {
         self
     }
 
-    /// The same server for another HTTP connection: shared feeds, its own subscriptions.
+    /// The same server for another HTTP connection: shared feeds, its own subscriptions. Every
+    /// program on this computer can connect, so it never offers the tools of [`Self::staging`].
     fn for_new_connection(&self, http: Arc<HttpSessions>) -> Self {
         let mut session = Session::default();
         session.http = Some(http);
         Self {
             session: Arc::new(session),
+            staged: None,
             ..self.clone()
         }
     }
@@ -261,7 +284,13 @@ impl StockWiseMcpServer {
         name: &str,
         args: &Map<String, Value>,
     ) -> Result<Value, DispatchError> {
-        crate::arguments::check(name, args).map_err(DispatchError::Tool)?;
+        crate::arguments::check(&self.tools(), name, args).map_err(DispatchError::Tool)?;
+        if let Some(store) = &self.staged
+            && crate::staged::TOOL_NAMES.contains(&name)
+        {
+            let answer = crate::staged::call(&self.ctx, store, name, args).await;
+            return answer.map_err(DispatchError::Tool);
+        }
         let mut answer = self.run_tool(name, args).await;
         if let Some(what) = orders::take_format_change(&self.ctx) {
             match &mut answer {
@@ -338,6 +367,13 @@ pub enum DispatchError {
 #[allow(deprecated)]
 impl ServerHandler for StockWiseMcpServer {
     fn get_info(&self) -> ServerConfig {
+        let broker = if self.staged.is_some() {
+            "You can prepare an order for the user's Alpaca practice account (no real money) with \
+             stage_practice_order, but only the user can send it, in their own terminal. Never run \
+             `stockwise order confirm` or type its code yourself."
+        } else {
+            "No tool sends an order to a broker."
+        };
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -346,16 +382,16 @@ impl ServerHandler for StockWiseMcpServer {
                 .build(),
         )
         .with_server_info(Implementation::new("stockwise", env!("CARGO_PKG_VERSION")))
-        .with_instructions(
+        .with_instructions(format!(
             "StockWise local algorithmic trading MCP server. All outputs are deterministic \
                  market data, historical backtest simulations, or paper-account operations for \
                  educational and research use only — never buy/sell recommendations or price \
-                 targets. Live broker order execution is intentionally not exposed over MCP.",
-        )
+                 targets. {broker}"
+        ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        all_tools().into_iter().find(|t| t.name.as_ref() == name)
+        self.tools().into_iter().find(|t| t.name.as_ref() == name)
     }
 
     async fn list_tools(
@@ -363,7 +399,7 @@ impl ServerHandler for StockWiseMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(all_tools()))
+        Ok(ListToolsResult::with_all_items(self.tools()))
     }
 
     async fn list_resources(
@@ -573,7 +609,7 @@ pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
 // Tool definitions & JSON Schemas (constructed without external schemars dep)
 // ---------------------------------------------------------------------------
 
-fn schema_obj(properties: Value, required: &[&str]) -> Arc<JsonObject> {
+pub(crate) fn schema_obj(properties: Value, required: &[&str]) -> Arc<JsonObject> {
     let mut map = Map::new();
     map.insert("type".into(), json!("object"));
     map.insert("properties".into(), properties);
@@ -1002,8 +1038,8 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             "source": source,
             "currency": bars.first().and_then(|b| Some(b.instrument.quote_currency().ok()?.code().to_string())),
             "count": bars.len(),
-            "first_day": bars.first().map(|b| history::day_of(b.open_ts_ns)),
-            "last_day": bars.last().map(|b| history::day_of(b.open_ts_ns)),
+            "first_day": bars.first().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
+            "last_day": bars.last().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
             "note": note,
             "bars": bars.iter().map(bar_to_json).collect::<Vec<_>>(),
             "disclaimer": DISCLAIMER,
@@ -1144,7 +1180,7 @@ pub(crate) fn list_venues_with_backend(backend: &dyn SecretBackend) -> Value {
         "backend": backend.name(),
         "count": venues.len(),
         "venues": venues,
-        "note": "Credential values are never returned over MCP. Live execution requires the explicit CLI flags `--live --yes-live`.",
+        "note": "Credential values are never returned over MCP. No tool sends an order to a broker.",
     })
 }
 
@@ -1173,7 +1209,7 @@ async fn tool_vault_pull(ctx: &McpContext, args: &Map<String, Value>) -> Result<
     let instrument = parse_instrument(symbol)?;
     let resolution = optional_str(args, "resolution").unwrap_or("1d");
     let kind = parse_bar_kind(resolution)?;
-    let (from, to) = date_args(args)?;
+    let (from, to) = history::range_of(&instrument, date_args(args)?);
     let router = ctx
         .router
         .as_ref()
@@ -1206,8 +1242,8 @@ async fn tool_vault_pull(ctx: &McpContext, args: &Map<String, Value>) -> Result<
         "new_bars": synced.new_bars,
         "redownloaded": synced.redownloaded,
         "bars_in_range": bars.len(),
-        "first_day": bars.first().map(|b| history::day_of(b.open_ts_ns)),
-        "last_day": bars.last().map(|b| history::day_of(b.open_ts_ns)),
+        "first_day": bars.first().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
+        "last_day": bars.last().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
         "notes": notes.take(),
         "disclaimer": DISCLAIMER,
     }))
@@ -1586,7 +1622,10 @@ async fn tool_run_backtest(
         .map_err(ToolError::invalid)?;
 
     let vault = Vault::open(&ctx.vault_dir).map_err(saying("failed to open vault"))?;
-    let range = date_args(args)?;
+    let asked = date_args(args)?;
+    // The symbols are of one market, but a coin can be quoted in its currency too.
+    let starts = ids.iter().map(|id| history::range_of(id, asked).0);
+    let first = starts.min().flatten();
     let notes = Notes::default();
     if kind != SegmentKind::Bars1d {
         notes.push("annualised ratios (Sharpe, Sortino) assume daily bars, not 1m".into());
@@ -1624,6 +1663,7 @@ async fn tool_run_backtest(
     let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
     let mut all_events: Vec<MarketEvent> = Vec::new();
     for id in &mut ids {
+        let range = history::range_of(id, asked);
         let bars = backtest_bars(ctx, &vault, id, kind, range, lead_ns, &notes).await?;
         if bars.is_empty() {
             return Err(ToolError::invalid(format!(
@@ -1663,7 +1703,7 @@ async fn tool_run_backtest(
     };
     // Bars that end together keep the order in which the symbols were given, as in the CLI.
     all_events.sort_by_key(MarketEvent::ts_ns);
-    let (earlier, events) = split_warmup(all_events, range.0, warmup);
+    let (earlier, events) = split_warmup(all_events, first, warmup);
     if events.is_empty() {
         return Err(ToolError::new(
             "error",
@@ -1994,8 +2034,12 @@ async fn tool_settled_positions(ctx: &McpContext) -> Result<Value, ToolError> {
 }
 
 /// The ledger as saved, without checking waiting orders.
-pub(crate) fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, ToolError> {
-    let paper = orders::open(ctx)?;
+fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, ToolError> {
+    saved_positions(&orders::open(ctx)?)
+}
+
+/// What [`tool_get_paper_positions`] says about `paper`.
+pub(crate) fn saved_positions(paper: &PaperBackplane) -> Result<Value, ToolError> {
     let cash_balances = paper
         .cash_balances()
         .map_err(saying("failed to read paper cash balances"))?;
@@ -2017,17 +2061,13 @@ pub(crate) fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, ToolEr
 fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
     let order_id = optional_str(args, "order_id");
     let limit = optional_usize(args, "limit", 50, 1, 500)?;
-    // Opening the ledger would create it, and this tool only reads.
-    let exists = ctx
-        .paper_db_path
-        .try_exists()
-        .map_err(saying("failed to check paper ledger"))?;
-    let fills = if exists {
-        orders::open(ctx)?
+    let paper = orders::look(ctx)?;
+    let exists = paper.is_some();
+    let fills = match paper {
+        Some(paper) => paper
             .recent_fills_filtered(order_id, limit)
-            .map_err(saying("failed to read paper fills"))?
-    } else {
-        Vec::new()
+            .map_err(saying("failed to read paper fills"))?,
+        None => Vec::new(),
     };
     Ok(json!({
         "paper_only": true,
@@ -2040,7 +2080,7 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     }))
 }
 
-fn parse_order(
+pub(crate) fn parse_order(
     charges: PriceList,
     args: &Map<String, Value>,
     client_order_id: String,
@@ -2074,7 +2114,7 @@ async fn tool_preview_order(
     let outcome = orders::preview(ctx, &order, &notes).await?;
     let (qty, currency) = (order.qty.as_decimal(), outcome.currency);
     let price = order.limit.unwrap_or(outcome.reference_price);
-    let costs = order.cost_model.estimate_order(
+    let costs = outcome.cost_model.estimate_order(
         order.side,
         price,
         order.qty,
@@ -2179,7 +2219,6 @@ mod tests {
     use rust_decimal_macros::dec;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use stockwise_engine::PaperBackplane;
     use stockwise_types::{OrderIntent, OrderType, TimeInForce};
     use stockwise_venues::{BinanceFeed, CoinbaseFeed, MemoryKeyring, YahooFeed};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -102,11 +102,13 @@ pub fn walk_forward_splits(
 }
 
 /// Bars to show a strategy before its first day when it needs `warmup` for a first signal. RSI and ATR
-/// settle over several times their period, so it is more than that.
+/// settle over several times their period, so it is more than that. A strategy that needs none can buy
+/// on its first day, and what the size of that order costs depends on the days before.
 #[must_use]
 pub fn lead_bars(warmup: usize) -> usize {
     if warmup == 0 {
-        0
+        // Twice as many, because a share does not trade on every day of a basket.
+        2 * crate::volume::WINDOW
     } else {
         warmup.saturating_mul(4).max(MIN_LEAD_BARS)
     }
@@ -116,8 +118,8 @@ pub fn lead_bars(warmup: usize) -> usize {
 ///
 /// The test starts at the first price from `from_ns` on. Without it, the first [`lead_bars`] of the
 /// symbol that has them soonest warm the strategy up, or just `warmup` when that would take half of the
-/// history, or none when hardly anything would be left. At most [`lead_bars`] days are used either way,
-/// so naming the first tested day repeats a test.
+/// history, or none when hardly anything would be left or `warmup` is 0. At most [`lead_bars`] days are
+/// used either way, so naming the first tested day repeats a test, except one without a `warmup`.
 #[must_use]
 pub fn split_warmup(
     mut events: Vec<MarketEvent>,
@@ -126,6 +128,9 @@ pub fn split_warmup(
 ) -> (Vec<MarketEvent>, Vec<MarketEvent>) {
     let lead = lead_bars(warmup);
     let start = from_ns.or_else(|| {
+        if warmup == 0 {
+            return None;
+        }
         let first = if period_count(&events) > lead.saturating_mul(2) {
             lead
         } else {
@@ -157,8 +162,6 @@ pub fn split_warmup(
     let days = period_starts(&events);
     if let Some(&unused) = days.len().checked_sub(lead).and_then(|n| days.get(n)) {
         events.drain(..unused);
-    } else if lead == 0 {
-        events.clear();
     }
     (events, tested)
 }

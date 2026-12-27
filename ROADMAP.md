@@ -87,6 +87,8 @@ Effort: S under a day, M a few days, L a week or more.
   backtest, trade by trade
 - ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
   ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
+- ✅ Orders for an Alpaca practice account that an AI app prepares and you confirm in a terminal
+  ([#485](https://github.com/iamsaquib8/stockwise/issues/485)). Tested against an imitation only 🔑
 - ✅ `--json` and `--csv` on the commands, with coded errors
 
 What does not work yet is on one page:
@@ -142,7 +144,7 @@ README, and a person can import a Groww file and see what the shares earned next
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
 | 🚧 | **Ask your AI app "is this strategy overfit?"** and get the computed answer. That works, and the [AI guide](docs/ai.md) lists which tools only read and which place paper orders. Next: a written score of how well a small local model uses the tools. | Unlabelled order tools worry users ([alpaca-mcp-server #127](https://github.com/alpacahq/alpaca-mcp-server/issues/127)) ([#255](https://github.com/iamsaquib8/stockwise/issues/255)) | S |
-| 🚧 | **Let your AI app prepare an order for a practice account, and send it yourself.** You type a code in your own terminal. No real money, and off by default. Alpaca first. | Unattended live trading was not asked for; safe, labelled order tools were ([#485](https://github.com/iamsaquib8/stockwise/issues/485)) | M |
+| 🚧 | **Let your AI app prepare an order for a practice account, and send it yourself.** You type a code in your own terminal. No real money, and off by default. Built for Alpaca. Next: the first order in a real practice account. | Unattended live trading was not asked for; safe, labelled order tools were ([#485](https://github.com/iamsaquib8/stockwise/issues/485)) | M |
 
 Done when: a person can follow a portfolio, get an alert, and backtest and forward-test a
 rebalanced basket of US or Indian shares with dividends, without writing code.
@@ -152,10 +154,11 @@ rebalanced basket of US or Indian shares with dividends, without writing code.
 [Milestone](https://github.com/iamsaquib8/stockwise/milestone/3). There is no date
 for 1.0 yet: more will be added, and there may be further 0.x releases after 0.10. The list so far:
 
-- 📋 **Live orders, on one broker first**, after the same loop has run against a mock venue and the
-  broker's paper account: it checks itself against the broker, survives a restart and stops on the
-  kill switch ([#515](https://github.com/iamsaquib8/stockwise/issues/515)). Other brokers stay
-  marked experimental until tested with a real account 🔑
+- 📋 **Orders with real money, on one broker first**, after people have used the Alpaca practice account and
+  the `run` loop has traded there. Today no command trades with real money. The loop has to check itself
+  against the broker, survive a restart and stop on the kill switch
+  ([#515](https://github.com/iamsaquib8/stockwise/issues/515)). Other brokers stay marked experimental
+  until tested with a real account 🔑
   ([#269](https://github.com/iamsaquib8/stockwise/issues/269))
 - 📋 A [stability policy](docs/stability.md) for commands, files and output
   ([#195](https://github.com/iamsaquib8/stockwise/issues/195)). The rule for the oldest Rust version
@@ -204,6 +207,6 @@ data or misprices an order.
 - Holding customers' money or broker credentials: keys stay in your own OS keyring
 - Trade tips, price targets or promised returns. Signals come from rules you choose and are
   educational (see [DISCLAIMER.md](DISCLAIMER.md))
-- AI that places live orders by itself
+- AI that sends orders to a broker by itself
 - High-frequency or co-located trading
 - Redistributing licensed market data

@@ -16,7 +16,7 @@ use crate::rules::{self, RuleText, Screen};
 use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
 use crate::strategies::{market_submit, next_order_id};
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
-use crate::today::utc_day_index;
+use crate::today::session_day;
 use crate::toml_strategy::TomlStrategySpec;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -90,7 +90,7 @@ fn year_month(day: i64) -> (i64, i64) {
 }
 
 /// The date a bar or quote trades on. Some feeds stamp Indian daily bars at midnight in India,
-/// which is still the day before in UTC.
+/// which is still the day before in UTC, and in summer Sydney opens before midnight UTC.
 fn trading_day(event: &MarketEvent) -> i64 {
     const INDIA_OFFSET_NS: i64 = 19_800 * 1_000_000_000;
     let offset = if event.instrument().is_indian_market() {
@@ -98,7 +98,8 @@ fn trading_day(event: &MarketEvent) -> i64 {
     } else {
         0
     };
-    utc_day_index(first_price_ts_ns(event).saturating_add(offset))
+    let opened = first_price_ts_ns(event).saturating_add(offset);
+    session_day(event.instrument(), opened)
 }
 
 /// `weights` of a strategy file.

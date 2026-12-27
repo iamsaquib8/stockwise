@@ -132,7 +132,8 @@ fn engine_code(err: &EngineError) -> &'static str {
         | EngineError::TomlInlineParse(_)
         | EngineError::TomlParse { .. }
         | EngineError::NewerStrategyFile { .. }
-        | EngineError::NewerPaperLedger { .. } => "invalid_input",
+        | EngineError::NewerPaperLedger { .. }
+        | EngineError::NewerSignalLog { .. } => "invalid_input",
         EngineError::OrderNotFound(_) => "not_found",
         EngineError::Io { source, .. } | EngineError::PaperFolder { source, .. } => io_code(source),
         EngineError::PaperCopy { .. } => "io",

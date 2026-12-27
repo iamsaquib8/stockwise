@@ -1,7 +1,7 @@
 # Methodology
 
 The rules behind the numbers. StockWise gives no buy or sell recommendation of its own: a signal
-is the output of a strategy you chose. See the [disclaimer](disclaimer.md).
+is the output of a strategy you chose. See the [disclaimer](../DISCLAIMER.md).
 
 ## Signals
 
@@ -46,6 +46,20 @@ The record beside the answer comes from the same test.
 A rule is known by its kind, numbers, conditions and stops, which `settings` in the JSON output shows. Its name and
 its size do not matter: change them and it is still the same rule. Change a number and it is another rule with
 another record.
+
+### What a signal means, and what it does not
+
+- **It means** that the rule you chose, with the settings it had then and the prices known then, would have ordered at
+  the next open (ENTER, EXIT), would have held the share (HOLD), or would have held nothing (OUT). It uses no later
+  price: the signal of a day is what a full backtest does on the next one.
+- **It does not mean** that the price will rise or fall. It is not advice, not a price target and not a rating, and a good record does
+  not promise a good result.
+- **HOLD is not a reason to buy now.** The rule bought at an earlier price.
+- **It can differ from what you would get.** The rule buys at the next open. That price is not known when the signal
+  is made.
+- **NO ANSWER is not a signal.** It means that StockWise cannot tell, for example because the newest price is too old.
+
+Each answer is [saved when it is made](commands.md#saved-signals) and is never changed afterwards, not even when a price is corrected later.
 
 ## Money
 
@@ -134,10 +148,12 @@ today's rules for all years. The 1.5% rate for moving shares into depositary rec
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 
-## Large orders in a backtest
+## Large orders
 
 A large order moves the price against itself, and it cannot get more than the market trades. A backtest
-counts both, unless you choose `--slippage fixed`.
+counts both, unless you choose `--slippage fixed`, and so does `run`. For a market
+order that you place yourself on paper only the price counts: [the volume does not limit
+it](paper.md#the-size-of-an-order).
 
 **Price.** A market or stop order pays the slippage in the table above and, on top of it:
 
@@ -206,12 +222,17 @@ the order's currency. Fees count. Deposits do not.
   then take the worse of today's result and the older rule: the losses realised today plus the whole
   loss since purchase, gains left out. This lasts until a day after the latest day that the clock or a
   share quote has shown. If that day is far away, only a [new paper account](paper.md) ends it sooner.
-  `order`, `run`, the desk and the AI server warn. Live orders may only reduce a position while the clock is
-  behind an earlier order. An order that only reduces a position always passes.
+  `order`, `run`, the desk and the AI server warn. An order that only reduces a position always passes.
 
 - In a backtest a dividend counts on its ex-date, together with the price drop it explains.
 
-Three gaps remain. In each nothing tells the program that something is missing, so it judges the order
+- **Alpaca practice account.** `order confirm` takes the worst of three results: what the account gained or
+  lost since 16:00 in New York on the trading day before, the same without the money that Alpaca says was
+  moved in or out since then, and what the holdings lost since they were bought. If Alpaca does not say how
+  much was moved, the screen says so. Orders that are still open there count for the order size, the position
+  size and the cash.
+
+Two gaps remain. In each nothing tells the program that something is missing, so it judges the order
 as on any other day:
 
 - **Clock ahead.** An order sent while the computer's clock shows a later day is judged for that day, so
@@ -220,10 +241,6 @@ as on any other day:
 - **Clock behind, and nothing shows it.** A sale made while the clock shows yesterday is booked on
   yesterday. If no share quote is dated later than the clock, for example while the market is closed or
   with crypto only, nobody can know the real day, and the loss is missing from today.
-- **Live restart.** Live orders only count what was realised since the program started. After a restart,
-  losses already taken that day are forgotten; those on open positions still count. This has to be
-  solved, by storing the day's result, before live orders are enabled. Today they cannot be sent.
-
 ## Statistics
 
 - **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every
@@ -235,7 +252,7 @@ as on any other day:
   with the shares as if 30% of the account was invested is compared with 30% held all the time. On random
   prices about 4 in 100 reach 0.95, with or without that rise. It counts one try; trying many settings still finds lucky ones.
   There is no score when nothing traded after the first buy: buying once and holding is no timing,
-  also when the [volume](#large-orders-in-a-backtest) spreads that buy over several days.
+  also when the [volume](#large-orders) spreads that buy over several days.
 - **PBO**: from `--cpcv`. The history is cut into 8 groups, giving 70 train and test splits, with
   purge and embargo gaps. PBO is the share of splits where the best in-sample settings ranked at or
   below the median out of sample. On random prices it is below 50% almost half of the time.

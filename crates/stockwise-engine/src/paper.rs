@@ -13,6 +13,7 @@ use crate::today::{
     CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, after_close,
     event_day, order_day, session_day, utc_day_index, within_day,
 };
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +22,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_types::{
-    Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
+    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
     Position, Price, Qty, RiskLimits, Side, SplitRatio, private_fs,
 };
 
@@ -273,7 +274,9 @@ fn prepare_schema(
     let mut told = None;
     if schema_version(conn)? < SCHEMA_VERSION {
         if !has_tables(conn)? {
-            conn.execute_batch(PRAGMAS_SQL)?;
+            let busy =
+                |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+            private_fs::set_up_sqlite(busy, || conn.execute_batch(PRAGMAS_SQL))?;
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the file while this one waited for the lock.
@@ -795,10 +798,11 @@ fn row_to_waiting(
         },
     };
     let placed_ns = row.get(7)?;
-    let cost_model = match cost_model {
+    let cost_model: CostModel = match cost_model {
         Some(raw) => serde_json::from_str(&raw)?,
         None => CostModel::for_instrument(&instrument),
     };
+    let charged = cost_model.size.as_ref().and_then(|size| size.charged);
     // An older program on the same file never ends its `Day` orders: they count from their placing.
     let first_day = row
         .get::<_, Option<i64>>(11)?
@@ -811,6 +815,7 @@ fn row_to_waiting(
             order_type: serde_json::from_str(&text(5)?)?,
             tif: serde_json::from_str(&text(6)?)?,
             placed_ns,
+            by_volume: None,
             instrument,
         },
         venue_order_id: text(1)?,
@@ -821,7 +826,7 @@ fn row_to_waiting(
         first_day,
         limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
         closes_only: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
-        charged: None,
+        charged,
     };
     Ok((waiting, incomplete))
 }
@@ -851,7 +856,14 @@ fn insert_order(
 }
 
 /// Save the parts of a waiting order that can change, or that [`insert_order`] leaves out.
+///
+/// The size of an order and how far it is are saved in its cost model. A StockWise that does not know them
+/// passes over them and fills the order as it always did.
 pub(crate) fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), EngineError> {
+    let mut cost_model = waiting.cost_model.clone();
+    if let Some(size) = &mut cost_model.size {
+        size.charged = waiting.charged;
+    }
     conn.execute(
         "UPDATE orders SET qty = ?2, order_type = ?3, currency = ?4, cost_model = ?5,
                 eligible_ns = ?6, first_day = ?7, limits_checked = ?8, closes_only = ?9
@@ -861,7 +873,7 @@ pub(crate) fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Resul
             waiting.order.qty.as_decimal().to_string(),
             serde_json::to_string(&waiting.order.order_type)?,
             encode_currency(waiting.currency),
-            serde_json::to_string(&waiting.cost_model)?,
+            serde_json::to_string(&cost_model)?,
             waiting.eligible_ns,
             waiting.first_day,
             waiting.limits_checked,
@@ -1072,7 +1084,7 @@ pub struct PaperBackplane {
     starts: BTreeMap<InstrumentId, StartPrice>,
     clock_in_doubt: bool,
     /// Set when the file is read without locks: where it is and its state before.
-    plain_file: Option<(std::path::PathBuf, Option<FileState>)>,
+    plain_file: Option<PlainFile>,
     /// Whether this is the account whose orders the alert targets hear about.
     told: bool,
     /// Whose splits are not known; see [`Self::set_unknown_splits`].
@@ -1081,10 +1093,47 @@ pub struct PaperBackplane {
     known_split: Option<(InstrumentId, Option<(i64, SplitRatio)>)>,
     /// See [`Self::format_change`].
     format_change: Option<String>,
+    /// See [`Self::take_size_notes`].
+    size_notes: Vec<String>,
 }
 
 /// What changes when a database file is written: its change counter, size and time.
 type FileState = ([u8; 4], u64, std::time::SystemTime);
+type PlainFile = (std::path::PathBuf, Option<FileState>);
+
+/// Open the account at `path` so that nothing can change it, and nothing appears beside it while nobody
+/// writes. Then its state is returned as well: see [`PaperBackplane::is_current`].
+fn read_only_connection(path: &Path) -> Result<(Connection, Option<PlainFile>), EngineError> {
+    // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
+    let path = &path.canonicalize().map_err(|source| EngineError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let mut plain_file = None;
+    // Reading a WAL file normally creates its helper files, so while nobody writes it is read
+    // as a plain file, without locks. See `is_current` for a program that starts writing.
+    let conn = if Path::new(&wal).exists() {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+    } else {
+        plain_file = Some((path.clone(), file_state(path)));
+        let plain = path.to_string_lossy();
+        let plain = plain
+            .trim_start_matches(r"\\?\")
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        #[cfg(windows)]
+        let plain = format!("/{}", plain.replace('\\', "/"));
+        Connection::open_with_flags(
+            format!("file:{plain}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?
+    };
+    conn.busy_timeout(Duration::from_secs(1))?;
+    Ok((conn, plain_file))
+}
 
 /// `None` while another program has the file open for writing, or when it cannot be read.
 fn file_state(path: &Path) -> Option<FileState> {
@@ -1195,6 +1244,7 @@ impl PaperBackplane {
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change,
+            size_notes: Vec::new(),
         };
         backplane.reload_ledger()?;
         Ok(backplane)
@@ -1232,6 +1282,7 @@ impl PaperBackplane {
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change: None,
+            size_notes: Vec::new(),
         })
     }
 
@@ -1242,34 +1293,7 @@ impl PaperBackplane {
         if !path.exists() {
             return Ok(None);
         }
-        // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
-        let path = &path.canonicalize().map_err(|source| EngineError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let mut wal = path.as_os_str().to_owned();
-        wal.push("-wal");
-        let mut plain_file = None;
-        // Reading a WAL file normally creates its helper files, so while nobody writes it is read
-        // as a plain file, without locks. See `is_current` for a program that starts writing.
-        let conn = if Path::new(&wal).exists() {
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-        } else {
-            plain_file = Some((path.clone(), file_state(path)));
-            let plain = path.to_string_lossy();
-            let plain = plain
-                .trim_start_matches(r"\\?\")
-                .replace('%', "%25")
-                .replace('?', "%3f")
-                .replace('#', "%23");
-            #[cfg(windows)]
-            let plain = format!("/{}", plain.replace('\\', "/"));
-            Connection::open_with_flags(
-                format!("file:{plain}?immutable=1"),
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-            )?
-        };
-        conn.busy_timeout(Duration::from_secs(1))?;
+        let (conn, plain_file) = read_only_connection(path)?;
         let found = schema_version(&conn)?;
         if found != SCHEMA_VERSION {
             return Err(EngineError::OlderPaperLedger {
@@ -1292,9 +1316,43 @@ impl PaperBackplane {
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change: None,
+            size_notes: Vec::new(),
         };
         look.reload_ledger()?;
         Ok(Some(look))
+    }
+
+    /// The account at `path` as it is now, in memory. The file is not created, changed or brought to
+    /// another format, so this also shows an account of an earlier version. `None` when there is no
+    /// account yet.
+    pub fn look(path: &Path) -> Result<Option<Self>, EngineError> {
+        const TRIES: usize = 3;
+        for _ in 0..TRIES {
+            // SQLite makes an empty file before it writes the first account.
+            if !path.exists() || path.metadata().is_ok_and(|about| about.len() == 0) {
+                return Ok(None);
+            }
+            let (from, plain_file) = read_only_connection(path)?;
+            // Said in terms of the file, not of the copy.
+            schema_version(&from)?;
+            let mut look = Self::open_in_memory()?;
+            let copied = Backup::new(&from, &mut look.conn).and_then(|copy| copy.step(-1));
+            look.plain_file = plain_file;
+            if !look.is_current() {
+                continue;
+            }
+            if copied? != StepResult::Done {
+                continue;
+            }
+            look.plain_file = None;
+            prepare_schema(&mut look.conn, None)?;
+            look.conn.pragma_update(None, "query_only", true)?;
+            look.reload_ledger()?;
+            return Ok(Some(look));
+        }
+        let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+        let why = "another program is changing the paper account right now; try again";
+        Err(rusqlite::Error::SqliteFailure(busy, Some(why.into())).into())
     }
 
     /// Whether all that was read since [`Self::open_read_only`] is from one state of the account.
@@ -1702,6 +1760,28 @@ impl PaperBackplane {
         self.meet_market(prices, limits, marks, now_ns, SimBroker::on_prices)
     }
 
+    /// Show finished bars that are not the newest prices to the orders that the volume limits, see
+    /// [`crate::OrderSize`]: minutes of the running day, or the day itself once it is over.
+    ///
+    /// With `exits_only` only those see them that can do no more than reduce a position.
+    pub fn on_volume(
+        &mut self,
+        bars: impl IntoIterator<Item = Bar>,
+        exits_only: bool,
+        limits: &RiskLimits,
+        marks: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        let bars = bars.into_iter().map(|bar| MarketEvent::Bar(bar).into());
+        let show = |sim: &mut SimBroker, bars: &[NewPrice], _| sim.count_volume(bars, exits_only);
+        self.meet_market(bars.collect(), limits, marks, now_ns, show)
+    }
+
+    /// What the volume did to orders since the last call, for the user.
+    pub fn take_size_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.size_notes)
+    }
+
     fn meet_market(
         &mut self,
         prices: Vec<NewPrice>,
@@ -1745,14 +1825,7 @@ impl PaperBackplane {
             let (mut out, mut stay) = (Vec::new(), Vec::new());
             // One at a time: after a fill, the next may no longer be an exit.
             for waiting in std::mem::take(&mut sim.waiting) {
-                let order = &waiting.order;
-                let held = sim.ledger.position(&order.instrument);
-                // The fill of one marked `closes_only` is cut to what is held.
-                let exit = order.instrument == *event.instrument()
-                    && (waiting.closes_only
-                        || held
-                            .is_some_and(|p| order.qty.as_decimal() <= p.closable_qty(order.side)));
-                if exit {
+                if waiting.order.instrument == *event.instrument() && sim.is_exit(&waiting) {
                     sim.waiting = vec![waiting];
                     out.extend(sim.on_market(event, now_ns));
                     stay.append(&mut sim.waiting);
@@ -1792,7 +1865,7 @@ impl PaperBackplane {
     /// Orders waiting for a price, in the order they were placed.
     pub fn open_orders(&self) -> Result<Vec<OpenOrder>, EngineError> {
         let waiting = load_waiting_from_conn(&self.conn, &self.ledger)?;
-        Ok(waiting.into_iter().map(|(w, _)| w.order).collect())
+        Ok(waiting.into_iter().map(|(w, _)| w.shown()).collect())
     }
 
     /// Load the stored state into a [`SimBroker`], run `action` on it and save what changed.
@@ -2032,6 +2105,7 @@ impl PaperBackplane {
                 order_type: *order_type,
                 tif: *tif,
                 placed_ns: now_ns,
+                by_volume: None,
             };
             insert_order(&tx, &order, &format!("paper-{}", sim.venue_seq), status)?;
         }
@@ -2076,6 +2150,7 @@ impl PaperBackplane {
             announce_orders(&told, &before, submitted, &sim.waiting);
             announce_daily_loss(&sim, operation.limits.max_daily_loss, day);
         }
+        self.size_notes.append(&mut sim.notes);
         self.fill_seq = sim.venue_seq;
         self.clock_in_doubt = doubt != Doubt::None;
         self.ledger = std::mem::take(&mut sim.ledger);

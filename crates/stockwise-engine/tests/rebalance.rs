@@ -770,3 +770,36 @@ fn a_waiting_sale_of_a_share_without_bars_gets_the_new_quantity_too() {
     }
     assert_eq!(paper, expected);
 }
+
+#[test]
+fn a_sydney_basket_trades_on_the_first_day_of_the_week() {
+    // Weekdays from Monday, 20 January 2025. In summer Sydney opens at 23:00 UTC of the day before.
+    let days = (20_108..20_160).filter(|day| (day + 3) % 7 < 5);
+    let events: Vec<MarketEvent> = (0..)
+        .zip(days)
+        .flat_map(|(n, day)| {
+            // The weights move apart every day, so that every rebalance trades.
+            [("BHP.AX", 100 + 5 * n), ("CBA.AX", 1_000)].map(|(symbol, price)| {
+                let mut event = bar(symbol, day, price.into(), price.into());
+                if let MarketEvent::Bar(bar) = &mut event {
+                    bar.open_ts_ns = day * DAY_NS - DAY_NS / 24;
+                    bar.close_ts_ns = bar.open_ts_ns + DAY_NS / 4 - 1;
+                }
+                event
+            })
+        })
+        .collect();
+    let spec = spec(&["BHP.AX", "CBA.AX"], "every = 'week'");
+    let mut cfg = cfg(dec!(100_000), CostModel::none());
+    cfg.initial_cash = Money::new(dec!(100_000), "AUD".parse().unwrap());
+    let result = run(&spec, &events, &cfg);
+    let sold = result.fills.iter().filter(|f| f.side == Sell);
+    // Decided at the close of Monday, so filled when Tuesday opens. 1970-01-05 was a Monday.
+    let weekdays: Vec<i64> = sold
+        .map(|f| ((f.ts_ns + DAY_NS / 24) / DAY_NS - 4) % 7)
+        .collect();
+    assert!(
+        weekdays.len() > 4 && weekdays.iter().all(|day| *day == 1),
+        "{weekdays:?}"
+    );
+}

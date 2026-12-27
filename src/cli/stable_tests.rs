@@ -33,7 +33,11 @@ const STABLE: &[(&str, &str)] = &[
         "--walkforward --cpcv --monte-carlo= --fill= --slippage= --max-volume= --dividends= --size= \
          --symbols= --file= --from= --to= --resolution= --report= --force --source= --own-prices",
     ),
-    ("signal check", "--symbols= --group= --file= --from="),
+    (
+        "signal check",
+        "--symbols= --group= --file= --from= --no-log",
+    ),
+    ("signal list", "--symbols= --strategy= --all"),
     (
         "run",
         "--paper --symbols= --file= --resolution= --size= --once",

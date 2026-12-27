@@ -199,6 +199,17 @@ pub enum EngineError {
         supported: i64,
     },
 
+    /// The signal log was written by a newer version, which may store what this one would miss.
+    #[error(
+        "the signal log has format {found}, but this version reads up to {supported}; update stockwise"
+    )]
+    NewerSignalLog {
+        /// Format found in the file.
+        found: i64,
+        /// Newest format this version knows.
+        supported: i64,
+    },
+
     /// The paper ledger was written by an older version. Only commands that write it update it.
     #[error(
         "the paper ledger has format {found}, and this version reads {current}; \
