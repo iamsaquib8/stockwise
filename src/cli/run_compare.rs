@@ -881,8 +881,17 @@ impl Pair<'_> {
         let key = self.key(d);
         if let Some(asked) = self.noted.asked.iter().find(|a| self.key(a) == key) {
             let cut = &self.backtest.volume.cut;
+            let locked = &self.backtest.volume.locked;
             return match self.noted.ended.get(&asked.id) {
                 Some(Some(reason)) => Some(format!("the backtest refused it: {reason}")),
+                _ if locked.iter().any(|l| l.client_order_id == asked.id) => Some(
+                    if started_by(self.starts, &d.id).is_some_and(|p| p.settings.price_limits) {
+                        "the share was locked at its price limit on that day".into()
+                    } else {
+                        "the share was locked at its price limit on that day, which `run` did not look at then"
+                            .into()
+                    },
+                ),
                 _ if cut.iter().any(|c| c.client_order_id == asked.id) => Some(
                     if started_by(self.starts, &d.id).is_some_and(|p| p.settings.by_volume) {
                         "too little was traded for the volume limit of the backtest".into()

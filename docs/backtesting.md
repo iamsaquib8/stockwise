@@ -292,11 +292,15 @@ stockwise backtest sma-cross --symbols AAPL --size 25% --slippage fixed
 - **A basket** tries the rest of a buy again the next day. It spends the money from a long sell as it
   comes. A new rebalance replaces a sell that has not finished, or not even begun, with one for the
   quantity that is right by then.
+- **An Indian share that is locked at its price limit** fills no buy at the upper limit and no sale at the lower one. The
+  buy ends and the sale goes on, as above. The report names these orders. StockWise finds such days [from the daily
+  prices alone](methodology.md#indian-shares-at-their-price-limit), so it misses some. `--price-limits off` fills
+  the orders, as older versions did.
 - **Statistics** count all parts of an order as one trade. Each part pays its own charges. With minute bars
   that is too much, because a broker charges some of them once a day.
 
 `Slippage` in the report names the model. `Volume` says how many orders wanted more than they got, how much
-of that was cancelled or is still open, and which symbols have no known volume. A basket orders the rest
+of that was cancelled or is still open, which orders met a price limit, and which symbols have no known volume. A basket orders the rest
 again, so there the same shares can count more than once. `volume` in the JSON lists the orders.
 
 ## The report

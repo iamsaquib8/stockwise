@@ -9,11 +9,12 @@
 //! names a day on which a share that hardly trades had one price by chance, less than one price step inside a
 //! limit. See `docs/methodology.md`.
 
+use crate::calendar::is_long;
 use chrono::{Datelike, NaiveDate, Weekday};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_bus::hours;
-use stockwise_types::{Bar, InstrumentId, Side};
+use stockwise_types::{Bar, InstrumentId, Price, Side};
 
 /// The daily limits of shares, as parts of the close before.
 const LIMITS: [Decimal; 4] = [dec!(0.02), dec!(0.05), dec!(0.10), dec!(0.20)];
@@ -45,35 +46,58 @@ impl LimitDay {
         )
     }
 
-    /// Judge the daily bar `day`, when `before` is the bar of its share before it.
+    /// Judge a finished bar. `before` is the close before it and the day of that, counted as in
+    /// [`hours::session_day`]. Only the bar of a whole day shows a limit.
     #[must_use]
-    pub fn of(before: Option<&Bar>, day: &Bar) -> Self {
-        let id = &day.instrument;
-        let one_price = day.open == day.high && day.high == day.low && day.low == day.close;
-        if !one_price || day.volume <= Decimal::ZERO || !has_limits(id) {
-            return Self::Free;
+    pub fn of(before: Option<(Decimal, i64)>, bar: &Bar) -> Self {
+        match one_price(bar) {
+            Some(price) if bar.volume > Decimal::ZERO && is_whole_day(bar) => {
+                let day = hours::session_day(&bar.instrument, bar.open_ts_ns);
+                Self::at(before, &bar.instrument, day, price)
+            }
+            _ => Self::Free,
         }
-        let Some(before) = before else {
+    }
+
+    /// Judge a day on which `price` is the only one so far.
+    #[must_use]
+    pub fn at(before: Option<(Decimal, i64)>, id: &InstrumentId, day: i64, price: Price) -> Self {
+        let Some((close, last_day)) = before.filter(|_| has_limits(id)) else {
             return Self::Free;
         };
-        let (close, price) = (before.close.as_decimal(), day.close.as_decimal());
+        let price = price.as_decimal();
         // However cheap the share is, a price that stands still is at no limit.
         if price == close {
             return Self::Free;
         }
-        let date = hours::session_date(id, day.open_ts_ns);
-        if is_day_between(hours::session_date(id, before.open_ts_ns), date) {
+        let date = |day: i64| NaiveDate::from_epoch_days(i32::try_from(day).ok()?);
+        let (Some(last), Some(date)) = (date(last_day), date(day)) else {
+            return Self::Free;
+        };
+        if is_day_between(last, date) {
             return Self::Unsure;
         }
-        let up = price > close;
         // The limit was counted in steps of the price range that the share was in.
         let step = price_step(id, date, close);
-        if LIMITS.iter().any(|part| is_at(close, price, *part, step)) {
-            if up { Self::Up } else { Self::Down }
-        } else {
-            Self::Free
+        match LIMITS.iter().any(|part| is_at(close, price, *part, step)) {
+            true if price > close => Self::Up,
+            true => Self::Down,
+            false => Self::Free,
         }
     }
+}
+
+/// The price of a bar that has only one.
+pub(crate) fn one_price(bar: &Bar) -> Option<Price> {
+    let same = bar.open == bar.high && bar.high == bar.low && bar.low == bar.close;
+    same.then_some(bar.close)
+}
+
+/// Whether a bar has the whole session of one day, and not a part of it or a week. A daily bar can end when
+/// trading ends or at the same time of the next day.
+const fn is_whole_day(bar: &Bar) -> bool {
+    const MOST_OF_IT_NS: i64 = 6 * 3_600 * 1_000_000_000;
+    bar.close_ts_ns - bar.open_ts_ns >= MOST_OF_IT_NS && !is_long(bar)
 }
 
 /// Whether `price` is the last one that a share can have within `part` of `close`: less than one `step` inside
@@ -88,8 +112,9 @@ fn is_at(close: Decimal, price: Decimal, part: Decimal, step: Decimal) -> bool {
     short_of >= -room && short_of < step
 }
 
-/// Shares on NSE and BSE. An index has no limit.
-fn has_limits(id: &InstrumentId) -> bool {
+/// Whether an instrument can have a price limit: shares on NSE and BSE. An index has none.
+#[must_use]
+pub fn has_limits(id: &InstrumentId) -> bool {
     id.is_indian_market() && !id.symbol().starts_with('^')
 }
 
@@ -132,7 +157,6 @@ fn price_step(id: &InstrumentId, day: NaiveDate, price: Decimal) -> Decimal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stockwise_types::Price;
 
     /// A bar with these prices on `day`, from 09:15 to 15:30 in India.
     fn bar(symbol: &str, day: &str, [open, high, low, close]: [Decimal; 4]) -> Bar {
@@ -152,6 +176,11 @@ mod tests {
         }
     }
 
+    fn judge(before: &Bar, day: &Bar) -> LimitDay {
+        let last = hours::session_day(&before.instrument, before.open_ts_ns);
+        LimitDay::of(Some((before.close.as_decimal(), last)), day)
+    }
+
     /// From a Tuesday to a Wednesday in 2026 with one price.
     fn moved(symbol: &str, from: Decimal, to: Decimal) -> LimitDay {
         on("2026-03-10", "2026-03-11", symbol, from, to)
@@ -159,7 +188,7 @@ mod tests {
 
     fn on(before: &str, day: &str, symbol: &str, from: Decimal, to: Decimal) -> LimitDay {
         let before = bar(symbol, before, [from; 4]);
-        LimitDay::of(Some(&before), &bar(symbol, day, [to; 4]))
+        judge(&before, &bar(symbol, day, [to; 4]))
     }
 
     #[test]
@@ -225,7 +254,7 @@ mod tests {
     fn only_a_bar_that_shows_it_counts() {
         let before = bar("A.NS", "2026-03-10", [dec!(500); 4]);
         let day = |prices| bar("A.NS", "2026-03-11", prices);
-        let at = |day: &Bar| LimitDay::of(Some(&before), day);
+        let at = |day: &Bar| judge(&before, day);
         let up = dec!(525);
         assert_eq!(at(&day([up; 4])), LimitDay::Up);
         // Locked later in the day, or only at its open.
@@ -238,6 +267,16 @@ mod tests {
         };
         assert_eq!(at(&idle), LimitDay::Free);
         assert_eq!(LimitDay::of(None, &day([up; 4])), LimitDay::Free);
+        // An hour, and a week that ends on Friday.
+        let hour = Bar {
+            close_ts_ns: idle.open_ts_ns + 3_600_000_000_000,
+            ..day([up; 4])
+        };
+        let week = Bar {
+            close_ts_ns: idle.close_ts_ns + 2 * 86_400_000_000_000,
+            ..day([up; 4])
+        };
+        assert_eq!((at(&hour), at(&week)), (LimitDay::Free, LimitDay::Free));
     }
 
     #[test]
@@ -284,10 +323,7 @@ mod tests {
             .zip(closes)
             .map(|(day, close)| bar("A.NS", day, [close; 4]))
             .collect();
-        let found: Vec<_> = bars
-            .windows(2)
-            .map(|w| LimitDay::of(Some(&w[0]), &w[1]))
-            .collect();
+        let found: Vec<_> = bars.windows(2).map(|w| judge(&w[0], &w[1])).collect();
         assert_eq!(
             found,
             [LimitDay::Up, LimitDay::Up, LimitDay::Up, LimitDay::Free]

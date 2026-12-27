@@ -433,6 +433,9 @@ pub enum Command {
         /// Largest share of a bar's volume that orders may fill. Default: `10%`.
         #[arg(long, value_name = "PERCENT")]
         max_volume: Option<String>,
+        /// Leave orders unfilled on days when an Indian share was locked at its price limit. Off fills them, as older versions did.
+        #[arg(long, value_enum, default_value = "on")]
+        price_limits: Switch,
         /// Pay dividends in cash on their ex-dates to the shares held, before tax. Off gives the price return alone.
         #[arg(long, value_enum, default_value = "on")]
         dividends: Switch,
@@ -1098,6 +1101,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             fill,
             slippage,
             max_volume,
+            price_limits,
             dividends,
             size,
             symbols,
@@ -1137,7 +1141,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     slippage.as_deref(),
                     max_volume.as_deref(),
                     fill_timing,
-                )?,
+                )?
+                .with_price_limits(*price_limits == Switch::On),
                 dividends: *dividends == Switch::On,
                 size: size.clone(),
                 query: history::BarQuery {

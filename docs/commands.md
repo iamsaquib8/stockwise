@@ -509,6 +509,7 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--fill` | `next-open` (default) or `close` |
 | `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
 | `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
+| `--price-limits` | `on` (default): no fill for a buy at the upper [price limit of an Indian share](methodology.md#indian-shares-at-their-price-limit) or a sale at the lower one. `off`: they fill |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
 | `--source` | `nse` or `bse`: the exchange's own files, without dividends |
 | `--own-prices` | Prices you loaded with `vault import`, without dividends. Downloaded ones are not used |

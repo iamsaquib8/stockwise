@@ -49,6 +49,9 @@ pub(super) struct Settings {
     /// The volume limited its orders, as in a backtest. A file without it is from before that.
     #[serde(default)]
     pub(super) by_volume: bool,
+    /// Whether its orders waited while an Indian share was locked at its price limit, as in a backtest.
+    #[serde(default)]
+    pub(super) price_limits: bool,
     /// Symbols that changed after this start, for what the text in `file` names. That stays as it was.
     #[serde(skip)]
     pub(super) renamed: Vec<(InstrumentId, InstrumentId)>,
@@ -86,6 +89,7 @@ impl Settings {
             last_fill: None,
             charges: PriceList::default(),
             by_volume: true,
+            price_limits: true,
             renamed: Vec::new(),
         }
     }

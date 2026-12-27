@@ -325,6 +325,8 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
         "off",
         "--max-volume",
         "2%",
+        "--price-limits",
+        "off",
     ];
     // One share under two names is one share.
     let cli = home
@@ -337,11 +339,13 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
         "monte_carlo": 50,
         "dividends": "off",
         "max_volume": "2%",
+        "price_limits": "off",
     });
     let tool = server.backtest(&sma, options).unwrap();
     assert!(tool["cpcv"]["pbo"].is_object(), "{}", tool["cpcv"]);
     assert!(tool["walkforward"]["folds"].is_array());
     assert_same(&cli, &tool);
+    assert_eq!(tool["fill_model"]["price_limits"], false, "{tool}");
 
     for (strategy, symbols, why) in [
         (&sma, "AAPL,INFY.NS", "cannot mix instruments"),

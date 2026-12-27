@@ -57,6 +57,7 @@ fn settings(
         last_fill: None,
         charges: session.charges,
         by_volume: true,
+        price_limits: true,
         renamed: Vec::new(),
     };
     let spec = spec.with_references(Vec::new());
@@ -751,4 +752,44 @@ async fn a_week_that_was_not_over_when_run_stopped_is_not_compared() {
     assert_eq!(count("thursday", soon(short)).await, (whole, whole));
     let saturday = at("2026-04-04T13:00:00Z");
     assert_eq!(count("saturday", saturday).await, (whole + 1, whole + 1));
+}
+
+/// An Indian share that is locked at its price limit on some days.
+#[tokio::test(start_paused = true)]
+async fn locked_days_are_no_difference_and_an_order_that_only_run_filled_on_one_is_explained() {
+    const EACH: &str = "name = \"each\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > 0\"]\n\
+                        exit = [\"close < 1\"]\nexit_after_bars = 1\n";
+    let bars = once_tests::limit_days::locked_days();
+    let evening = |n: usize| bars[n].close_ts_ns + 40 * MINUTE_NS;
+    let mut explained = 0;
+    for first in [6, 7] {
+        let db = Db::new(&format!("compare-locked-{first}"));
+        let session = Session1::daily(&bars);
+        let past = start(&db, &session, EACH, evening(first), evening(17)).await;
+        let out = compared(&db, vec![past], &bars);
+        let market = &out["markets"][0];
+        assert!(db.fills().len() > 5, "{out:#}");
+        assert_eq!(market["in_both"], db.fills().len(), "{out:#}");
+        assert!(list(market, "only_run").is_empty(), "{out:#}");
+        assert!(list(market, "only_backtest").is_empty(), "{out:#}");
+
+        // The source showed `run` another price on each day, and corrected it later.
+        let mut other = bars.clone();
+        for bar in &mut other {
+            bar.high = px(bar.high.as_decimal() + dec!(0.05));
+        }
+        for limits in [true, false] {
+            let db = Db::new(&format!("compare-unlocked-{first}-{limits}"));
+            let session = Session1::daily(&other);
+            let mut past = start(&db, &session, EACH, evening(first), evening(17)).await;
+            past.settings.price_limits = limits;
+            let out = compared(&db, vec![past], &bars);
+            let text = out.to_string();
+            let why = "the share was locked at its price limit on that day";
+            explained += usize::from(text.contains(why));
+            let old = text.contains("which `run` did not look at then");
+            assert_eq!(old, !limits && text.contains(why), "{out:#}");
+        }
+    }
+    assert!(explained > 0);
 }

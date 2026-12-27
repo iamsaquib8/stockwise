@@ -302,6 +302,7 @@ fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
     run.args.fill_timing = FillTiming::NextOpen;
     run.args.fill_model = FillModel::SquareRoot {
         max_volume_pct: dec!(2.5),
+        price_limits: true,
     };
     output.result.fill_model = run.args.fill_model;
     let volume = &mut output.result.volume;
@@ -309,11 +310,30 @@ fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
     volume.held_up = 1;
     volume.unknown = ["^NSEI".parse().unwrap()].into();
     volume.estimated = 3;
+    let locked = |id: &str, symbol: &str, side, days| LockedOrder {
+        client_order_id: id.into(),
+        venue_order_id: id.into(),
+        instrument: symbol.parse().unwrap(),
+        side,
+        since_ns: DateTime::parse_from_rfc3339("2026-03-11T03:45:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap(),
+        days,
+    };
+    volume.locked = vec![
+        locked("c", "TINY.NS", Side::Buy, 1),
+        locked("d", "SMALL.NS", Side::Sell, 3),
+    ];
+    volume.unsure_limits = 2;
     let model =
         "square-root: 0.05% and more for larger orders, which get at most 2.5% of a bar's volume";
     let notes = [
         "2 order(s) wanted more than 2.5% of a bar's volume. 50% of their value was cancelled or is still open.",
         "1 order(s) had to wait because nothing traded on a bar.",
+        "2 order(s) met a day on which the share was locked at its price limit, so nobody took the other side: \
+         buy of TINY.NS on 2026-03-11 (upper limit), sale of SMALL.NS on 2026-03-11 (lower limit, 3 days).",
+        "2 fill(s) were on a day on which the Indian share had one price only",
         "3 fill(s) were on bars without a volume, so the usual volume was taken.",
         "The volume of ^NSEI is not known, so orders filled whole at the fixed slippage.",
     ];
@@ -330,6 +350,12 @@ fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
         assert!(html.contains(words), "{words}");
     }
     assert!(run.command().contains(" --max-volume 2.5%"));
+    assert!(!run.command().contains("price-limits"));
+    run.args.fill_model = run.args.fill_model.with_price_limits(false);
+    assert!(
+        run.command()
+            .contains(" --max-volume 2.5% --price-limits off")
+    );
 
     let json = serde_json::to_value(&output).unwrap();
     assert_eq!(json["result"]["fill_model"]["name"], "square-root");

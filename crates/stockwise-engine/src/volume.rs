@@ -6,13 +6,15 @@
 
 use crate::costs::CostModel;
 use crate::error::EngineError;
-use crate::sim::{Charged, FillTiming};
+use crate::price_limit::{LimitDay, one_price};
+use crate::sim::{Charged, FillTiming, OpenOrder};
 use crate::sizing::{parse_pct, round_down};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use stockwise_bus::hours;
 use stockwise_types::{Bar, InstrumentId, Price, Qty, Side, SplitRatio};
 
 /// Percent of a bar's volume that orders may take when nothing else is asked for.
@@ -36,6 +38,9 @@ pub enum FillModel {
     SquareRoot {
         /// Percent of a bar's volume.
         max_volume_pct: Decimal,
+        /// Whether orders do not fill while an Indian share is locked at its price limit, see [`crate::price_limit`].
+        #[serde(default)]
+        price_limits: bool,
     },
 }
 
@@ -43,6 +48,7 @@ impl Default for FillModel {
     fn default() -> Self {
         Self::SquareRoot {
             max_volume_pct: DEFAULT_MAX_VOLUME_PCT,
+            price_limits: true,
         }
     }
 }
@@ -54,6 +60,18 @@ impl FillModel {
         match self {
             Self::Fixed => "fixed",
             Self::SquareRoot { .. } => "square-root",
+        }
+    }
+
+    /// Look at the price limits of Indian shares or not. [`Self::Fixed`] never does.
+    #[must_use]
+    pub const fn with_price_limits(self, on: bool) -> Self {
+        match self {
+            Self::Fixed => self,
+            Self::SquareRoot { max_volume_pct, .. } => Self::SquareRoot {
+                max_volume_pct,
+                price_limits: on,
+            },
         }
     }
 
@@ -90,7 +108,10 @@ impl FillModel {
             None if fixed => Ok(Self::Fixed),
             None => Ok(Self::default()),
             Some(raw) => match parse_pct("max_volume", raw) {
-                Ok(max_volume_pct) => Ok(Self::SquareRoot { max_volume_pct }),
+                Ok(max_volume_pct) => Ok(Self::SquareRoot {
+                    max_volume_pct,
+                    price_limits: true,
+                }),
                 Err(detail) => invalid("max_volume", &detail),
             },
         }
@@ -116,6 +137,23 @@ pub struct CutOrder {
     pub price: Price,
 }
 
+/// An order that met a day on which its share was locked at its price limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedOrder {
+    /// Order id given by the strategy.
+    pub client_order_id: String,
+    /// Order id given by the simulated broker, as in its fills.
+    pub venue_order_id: String,
+    /// Instrument.
+    pub instrument: InstrumentId,
+    /// Buy at the upper limit, sell at the lower one.
+    pub side: Side,
+    /// The open of the first such day.
+    pub since_ns: i64,
+    /// How many such days it met.
+    pub days: usize,
+}
+
 /// What the volume of the bars did to the orders of a backtest.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeEffects {
@@ -123,6 +161,11 @@ pub struct VolumeEffects {
     pub cut: Vec<CutOrder>,
     /// Market orders that had to wait because nothing traded on a bar.
     pub held_up: usize,
+    /// Orders that did not fill on a day on which an Indian share was locked at its price limit.
+    pub locked: Vec<LockedOrder>,
+    /// Days on which an order filled although the share had one price, and it is not known whether that was a
+    /// limit, because the day before may be missing.
+    pub unsure_limits: usize,
     /// Instruments whose volume is not known. Their orders filled whole, at the fixed slippage.
     pub unknown: BTreeSet<InstrumentId>,
     /// Fills on bars that moved but came without volume. The usual volume took its place.
@@ -174,6 +217,9 @@ struct Traded {
     last_close: Option<Decimal>,
     /// Whether any bar ever had volume. Without one, a volume of zero means "not known".
     known: bool,
+    /// The day of `last_close`, counted as in `hours::session_day`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_day: Option<i64>,
     /// The volume of the bar that began last is the usual one, because its own is missing.
     #[serde(skip)]
     estimated: bool,
@@ -218,6 +264,7 @@ impl Traded {
         // The first bar has no close before it, so its move counts from its open.
         let close = bar.close.as_decimal();
         let before = self.last_close.replace(close);
+        self.last_day = Some(hours::session_day(&bar.instrument, bar.open_ts_ns));
         if bar.volume > Decimal::ZERO {
             self.known = true;
             self.bars.push_back(TradedBar {
@@ -229,6 +276,11 @@ impl Traded {
                 self.bars.pop_front();
             }
         }
+    }
+
+    /// The last close and its day.
+    fn before(&self) -> Option<(Decimal, i64)> {
+        self.last_close.zip(self.last_day)
     }
 
     /// What the size `qty` adds to the slippage, in basis points. `None` when nothing is known.
@@ -281,6 +333,9 @@ struct Counted {
     volume: Decimal,
     /// The open of the last minute counted.
     last_ns: i64,
+    /// The price of all of them, when they have only one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    one_price: Option<Price>,
 }
 
 /// What the size of a paper order costs, and for one of `run` also how much of it a bar lets through:
@@ -307,6 +362,9 @@ pub struct OrderSize {
 struct Limit {
     max_volume_pct: Decimal,
     by: LimitedBy,
+    /// See [`FillModel::SquareRoot`]. An order that an older version placed has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    price_limits: bool,
 }
 
 impl OrderSize {
@@ -336,8 +394,34 @@ impl OrderSize {
         self.limit = Some(Limit {
             max_volume_pct: DEFAULT_MAX_VOLUME_PCT,
             by,
+            price_limits: matches!(by, LimitedBy::Day),
         });
         self
+    }
+
+    fn waits_at_limits(&self) -> bool {
+        self.limit.is_some_and(|limit| limit.price_limits)
+    }
+
+    /// Whether the share was locked at its price limit on the finished day `bar`.
+    pub(crate) fn limit_day(&self, bar: &Bar) -> LimitDay {
+        if self.waits_at_limits() {
+            LimitDay::of(self.traded.before(), bar)
+        } else {
+            LimitDay::Free
+        }
+    }
+
+    /// Whether the share can still turn out to be locked on the day `of`: all that was counted has one price, and
+    /// that is at a limit. A backtest knows it from the finished day. Here the order waits until another
+    /// price trades, or until the day is over.
+    pub(crate) fn may_be_locked(&self, instrument: &InstrumentId, of: i64, side: Side) -> bool {
+        let counted = self.counted.filter(|counted| counted.of == of);
+        let price = counted.and_then(|counted| counted.one_price);
+        self.waits_at_limits()
+            && price.is_some_and(|price| {
+                LimitDay::at(self.traded.before(), instrument, of, price).stops(side)
+            })
     }
 
     pub(crate) fn limited_by(&self) -> Option<LimitedBy> {
@@ -380,8 +464,11 @@ impl OrderSize {
         let before = self.counted.filter(|counted| counted.of == of);
         let fresh = |counted: &Counted| minute.open_ts_ns > counted.last_ns;
         if before.as_ref().is_none_or(fresh) {
+            let price = one_price(minute)
+                .filter(|price| before.is_none_or(|counted| counted.one_price == Some(*price)));
             self.counted = Some(Counted {
                 of,
+                one_price: price,
                 volume: before.map_or(Decimal::ZERO, |counted| counted.volume) + minute.volume,
                 last_ns: minute.open_ts_ns,
             });
@@ -420,6 +507,7 @@ impl OrderSize {
 #[derive(Debug, Clone)]
 pub(crate) struct Volume {
     max_volume_pct: Decimal,
+    price_limits: bool,
     traded: BTreeMap<InstrumentId, Traded>,
     held_up: BTreeSet<String>,
     effects: VolumeEffects,
@@ -428,11 +516,16 @@ pub(crate) struct Volume {
 impl Volume {
     /// `None` for [`FillModel::Fixed`].
     pub(crate) fn new(model: FillModel) -> Option<Self> {
-        let FillModel::SquareRoot { max_volume_pct } = model else {
+        let FillModel::SquareRoot {
+            max_volume_pct,
+            price_limits,
+        } = model
+        else {
             return None;
         };
         Some(Self {
             max_volume_pct,
+            price_limits,
             traded: BTreeMap::new(),
             held_up: BTreeSet::new(),
             effects: VolumeEffects::default(),
@@ -444,6 +537,37 @@ impl Volume {
     pub(crate) fn begin(&mut self, bar: &mut Bar) -> bool {
         let traded = self.traded.entry(bar.instrument.clone()).or_default();
         traded.begin(bar, self.max_volume_pct)
+    }
+
+    /// What a bar that begins says about the price limit of its share.
+    pub(crate) fn limit_day(&self, bar: &Bar) -> LimitDay {
+        if !self.price_limits {
+            return LimitDay::Free;
+        }
+        let traded = self.traded.get(&bar.instrument);
+        LimitDay::of(traded.and_then(Traded::before), bar)
+    }
+
+    /// Note an order that `bar` could have filled if its share had not been locked.
+    pub(crate) fn note_locked(&mut self, order: &OpenOrder, venue_order_id: &str, ts_ns: i64) {
+        self.note_due(venue_order_id, ts_ns);
+        let mut locked = self.effects.locked.iter_mut().rev();
+        if let Some(known) = locked.find(|l| l.venue_order_id == venue_order_id) {
+            known.days += 1;
+            return;
+        }
+        self.effects.locked.push(LockedOrder {
+            client_order_id: order.client_order_id.clone(),
+            venue_order_id: venue_order_id.to_string(),
+            instrument: order.instrument.clone(),
+            side: order.side,
+            since_ns: ts_ns,
+            days: 1,
+        });
+    }
+
+    pub(crate) fn note_unsure_limit(&mut self) {
+        self.effects.unsure_limits += 1;
     }
 
     /// Learn from a bar that is over.
@@ -554,6 +678,7 @@ mod tests {
     fn volume(pct: Decimal) -> Volume {
         Volume::new(FillModel::SquareRoot {
             max_volume_pct: pct,
+            price_limits: true,
         })
         .unwrap()
     }
@@ -645,7 +770,12 @@ mod tests {
     #[test]
     fn options_name_one_model() {
         use FillTiming::{NextOpen, SameClose};
-        let pct = |max_volume_pct| Some(FillModel::SquareRoot { max_volume_pct });
+        let pct = |max_volume_pct| {
+            Some(FillModel::SquareRoot {
+                max_volume_pct,
+                price_limits: true,
+            })
+        };
         for (slippage, max_volume, timing, want) in [
             (None, None, NextOpen, pct(dec!(10))),
             (Some("square-root"), None, NextOpen, pct(dec!(10))),

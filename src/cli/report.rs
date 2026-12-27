@@ -17,10 +17,11 @@ use stockwise_engine::benchmark::{
     total_return_index,
 };
 use stockwise_engine::{
-    CpcvReport, CpcvTrial, DEFAULT_MAX_VOLUME_PCT, FillModel, FillTiming, MonteCarloSummary,
-    ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
+    CpcvReport, CpcvTrial, DEFAULT_MAX_VOLUME_PCT, FillModel, FillTiming, LockedOrder,
+    MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, VolumeEffects,
+    WalkForwardReport, price_limit,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Side};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{day_of, session_date, unofficial_text};
 use stockwise_venues::{Instead, MarketFeed, TimeFrame, quote_currency_known, route_venue};
@@ -324,12 +325,17 @@ impl Run {
         } else {
             match self.args.fill_model {
                 FillModel::Fixed => words.extend(["--slippage".into(), "fixed".into()]),
-                FillModel::SquareRoot { max_volume_pct }
-                    if max_volume_pct != DEFAULT_MAX_VOLUME_PCT =>
-                {
-                    words.extend(["--max-volume".into(), format!("{max_volume_pct}%")]);
+                FillModel::SquareRoot {
+                    max_volume_pct,
+                    price_limits,
+                } => {
+                    if max_volume_pct != DEFAULT_MAX_VOLUME_PCT {
+                        words.extend(["--max-volume".into(), format!("{max_volume_pct}%")]);
+                    }
+                    if !price_limits {
+                        words.extend(["--price-limits".into(), "off".into()]);
+                    }
                 }
-                FillModel::SquareRoot { .. } => {}
             }
         }
         if !self.args.dividends {
@@ -630,7 +636,7 @@ pub(super) fn csv_row(
         r.fill_model.name().to_string(),
         match r.fill_model {
             FillModel::Fixed => String::new(),
-            FillModel::SquareRoot { max_volume_pct } => max_volume_pct.to_string(),
+            FillModel::SquareRoot { max_volume_pct, .. } => max_volume_pct.to_string(),
         },
         r.volume.cut.len().to_string(),
         r.volume
@@ -751,7 +757,7 @@ pub(super) fn slippage_text(output: &BacktestOutput, run: &Run) -> String {
     let least = run.config.cost_model.slippage_bps / rust_decimal::Decimal::ONE_HUNDRED;
     match output.result.fill_model {
         FillModel::Fixed => format!("fixed: {least}% for any size; every order fills whole"),
-        FillModel::SquareRoot { max_volume_pct } => format!(
+        FillModel::SquareRoot { max_volume_pct, .. } => format!(
             "square-root: {least}% and more for larger orders, which get at most {}% of a bar's volume",
             max_volume_pct.normalize()
         ),
@@ -762,7 +768,7 @@ pub(super) fn slippage_text(output: &BacktestOutput, run: &Run) -> String {
 pub(super) fn volume_notes(output: &BacktestOutput, run: &Run) -> Vec<String> {
     let r = &output.result;
     let mut out = Vec::new();
-    if let (FillModel::SquareRoot { max_volume_pct }, Some(unfilled)) =
+    if let (FillModel::SquareRoot { max_volume_pct, .. }, Some(unfilled)) =
         (r.fill_model, r.volume.unfilled_pct())
     {
         let rest = match unfilled {
@@ -792,6 +798,28 @@ pub(super) fn volume_notes(output: &BacktestOutput, run: &Run) -> Vec<String> {
             r.volume.held_up
         ));
     }
+    out.extend(locked_text(&r.volume));
+    if matches!(
+        r.fill_model,
+        FillModel::SquareRoot {
+            price_limits: true,
+            ..
+        }
+    ) && run.frame.name() != "1d"
+        && run.ids.iter().any(price_limit::has_limits)
+    {
+        out.push(
+            "Whether an Indian share was locked at its price limit is only known on daily bars."
+                .into(),
+        );
+    }
+    if r.volume.unsure_limits > 0 {
+        out.push(format!(
+            "{} fill(s) were on a day on which the Indian share had one price only, after a holiday or a missing day. \
+             It may have been locked at its price limit, and then nobody could have traded.",
+            r.volume.unsure_limits
+        ));
+    }
     if r.volume.estimated > 0 {
         out.push(format!(
             "{} fill(s) were on bars without a volume, so the usual volume was taken.",
@@ -806,6 +834,40 @@ pub(super) fn volume_notes(output: &BacktestOutput, run: &Run) -> Vec<String> {
         ));
     }
     out
+}
+
+/// Which orders met a day on which an Indian share was locked at its price limit.
+fn locked_text(volume: &VolumeEffects) -> Option<String> {
+    const SHOWN: usize = 5;
+    let locked = &volume.locked;
+    if locked.is_empty() {
+        return None;
+    }
+    let one = |order: &LockedOrder| {
+        let (what, limit) = match order.side {
+            Side::Buy => ("buy", "upper"),
+            Side::Sell => ("sale", "lower"),
+        };
+        let days = match order.days {
+            1 => String::new(),
+            n => format!(", {n} days"),
+        };
+        format!(
+            "{what} of {} on {} ({limit} limit{days})",
+            short(&order.instrument.to_string()),
+            session_date(&order.instrument, order.since_ns)
+        )
+    };
+    let mut names: Vec<_> = locked.iter().take(SHOWN).map(one).collect();
+    if locked.len() > SHOWN {
+        names.push(format!("and {} more", locked.len() - SHOWN));
+    }
+    Some(format!(
+        "{} order(s) met a day on which the share was locked at its price limit, so nobody took the other side: {}. A \
+         buy ends then, and a sale goes on.",
+        locked.len(),
+        names.join(", ")
+    ))
 }
 
 /// What the borrowed shares of a strategy that sells short cost.

@@ -81,6 +81,11 @@ backtest](methodology.md#large-orders), from the volumes of the last 20 days wit
   real trading would be.
 - **The rest** of a cut order behaves as in a backtest: that of a buy is cancelled, and a sale goes on at the
   next open until everything is sold.
+- **An Indian share that is [locked at its price limit](methodology.md#indian-shares-at-their-price-limit)** fills no buy at
+  the upper limit and no sale at the lower one, for a strategy on daily bars. As long as every price of the day is that
+  of the limit, the order waits. When another price trades, it is booked at the price of the open. When the day ends
+  locked, a buy is cancelled and a sale goes on at the next open, and the output says so. `run` has no option against
+  this.
 - **For many shares** the volume is asked for five shares at a time, so that new quotes do not wait for it. An order
   keeps the first price that came for it, also when that was looked at some seconds later. When the price
   source does not answer or was asked too often, it is left alone for a minute.
@@ -492,7 +497,8 @@ the paper account.
   bar that has not ended yet is left out.
 - **The backtest** uses the default options of `backtest`: dividends, which paper trading does not have, and the
   volume limit, which a `run` before version 0.9.0 did not have. The notes say when one of them made a
-  difference. The strategy file and the risk limits are those of the last start; a limit that you changed while
+  difference. An order that filled on only one side because a share was locked at its price limit has that as its
+  reason. The strategy file and the risk limits are those of the last start; a limit that you changed while
   `run` was on is not known.
 - **The return** counts only what `run` traded itself. Both begin with what the account was worth at the first
   start, holdings at cost. Trades by hand or by another strategy change what `run` can do, and are counted

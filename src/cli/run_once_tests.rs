@@ -1317,3 +1317,6 @@ async fn a_start_before_the_closing_auction_is_over_waits_for_it() {
         assert_eq!(count(&said, "missed"), 0, "{said:#?}");
     }
 }
+
+#[path = "run_limit_tests.rs"]
+pub(super) mod limit_days;

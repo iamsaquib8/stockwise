@@ -1,7 +1,6 @@
 # Indian shares locked at their price limit (#622)
 
-The rule itself is built in `crates/stockwise-engine/src/price_limit.rs`. Nothing uses it yet: the part that lets
-orders wait comes after #589 (short selling), which changes the same code for fills.
+Built. The rule is in `crates/stockwise-engine/src/price_limit.rs`, the fills in `sim.rs` and `volume.rs`.
 
 ## The rule
 
@@ -44,7 +43,7 @@ It depends on the day, the exchange and the price:
 Sources, read on 27 December 2026: [Zerodha on the steps of NSE from April 2025](https://zerodha.com/marketintel/bulletin/408151/revision-in-tick-size-for-nse-derivatives-and-cash-segment-from-april-15-2025),
 which also has those from before, and [Business Standard on June 2024](https://www.business-standard.com/amp/markets/news/nse-lowers-tick-size-to-1-paisa-over-1-300-stocks-to-be-impacted-124052700463_1.html),
 which names the earlier step of BSE as well. We have only news reports for BSE, no exact day, and nothing about a later
-change there. The rules of the exchanges themselves were not read. The table is checked once more before the code.
+change there. The rules of the exchanges themselves were not read.
 
 Prices are adjusted for later splits, and the step was that of the price as traded. After a split of 10 to 1 a share
 that traded at 2,000 has 200 in the adjusted prices, so the step taken for it can be too large or too small by
@@ -73,17 +72,20 @@ locked. So a paper order of `run`:
 - is booked at that price as soon as another price trades, because then the day is not locked,
 - goes on waiting when the day ends locked, as in the backtest.
 
-The orders of `run` that the volume limits (#582) already keep a price from the open and book later. This needs one
-more reason to wait there, and no new saved field: the high and low of the day come with the prices.
+The orders of `run` that the volume limits (#582) already keep a price from the open and book later. This is one more
+reason to wait there. Three optional fields are saved with such an order: that it follows this rule, the day of the last
+close, and the one price of the minutes counted so far. The format of the account stays the same. An order that an
+older version placed has none of them and fills as it did then.
 
-An order for one day only (`Day`) ends unfilled after a locked day. What the backtest does with an order that is left
-over follows the rule for volume that exists already.
+What is left over follows the rule for volume that exists already: an order that is good until cancelled goes on, a sale
+that closes a position goes on whatever its time in force, and any other order ends. So a buy of a strategy is
+cancelled after a locked day, because a later price is a new decision.
 
 ## What the user sees
 
 - The report names how many orders met a locked day, and which, as it does for orders cut by volume.
 - `signal check` uses the test of `backtest`, so it follows by itself. `compare` gives "locked at the limit" as a reason.
-- An option brings back the older behaviour. Proposed: `--price-limits off`, with `on` as the default for daily bars.
+- `backtest --price-limits off` brings back the older behaviour. `price_limits` does the same for the AI server.
 
 ## Tests, with made-up days
 
@@ -102,8 +104,8 @@ closed on the same day.
 
 ## Changelog
 
-`backtest` and `run` can give other results for Indian shares than before: an order can fill some days later, at
-another price, or not at all. The entry says that, and that `--price-limits off` gives the old results. Whoever has a
+`backtest` and `run` can give other results for Indian shares than before: a sale can fill some days later, at
+another price, and a buy not at all. The entry says that, and that `--price-limits off` gives the old results. Whoever has a
 paper run on for weeks should know before the update, so it goes under "Changed".
 
 ## Open

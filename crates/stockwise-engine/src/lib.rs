@@ -90,7 +90,7 @@ pub use validation::{
     run_cpcv_all, run_walk_forward, split_warmup, walk_forward_choice, walk_forward_splits,
 };
 pub use volume::{
-    CutOrder, DEFAULT_MAX_VOLUME_PCT, FillModel, LimitedBy, OrderSize, VolumeEffects,
+    CutOrder, DEFAULT_MAX_VOLUME_PCT, FillModel, LimitedBy, LockedOrder, OrderSize, VolumeEffects,
 };
 
 /// Crate identifier used during workspace initialization checks.

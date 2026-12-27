@@ -200,7 +200,13 @@ fn a_basket_keeps_its_rebalance_dates_and_targets_over_a_restart() {
 fn a_basket_keeps_its_unfinished_orders_over_a_restart() {
     // So little volume that orders go on for days, and buys wait for the cash of sells.
     let max_volume_pct: Decimal = dec!(5);
-    check(BASKET, FillModel::SquareRoot { max_volume_pct });
+    check(
+        BASKET,
+        FillModel::SquareRoot {
+            max_volume_pct,
+            price_limits: true,
+        },
+    );
 }
 
 #[test]

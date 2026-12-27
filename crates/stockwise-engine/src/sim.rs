@@ -11,6 +11,7 @@ use crate::fill::{
     Match, first_price_ts_ns, is_one_shot, match_now, match_waiting, price_quote, tick_price,
 };
 use crate::ledger::PortfolioLedger;
+use crate::price_limit::LimitDay;
 use crate::risk_gate::{
     RiskGate, effective_amend_order_type, expected_price, is_strictly_reducing, only_reduces,
 };
@@ -224,6 +225,8 @@ struct Shown {
     whole: Option<LimitedBy>,
     /// False for a bar on which nothing traded: it reaches no order.
     traded: bool,
+    /// Whether the share is locked at its price limit on it.
+    limit: LimitDay,
     executions: Vec<ExecutionEvent>,
 }
 
@@ -236,6 +239,7 @@ impl Shown {
             opened_ns: None,
             whole: None,
             traded: true,
+            limit: LimitDay::Free,
             executions: Vec::new(),
         }
     }
@@ -807,6 +811,8 @@ impl SimBroker {
             let [price, _] = first_and_last(&s.event);
             self.note_price(s.event.instrument(), price, date);
             if let (Some(volume), MarketEvent::Bar(bar)) = (&mut self.volume, &mut s.seen) {
+                // Before the bar has what orders may take in place of its volume.
+                s.limit = volume.limit_day(bar);
                 s.traded = volume.begin(bar);
             }
         }
@@ -842,7 +848,18 @@ impl SimBroker {
                 let day = session_day(&order.order.instrument, first_ts_ns);
                 order.first_day.get_or_insert(day);
                 let times = (s.now_ns, s.opened_ns);
+                if s.limit.stops(order.order.side) {
+                    waits[n] = self.meet_locked(order, &s.seen, times, &mut s.executions);
+                    continue;
+                }
+                let before = s.executions.len();
                 waits[n] = self.meet(order, &mut s.seen, times, &mut s.executions);
+                let filled = |e: &ExecutionEvent| matches!(e, ExecutionEvent::Filled(_));
+                if let (LimitDay::Unsure, Some(v)) = (s.limit, &mut self.volume)
+                    && s.executions[before..].iter().any(filled)
+                {
+                    v.note_unsure_limit();
+                }
             }
         }
         let mut waits = waits.into_iter();
@@ -1083,6 +1100,12 @@ impl SimBroker {
         if allowed < wanted || self.ahead.same_share {
             return true;
         }
+        let instrument = &order.order.instrument;
+        let day = session_day(instrument, priced.ts_ns);
+        let size = order.cost_model.size.as_ref();
+        if size.is_some_and(|size| size.may_be_locked(instrument, day, side)) {
+            return true;
+        }
         if self.ahead.reserved > Decimal::ZERO {
             // How much cash the buys before it leave is known only when they are booked.
             let at_ns = paid_at(priced.opened_ns, order, priced.got_ns);
@@ -1140,11 +1163,40 @@ impl SimBroker {
         };
         let taken = by.map(|by| volume_key(by, &MarketEvent::Bar(bar.clone())));
         let taken = taken.map_or(Decimal::ZERO, |of| size.taken_of(of));
-        if size.begin(&mut seen) {
+        let side = order.order.side;
+        let limit = size.limit_day(bar);
+        if limit.stops(side) {
+            let keep = self.meet_locked(order, &MarketEvent::Bar(seen), (now_ns, opened_ns), out);
+            let limit = match side {
+                Side::Buy => "upper limit, where nobody sold",
+                Side::Sell => "lower limit, where nobody bought",
+            };
+            self.notes.push(format!(
+                "the order for {} {instrument} did not fill: the share was locked at its {limit}. {}",
+                wanted.as_decimal().normalize(),
+                if keep {
+                    "The order goes on at the next open"
+                } else {
+                    "The order was cancelled"
+                }
+            ));
+            if !keep {
+                return false;
+            }
+        } else if size.begin(&mut seen) {
             seen.volume = (seen.volume - taken).max(Decimal::ZERO);
             let allowed = seen.volume;
             let times = (now_ns, opened_ns);
+            let before = out.len();
             let keep = self.meet(order, &mut MarketEvent::Bar(seen), times, out);
+            let filled = |e: &ExecutionEvent| matches!(e, ExecutionEvent::Filled(_));
+            if limit == LimitDay::Unsure && out[before..].iter().any(filled) {
+                self.notes.push(format!(
+                    "the order for {} {instrument} filled on a day with one price only. The day before is missing \
+                     or was a holiday, so it is not known whether the share was locked at its price limit",
+                    wanted.as_decimal().normalize()
+                ));
+            }
             let of_what = match by {
                 Some(LimitedBy::Day) => "that day",
                 Some(LimitedBy::Week) => "that week",
@@ -1341,6 +1393,40 @@ impl SimBroker {
             });
             w.order.tif != TimeInForce::Day || last_day >= today
         });
+    }
+
+    /// [`Self::meet`] on a day on which the share is locked at its price limit and nobody takes the other side of
+    /// the order. It is treated like one that finds the volume used up: a buy ends, and a sale goes on.
+    fn meet_locked(
+        &mut self,
+        order: &mut WaitingOrder,
+        seen: &MarketEvent,
+        times: (i64, Option<i64>),
+        out: &mut Vec<ExecutionEvent>,
+    ) -> bool {
+        let mut nothing = seen.clone();
+        if let MarketEvent::Bar(bar) = &mut nothing {
+            bar.volume = Decimal::ZERO;
+        }
+        let (order_type, qty) = (order.order.order_type, order.order.qty);
+        // A price that the order does not accept would not have filled it anyway.
+        if !matches!(
+            self.match_seen(order, order_type, qty, &mut nothing.clone()),
+            Ok(Match::Fill { .. })
+        ) {
+            return self.meet(order, &mut nothing, times, out);
+        }
+        if let Some(volume) = &mut self.volume {
+            volume.note_locked(&order.order, &order.venue_order_id, first_price_ts_ns(seen));
+        }
+        if self.rest_waits(order) {
+            order.order.order_type = once_reached(order_type);
+            return true;
+        }
+        out.push(ExecutionEvent::Cancelled {
+            client_order_id: order.order.client_order_id.clone(),
+        });
+        false
     }
 
     /// Match a waiting order against `seen`. Returns whether it goes on waiting.

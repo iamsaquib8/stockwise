@@ -766,6 +766,7 @@ pub fn all_tools() -> Vec<Tool> {
                     "dividends": { "type": "string", "enum": ["on", "off"], "description": "Count dividends of shares. Off gives the price return alone. Default: on." },
                     "slippage": { "type": "string", "enum": ["square-root", "fixed"], "description": "square-root costs more for larger orders and limits them to max_volume. fixed costs the same for any size and fills every order whole. Default: square-root." },
                     "max_volume": { "type": "string", "description": "Largest share of a bar's volume that orders may fill, such as 5%. Not with fixed slippage. Default: 10%." },
+                    "price_limits": { "type": "string", "enum": ["on", "off"], "description": "Leave orders unfilled on days when an Indian share was locked at its price limit. Default: on." },
                     "cpcv": { "type": "boolean", "description": "Cross-validate nearby parameter sets (CPCV) and report the probability of overfitting and deflated Sharpe. Needs a long history; use an earlier `from`. Default: false." },
                     "monte_carlo": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional deterministic bootstrap Monte Carlo iteration count." }
                 }),
@@ -864,6 +865,17 @@ pub(crate) fn required_str<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::invalid(format!("missing or invalid string parameter `{key}`")))
+}
+
+/// A parameter that is "on" or "off". Without it, it is on.
+fn is_on(args: &Map<String, Value>, name: &str) -> Result<bool, ToolError> {
+    match args.get(name).map(Value::as_str) {
+        None | Some(Some("on")) => Ok(true),
+        Some(Some("off")) => Ok(false),
+        Some(_) => Err(ToolError::invalid(format!(
+            "parameter `{name}` must be \"on\" or \"off\""
+        ))),
+    }
 }
 
 pub(crate) fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -1609,22 +1621,15 @@ async fn tool_run_backtest(
         })
         .transpose()?;
     let cpcv = crate::cpcv::requested(args)?;
-    let count_dividends = match args.get("dividends").map(|v| v.as_str()) {
-        None | Some(Some("on")) => true,
-        Some(Some("off")) => false,
-        Some(_) => {
-            return Err(ToolError::invalid(
-                "parameter `dividends` must be \"on\" or \"off\"",
-            ));
-        }
-    };
+    let count_dividends = is_on(args, "dividends")?;
 
     let fill_model = FillModel::from_options(
         optional_str(args, "slippage"),
         optional_str(args, "max_volume"),
         FillTiming::default(),
     )
-    .map_err(plain)?;
+    .map_err(plain)?
+    .with_price_limits(is_on(args, "price_limits")?);
 
     let initial_cash = parse_positive_decimal(initial_cash_raw, "initial_cash")?;
     let order_qty = Qty::new(parse_positive_decimal(qty_raw, "qty")?);
