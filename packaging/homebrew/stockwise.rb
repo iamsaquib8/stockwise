@@ -1,6 +1,6 @@
 #: Template for Formula/stockwise.rb in iamsaquib8/homebrew-tap. packaging/render.sh
 #: fills the @PLACEHOLDERS@ from a release's .sha256 files and drops these #: lines;
-#: the `homebrew` job in .github/workflows/release.yml pushes the result on each tag.
+#: the `homebrew` job in .github/workflows/release.yml pushes the result on each release tag.
 class Stockwise < Formula
   desc "Trading engine with live quotes, backtests, paper trading and MCP server"
   homepage "https://github.com/iamsaquib8/stockwise"
