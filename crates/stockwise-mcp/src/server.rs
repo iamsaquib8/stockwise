@@ -2047,7 +2047,7 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
     let outcome = orders::preview(ctx, &order, &notes).await?;
     let (qty, currency) = (order.qty.as_decimal(), outcome.currency);
     let price = order.limit.unwrap_or(outcome.reference_price);
-    let costs = order.cost_model.estimate_order(
+    let costs = outcome.cost_model.estimate_order(
         order.side,
         price,
         order.qty,

@@ -22,7 +22,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_types::{
-    Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
+    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
     Position, Price, Qty, RiskLimits, Side, SplitRatio, private_fs,
 };
 
@@ -796,10 +796,11 @@ fn row_to_waiting(
         },
     };
     let placed_ns = row.get(7)?;
-    let cost_model = match cost_model {
+    let cost_model: CostModel = match cost_model {
         Some(raw) => serde_json::from_str(&raw)?,
         None => CostModel::for_instrument(&instrument),
     };
+    let charged = cost_model.size.as_ref().and_then(|size| size.charged);
     // An older program on the same file never ends its `Day` orders: they count from their placing.
     let first_day = row
         .get::<_, Option<i64>>(11)?
@@ -812,6 +813,7 @@ fn row_to_waiting(
             order_type: serde_json::from_str(&text(5)?)?,
             tif: serde_json::from_str(&text(6)?)?,
             placed_ns,
+            by_volume: None,
             instrument,
         },
         venue_order_id: text(1)?,
@@ -822,7 +824,7 @@ fn row_to_waiting(
         first_day,
         limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
         closes_only: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
-        charged: None,
+        charged,
     };
     Ok((waiting, incomplete))
 }
@@ -852,7 +854,14 @@ fn insert_order(
 }
 
 /// Save the parts of a waiting order that can change, or that [`insert_order`] leaves out.
+///
+/// The size of an order and how far it is are saved in its cost model. A StockWise that does not know them
+/// passes over them and fills the order as it always did.
 pub(crate) fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), EngineError> {
+    let mut cost_model = waiting.cost_model.clone();
+    if let Some(size) = &mut cost_model.size {
+        size.charged = waiting.charged;
+    }
     conn.execute(
         "UPDATE orders SET qty = ?2, order_type = ?3, currency = ?4, cost_model = ?5,
                 eligible_ns = ?6, first_day = ?7, limits_checked = ?8, closes_only = ?9
@@ -862,7 +871,7 @@ pub(crate) fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Resul
             waiting.order.qty.as_decimal().to_string(),
             serde_json::to_string(&waiting.order.order_type)?,
             encode_currency(waiting.currency),
-            serde_json::to_string(&waiting.cost_model)?,
+            serde_json::to_string(&cost_model)?,
             waiting.eligible_ns,
             waiting.first_day,
             waiting.limits_checked,
@@ -1082,6 +1091,8 @@ pub struct PaperBackplane {
     known_split: Option<(InstrumentId, Option<(i64, SplitRatio)>)>,
     /// See [`Self::format_change`].
     format_change: Option<String>,
+    /// See [`Self::take_size_notes`].
+    size_notes: Vec<String>,
 }
 
 /// What changes when a database file is written: its change counter, size and time.
@@ -1231,6 +1242,7 @@ impl PaperBackplane {
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change,
+            size_notes: Vec::new(),
         };
         backplane.reload_ledger()?;
         Ok(backplane)
@@ -1268,6 +1280,7 @@ impl PaperBackplane {
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change: None,
+            size_notes: Vec::new(),
         })
     }
 
@@ -1301,6 +1314,7 @@ impl PaperBackplane {
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change: None,
+            size_notes: Vec::new(),
         };
         look.reload_ledger()?;
         Ok(Some(look))
@@ -1744,6 +1758,28 @@ impl PaperBackplane {
         self.meet_market(prices, limits, marks, now_ns, SimBroker::on_prices)
     }
 
+    /// Show finished bars that are not the newest prices to the orders that the volume limits, see
+    /// [`crate::OrderSize`]: minutes of the running day, or the day itself once it is over.
+    ///
+    /// With `exits_only` only those see them that can do no more than reduce a position.
+    pub fn on_volume(
+        &mut self,
+        bars: impl IntoIterator<Item = Bar>,
+        exits_only: bool,
+        limits: &RiskLimits,
+        marks: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        let bars = bars.into_iter().map(|bar| MarketEvent::Bar(bar).into());
+        let show = |sim: &mut SimBroker, bars: &[NewPrice], _| sim.count_volume(bars, exits_only);
+        self.meet_market(bars.collect(), limits, marks, now_ns, show)
+    }
+
+    /// What the volume did to orders since the last call, for the user.
+    pub fn take_size_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.size_notes)
+    }
+
     fn meet_market(
         &mut self,
         prices: Vec<NewPrice>,
@@ -1787,14 +1823,7 @@ impl PaperBackplane {
             let (mut out, mut stay) = (Vec::new(), Vec::new());
             // One at a time: after a fill, the next may no longer be an exit.
             for waiting in std::mem::take(&mut sim.waiting) {
-                let order = &waiting.order;
-                let held = sim.ledger.position(&order.instrument);
-                // The fill of one marked `closes_only` is cut to what is held.
-                let exit = order.instrument == *event.instrument()
-                    && (waiting.closes_only
-                        || held
-                            .is_some_and(|p| order.qty.as_decimal() <= p.closable_qty(order.side)));
-                if exit {
+                if waiting.order.instrument == *event.instrument() && sim.is_exit(&waiting) {
                     sim.waiting = vec![waiting];
                     out.extend(sim.on_market(event, now_ns));
                     stay.append(&mut sim.waiting);
@@ -1834,7 +1863,7 @@ impl PaperBackplane {
     /// Orders waiting for a price, in the order they were placed.
     pub fn open_orders(&self) -> Result<Vec<OpenOrder>, EngineError> {
         let waiting = load_waiting_from_conn(&self.conn, &self.ledger)?;
-        Ok(waiting.into_iter().map(|(w, _)| w.order).collect())
+        Ok(waiting.into_iter().map(|(w, _)| w.shown()).collect())
     }
 
     /// Load the stored state into a [`SimBroker`], run `action` on it and save what changed.
@@ -2074,6 +2103,7 @@ impl PaperBackplane {
                 order_type: *order_type,
                 tif: *tif,
                 placed_ns: now_ns,
+                by_volume: None,
             };
             insert_order(&tx, &order, &format!("paper-{}", sim.venue_seq), status)?;
         }
@@ -2118,6 +2148,7 @@ impl PaperBackplane {
             announce_orders(&told, &before, submitted, &sim.waiting);
             announce_daily_loss(&sim, operation.limits.max_daily_loss, day);
         }
+        self.size_notes.append(&mut sim.notes);
         self.fill_seq = sim.venue_seq;
         self.clock_in_doubt = doubt != Doubt::None;
         self.ledger = std::mem::take(&mut sim.ledger);

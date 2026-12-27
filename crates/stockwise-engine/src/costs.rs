@@ -1,8 +1,10 @@
 //! Pure-`Decimal` trading cost models, statutory charge presets, and slippage.
 
+use crate::volume::OrderSize;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use stockwise_types::{Currency, InstrumentId, Money, Price, Qty, Side};
 
 /// Name of [`CostModel::uk_shares`].
@@ -124,6 +126,10 @@ pub struct CostEstimate {
     pub fill_price: Decimal,
     /// Slippage cost against the reference price (zero for limit orders).
     pub slippage: Decimal,
+    /// The part of `slippage` that comes from the size of the order. `None` when it is not known how
+    /// much is traded, and for limit orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_cost: Option<Decimal>,
     /// Itemised, unrounded charges for this order.
     pub charges: Charges,
     /// Total charges for this order, rounded as they are on a fill.
@@ -166,6 +172,10 @@ pub struct CostModel {
     pub dp_small_sale: Option<SmallSale>,
     /// Adverse execution slippage in basis points (`1 bp = 0.01%`).
     pub slippage_bps: Decimal,
+    /// What the size of a paper order adds to the slippage. `None` when size does not count or cannot be
+    /// judged; a backtest has [`crate::FillModel`] for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<OrderSize>,
 }
 
 /// Whose charges a trade pays: the `charges` setting. Every order and backtest asks this for its
@@ -303,6 +313,7 @@ impl CostModel {
             dp_per_sell: Decimal::ZERO,
             dp_small_sale: None,
             slippage_bps: Decimal::ZERO,
+            size: None,
         }
     }
 
@@ -325,6 +336,7 @@ impl CostModel {
             dp_per_sell: dec!(15.93),
             dp_small_sale: None,
             slippage_bps: dec!(5),
+            size: None,
         }
     }
 
@@ -503,6 +515,19 @@ impl CostModel {
         (default == Self::in_delivery()).then(Self::in_intraday)
     }
 
+    /// The model with the slippage that a market order for `qty` pays, its size included.
+    #[must_use]
+    pub fn for_size(&self, qty: Qty) -> Cow<'_, Self> {
+        match &self.size {
+            None => Cow::Borrowed(self),
+            Some(size) => Cow::Owned(Self {
+                slippage_bps: self.slippage_bps + size.impact_bps(qty),
+                size: None,
+                ..self.clone()
+            }),
+        }
+    }
+
     /// Whether these are the charges of an Indian intraday trade.
     #[must_use]
     pub fn is_intraday(&self) -> bool {
@@ -659,7 +684,7 @@ impl CostModel {
             return None;
         }
         let fill = if is_market {
-            self.try_fill_price(side, price)?
+            self.for_size(qty).try_fill_price(side, price)?
         } else {
             price
         };
@@ -669,6 +694,14 @@ impl CostModel {
             .checked_sub(price.as_decimal())?
             .abs()
             .checked_mul(q)?;
+        let size_cost = match self.size.as_ref().filter(|_| is_market) {
+            None => None,
+            Some(_) => {
+                let small = self.try_fill_price(side, price)?;
+                let added = fill_price.checked_sub(small.as_decimal())?.abs();
+                Some(added.checked_mul(q)?.normalize())
+            }
+        };
         let exit_side = match side {
             Side::Buy => Side::Sell,
             Side::Sell => Side::Buy,
@@ -723,6 +756,7 @@ impl CostModel {
             currency,
             fill_price: fill_price.normalize(),
             slippage: slippage.normalize(),
+            size_cost,
             charges: self.checked_charges(side, turnover)?,
             fees,
             exit_fees,
@@ -760,6 +794,41 @@ impl CostModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_estimate_names_what_the_size_adds_to_a_market_order_only() {
+        let bar = |close: Decimal| stockwise_types::Bar {
+            instrument: "AAPL".parse().unwrap(),
+            open_ts_ns: 0,
+            close_ts_ns: 1,
+            open: Price::try_new(dec!(100)).unwrap(),
+            high: Price::try_new(close).unwrap(),
+            low: Price::try_new(dec!(100)).unwrap(),
+            close: Price::try_new(close).unwrap(),
+            volume: dec!(10000),
+        };
+        // One day that moved 2%. 400 of 10,000 shares are 4%, and the root of that is 0.2.
+        let model = CostModel {
+            size: OrderSize::from_bars(&[bar(dec!(102))]),
+            ..CostModel::us_zero()
+        };
+        let estimate = |model: &CostModel, market| {
+            let (price, qty) = (Price::try_new(dec!(100)).unwrap(), Qty::new(dec!(400)));
+            model
+                .estimate_order(Side::Buy, price, qty, Currency::USD, market)
+                .unwrap()
+        };
+        let sized = estimate(&model, true);
+        assert_eq!(sized.fill_price, dec!(100.45));
+        assert_eq!(
+            (sized.slippage, sized.size_cost),
+            (dec!(180), Some(dec!(160)))
+        );
+        let limit = estimate(&model, false);
+        assert_eq!((limit.slippage, limit.size_cost), (dec!(0), None));
+        let unknown = estimate(&CostModel::us_zero(), true);
+        assert_eq!((unknown.slippage, unknown.size_cost), (dec!(20), None));
+    }
 
     #[test]
     fn the_most_a_budget_buys_counts_charges_and_rebates_and_never_panics() {
