@@ -224,6 +224,36 @@ more than the market did, whatever they knew. The strategy hears of its fill onl
 - No bar so far had any, as for currencies: the volume is not known. Orders fill whole at the fixed
   slippage, and the report names the symbols.
 
+## Selling short
+
+A [short strategy](backtesting.md#selling-short) pays for borrowed shares at the open of each session, before any
+order fills:
+
+```text
+shares owed x close before x borrow_rate / 365 x nights since then
+```
+
+- On weekly bars the nights inside a week are charged at its close, on the price of that close.
+- A weekend is three nights. The day of the sale and that of the purchase cost nothing by themselves.
+- 100 shares at 50 with a rate of 3.65% cost 0.50 a night.
+- Dividends are charged on the ex-date for the shares owed over the close before.
+
+**Security.** With each sale, the shares owed at that day's open, slippage and charges paid, can be worth at most
+as much as the account. Brokers in the US ask for less at the start, half of the value on top of the proceeds
+([Regulation T](https://www.law.cornell.edu/cfr/text/12/220.12)). Here a
+short strategy uses no borrowed money, as a strategy that buys does not.
+
+**When it ends.** At each close:
+
+```text
+buy everything back from the next open on if  account value < 30% x value of the shares owed
+```
+
+The [volume limit](backtesting.md#large-orders) counts for these purchases too, so they can take several bars.
+
+30% is the least that [FINRA rule 4210](https://www.finra.org/rules-guidance/rulebooks/finra-rules/4210) lets a US
+broker ask for most shares. For shares under 16.67 it is more, which is not counted.
+
 ## Today's loss
 
 `max_daily_loss` is compared with the account's value now less its value when the UTC day began, in

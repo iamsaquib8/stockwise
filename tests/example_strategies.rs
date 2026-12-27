@@ -21,7 +21,9 @@ fn every_example_strategy_loads() {
                     // Baskets take their symbols from the command line, and the commands load the prices
                     // of other symbols that rules look at.
                     .and_then(|spec| {
+                        // One sells short, which only a backtest does.
                         spec.with_symbols(&symbols)
+                            .for_backtest()
                             .with_references(Vec::new())
                             .build()
                     });

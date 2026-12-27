@@ -26,11 +26,13 @@ use stockwise_engine::{
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
 use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
+use stockwise_venues::feeds::massive;
 use stockwise_venues::frames::Known;
 use stockwise_venues::history::{saved_dividends, unofficial_text};
 use stockwise_venues::{
-    BrokerQuotes, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, TimeFrame, VenueError,
-    build_venue_catalog, ensure_supported, open_execution_venue, session, venue_account_key,
+    Backup, BrokerQuotes, Instead, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, TimeFrame,
+    VenueError, build_venue_catalog, ensure_supported, open_execution_venue, session,
+    venue_account_key,
 };
 
 pub(super) fn default_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
@@ -466,8 +468,9 @@ fn load_strategies(
                 .with_size(size)
                 .with_context(|| format!("cannot use `--size {size}`"))?;
         }
-        spec = spec.with_symbols(ids);
-        spec.check_limits(risk)
+        spec = spec.with_symbols(ids).for_backtest();
+        spec.check_symbols()
+            .and_then(|()| spec.check_limits(risk))
             .and_then(|()| spec.reference_symbols())
             .with_context(|| format!("failed to load strategy `{name}`"))?;
         if specs.iter().any(|s| s.name.trim() == spec.name.trim()) {
@@ -544,8 +547,9 @@ async fn backtest(
     let warmups = specs.iter().map(TomlStrategySpec::warmup_bars);
     let warmup = warmups.max().unwrap_or(0);
     let lead_ns = frame.lead_ns(lead_bars(warmup));
-    let router = KeylessRouter::new()?;
+    let router = KeylessRouter::new()?.with_backup(Backup::new(vault.root()));
     let mut events = Vec::new();
+    let mut instead: Vec<Instead> = Vec::new();
     let mut missing_days = Vec::new();
     let mut unofficial_closes = Vec::new();
     let mut not_adjusted = Vec::new();
@@ -571,7 +575,9 @@ async fn backtest(
                 lead_ns,
             )
             .await;
-            symbols::suggest(id, loaded).await?
+            let loaded = symbols::suggest(id, loaded).await?;
+            instead.extend(loaded.instead);
+            (loaded.bars, loaded.unofficial)
         };
         unofficial_closes.extend(unofficial);
         if let Err(why) = frame.check_history(id, &bars, from_ns, warmup) {
@@ -597,6 +603,12 @@ async fn backtest(
     // Again, now that the price feed has named the currencies the symbols leave open.
     let (base_cost_model, base_currency) =
         one_market(&ids, cfg)?.context("the currency of the symbols is not known")?;
+    // Each share has the dividends of the source of its prices.
+    let vault_of = |id: &InstrumentId| {
+        let took_over = instead.iter().any(|i| i.symbol == id.to_string());
+        let backup = router.backup();
+        backup.map_or(&vault, |backup| backup.vault_of(&vault, took_over))
+    };
     // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit other files.
     let has_dividends = query.no_dividends().is_none();
     let mut dividends =
@@ -610,7 +622,7 @@ async fn backtest(
     let (earlier, events) = split_warmup(events, first_ns, warmup);
     if dividends.counted {
         for id in &ids {
-            let (known, complete) = saved_dividends(&vault, id, kind, &bars_of(id, &events))?;
+            let (known, complete) = saved_dividends(vault_of(id), id, kind, &bars_of(id, &events))?;
             dividends.add(id, known, complete);
         }
     }
@@ -656,6 +668,9 @@ async fn backtest(
         for bar in &unofficial_closes {
             eprintln!("note: {}", unofficial_text(bar));
         }
+        for one in &instead {
+            eprintln!("note: {}", one.text());
+        }
     }
     let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
     let mut outputs = Vec::with_capacity(specs.len());
@@ -663,7 +678,8 @@ async fn backtest(
         let ground = (&earlier[..], &events[..], &replay_cfg);
         let mut output = test_strategy(spec, name, ground, args, index.clone())?;
         output.symbol = symbols.join(",");
-        output.source = report::source_name(query, &ids);
+        output.source = report::source_name(query, &ids, &instead);
+        output.instead.clone_from(&instead);
         output.last_bar = report::last_bar(frame, &events);
         output.missing_days.clone_from(&missing_days);
         output.unofficial_closes.clone_from(&unofficial_closes);
@@ -671,7 +687,10 @@ async fn backtest(
         output.assessment.warnings.extend(about);
         outputs.push(output);
     }
-    let run = |spec| report::Run::new(args, ids, spec, replay_cfg.clone(), frame, &events);
+    let run = |spec: TomlStrategySpec| -> Result<_> {
+        let config = spec.config(&replay_cfg)?;
+        Ok(report::Run::new(args, ids, spec, config, frame, &events))
+    };
     if !args.others.is_empty() {
         let cv = if args.cpcv {
             let tried = run_cpcv_all(&specs, &earlier, &events, &replay_cfg);
@@ -680,10 +699,10 @@ async fn backtest(
             None
         };
         let comparison = Comparison::new(outputs, warmup.saturating_sub(ready), cv);
-        return compare::emit(&comparison, &run(specs.swap_remove(0)), format);
+        return compare::emit(&comparison, &run(specs.swap_remove(0))?, format);
     }
     let (output, spec) = (outputs.swap_remove(0), specs.swap_remove(0));
-    let run = run(spec);
+    let run = run(spec)?;
     report::emit(&output, &run, format)?;
     let now = chrono::Utc::now().timestamp();
     last_test::save(&last_test::path(), &output, &run, now);
@@ -700,6 +719,7 @@ fn test_strategy(
     index: Result<Vec<Bar>, String>,
 ) -> Result<BacktestOutput> {
     let alone = args.others.is_empty();
+    let replay_cfg = &spec.config(replay_cfg)?;
     let mut strat = spec
         .build_warm(earlier, replay_cfg.initial_cash)
         .with_context(|| format!("failed to load strategy `{name}`"))?;
@@ -770,6 +790,7 @@ fn test_strategy(
         symbol: String::new(),
         symbols_file: args.query.file.as_ref().map(|f| f.name().to_string()),
         source: String::new(),
+        instead: Vec::new(),
         last_bar: String::new(),
         missing_days: Vec::new(),
         unofficial_closes: Vec::new(),
@@ -790,11 +811,12 @@ pub fn run_venue_login(
 ) -> Result<()> {
     let id = venue_id.trim().to_ascii_lowercase();
     let catalog = build_venue_catalog();
-    let meta = catalog
-        .iter()
-        .find(|m| m.id == id)
-        .with_context(|| format!("unknown venue `{venue_id}`"))?;
-    if !meta.requires_auth {
+    // Not a venue of the catalog, which the MCP server lists: AI apps have nothing to do with it.
+    let meta = catalog.iter().find(|m| m.id == id);
+    if meta.is_none() && id != massive::ID {
+        bail!("unknown venue `{venue_id}`");
+    }
+    if meta.is_some_and(|m| !m.requires_auth) {
         println!("venue `{id}` is keyless and requires no login credentials.");
         return Ok(());
     }
@@ -824,7 +846,16 @@ pub fn run_venue_login(
         None => trimmed,
     };
     // Validate venue-specific credential schema offline before overwriting OS keyring.
-    if meta.supports_execution || openalgo_url.is_some() {
+    if id == massive::ID {
+        let mem = stockwise_venues::MemoryKeyring::new();
+        mem.set(&venue_account_key(&id), trimmed)?;
+        let read: stockwise_venues::MassiveCredentials =
+            stockwise_venues::load_credentials(&id, &mem)?;
+        if !read.api_key.is_real() {
+            bail_invalid!("credentials must be a JSON object such as {{\"api_key\": \"...\"}}");
+        }
+    }
+    if let Some(meta) = meta.filter(|m| m.supports_execution || openalgo_url.is_some()) {
         let mem = stockwise_venues::MemoryKeyring::new();
         mem.set(&venue_account_key(&id), trimmed)?;
         open_execution_venue(&id, &mem, meta.supports_paper)
@@ -854,6 +885,13 @@ pub async fn run_venue_test(
                 Err(e) => (false, format!("probe failed: {e}")),
             }
         }
+        massive::ID => match Backup::new(&paper::vault_dir()).check().await {
+            Ok((day, close)) => (
+                true,
+                format!("authenticated `massive`: AAPL closed at {close} on {day}"),
+            ),
+            Err(e) => (false, format!("{e}")),
+        },
         "openalgo" => return super::openalgo::test(config, format).await,
         "coinbase" => {
             let sym: InstrumentId = "COINBASE:BTC-USD".parse()?;

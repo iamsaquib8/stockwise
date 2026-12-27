@@ -9,7 +9,8 @@ stockwise backtest sma-cross --symbols AAPL
 
 ## Built-in strategies
 
-All three are long only. A buy takes the strategy's size. A sell closes the whole position.
+By name, all three only buy first and sell later. A buy takes the strategy's size. A sell closes the whole
+position. A strategy file can turn them around, see [selling short](#selling-short).
 
 | Name | Buys when | Sells when | Defaults |
 |---|---|---|---|
@@ -44,6 +45,7 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `trailing_stop_pct` | all but baskets | Sell when a close is this far below the highest close since entry |
 | `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
 | `exit_after_bars` | all but baskets | Sell after the shares were held for this many bars, such as `10` |
+| `side`, `borrow_rate` | all but baskets | `side = "short"` [sells short](#selling-short), at this cost for a year |
 
 With both stops, the tighter one wins. `exit_after_bars` counts the finished bars of that symbol, from the
 one the shares were bought on, and sells at the next open. Whichever exit comes first sells everything. If
@@ -123,6 +125,48 @@ stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS
   for it too.
 - `run` waits up to an hour after the close when the other symbol's bar is late: 20 seconds for minute bars, half an
   hour for bars of 5 minutes to an hour, and two days for weekly ones. Then it decides with the bar before and says so.
+
+### Selling short
+
+A strategy that sells short borrows shares, sells them, and buys them back later. It gains when the price
+falls. This works in backtests only.
+
+```toml
+name = "short_trend"
+kind = "sma_cross"
+fast = 20
+slow = 50
+size = "25%"
+side = "short"
+borrow_rate = "3%"            # what borrowing costs in a year, a string
+trailing_stop_pct = "10"      # optional
+```
+
+- **Signals are turned around.** `sma_cross` sells short when the fast average crosses below the slow one and
+  buys back when it crosses above. `rsi_reversion` and `breakout` work the same way. With `rules`, `entry` and
+  `filter` say when to sell short, and `exit` when to buy back.
+- **Stops are turned around too.** A trailing stop is above the lowest close since the sale. `exit_after_bars`
+  counts as before.
+- **`borrow_rate` is required**, because no rate fits all shares. Large US companies often cost less than 1% a
+  year. A share that many want to sell short can cost 50% and more. Your broker shows it.
+- **You pay the dividends** of the shares you owe.
+- **The account has to cover it.** All shares owed together can be worth at most what the account is worth when
+  they are sold. The money of the sale is security and pays for nothing else.
+- **A large rise ends it.** When the account is worth less than 30% of the shares it owes at a close, everything is
+  bought back, from the next open on. When little is traded that takes several bars, and what is left is still
+  owed. A jump can still cost more than the account has. The result is then below
+  -100%, as it would be for you. Sharpe, Sortino and the drawdown count no changes below zero, and `--monte-carlo`
+  ends at -100%.
+- **Every [bar size](#bar-sizes) works.** Borrowing goes by nights and not by bars: a week costs seven, and the hours of
+  one day cost nothing. The account is judged at each close, so on weekly bars only once a week. A broker would act
+  much sooner, so use daily or shorter bars to see how risky such a strategy is.
+- **`--fill close` is refused** for these strategies.
+- **Not for Indian shares.** In the ordinary cash market a short sale has to be closed on the same day, so such
+  a test would show something that nobody can do. It is refused.
+
+The [formulas](methodology.md#selling-short) are in the methodology. The report shows the cost of borrowing and
+how often the account was forced to buy back. Buy and hold still means buying: in a rising market a short
+strategy is behind it by design. **Timing** compares it with being short by the same average amount all the time.
 
 ### Baskets
 
@@ -392,7 +436,11 @@ differences between `run` and a backtest did to your own strategy, use
 - **Paper positions follow splits only as well as Yahoo names them.** A spin-off changes nothing, and
   when Yahoo names no ratio StockWise only [says so](paper.md#splits-and-bonus-issues). No cash is paid for
   fractions of a share.
-- **Strategies do not sell short** and are long only. `order sell` can.
+- **Strategies sell short in backtests only.** `run`, signals and alerts refuse such a file, because the paper
+  account knows neither the cost of borrowing nor when a broker would end it. `order sell` can sell short, without
+  those costs. Not known in a backtest: whether the shares could be borrowed at all, rates that change, a lender
+  who wants them back, a ban on short sales, and interest on the money of the sale. A broker may also ask for more
+  security than 30%. The account is checked at each close, not during the day.
 - **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.
   `order` and `backtest` work.
 - **Local taxes are charged only for India and the UK.** Those of other countries, such as France, are not.

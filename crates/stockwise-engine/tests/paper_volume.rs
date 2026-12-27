@@ -1162,3 +1162,34 @@ fn two_exits_never_sell_more_than_the_account_holds() {
         }
     }
 }
+
+/// Shares sold short by hand: a purchase that gives them back is an exit, and one of more shares is not.
+#[test]
+fn a_purchase_that_only_covers_a_short_sale_is_an_exit() {
+    for (qty, left) in [(100, 0), (150, 0), (151, -150)] {
+        let (usd, none, costs) = (Currency::USD, BTreeMap::new(), CostModel::none());
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper.deposit(Money::new(dec!(100_000), usd)).unwrap();
+        let sale = market("short", "AAPL", Sell, 150);
+        let done = paper.execute_order(&sale, px(dec!(100)), usd, &costs, &risk());
+        assert!(matches!(done.unwrap(), ExecutionEvent::Filled(_)));
+        for (n, qty) in [qty, 150 - qty]
+            .into_iter()
+            .filter(|qty| *qty > 0)
+            .enumerate()
+        {
+            let buy = market(&format!("run-{n}-a-1"), "AAPL", Buy, qty);
+            let price = px(dec!(100));
+            let sent =
+                paper.submit_for_next_price(&buy, price, usd, &costs, &risk(), &none, open_ns(0));
+            assert!(matches!(sent.unwrap(), ExecutionEvent::Accepted { .. }));
+        }
+        let price = NewPrice::from(MarketEvent::Bar(quiet_at("AAPL", 1, 100).whole));
+        paper
+            .on_price_for_exits(&price, &risk(), &none, open_ns(30))
+            .unwrap();
+        let held = paper.ledger().position(&inst("AAPL"));
+        let net = held.map_or(Decimal::ZERO, |p| p.net_qty());
+        assert_eq!(net, Decimal::from(left), "{qty}");
+    }
+}

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use stockwise_engine::benchmark::CHOSEN_TODAY;
 use stockwise_engine::insights::{Curve, TestFact};
 use stockwise_types::private_fs;
+use stockwise_venues::backup::NOT_KEPT;
 
 const MAX_POINTS: usize = 200;
 
@@ -15,8 +16,13 @@ pub(super) fn path() -> PathBuf {
     paper::db_path().with_file_name("last-backtest.json")
 }
 
-/// Keep `output` for later. A backtest must not fail because of this, so a problem is a warning.
+/// Keep `output` for later. A backtest must not fail because of this, so a problem is a warning. One with
+/// prices of Massive is not kept: its curves can give them away.
 pub(super) fn save(path: &Path, output: &BacktestOutput, run: &Run, now: i64) {
+    if !output.instead.is_empty() {
+        eprintln!("note: this backtest is not kept for the dashboard, {NOT_KEPT}");
+        return;
+    }
     let saved = serde_json::to_vec(&fact(output, run, now))
         .map_err(std::io::Error::from)
         .and_then(|body| {
