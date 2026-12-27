@@ -22,8 +22,14 @@ fn days(tenth: [i64; 4]) -> Vec<Bar> {
     bars
 }
 
-/// Ten shares, bought on the sixth day, and a stop at 90 placed that evening.
-fn account(db: &Db, bars: &[Bar]) {
+fn stop() -> OrderType {
+    OrderType::Stop {
+        trigger: px(dec!(90)),
+    }
+}
+
+/// Ten shares, bought on the sixth day, and an order to sell them placed that evening.
+fn account(db: &Db, bars: &[Bar], sale: OrderType) {
     let (free, marks) = (
         CostModel::none(),
         BTreeMap::from([(inst(AAPL), px(dec!(100)))]),
@@ -32,15 +38,9 @@ fn account(db: &Db, bars: &[Bar]) {
     paper
         .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
         .unwrap();
-    let trigger = px(dec!(90));
     for (id, side, order_type, at_ns) in [
         ("cli-1", Side::Buy, OrderType::Market, bars[5].open_ts_ns),
-        (
-            "cli-2",
-            Side::Sell,
-            OrderType::Stop { trigger },
-            after(bars, 5),
-        ),
+        ("cli-2", Side::Sell, sale, after(bars, 5)),
     ] {
         let order = OrderIntent::Submit {
             client_order_id: id.into(),
@@ -73,7 +73,7 @@ fn account(db: &Db, bars: &[Bar]) {
 async fn sold(tag: &str, tenth: [i64; 4], once: bool) -> (Price, usize) {
     let bars = days(tenth);
     let db = Db::new(&format!("stop-{tag}-{once}"));
-    account(&db, &bars);
+    account(&db, &bars, stop());
     let mut session = Session1::daily(&bars);
     if once {
         let nights: Vec<_> = (6..14).map(|n| after(&bars, n)).collect();
@@ -114,7 +114,7 @@ async fn a_stop_that_is_not_reached_waits_in_both() {
     for once in [false, true] {
         let bars = days([100, 101, 91, 95]);
         let db = Db::new(&format!("stop-waits-{once}"));
-        account(&db, &bars);
+        account(&db, &bars, stop());
         let mut session = Session1::daily(&bars);
         if once {
             let nights: Vec<_> = (6..14).map(|n| after(&bars, n)).collect();
@@ -134,7 +134,7 @@ async fn a_stop_reached_on_a_day_with_little_volume_sells_everything() {
         let mut bars = days([100, 101, 80, 82]);
         bars[10].volume = dec!(3);
         let db = Db::new(&format!("stop-volume-{once}"));
-        account(&db, &bars);
+        account(&db, &bars, stop());
         let mut session = Session1::daily(&bars);
         if once {
             let nights: Vec<_> = (6..14).map(|n| after(&bars, n)).collect();
@@ -146,5 +146,29 @@ async fn a_stop_reached_on_a_day_with_little_volume_sells_everything() {
         assert_eq!(fills.len(), 2, "once: {once}: {fills:?}");
         assert_eq!(fills[1].fill_qty, Qty::new(dec!(10)), "once: {once}");
         assert!(db.open().open_orders().unwrap().is_empty());
+    }
+}
+
+/// The day opens below the limit too, and the price stays there. Each later start is shown the days before that
+/// again, on which the shares were worth 100.
+#[tokio::test(start_paused = true)]
+async fn a_stop_with_a_limit_that_was_jumped_over_gets_no_older_price_in_both() {
+    for once in [false, true] {
+        let bars = days([80, 84, 78, 82]);
+        let db = Db::new(&format!("stop-limit-{once}"));
+        let (trigger, limit) = (px(dec!(90)), px(dec!(88)));
+        account(&db, &bars, OrderType::StopLimit { trigger, limit });
+        let mut session = Session1::daily(&bars);
+        if once {
+            let nights: Vec<_> = (6..14).map(|n| after(&bars, n)).collect();
+            evenings(&db, &mut session, IDLE, &nights).await;
+        } else {
+            start(&db, &session, IDLE, after(&bars, 5), after(&bars, 11)).await;
+            start(&db, &session, IDLE, after(&bars, 11), after(&bars, 13)).await;
+        }
+        let fills = db.fills();
+        assert_eq!(fills.len(), 1, "once: {once}: {fills:?}");
+        let waiting = db.open().open_orders().unwrap();
+        assert_eq!(waiting[0].order_type, OrderType::Limit { price: limit });
     }
 }
