@@ -2,16 +2,28 @@
 
 use super::deliver::{self, Target};
 use super::notify;
+use crate::cli::OutputFormat;
+use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
 use std::io::IsTerminal;
 use stockwise_bus::{Kind, Notice};
-use stockwise_venues::{OsKeyring, SecretBackend};
+use stockwise_venues::{KeylessRouter, OsKeyring, SecretBackend};
 
-/// Targets of alerts: desktop, webhook, slack, discord, telegram and pagerduty.
+/// Check your alerts once, and set up where they are sent: desktop, webhook, slack, discord, telegram
+/// and pagerduty.
 #[derive(Debug, Clone, Subcommand)]
 pub enum AlertCommand {
+    /// Check every `[[alerts]]` of your settings once, send what is new, and end. Start it with cron,
+    /// launchd or systemd. The exit code is 1 when an alert could not be checked or a message did not go
+    /// out, else 0.
+    #[command(after_help = "Example: stockwise alert check --dry-run")]
+    Check {
+        /// Show what would be told. Nothing is sent or saved.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Save the address of a target in the OS keyring. It is read from stdin, so that it stays
     /// out of your shell history.
     #[command(after_help = "Example: stockwise alert set slack")]
@@ -66,8 +78,19 @@ pub(super) fn save(target: Target, address: &str, store: &dyn SecretBackend) -> 
 }
 
 /// Execute `stockwise alert …`. `webhook` is the one of the user's own settings.
-pub(crate) async fn run(action: &AlertCommand, webhook: Option<String>) -> Result<()> {
+pub(crate) async fn run(
+    cfg: &WorkspaceConfig,
+    action: &AlertCommand,
+    webhook: Option<String>,
+    format: OutputFormat,
+) -> Result<()> {
     match action {
+        AlertCommand::Check { dry_run } => {
+            let feed = KeylessRouter::new().context("failed to initialize keyless feed router")?;
+            // As in `watch --stream`, these conditions go to the webhook of the settings in use.
+            let webhook = cfg.alert_webhook();
+            super::once::run(&feed, &cfg.alerts, webhook, *dry_run, format).await?;
+        }
         AlertCommand::Set { target } => {
             let target = needs_address(target)?;
             if std::io::stdin().is_terminal() {

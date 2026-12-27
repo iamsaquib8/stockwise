@@ -56,8 +56,8 @@ pub(in crate::cli) fn without_home(text: &str) -> String {
 }
 
 /// Refuse what one start a day cannot trade.
-pub(super) fn ensure_possible(ids: &[InstrumentId], kind: SegmentKind) -> Result<()> {
-    if kind != SegmentKind::Bars1d {
+pub(super) fn ensure_possible(ids: &[InstrumentId], frame: TimeFrame) -> Result<()> {
+    if frame != TimeFrame::D1 {
         bail_invalid!("`--once` decides on finished days, so it needs `--resolution 1d`");
     }
     if let Some(coin) = ids.iter().find(|id| id.is_crypto_pair()) {
@@ -73,9 +73,9 @@ pub(super) async fn claim(
     once: bool,
     strategy: &str,
     ids: &[InstrumentId],
-    kind: SegmentKind,
+    frame: TimeFrame,
 ) -> Result<Claim> {
-    if kind != SegmentKind::Bars1d {
+    if frame != TimeFrame::D1 {
         return Ok(Claim::Days(None));
     }
     let dir = dir_beside(&paper::db_path());
@@ -106,15 +106,15 @@ pub(super) async fn claim(
 
 /// Keep a rename away from the shares of a `run` on other than daily bars, for which [`claim`] takes nothing.
 pub(super) fn hold_shares(
+    dir: &std::path::Path,
     strategy: &str,
     ids: &[InstrumentId],
-    kind: SegmentKind,
+    frame: TimeFrame,
 ) -> Vec<std::fs::File> {
-    if kind == SegmentKind::Bars1d {
+    if frame == TimeFrame::D1 {
         return Vec::new();
     }
-    let dir = dir_beside(&paper::db_path());
-    run_days::be_on(&dir, strategy, ids).unwrap_or_else(|e| {
+    run_days::be_on(dir, strategy, ids).unwrap_or_else(|e| {
         eprintln!(
             "warning: do not use `order rename` while this `run` is on, it would not notice: {e:#}"
         );
@@ -586,7 +586,7 @@ impl Runner<'_> {
                 continue;
             };
             let slack = 2 * HOUR_NS;
-            let expected = session.newest_bar(self.settings.kind, now_ns);
+            let expected = session.newest_bar(SegmentKind::Bars1d, now_ns);
             let expected = expected.filter(|(open, _)| *open > track.last_open_ns + slack);
             let answer = fetched
                 .iter()

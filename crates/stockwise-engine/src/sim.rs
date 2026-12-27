@@ -3,6 +3,7 @@
 //! Backtests own one. Paper trading loads one from its database for each operation, so both
 //! accept, refuse, fill and expire orders by the same rules.
 
+use crate::calendar::{is_long, week_start};
 use crate::costs::{CostModel, PriceList, most_payable};
 use crate::dividends::{DividendBook, DividendPayment, pay};
 use crate::error::{EngineError, RiskRejectReason};
@@ -24,7 +25,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use stockwise_bus::hours::Hours;
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
     OrderType, Price, Qty, RiskLimits, SessionState, Side, TimeInForce,
@@ -175,6 +177,9 @@ pub struct NewPrice {
     /// from a sale at the same open does not count yet. So it does not here, also when the quote comes
     /// later. `None` counts all money there is before the quote, or before the open of a bar.
     pub opened_ns: Option<i64>,
+    /// For a finished bar that is longer than a minute: the orders whose limit is the volume of just this
+    /// bar. Its length does not tell, because a week can have one trading day, and a day one hour.
+    pub whole: Option<LimitedBy>,
 }
 
 impl From<MarketEvent> for NewPrice {
@@ -182,6 +187,24 @@ impl From<MarketEvent> for NewPrice {
         Self {
             event,
             opened_ns: None,
+            whole: None,
+        }
+    }
+}
+
+impl From<Bar> for NewPrice {
+    fn from(bar: Bar) -> Self {
+        MarketEvent::Bar(bar).into()
+    }
+}
+
+impl NewPrice {
+    /// The finished `bar` of a strategy whose orders are limited `by` its volume.
+    #[must_use]
+    pub fn whole(bar: Bar, by: LimitedBy) -> Self {
+        Self {
+            whole: Some(by),
+            ..bar.into()
         }
     }
 }
@@ -196,6 +219,8 @@ struct Shown {
     now_ns: i64,
     /// See [`NewPrice::opened_ns`].
     opened_ns: Option<i64>,
+    /// See [`NewPrice::whole`].
+    whole: Option<LimitedBy>,
     /// False for a bar on which nothing traded: it reaches no order.
     traded: bool,
     executions: Vec<ExecutionEvent>,
@@ -208,6 +233,7 @@ impl Shown {
             event,
             now_ns,
             opened_ns: None,
+            whole: None,
             traded: true,
             executions: Vec::new(),
         }
@@ -267,7 +293,7 @@ pub enum OrderTerms {
 
 impl OrderTerms {
     fn of(&self, instrument: &InstrumentId, now_ns: i64) -> (Currency, CostModel) {
-        match self {
+        let (currency, cost_model) = match self {
             Self::Fixed {
                 currency,
                 cost_model,
@@ -284,7 +310,8 @@ impl OrderTerms {
                     list.unwrap_or_default().for_instrument(instrument),
                 )
             }
-        }
+        };
+        (currency, cost_model.at(now_ns))
     }
 }
 
@@ -410,6 +437,15 @@ impl SimBroker {
         Ok(())
     }
 
+    /// Pay what went ex inside `event`, once its opening orders are filled.
+    fn pay_dividends_within(&mut self, event: &MarketEvent) -> Result<(), EngineError> {
+        for dividend in self.dividends.take_within(event) {
+            let paid = pay(&mut self.ledger, &dividend, dividend.ex_ns)?;
+            self.dividend_payments.extend(paid);
+        }
+        Ok(())
+    }
+
     /// Cash, positions and fills.
     #[must_use]
     pub const fn ledger(&self) -> &PortfolioLedger {
@@ -435,7 +471,15 @@ impl SimBroker {
     /// While orders are matched a bar counts as its open, so nothing depends on the close before
     /// the bar has reached it. Afterwards the last price is the close.
     pub fn on_market(&mut self, event: &MarketEvent, now_ns: i64) -> Vec<ExecutionEvent> {
-        let mut shown = Shown::new(event.clone(), now_ns);
+        self.on_price(&event.clone().into(), now_ns)
+    }
+
+    /// [`Self::on_market`] for a price of which more is known.
+    pub(crate) fn on_price(&mut self, price: &NewPrice, now_ns: i64) -> Vec<ExecutionEvent> {
+        let mut shown = Shown {
+            whole: price.whole,
+            ..Shown::new(price.event.clone(), now_ns)
+        };
         self.open(std::slice::from_mut(&mut shown));
         self.close(&mut shown);
         self.current = Some(shown.seen);
@@ -454,6 +498,7 @@ impl SimBroker {
                 };
                 Shown {
                     opened_ns: price.opened_ns,
+                    whole: price.whole,
                     ..Shown::new(price.event.clone(), now_ns)
                 }
             })
@@ -517,7 +562,7 @@ impl SimBroker {
                 continue;
             }
             if order.limited_by().is_some() {
-                let times = (s.now_ns, s.opened_ns);
+                let times = (s.now_ns, s.opened_ns, s.whole);
                 let (event, out) = (&s.event, &mut s.executions);
                 self.meet_in_turn(n, &mut waiting, &mut waits, event, times, out);
                 continue;
@@ -556,9 +601,10 @@ impl SimBroker {
             if order.limited_by().is_none() || (exits_only && !self.is_exit(order)) {
                 continue;
             }
-            for NewPrice { event, opened_ns } in bars {
+            for bar in bars {
+                let event = &bar.event;
                 if waits[n] && *event.instrument() == waiting[n].order.instrument {
-                    let times = (event.ts_ns(), *opened_ns);
+                    let times = (event.ts_ns(), bar.opened_ns, bar.whole);
                     self.meet_in_turn(n, &mut waiting, &mut waits, event, times, &mut out);
                 }
             }
@@ -585,28 +631,42 @@ impl SimBroker {
         waiting: &mut [WaitingOrder],
         waits: &mut [bool],
         event: &MarketEvent,
-        times: (i64, Option<i64>),
+        times: (i64, Option<i64>, Option<LimitedBy>),
         out: &mut Vec<ExecutionEvent>,
     ) {
         self.ahead = self.ahead_of(n, waiting, waits);
         let before = out.len();
         waits[n] = self.meet_by_volume(&mut waiting[n], event, times, out);
         self.ahead = Ahead::default();
-        // The others of this share get that much less of the same volume.
-        for filled in &out[before..] {
-            let ExecutionEvent::Filled(fill) = filled else {
+        let others = waiting.iter_mut().enumerate();
+        let others = others.filter(|(other, _)| *other != n && waits[*other]);
+        take_volume(&out[before..], event, others.map(|(_, order)| order));
+    }
+
+    /// [`Self::on_price`] for the orders that only reduce a position. The others do not see the price and go
+    /// on waiting.
+    pub(crate) fn on_price_for_exits(
+        &mut self,
+        price: &NewPrice,
+        now_ns: i64,
+    ) -> Vec<ExecutionEvent> {
+        let (mut out, mut stay) = (Vec::new(), Vec::new());
+        let mut rest = VecDeque::from(std::mem::take(&mut self.waiting));
+        // One at a time: after a fill, the next may no longer be an exit.
+        while let Some(order) = rest.pop_front() {
+            let own = order.order.instrument == *price.event.instrument();
+            if !own || !self.is_exit(&order) {
+                stay.push(order);
                 continue;
-            };
-            let others = waiting.iter_mut().enumerate().filter(|(other, w)| {
-                *other != n && waits[*other] && w.order.instrument == fill.instrument
-            });
-            for (_, other) in others {
-                let of = other.limited_by().map(|by| volume_key(by, event));
-                if let (Some(of), Some(size)) = (of, &mut other.cost_model.size) {
-                    size.take(of, fill.fill_qty.as_decimal());
-                }
             }
+            self.waiting = vec![order];
+            let got = self.on_price(price, now_ns);
+            take_volume(&got, &price.event, stay.iter_mut().chain(&mut rest));
+            out.extend(got);
+            stay.append(&mut self.waiting);
         }
+        self.waiting = stay;
+        out
     }
 
     fn ahead_of(&self, n: usize, waiting: &[WaitingOrder], waits: &[bool]) -> Ahead {
@@ -650,25 +710,24 @@ impl SimBroker {
         &mut self,
         order: &mut WaitingOrder,
         event: &MarketEvent,
-        (now_ns, opened_ns): (i64, Option<i64>),
+        (now_ns, opened_ns, whole): (i64, Option<i64>, Option<LimitedBy>),
         out: &mut Vec<ExecutionEvent>,
     ) -> bool {
         let instrument = order.order.instrument.clone();
+        let by = order.limited_by().unwrap_or(LimitedBy::Day);
         let minute = match event {
-            MarketEvent::Bar(bar)
-                if order.limited_by() == Some(LimitedBy::Bar)
-                    || bar.close_ts_ns.saturating_sub(bar.open_ts_ns) > MINUTE_NS =>
-            {
-                return self.meet_whole_bar(order, bar, (now_ns, opened_ns), out);
-            }
-            MarketEvent::Bar(minute) => Some(minute),
+            MarketEvent::Bar(bar) => match says(by, bar, whole) {
+                Says::All => return self.meet_whole_bar(order, bar, (now_ns, opened_ns), out),
+                Says::Nothing => return true,
+                Says::Some => Some(bar),
+            },
             _ => None,
         };
         let first_ts_ns = first_price_ts_ns(event);
-        let day = session_day(&instrument, first_ts_ns);
-        let priced_day = |order: &WaitingOrder| {
+        let period = period_of(by, &instrument, first_ts_ns);
+        let priced_in = |order: &WaitingOrder| {
             let priced = order.priced()?;
-            Some(session_day(&instrument, priced.ts_ns))
+            Some(period_of(by, &instrument, priced.ts_ns))
         };
         // The bar of the day it was priced on can come after the first price of the next one, above all where
         // trading never stops. So a price stays until a whole bar has settled it.
@@ -687,7 +746,9 @@ impl SimBroker {
             if let Some(reason) = self.halts(order) {
                 return self.stop_adding(order, &Blocked::Halted(reason), out);
             }
-            order.first_day.get_or_insert(day);
+            order
+                .first_day
+                .get_or_insert(session_day(&instrument, first_ts_ns));
             let got_ns = if minute.is_some() {
                 first_ts_ns
             } else {
@@ -703,15 +764,15 @@ impl SimBroker {
             }
         }
         // After an amendment the minutes go on counting while there is no new price.
-        let counts = |_: &&Bar| priced_day(order).is_none_or(|priced| priced == day);
+        let counts = |_: &&Bar| priced_in(order).is_none_or(|priced| priced == period);
         let Some(minute) = minute.filter(counts) else {
             return true;
         };
         let Some(size) = &mut order.cost_model.size else {
             return true;
         };
-        size.count(day, minute);
-        let allowed = size.allowed_so_far(&instrument, day);
+        size.count(period, minute);
+        let allowed = size.allowed_so_far(&instrument, period);
         self.fill_so_far(order, allowed, now_ns, out)
     }
 
@@ -820,6 +881,7 @@ impl SimBroker {
             let keep = self.meet(order, &mut MarketEvent::Bar(seen), times, out);
             let of_what = match by {
                 Some(LimitedBy::Day) => "that day",
+                Some(LimitedBy::Week) => "that week",
                 _ => "in that bar",
             };
             let short = allowed < wanted.as_decimal();
@@ -850,6 +912,12 @@ impl SimBroker {
         let next_ns = match by {
             // By its open: a venue can say that the bar of a day ends when the next one opens.
             Some(LimitedBy::Day) => next_session_day(&instrument, open_ns),
+            // The closing prices of its last day are no prices of the next week.
+            Some(LimitedBy::Week) => next_session_day(&instrument, end_ns),
+            // Nor are they of the next part after the last one of a day.
+            Some(LimitedBy::Part(_)) if is_last_part(&instrument, end_ns) => {
+                next_session_day(&instrument, open_ns)
+            }
             _ => end_ns.saturating_add(1),
         };
         order.eligible_ns = order.eligible_ns.max(next_ns);
@@ -881,22 +949,24 @@ impl SimBroker {
     }
 
     /// Close the begun bars that end with `event`, if it is one of them.
-    fn close_begun(&mut self, event: &MarketEvent) {
+    fn close_begun(&mut self, event: &MarketEvent) -> Result<(), EngineError> {
         let ends = |s: &Shown| s.event.ts_ns() == event.ts_ns();
         if !self
             .begun
             .iter()
             .any(|s| ends(s) && s.event.instrument() == event.instrument())
         {
-            return;
+            return Ok(());
         }
         let (closing, begun) = std::mem::take(&mut self.begun).into_iter().partition(ends);
         self.begun = begun;
         for mut shown in closing {
+            self.pay_dividends_within(&shown.event)?;
             self.close(&mut shown);
             self.untold.append(&mut shown.executions);
             self.closed.push(shown.event.instrument().clone());
         }
+        Ok(())
     }
 
     /// Place, cancel or amend an order decided on the event last given to [`Self::on_market`].
@@ -1212,9 +1282,11 @@ impl SimBroker {
     /// Cash that a buy at `at_ns` may spend. Sales and dividends of the same moment do not count yet:
     /// the orders of one open fill one after the other, so the answer would depend on their order.
     fn free_cash(&self, currency: Currency, at_ns: i64) -> Option<Decimal> {
-        // Fills are in the order they were made. An order that filled at a bar's open can follow one
-        // that filled at an earlier close, so look a day further back than needed.
-        let recent = |ts_ns: i64| ts_ns >= at_ns.saturating_sub(NS_PER_UTC_DAY);
+        // Fills are in the order they were booked. An order that filled at a bar's open can follow one
+        // that filled at an earlier close, so look a day further back than needed. On paper an order whose
+        // prices came days late can follow any other, so there all of them count.
+        let recent =
+            |ts_ns: i64| !self.today.complete || ts_ns >= at_ns.saturating_sub(NS_PER_UTC_DAY);
         let fills = self.ledger.fills.iter().rev();
         let cash = fills
             .take_while(|f| recent(f.ts_ns))
@@ -1865,13 +1937,69 @@ fn strategy_of(id: &str) -> &str {
     name.strip_suffix("-stop").unwrap_or(name)
 }
 
-/// Names the day or bar of `event` whose volume limits an order.
+/// Names the period of `event` whose volume limits an order.
 fn volume_key(by: LimitedBy, event: &MarketEvent) -> i64 {
-    let first_ts_ns = first_price_ts_ns(event);
+    period_of(by, event.instrument(), first_price_ts_ns(event))
+}
+
+/// Names the period whose volume limits an order that gets a price of `ts_ns`.
+fn period_of(by: LimitedBy, instrument: &InstrumentId, ts_ns: i64) -> i64 {
     match by {
-        LimitedBy::Day => session_day(event.instrument(), first_ts_ns),
-        LimitedBy::Bar => first_ts_ns,
+        LimitedBy::Day => session_day(instrument, ts_ns),
+        LimitedBy::Bar => ts_ns,
+        LimitedBy::Week => week_start(instrument, session_day(instrument, ts_ns)),
+        LimitedBy::Part(minutes) => {
+            let hours = Hours::of(instrument);
+            let part = hours.and_then(|hours| hours.part(ts_ns, i64::from(minutes) * MINUTE_NS));
+            // What is outside of the session belongs to no bar.
+            part.map_or(ts_ns, |(open, _)| open)
+        }
     }
+}
+
+/// What a bar says about the volume that limits an order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Says {
+    /// All of it, so the bar settles the order.
+    All,
+    /// A part of it.
+    Some,
+    /// Nothing: it is the bar of a strategy on another size. The minutes and the bar of its own size count.
+    Nothing,
+}
+
+/// What `bar` says to an order that is limited `by` the volume of its own period. `whole` is that of
+/// [`NewPrice::whole`].
+fn says(by: LimitedBy, bar: &Bar, whole: Option<LimitedBy>) -> Says {
+    let span_ns = bar.close_ts_ns.saturating_sub(bar.open_ts_ns);
+    if span_ns <= MINUTE_NS {
+        return if by == LimitedBy::Bar {
+            Says::All
+        } else {
+            Says::Some
+        };
+    }
+    if let Some(whole) = whole {
+        return if whole == by {
+            Says::All
+        } else {
+            Says::Nothing
+        };
+    }
+    // Nobody said which bar it is: a day that stands in for minutes that no source has any more.
+    match by {
+        LimitedBy::Bar => Says::All,
+        LimitedBy::Day if !is_long(bar) => Says::All,
+        LimitedBy::Week if is_long(bar) => Says::All,
+        LimitedBy::Week => Says::Some,
+        LimitedBy::Day | LimitedBy::Part(_) => Says::Nothing,
+    }
+}
+
+/// Whether a session ends with the bar that ends at `end_ns`.
+fn is_last_part(instrument: &InstrumentId, end_ns: i64) -> bool {
+    let next_ns = end_ns.saturating_add(1);
+    Hours::of(instrument).is_some_and(|hours| hours.part(next_ns, MINUTE_NS).is_none())
 }
 
 /// Which moment's cash pays for a fill at `filled_ns`: an order that could have traded at the open has the
@@ -1916,6 +2044,30 @@ const fn once_reached(order_type: OrderType) -> OrderType {
     }
 }
 
+/// Leave that much less of the volume of `event` to the `others` of the same share as `filled` took.
+fn take_volume<'a>(
+    filled: &[ExecutionEvent],
+    event: &MarketEvent,
+    others: impl Iterator<Item = &'a mut WaitingOrder>,
+) {
+    let fills = || {
+        filled.iter().filter_map(|event| match event {
+            ExecutionEvent::Filled(fill) => Some(fill),
+            _ => None,
+        })
+    };
+    for other in others {
+        let Some(of) = other.limited_by().map(|by| volume_key(by, event)) else {
+            continue;
+        };
+        for fill in fills().filter(|fill| fill.instrument == other.order.instrument) {
+            if let Some(size) = &mut other.cost_model.size {
+                size.take(of, fill.fill_qty.as_decimal());
+            }
+        }
+    }
+}
+
 /// The order as a market order for `qty`, to check a fill at its real price.
 fn as_market(order: &OpenOrder, qty: Qty) -> OrderIntent {
     OrderIntent::Submit {
@@ -1934,7 +2086,7 @@ impl Broker for SimBroker {
         event: &MarketEvent,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        self.close_begun(event);
+        self.close_begun(event)?;
         let closed = self.closed.iter().position(|i| i == event.instrument());
         if let Some(n) = closed {
             // The strategy hears of all the fills before it sees the first of these bars.
@@ -1942,8 +2094,15 @@ impl Broker for SimBroker {
             self.current = Some(event.clone());
             return Ok(std::mem::take(&mut self.untold));
         }
+        // As with bars that begin together: what is held over the close before counts first, then the orders
+        // meet the open, and then comes what went ex later in the bar.
         self.pay_dividends(event, now_ns)?;
-        Ok(Self::on_market(self, event, now_ns))
+        let mut shown = Shown::new(event.clone(), now_ns);
+        self.open(std::slice::from_mut(&mut shown));
+        self.pay_dividends_within(event)?;
+        self.close(&mut shown);
+        self.current = Some(shown.seen);
+        Ok(shown.executions)
     }
 
     fn submit(

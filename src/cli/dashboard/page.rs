@@ -52,7 +52,11 @@ pub(super) fn content(view: &View) -> String {
         esc(&view.changes.detail)
     );
     if !moves.is_empty() {
-        let _ = write!(out, "<section class=\"moves\">{moves}</section>");
+        let percents = esc(&view.changes.percents);
+        let _ = write!(
+            out,
+            "<section class=\"moves\">{moves}<p class=\"percents\">{percents}</p></section>"
+        );
     }
     out += "</div></div></div>";
     if view.state != State::FirstRun || !view.attention.is_empty() {
@@ -149,8 +153,11 @@ fn bar_html(bar: &Bar, group: &Group, scale: &Scale, state: State) -> String {
         None if state == State::Loading => ("<i></i>".into(), "getting price".into()),
         None => ("<i></i>".into(), "left out".into()),
     };
+    let part = bar
+        .pct_of_total
+        .map_or_else(String::new, |p| share_text(p, 1));
     format!(
-        "<li><details data-id=\"bar {0}\"><summary><b>{0}</b>{drawing}<span class=\"amount\">{amount}</span></summary><p>{1}</p></details></li>",
+        "<li><details data-id=\"bar {0}\"><summary><b>{0}</b>{drawing}<span class=\"part\">{part}</span><span class=\"amount\">{amount}</span></summary><p>{1}</p></details></li>",
         esc(&bar.symbol),
         esc(&bar.why)
     )
@@ -239,24 +246,25 @@ fn broker(held: &Held) -> String {
     let inr = |amount: Option<Decimal>| {
         amount.map_or_else(|| "no price".into(), |a| money(a, Currency::INR))
     };
-    out += "<table><thead><tr><th>Share</th><th>Quantity</th><th>Value</th><th>Today</th></tr></thead><tbody>";
-    for share in shares {
+    out += "<table><thead><tr><th>Share</th><th>Quantity</th><th>Value</th><th>Of total</th><th>Today</th></tr></thead><tbody>";
+    for (share, part) in shares.iter().zip(held.parts()) {
         let day = share
             .day()
             .map_or_else(String::new, |d| signed(d, &money(d.abs(), Currency::INR)));
         let _ = write!(
             out,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{day}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{day}</td></tr>",
             esc(share.id.symbol()),
             share.qty.normalize(),
-            esc(&inr(share.value()))
+            esc(&inr(share.value())),
+            part.map_or_else(String::new, |p| share_text(p, 1))
         );
     }
     let (value, day, missing) = held.total();
     let day = day.map_or_else(String::new, |d| signed(d, &money(d.abs(), Currency::INR)));
     let _ = write!(
         out,
-        "</tbody><tfoot><tr><td>Together</td><td></td><td>{}</td><td>{day}</td></tr></tfoot></table>",
+        "</tbody><tfoot><tr><td>Together</td><td></td><td>{}</td><td></td><td>{day}</td></tr></tfoot></table>",
         esc(&money(value, Currency::INR))
     );
     if missing > 0 {

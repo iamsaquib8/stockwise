@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS news (
 ";
 
 /// A program that sends for longer than this was stopped, so another one may send its messages.
-const CLAIM_NS: i64 = 3 * 60 * 1_000_000_000;
+pub(crate) const CLAIM_NS: i64 = 3 * 60 * 1_000_000_000;
 
 /// Something to tell about one share.
 #[derive(Debug, Clone, PartialEq, Eq)]

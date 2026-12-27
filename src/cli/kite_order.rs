@@ -207,6 +207,7 @@ pub(super) async fn check(
     let Some(model) = CostModel::zerodha(&order.instrument, order.intraday) else {
         bail_invalid!("no Zerodha charges for {}", order.instrument);
     };
+    let model = model.at(now_ns);
 
     let (tick, no_price) = match last_tick(feed, &order.instrument, now_ns).await {
         Ok(tick) => (Some(tick), None),
@@ -281,10 +282,10 @@ pub(super) async fn check(
         broken.clear();
     }
     if order.instrument.venue() == "BSE" {
-        notes.push(
-            "BSE charges 0.1% or 1% in some share groups (X, XT, Z, ZP, SS, ST); this uses 0.00375%"
-                .to_string(),
-        );
+        notes.push(format!(
+            "BSE charges 0.1% or 1% in some share groups (X, XT, Z, ZP, SS, ST); this uses {}%",
+            model.exchange_pct
+        ));
     }
 
     let buying = order.side == Side::Buy;

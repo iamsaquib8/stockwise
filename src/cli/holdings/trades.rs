@@ -172,19 +172,7 @@ pub(super) fn merge(
         all.insert(trade.id.clone(), trade);
     }
     let mut all: Vec<Trade> = all.into_values().collect();
-    // One share can be traded on both exchanges. It is one holding, under its NSE symbol.
-    let on_nse: BTreeSet<String> = all
-        .iter()
-        .filter(|t| t.exchange == "NSE")
-        .map(|t| t.stem().to_string())
-        .collect();
-    for trade in &mut all {
-        trade.symbol = match known.get(&trade.isin) {
-            Some(symbol) => symbol.clone(),
-            None if on_nse.contains(trade.stem()) => format!("{}.NS", trade.stem()),
-            None => format!("{}.BO", trade.stem()),
-        };
-    }
+    name_shares(&mut all, known);
     all.sort_by(|a, b| (a.date, a.time, &a.id).cmp(&(b.date, b.time, &b.id)));
     Ok(Merged {
         all,
@@ -194,8 +182,34 @@ pub(super) fn merge(
     })
 }
 
+/// Give each trade the symbol of its share. One share can be traded on both exchanges, and is one holding, under
+/// its NSE symbol. `known` has the symbol of each ISIN that the holdings import matched.
+pub(super) fn name_shares(trades: &mut [Trade], known: &BTreeMap<String, String>) {
+    let on_nse: BTreeSet<String> = trades
+        .iter()
+        .filter(|t| t.exchange == "NSE")
+        .map(|t| t.stem().to_string())
+        .collect();
+    // A split of the face value changes the end of an ISIN. The start names the company.
+    let company = |isin: &str| isin.get(..7).map(str::to_string);
+    let of_company: BTreeMap<_, &String> = known
+        .iter()
+        .map(|(isin, symbol)| ((company(isin), stem(symbol).to_string()), symbol))
+        .collect();
+    // A share of another country has neither ending and keeps its name.
+    for trade in trades.iter_mut().filter(|t| t.stem() != t.symbol) {
+        let own = (company(&trade.isin), trade.stem().to_string());
+        let found = known.get(&trade.isin).or(of_company.get(&own).copied());
+        trade.symbol = match found {
+            Some(symbol) => symbol.clone(),
+            None if on_nse.contains(trade.stem()) => format!("{}.NS", trade.stem()),
+            None => format!("{}.BO", trade.stem()),
+        };
+    }
+}
+
 /// The day in India at a moment.
-fn india(ns: i64) -> NaiveDate {
+pub(super) fn india(ns: i64) -> NaiveDate {
     let zone = FixedOffset::east_opt(19_800).expect("5:30 is a valid offset");
     DateTime::from_timestamp_nanos(ns)
         .with_timezone(&zone)
@@ -353,6 +367,13 @@ async fn look(
         Ok(read) => read,
         Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
     };
+    if let Some(late) = read.trades.iter().find(|t| t.date > india(now_ns)) {
+        bail_invalid!(
+            "cannot use `{}`: it has a trade of {}, which is in the future",
+            file.display(),
+            late.date
+        );
+    }
     let saved = saved(folder, broker)?;
     let known = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
     let merged = match merge(&saved, read.trades.clone(), &known) {

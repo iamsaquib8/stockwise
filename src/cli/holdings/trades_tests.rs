@@ -466,3 +466,39 @@ async fn of_imports_that_save_at_the_same_moment_none_is_lost() {
         waiting[first].merged.all
     );
 }
+
+#[tokio::test]
+async fn a_trade_from_the_future_is_refused() {
+    let folder = Folder::new("trades-future");
+    let now = on("2026-12-26").and_time(NaiveTime::MIN).and_utc();
+    let file = folder.file(
+        "Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status\n\
+         X LIMITED,X,INE000A00013,BUY,1,10,NSE,1,28-12-2026 10:00 AM,Executed\n",
+    );
+    let feed = charts().await;
+    let now_ns = now.timestamp_nanos_opt().unwrap();
+    let found = look(&feed, &folder.0, Broker::Groww, &file, now_ns).await;
+    let err = found.unwrap_err().to_string();
+    assert!(err.contains("2026-12-28, which is in the future"), "{err}");
+}
+
+/// Trades on BSE were imported first. The holdings then match the share on NSE, by its ISIN of today.
+#[test]
+fn trades_on_bse_belong_to_the_share_that_the_holdings_name_later() {
+    let folder = Folder::new("trades-first");
+    let mut before = trade("2025-01-05", Side::Buy, dec!(10), "X.BO");
+    before.isin = "INE021A01018".into();
+    let after = trade("2026-01-05", Side::Buy, dec!(10), "X.BO");
+    let mut other = trade("2026-01-05", Side::Buy, dec!(1), "X.BO");
+    (other.isin, other.id) = ("INE999Z01018".into(), "other".into());
+    save(&folder.saved(), Broker::Groww, &[before, after, other]).unwrap();
+    let symbols = || -> Vec<String> {
+        let all = super::super::saved_trades(&folder.saved()).unwrap();
+        all[0].1.iter().map(|t| t.symbol.clone()).collect()
+    };
+    assert_eq!(symbols(), ["X.BO"; 3]);
+    let known = BTreeMap::from([("INE021A01026", "X.NS")]);
+    write_json(&folder.saved().join(SYMBOLS), &known).unwrap();
+    // The same letters at another company are another share.
+    assert_eq!(symbols(), ["X.NS", "X.NS", "X.BO"]);
+}

@@ -142,3 +142,24 @@ async fn a_basket_goes_on_when_one_of_its_shares_has_a_new_symbol() {
         assert_eq!(kept["shares"].as_object().unwrap().len(), 3, "{kept}");
     }
 }
+
+/// A `run` on bars of any size keeps `order rename` away from its shares, and from those only. On daily bars the
+/// right to decide on the days does that, so the lock for the others takes nothing.
+#[test]
+fn a_run_on_any_bars_holds_its_shares_against_a_rename() {
+    let db = Db::new("rename-held");
+    let dir = db.0.join("run-days");
+    std::fs::create_dir_all(&dir).unwrap();
+    let [own, new, other] = [AAPL, "NEWA", "MSFT"].map(inst);
+    let free = |old: &InstrumentId| Renaming::hold(&dir, [old, &new], true).unwrap().is_ok();
+    for frame in TimeFrame::ALL {
+        let ids = std::slice::from_ref(&own);
+        let held = once::hold_shares(&dir, "sma", ids, frame);
+        let days = (frame == TimeFrame::D1).then(|| Days::watch(&dir, "sma", ids).unwrap());
+        assert_eq!(held.is_empty(), days.is_some(), "{frame}");
+        assert!(!free(&own), "{frame}");
+        assert!(free(&other), "{frame}");
+        drop((held, days));
+        assert!(free(&own), "{frame}: it has ended");
+    }
+}

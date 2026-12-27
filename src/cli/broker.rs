@@ -5,16 +5,17 @@
 
 use super::config::WorkspaceConfig;
 use super::openalgo::saved_login;
-use super::portfolio::{money, signed};
+use super::portfolio::{money, part_text, signed};
 use super::quotes::{prices_note, utc_time};
 use super::statusbar::{self, Row};
 use anyhow::{Context, Result};
 use chrono::TimeZone;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use stockwise_engine::insights::parts_of_whole;
 use stockwise_types::{Currency, InstrumentId};
 use stockwise_venues::brokers::openalgo::{self, OpenAlgoVenue};
 use stockwise_venues::{BrokerQuotes, KeylessRouter, OsKeyring, SecretBackend, VenueError};
@@ -201,6 +202,12 @@ impl Held {
         (value, day, missing)
     }
 
+    /// How much of the broker's own total each share is, in the order of `shares`.
+    pub fn parts(&self) -> Vec<Option<Decimal>> {
+        let values: Vec<Option<Decimal>> = self.priced().map(Share::value).collect();
+        parts_of_whole(&values)
+    }
+
     /// Where the prices are from and when they were made.
     pub fn prices<Tz: TimeZone>(&self, tz: &Tz) -> Option<String>
     where
@@ -222,17 +229,18 @@ impl Held {
             Err(why) => return format!("{out}Not shown: {why}."),
         };
         out += &format!(
-            "{:<14} {:>12} {:>12} {:>15} {:>13}  CCY",
-            "SYMBOL", "QTY", "LAST", "VALUE", "TODAY"
+            "{:<14} {:>12} {:>12} {:>15} {:>8} {:>13}  CCY",
+            "SYMBOL", "QTY", "LAST", "VALUE", "OF TOTAL", "TODAY"
         );
         let or_none = |text: Option<String>| text.unwrap_or_else(|| "n/a".into());
-        for share in shares {
+        for (share, part) in shares.iter().zip(self.parts()) {
             out += &format!(
-                "\n{:<14} {:>12} {:>12} {:>15} {:>13}  {}",
+                "\n{:<14} {:>12} {:>12} {:>15} {:>8} {:>13}  {}",
                 share.id.symbol(),
                 share.qty.normalize().to_string(),
                 or_none(share.last.map(|p| p.normalize().to_string())),
                 money(share.value()),
+                part_text(part),
                 or_none(share.day().map(|d| signed(d, 2))),
                 Currency::INR.code(),
             );
@@ -257,7 +265,8 @@ impl Held {
         let (value, day, _) = self.total();
         let shares: Vec<Value> = self
             .priced()
-            .map(|s| {
+            .zip(self.parts())
+            .map(|(s, part)| {
                 json!({
                     "symbol": s.id,
                     "quantity": s.qty,
@@ -265,6 +274,7 @@ impl Held {
                     "prev_close": s.prev,
                     "value": s.value(),
                     "day_change": s.day(),
+                    "pct_of_total": part.map(|p| p.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)),
                     "source": s.price.as_ref().map(|(source, _)| source),
                     "time": s.price.as_ref().map(|(_, ts_ns)| utc_time(*ts_ns)),
                 })

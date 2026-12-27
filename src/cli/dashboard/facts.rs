@@ -382,6 +382,7 @@ fn first_run(moves: &[IndexMove], base: Currency) -> Changes {
             currency: base,
             bars: Vec::new(),
         }],
+        percents: String::new(),
     }
 }
 

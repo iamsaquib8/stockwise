@@ -253,6 +253,11 @@ pub enum LimitedBy {
     Day,
     /// That of the bar that fills it, whatever its length.
     Bar,
+    /// That of a part of the session with so many minutes, for a strategy on such bars. Minutes add up to
+    /// it.
+    Part(u16),
+    /// That of the whole week, for a strategy on weekly bars. Minutes and days add up to it.
+    Week,
 }
 
 /// The price a market order got, before slippage, while the volume that limits it is still growing.
@@ -513,6 +518,24 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Orders wait in the account while the program is updated, so these texts must stay readable.
+    #[test]
+    fn the_limit_of_a_saved_order_keeps_its_name() {
+        for (by, text) in [
+            (LimitedBy::Day, r#""day""#),
+            (LimitedBy::Bar, r#""bar""#),
+            (LimitedBy::Part(60), r#"{"part":60}"#),
+            (LimitedBy::Week, r#""week""#),
+        ] {
+            assert_eq!(serde_json::to_string(&by).unwrap(), text);
+            assert_eq!(serde_json::from_str::<LimitedBy>(text).unwrap(), by);
+            let size = OrderSize::default().limited(by);
+            let saved = serde_json::to_value(&size).unwrap();
+            assert_eq!(saved["limit"]["by"].to_string(), text);
+            assert_eq!(serde_json::from_value::<OrderSize>(saved).unwrap(), size);
+        }
+    }
 
     fn bar(day: i64, close: Decimal, volume: Decimal) -> Bar {
         let close = Price::try_new(close).unwrap();
