@@ -366,6 +366,7 @@ Local market data. See [Data and vault](data.md).
 | `stockwise vault import <SYMBOL> <FILE>` | Load [your own prices](data.md#your-own-prices) from a CSV file. `--split-adjusted yes` or `no` (required), `--resolution`, `--currency <CODE>`, `--replace` |
 | `stockwise vault ls` | `--own`: the prices from your own files |
 | `stockwise vault verify` | `--symbol <SYMBOL>`, `--own` |
+| `stockwise vault check [SYMBOL]` | [Missing days and odd jumps](data.md#missing-days-and-odd-jumps) in the saved daily prices. `--file <LIST>`, `--own` |
 | `stockwise vault export <SYMBOL>` | `--format csv` (default) or `json`, `--out <FILE>` |
 
 ## backtest
@@ -643,7 +644,7 @@ when input or output is not a terminal, nothing waits for an answer: the matches
 
 `backtest --own-prices` searches nothing and suggests only shares whose prices you loaded.
 
-`vault verify` and `vault export` read what is saved and search nothing. They offer a list only for
+`vault verify`, `vault check` and `vault export` read what is saved and search nothing. They offer a list only for
 built-in names with several listings, such as `HDFC`. An export stops if nothing is saved for the share
 you pick.
 
