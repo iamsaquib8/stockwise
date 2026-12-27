@@ -12,7 +12,7 @@ body:
     attributes:
       label: What happened?
       description: What did you do, and what went wrong?
-      placeholder: "`stockwise watch RELIANCE.NS` stopped with ..."
+      placeholder: "Running `stockwise quote RELIANCE` panicked with ..."
     validations:
       required: true
   - type: textarea
@@ -26,7 +26,7 @@ body:
     attributes:
       label: Command
       description: The exact command you ran (redact anything sensitive)
-      placeholder: "stockwise backtest sma-cross --symbols AAPL"
+      placeholder: "stockwise deep HDFCBANK -p 6mo"
     validations:
       required: true
   - type: input
@@ -51,6 +51,9 @@ body:
     attributes:
       label: Logs / output
       description: >-
-        Paste the output, without your holdings or account numbers. This is
-        automatically formatted as code.
+        Paste relevant output. This is automatically formatted as code. For a
+        data or network problem, run the command again with `-v` (or
+        `STOCKWISE_LOG=debug`) and include the `stockwise[net]` lines from
+        stderr: they show each request's host, path, status and time, with
+        query strings (keys, tokens) removed.
       render: shell

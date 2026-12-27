@@ -2,7 +2,8 @@
 
 use crate::app::WatchRow;
 use crate::totals::fmt_age;
-use stockwise_types::{Currency, SessionState};
+use stockwise_bus::hours::{session_day, session_ns};
+use stockwise_types::SessionState;
 use stockwise_venues::{SymbolStatus, route_venue};
 
 const MINUTE_NS: i64 = 60_000_000_000;
@@ -39,14 +40,10 @@ impl WatchRow {
         if self.last.is_none() || route_venue(&self.instrument) != "yahoo" || age < QUIET_NS {
             return Market::Open;
         }
-        // Regular hours in minutes of the UTC day; New York's cover summer and winter time.
-        let hours = match self.currency {
-            _ if self.instrument.is_indian_market() => 225..600,
-            Some(Currency::USD) => 810..1_260,
-            _ => 0..1_440,
-        };
-        let minute = now_ns.div_euclid(MINUTE_NS).rem_euclid(1_440);
-        if age < LAST_SESSION_NS && hours.contains(&minute) {
+        // By the exchange and not by the currency: London lists funds in dollars.
+        let today = session_day(&self.instrument, now_ns);
+        let open = session_ns(&self.instrument, today).is_none_or(|open| open.contains(&now_ns));
+        if age < LAST_SESSION_NS && open {
             Market::Quiet
         } else {
             Market::Closed
@@ -140,9 +137,35 @@ mod tests {
         assert_eq!(detail, "AAPL: market closed, last trade 17h ago");
 
         // An open market with a rare trade is not closed, and crypto never is.
-        assert_eq!(row("AAPL", HOUR_NS).state_label(NOW), "○ no trade");
+        let an_hour_later = NOW + HOUR_NS;
+        assert_eq!(row("AAPL", 0).state_label(an_hour_later), "○ no trade");
         assert_eq!(row("AAPL", MINUTE_NS).state_label(NOW), "○ polled");
         assert_eq!(row("BTC-USD", 17 * HOUR_NS).state_label(NOW), "○ polled");
+    }
+
+    #[test]
+    fn a_dollar_fund_in_london_keeps_the_hours_of_london() {
+        use stockwise_types::{Qty, QuoteUnit, Tick};
+        let label = |unit: &str, now: i64| {
+            let mut row = row("CSPX.L", 0);
+            let id: stockwise_types::InstrumentId = "CSPX.L".parse().unwrap();
+            row.apply_tick(&Tick {
+                instrument: id.with_unit(QuoteUnit::from_feed(unit).unwrap()),
+                ts_ns: now - 40 * MINUTE_NS,
+                last: Price::try_new(dec!(799)).unwrap(),
+                size: Qty::new(dec!(0)),
+                bid: None,
+                ask: None,
+                session: SessionState::Regular,
+            });
+            row.state_label(now)
+        };
+        // 10:00 and 17:00 in London, where trading ends at 16:30.
+        let (open, closed) = (NOW - 258 * MINUTE_NS, NOW + 162 * MINUTE_NS);
+        for unit in ["USD", "GBp"] {
+            assert_eq!(label(unit, open), "○ no trade", "{unit}");
+            assert_eq!(label(unit, closed), "○ closed", "{unit}");
+        }
     }
 
     #[test]

@@ -21,7 +21,8 @@ use stockwise_engine::{
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
 use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::{MarketFeed, history::unofficial_text, quote_currency_known, route_venue};
+use stockwise_venues::history::{day_of, session_date, unofficial_text};
+use stockwise_venues::{MarketFeed, quote_currency_known, route_venue};
 
 /// Widest line of the text output, for a default terminal window.
 const WIDTH: usize = 80;
@@ -124,14 +125,17 @@ pub(super) fn prices_text(report: &BacktestOutput, run: &Run) -> String {
 
 /// The day of the newest bar in `events`, or when it began (UTC) for minute bars.
 pub fn last_bar(kind: SegmentKind, events: &[MarketEvent]) -> String {
-    let opens = events.iter().filter_map(|e| match e {
-        MarketEvent::Bar(bar) => Some(bar.open_ts_ns),
+    let bars = events.iter().filter_map(|e| match e {
+        MarketEvent::Bar(bar) => Some(bar),
         _ => None,
     });
-    let time = opens.max().map(utc_time).unwrap_or_default();
-    match time.split_once('T') {
-        Some((day, _)) if kind == SegmentKind::Bars1d => day.into(),
-        _ => time,
+    let Some(last) = bars.max_by_key(|bar| bar.open_ts_ns) else {
+        return String::new();
+    };
+    if kind == SegmentKind::Bars1d {
+        session_date(&last.instrument, last.open_ts_ns)
+    } else {
+        utc_time(last.open_ts_ns)
     }
 }
 
@@ -186,23 +190,26 @@ impl Run {
 
     /// Day of a fill or equity point, with the time for minute bars.
     pub(super) fn when(&self, ts_ns: i64) -> String {
-        let format = if self.is_daily() {
-            "%Y-%m-%d"
-        } else {
-            "%Y-%m-%d %H:%M"
-        };
-        DateTime::from_timestamp_nanos(self.opened(ts_ns))
-            .format(format)
+        let opened = self.opened(ts_ns);
+        if self.is_daily() {
+            return self.day(opened);
+        }
+        DateTime::from_timestamp_nanos(opened)
+            .format("%Y-%m-%d %H:%M")
             .to_string()
+    }
+
+    /// The day of the session that `ts_ns` falls in. All symbols of a test are of one market.
+    fn day(&self, ts_ns: i64) -> String {
+        match self.ids.first() {
+            Some(id) => session_date(id, ts_ns),
+            None => day_of(ts_ns),
+        }
     }
 
     /// First and last day tested.
     pub(super) fn period(&self) -> (String, String) {
-        let day = |ts: Option<&i64>| {
-            DateTime::from_timestamp_nanos(ts.copied().unwrap_or(0))
-                .date_naive()
-                .to_string()
-        };
+        let day = |ts: Option<&i64>| self.day(ts.copied().unwrap_or(0));
         (
             day(self.opens.values().min()),
             day(self.opens.values().max()),

@@ -68,6 +68,10 @@ impl Home {
     }
 
     fn backtest(&self, rules: &str) -> Result<Value, String> {
+        self.backtest_with(rules, &[])
+    }
+
+    fn backtest_with(&self, rules: &str, more: &[&str]) -> Result<Value, String> {
         let file = Path::new("follow.toml");
         let text = format!("name = 'follow'\nkind = 'rules'\norder_qty = '1'\n{rules}");
         std::fs::write(self.0.join(file), text).unwrap();
@@ -78,6 +82,7 @@ impl Home {
             .arg(file)
             .args(["--symbols", "INFY.NS"])
             .args(["--from", "2023-04-11", "--to", "2023-10-20"])
+            .args(more)
             .current_dir(&self.0)
             .env("HOME", &self.0)
             .env_remove("STOCKWISE_DATA_DIR")
@@ -124,6 +129,37 @@ fn a_share_is_bought_by_the_last_finished_bar_of_another_symbol() {
     let sp500 = home.backtest(&rules("^GSPC")).unwrap();
     assert_eq!(days(&sp500), [202, 222]);
     assert_eq!(nifty["bars"], sp500["bars"]);
+}
+
+#[test]
+fn own_prices_with_dates_only_do_not_see_a_later_close() {
+    let home = Home::new("dates");
+    home.save("^GSPC", (14, 21), 0, hill);
+    let mut csv = String::from("date,open,high,low,close,volume\n");
+    for day in 0..DAYS {
+        let date = chrono::DateTime::from_timestamp_nanos((FIRST_DAY + day) * DAY_NS);
+        csv.push_str(&format!(
+            "{},1000,1000,1000,1000,1000\n",
+            date.format("%Y-%m-%d")
+        ));
+    }
+    std::fs::write(home.0.join("mine.csv"), csv).unwrap();
+    let mut import = Command::new(env!("CARGO_BIN_EXE_stockwise"));
+    let out = offline(&mut import)
+        .args(["vault", "import", "INFY.NS", "mine.csv"])
+        .args(["--split-adjusted", "yes"])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env_remove("STOCKWISE_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let rules = "entry = ['close of ^GSPC > 120']\nexit = ['close of ^GSPC < 120']";
+    // New York's day 200 ends after Mumbai's, so Mumbai learns of it a day later.
+    let own = home.backtest_with(rules, &["--own-prices"]).unwrap();
+    assert_eq!(days(&own), [202, 222]);
 }
 
 #[test]

@@ -48,6 +48,27 @@ fn dividend(mut paid: Dividend, unit: QuoteUnit, convert: Convert) -> Result<Div
     Ok(paid)
 }
 
+/// The unit that `records` name, with the one that names it first. They must all be in one currency.
+fn said<'a>(
+    records: impl Iterator<Item = &'a InstrumentId>,
+) -> Result<Option<(&'a InstrumentId, QuoteUnit)>, VaultError> {
+    let mut said: Option<(&InstrumentId, QuoteUnit)> = None;
+    for id in records.filter(|id| id.currency_from_feed()) {
+        match (said, id.unit()) {
+            (None, Some(unit)) => said = Some((id, unit)),
+            (Some((_, first)), Some(now)) if first.currency() != now.currency() => {
+                return Err(VaultError::CurrencyChanged {
+                    instrument: id.to_string(),
+                    saved: first.to_string(),
+                    now: now.to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(said)
+}
+
 impl Vault {
     /// The unit the saved prices of `instrument` are in, once the price feed has named it. `None`
     /// also for a listing whose symbol settles its currency: those need no conversion.
@@ -180,21 +201,49 @@ impl Vault {
         instrument: &InstrumentId,
         records: impl Iterator<Item = &'a InstrumentId>,
     ) -> Result<Option<QuoteUnit>, VaultError> {
-        let mut said: Option<(&InstrumentId, QuoteUnit)> = None;
-        for id in records.filter(|id| id.currency_from_feed()) {
-            match (said, id.unit()) {
-                (None, Some(unit)) => said = Some((id, unit)),
-                (Some((_, first)), Some(now)) if first.currency() != now.currency() => {
-                    return Err(VaultError::CurrencyChanged {
-                        instrument: id.to_string(),
-                        saved: first.to_string(),
-                        now: now.to_string(),
-                    });
-                }
-                _ => {}
+        self.learn_unit(said(records)?.map_or(instrument, |(id, _)| id))
+    }
+
+    /// Put `bars` in the place of a whole series, all or nothing. `also` changes the catalog in the same
+    /// step. Unlike [`Self::write_bars`] it takes another currency than the saved bars are in, unless
+    /// there are bars of another kind, which stay.
+    pub(crate) fn replace_series(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        bars: &[Bar],
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), VaultError>,
+    ) -> Result<Vec<SegmentMeta>, VaultError> {
+        let writer = &self.lock_writer()?;
+        let id = &instrument.canonical();
+        let ids = bars.iter().map(|b| &b.instrument);
+        let saved = self.catalog().list_segments(Some(id))?;
+        let others_stay = saved.iter().any(|s| s.kind != kind);
+        let unit = if !instrument.currency_from_feed() {
+            None
+        } else if others_stay {
+            self.writing(writer, instrument, ids)?
+        } else {
+            let (_, unit) = said(ids)?.ok_or_else(|| unknown(instrument))?;
+            Some(unit)
+        };
+        let stored: Vec<Bar> = match unit {
+            None => bars.to_vec(),
+            Some(unit) => bars
+                .iter()
+                .map(|b| bar(b.clone(), unit, QuoteUnit::to_quoted))
+                .collect::<Result<_, _>>()?,
+        };
+        self.replace_series_stored(writer, instrument, kind, &stored, |tx| {
+            if let Some(unit) = unit {
+                tx.execute(
+                    "INSERT OR REPLACE INTO listings (venue, symbol, unit) VALUES (?1, ?2, ?3)",
+                    params![id.venue(), id.symbol(), unit.code()],
+                )
+                .map_err(|err| sqlite_err("save the currency of a listing".to_string(), err))?;
             }
-        }
-        self.learn_unit(said.map_or(instrument, |(id, _)| id))
+            also(tx)
+        })
     }
 
     /// Partition `bars` by UTC `YYYY-MM`, merge with existing segments on disk, write `.swv`

@@ -6,7 +6,7 @@ body:
     id: problem
     attributes:
       label: What problem would this solve?
-      placeholder: "I want to test one rule on several shares at once..."
+      placeholder: "I want to track mutual funds alongside stocks..."
     validations:
       required: true
   - type: textarea
@@ -14,7 +14,7 @@ body:
     attributes:
       label: Proposed solution
       description: A new command? A flag? A broker or data source? Sketch the CLI if you can.
-      placeholder: "stockwise backtest <STRATEGY> --symbols AAPL ..."
+      placeholder: "stockwise mf <SCHEME_CODE> ..."
     validations:
       required: true
   - type: dropdown
@@ -22,12 +22,12 @@ body:
     attributes:
       label: Area
       options:
-        - Backtests / strategies
-        - Paper trading
-        - Prices / data source / market
-        - Broker
-        - Desk / dashboard / output
-        - AI apps (MCP)
+        - New command / analysis
+        - Broker / live trading
+        - Data source / market
+        - Daemon / bots
+        - AI integration
+        - Output / charts / UX
         - Packaging / distribution
         - Other
     validations:
