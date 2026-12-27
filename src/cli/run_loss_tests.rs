@@ -288,3 +288,61 @@ async fn an_unknown_split_is_no_loss() {
     let waits = "could not look for splits of MSFT";
     assert!(said.iter().any(|line| line.contains(waits)), "{said:#?}");
 }
+
+/// The user pauses the strategy, and the limit is reached meanwhile. After `resume` the next close pauses it again, and
+/// this time it says why.
+#[tokio::test(start_paused = true)]
+async fn a_limit_that_was_reached_during_a_pause_by_hand_counts_after_it() {
+    let days = us_days(40);
+    let db = Db::new("loss-by-hand");
+    let session = Session1::daily(&days);
+    let limited = holding(Some("0.2"));
+    let want = backtest_from(limited(), &days, 5);
+    let bought = days.iter().position(|d| d.open_ts_ns == want[0].0).unwrap();
+    session
+        .run(&db, limited(), after(&days, 4), after(&days, bought))
+        .await;
+    assert_eq!(db.fills().len(), 1);
+    db.pauses().pause("three", after(&days, bought)).unwrap();
+    let middle = 25;
+    let said = session
+        .run(&db, limited(), after(&days, bought), after(&days, middle))
+        .await;
+    assert_eq!(told(&said).len(), 0, "{said:#?}");
+    db.pauses().resume("three", after(&days, middle)).unwrap();
+    let said = session
+        .run(
+            &db,
+            limited(),
+            after(&days, middle),
+            after(&days, middle + 2),
+        )
+        .await;
+    assert_eq!(told(&said).len(), 1, "{said:#?}");
+    let pauses = db.pauses().of("three").unwrap();
+    let limits: Vec<bool> = pauses.iter().map(|pause| pause.limit.is_some()).collect();
+    assert_eq!(limits, [false, true]);
+}
+
+/// A share that the strategy bought before is no longer in the list of `run`, and nobody gives a price for it.
+#[tokio::test(start_paused = true)]
+async fn a_loss_that_cannot_be_checked_is_said_once() {
+    let days = us_days(30);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let other = walk("MSFT", 4, opens, 13 * HOUR_NS / 2);
+    let limited = holding_of(2, Some("50"));
+    let both = Session1::daily(&[&days[..], &other].concat());
+    let db = Db::new("loss-no-price");
+    both.run(&db, limited(), after(&days, 4), after(&days, 6))
+        .await;
+    assert_eq!(db.fills().len(), 2);
+    let said = Session1::daily(&days)
+        .run(&db, limited(), after(&days, 6), after(&days, 12))
+        .await;
+    let text = "`three` holds MSFT and there is no price for it";
+    let count = said.iter().filter(|line| line.contains(text)).count();
+    assert_eq!(count, 1, "{said:#?}");
+    // It is no reason to stop.
+    assert!(db.fills().len() > 2, "{said:#?}");
+    assert_eq!(db.pauses().of("three").unwrap(), []);
+}

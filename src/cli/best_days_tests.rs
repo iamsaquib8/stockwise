@@ -60,21 +60,22 @@ fn only_the_trades_of_the_strategy_count_and_open_positions_at_their_price() {
         own("a"),
         &prices(&[("AAPL", dec!(40)), ("MSFT", dec!(1))]),
     )
-    .unwrap();
+    .unwrap()
+    .0;
     let now = &now[&Currency::USD];
     // 1000 - 11 at the start. Paid 201, got 119, holds 2 at 40.
     assert_eq!((now.start, now.value), (dec!(989), dec!(987)));
     assert!(
         own_money(&all, own("nobody"), &prices(&[]))
             .unwrap()
+            .0
             .is_empty()
     );
-    // Without a price of its share nobody knows.
-    assert!(
-        own_money(&all, own("a"), &prices(&[("MSFT", dec!(1))]))
-            .unwrap()
-            .is_empty()
-    );
+    // Without a price of its share nobody knows, and the share is named.
+    let (money, unpriced) = own_money(&all, own("a"), &prices(&[("MSFT", dec!(1))])).unwrap();
+    assert!(money.is_empty());
+    let aapl: InstrumentId = "AAPL".parse().unwrap();
+    assert_eq!(unpriced, [aapl.canonical()]);
 }
 
 #[test]
@@ -83,7 +84,9 @@ fn shares_that_somebody_else_sold_are_worth_what_they_brought() {
         fill("run-1-a-1", "AAPL", Side::Buy, dec!(4), dec!(50), 3),
         fill("by-hand", "AAPL", Side::Sell, dec!(3), dec!(60), 4),
     ]);
-    let now = own_money(&all, own("a"), &prices(&[("AAPL", dec!(10))])).unwrap();
+    let now = own_money(&all, own("a"), &prices(&[("AAPL", dec!(10))]))
+        .unwrap()
+        .0;
     // Paid 201, 3 brought 60 each, and one is still there.
     assert_eq!(
         now[&Currency::USD].value,
@@ -100,7 +103,9 @@ fn a_sale_of_shares_that_were_there_before_is_neither_gain_nor_loss() {
         fill("run-1-a-2", "AAPL", Side::Sell, dec!(7), dec!(60), 4),
         fill("run-1-a-3", "AAPL", Side::Buy, dec!(1), dec!(80), 5),
     ]);
-    let now = own_money(&all, own("a"), &prices(&[("AAPL", dec!(90))])).unwrap();
+    let now = own_money(&all, own("a"), &prices(&[("AAPL", dec!(90))]))
+        .unwrap()
+        .0;
     let now = &now[&Currency::USD];
     // Two bought for 101, sold for 119, and one for 81 that is worth 90.
     assert_eq!(

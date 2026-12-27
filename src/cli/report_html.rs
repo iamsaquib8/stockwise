@@ -711,6 +711,10 @@ fn checks_section(output: &BacktestOutput) -> String {
                 .map(|v| format!(", deflated Sharpe {v:.2} (the chance that it is better than the luckiest of these tries without skill)"))
                 .unwrap_or_default()
         );
+        let note = c
+            .note
+            .as_ref()
+            .map(|note| format!("<p>Note: {}.</p>", esc(note)));
         for t in &c.trials {
             let _ = write!(
                 out,
@@ -722,6 +726,7 @@ fn checks_section(output: &BacktestOutput) -> String {
             );
         }
         out.push_str("</table></div>");
+        out.push_str(&note.unwrap_or_default());
     }
     if let Some(w) = &output.walk_forward {
         let _ = write!(

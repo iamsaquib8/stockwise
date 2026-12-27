@@ -58,12 +58,12 @@ pub(super) struct OwnMoney {
 }
 
 /// The money of a strategy in each currency it has traded in; `own` says which orders are its own. A currency is left out
-/// while one of its shares has no price in `prices`.
+/// while a share in it has no price in `prices`; those shares are the second value.
 pub(super) fn own_money(
     ledger: &PortfolioLedger,
     own: impl Fn(&str) -> bool,
     prices: &BTreeMap<InstrumentId, Price>,
-) -> Result<BTreeMap<Currency, OwnMoney>> {
+) -> Result<(BTreeMap<Currency, OwnMoney>, Vec<InstrumentId>)> {
     #[derive(Default)]
     struct Share {
         own: Decimal,
@@ -110,18 +110,22 @@ pub(super) fn own_money(
         let found = prices.iter().find(|(known, _)| known.canonical() == *id);
         found.map(|(_, price)| price.as_decimal())
     };
+    let mut unpriced = Vec::new();
     for (id, share) in shares.iter().filter(|(_, share)| !share.own.is_zero()) {
         let Some(currency) = share.currency else {
             continue;
         };
         match (price(id), money.get_mut(&currency)) {
             (Some(price), Some(money)) => money.value += share.own * price,
-            _ => {
-                money.remove(&currency);
-            }
+            // Another share has taken the currency out already.
+            (Some(_), None) => {}
+            (None, _) => unpriced.push((id.clone(), currency)),
         }
     }
-    Ok(money)
+    for (_, currency) in &unpriced {
+        money.remove(currency);
+    }
+    Ok((money, unpriced.into_iter().map(|(id, _)| id).collect()))
 }
 
 /// The file with the best days.

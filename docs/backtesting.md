@@ -283,7 +283,10 @@ past was not chosen for the future, so do not pick the number that fits best. Af
 strategy also misses a recovery.
 
 It measures the whole money of the test, not only the part that is invested: a strategy that buys for 10% of the
-account cannot lose 15% of it. `signal check` does not use the limit.
+account cannot lose 15% of it.
+
+`signal check` does not use the limit and says so: it answers what the rule says today. `--cpcv` compares the parameter
+sets without it, because one that stops early trades in no later period.
 
 ### Bar sizes
 

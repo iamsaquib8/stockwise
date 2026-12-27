@@ -1134,6 +1134,9 @@ pub(super) fn cpcv_text(c: &CpcvReport) -> String {
             t.params, t.total_return_pct, t.sharpe, t.fills
         ));
     }
+    if let Some(note) = &c.note {
+        out.push_str(&format!("    Note: {note}\n"));
+    }
     out.push_str(
             "    * Leaves out days on which some settings were still getting ready, so it can differ from the Sharpe above\n",
         );

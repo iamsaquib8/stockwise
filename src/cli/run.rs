@@ -2567,7 +2567,18 @@ impl Runner<'_> {
         };
         let money = best_days::own_money(self.broker.paper.ledger(), own, &prices);
         self.own_orders = known.into_inner();
-        let money = money?;
+        let (money, unpriced) = money?;
+        for id in unpriced {
+            let id = id.to_string();
+            let text = format!(
+                "warning: `{name}` holds {} and there is no price for it, so nobody checks whether it has lost more than \
+                 `max_drawdown_pct`",
+                id.trim_start_matches("AUTO:")
+            );
+            if self.warned.insert(text.clone()) {
+                self.note(text);
+            }
+        }
         let pauses = self.settings.pauses.of(&name)?;
         let best_days = &self.settings.best_days;
         let Some(stopped) = best_days.see(&name, limit, &money, &pauses, at_ns)? else {
