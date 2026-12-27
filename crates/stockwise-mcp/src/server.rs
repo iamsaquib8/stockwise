@@ -35,11 +35,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    Candidate, CostModel, DividendSet, FillModel, FillTiming, MonteCarloSummary, PaperBackplane,
-    PriceList, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
+    Candidate, CostModel, DividendSet, FillModel, FillTiming, LossLimitEffect, MonteCarloSummary,
+    PaperBackplane, PriceList, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec,
+    WalkForwardReport,
     benchmark::{Assessment, assess, covers_window, is_crypto, market_index, total_return_index},
-    cold_symbols, compare_candidates, lead_bars, monte_carlo_bootstrap, period_count,
-    resolve_strategy_spec, run_cpcv_all, run_replay_after, run_walk_forward, split_warmup,
+    cold_symbols, compare_candidates, lead_bars, loss_limit_effect, monte_carlo_bootstrap,
+    period_count, resolve_strategy_spec, run_cpcv_all, run_replay_after, run_walk_forward,
+    split_warmup,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, Price, Qty,
@@ -105,6 +107,8 @@ pub struct McpContext {
     pub risk_limits: RiskLimits,
     /// Reads the limits again for each paper order and backtest (`None` keeps `risk_limits`).
     pub risk_source: Option<RiskSource>,
+    /// `[risk] max_drawdown_pct`, for strategies without a stricter one of their own.
+    pub max_drawdown_pct: Option<Decimal>,
     /// Whether short selling is permitted in backtest replays.
     pub allow_short: bool,
     /// Optional live keyless market-data router (`None` keeps execution strictly offline).
@@ -1550,7 +1554,7 @@ fn load_strategies(
     args: &Map<String, Value>,
     order_qty: Qty,
     ids: &[InstrumentId],
-    limits: Option<&RiskLimits>,
+    (limits, max_drawdown): (Option<&RiskLimits>, Option<Decimal>),
 ) -> Result<Vec<TomlStrategySpec>, ToolError> {
     let mut specs: Vec<TomlStrategySpec> = Vec::new();
     for strategy in names {
@@ -1560,7 +1564,11 @@ fn load_strategies(
             let refused = saying(format!("cannot use `size` {size} for `{strategy}`"));
             spec = spec.with_size(size).map_err(refused)?;
         }
-        spec = spec.with_symbols(ids).for_backtest();
+        spec = spec
+            .with_max_drawdown(max_drawdown)
+            .map_err(failed())?
+            .with_symbols(ids)
+            .for_backtest();
         spec.check_symbols().map_err(failed())?;
         if let Some(limits) = limits {
             spec.check_limits(limits).map_err(failed())?;
@@ -1670,7 +1678,13 @@ async fn tool_run_backtest(
         spec.is_ok_and(|spec| spec.kind == StrategyKind::Rebalance)
     };
     let checked = checked.then(limits).transpose()?;
-    let mut specs = load_strategies(&names, args, order_qty, &ids, checked.as_ref())?;
+    let mut specs = load_strategies(
+        &names,
+        args,
+        order_qty,
+        &ids,
+        (checked.as_ref(), ctx.max_drawdown_pct),
+    )?;
     let mut looked_at = Vec::new();
     for (spec, strategy) in specs.iter().zip(&names) {
         let symbols = spec
@@ -1940,6 +1954,7 @@ struct Tested {
     /// `Err` says why there are no windows.
     walk_forward: Option<Result<WalkForwardReport, Value>>,
     monte_carlo: Option<MonteCarloSummary>,
+    loss_limit: Option<LossLimitEffect>,
 }
 
 /// Take `keys` out of the results of each walk-forward window.
@@ -2010,7 +2025,10 @@ fn test_strategy(
     let (warmup, ready) = (spec.warmup_bars(), period_count(earlier));
     let assessment = assess(&result, events, cfg, index, warmup, ready, warnings)
         .map_err(|e| ToolError::new("error", format!("comparison failed: {e}")))?;
+    let loss_limit = loss_limit_effect(spec, &result, earlier, events, cfg)
+        .map_err(saying("replay without the loss limit failed"))?;
     Ok(Tested {
+        loss_limit,
         result,
         assessment,
         walk_forward,
@@ -2063,6 +2081,9 @@ impl Tested {
             "monte_carlo": monte_carlo,
         }))?;
         report.extend(to_object(&self.assessment)?);
+        if let Some(limit) = &self.loss_limit {
+            report.insert("loss_limit".into(), json!(limit));
+        }
         Ok(report)
     }
 }
@@ -2608,6 +2629,7 @@ mod tests {
             },
             risk_source: None,
             allow_short: false,
+            max_drawdown_pct: None,
             router: None,
         }
     }

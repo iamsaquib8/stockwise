@@ -7,6 +7,7 @@
 //! which the next `run --once` finds in the account. The other way round a day could be noted whose orders are
 //! missing, and it would be lost.
 
+use super::best_days::BestDays;
 use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
 use super::pause::Pauses;
@@ -254,6 +255,10 @@ impl Draft {
         let pauses = Pauses::beside(&places.account);
         let paused = self.file(pauses.path(), Path::new("paused.json"))?;
         self.add("paused_strategies", usize::from(paused));
+        // Without it, a strategy could lose as much again in the copy as its limit says.
+        let best_days = BestDays::beside(&places.account);
+        let best_days = self.file(best_days.path(), Path::new("best-days.json"))?;
+        self.add("best_days", usize::from(best_days));
         Ok(())
     }
 
@@ -448,6 +453,7 @@ fn human(report: &Report) -> String {
         let (name, unit) = match piece.name {
             "run_notes" => ("notes of `run`", "files"),
             "paused_strategies" => ("list of paused strategies", ""),
+            "best_days" => ("best days of your strategies", ""),
             "paper_account" => ("paper account", ""),
             "saved_signals" => ("saved signals", ""),
             "alert_notes" => ("alerts that were told", ""),

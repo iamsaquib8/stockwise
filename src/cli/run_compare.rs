@@ -19,10 +19,11 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use stockwise_bus::EventEnvelope;
+use stockwise_engine::loss_limit::LOST_TOO_MUCH;
 use stockwise_engine::{
-    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, OrderTerms, PaperBackplane,
-    PortfolioLedger, PriceList, Reason, Reasons, ReplayConfig, ReplayResult, Strategy,
-    StrategyContext, StrategyKind, TomlStrategySpec, benchmark::display_money,
+    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, LossLimit, OrderTerms,
+    PaperBackplane, PortfolioLedger, PriceList, Reason, Reasons, ReplayConfig, ReplayResult,
+    Strategy, StrategyContext, StrategyKind, TomlStrategySpec, benchmark::display_money,
     resolve_strategy_spec, run_replay_on,
 };
 use stockwise_mcp::{CompareRun, Notes};
@@ -622,6 +623,10 @@ struct Noted<'a> {
 }
 
 impl Strategy for Noted<'_> {
+    fn loss_limit(&self) -> Option<LossLimit> {
+        self.strategy.loss_limit()
+    }
+
     fn name(&self) -> &str {
         self.strategy.name()
     }
@@ -793,12 +798,14 @@ fn outcome(
 }
 
 /// What the account was worth in `currency` before `ts_ns`, holdings at what they cost.
-fn worth_before(account: &Account, currency: Currency, ts_ns: i64) -> Result<Decimal> {
-    let ledger = &account.ledger;
+pub(super) fn worth_before(
+    ledger: &PortfolioLedger,
+    starting_cash: &StartingCash,
+    currency: Currency,
+    ts_ns: i64,
+) -> Result<Decimal> {
     let start = ledger.cash.get(&currency).copied();
-    let mut cash = start
-        .unwrap_or_else(|| account.starting_cash.of(currency))
-        .amount;
+    let mut cash = start.unwrap_or_else(|| starting_cash.of(currency)).amount;
     let mut then = PortfolioLedger::new();
     for fill in ledger.fills.iter().filter(|f| f.fee.currency == currency) {
         if fill.ts_ns >= ts_ns {
@@ -814,6 +821,10 @@ fn worth_before(account: &Account, currency: Currency, ts_ns: i64) -> Result<Dec
 
 /// Why `run` left out a trade while the strategy was paused.
 const WAS_PAUSED: &str = "the strategy was paused then";
+
+/// Why the backtest leaves out a trade that `run` made after the user let the strategy go on.
+const STAYS_STOPPED: &str =
+    "the backtest had reached max_drawdown_pct before, and nobody lets a backtest go on";
 
 /// Everything about one currency.
 struct Pair<'a> {
@@ -929,6 +940,7 @@ impl Pair<'_> {
         if let Some(asked) = self.noted.asked.iter().find(|a| self.key(a) == key) {
             let cut = &self.backtest.volume.cut;
             return match self.noted.ended.get(&asked.id) {
+                Some(Some(reason)) if reason == LOST_TOO_MUCH => Some(STAYS_STOPPED.into()),
                 Some(Some(reason)) => Some(format!("the backtest refused it: {reason}")),
                 _ if cut.iter().any(|c| c.client_order_id == asked.id) => Some(
                     if started_by(self.starts, &d.id).is_some_and(|p| p.settings.by_volume) {
@@ -940,6 +952,10 @@ impl Pair<'_> {
                 ),
                 _ => None,
             };
+        }
+        let stopped = self.backtest.stopped_buying.as_ref();
+        if self.basket && stopped.is_some_and(|stopped| stopped.at_ns <= d.close_ns) {
+            return Some(STAYS_STOPPED.into());
         }
         if self.basket {
             // `run` cannot know what an earlier start had decided.
@@ -1232,7 +1248,12 @@ impl Test<'_> {
         }
 
         let initial = Money::new(
-            worth_before(self.account, currency, self.start_ns)?,
+            worth_before(
+                &self.account.ledger,
+                &self.account.starting_cash,
+                currency,
+                self.start_ns,
+            )?,
             currency,
         );
         if initial.amount <= Decimal::ZERO {

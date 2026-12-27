@@ -233,7 +233,7 @@ impl Home {
             risk,
         );
         settings.once = start.once;
-        let mut lines = vec![Line::Start(settings)];
+        let mut lines = vec![Line::Start(Box::new(settings))];
         for (days, traded) in [(start.late, false), (start.traded, true)] {
             for (on, id) in days.iter().flat_map(|d| ids.iter().map(move |id| (d, id))) {
                 let (open_ns, close_ns) = hours_of(id.symbol(), on);

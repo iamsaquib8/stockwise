@@ -46,6 +46,7 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
 | `exit_after_bars` | all but baskets | Sell after the shares were held for this many bars, such as `10` |
 | `side`, `borrow_rate` | all but baskets | `side = "short"` [sells short](#selling-short), at this cost for a year |
+| `max_drawdown_pct` | all | Buy no more once the strategy's money is this many percent [below its best day](#a-limit-on-losses) |
 
 With both stops, the tighter one wins. `exit_after_bars` counts the finished bars of that symbol, from the
 one the shares were bought on, and sells at the next open. Whichever exit comes first sells everything. If
@@ -230,6 +231,27 @@ equal-weight basket needs at least four symbols. Put a long list in a text file 
   broker](methodology.md#your-brokers-charges) if your settings name one.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.
+
+### A limit on losses
+
+`max_drawdown_pct = "15"` in a strategy file, or under `[risk]` in the settings for all strategies, stops a strategy
+that has lost too much: once its money is 15% below its highest value at a close, **it buys no more**. If both
+are set, the smaller number counts. `max_daily_loss` looks at one day only, so a small loss every day never reaches
+it.
+
+- **Open positions count at their price**, not only closed trades.
+- **Sales go on**, also stops and other exits. Purchases that were decided on at that close are cancelled.
+- **A basket does not rebalance any more** and keeps its shares.
+- **A strategy that [sells short](#selling-short)** opens no more short positions and still buys back.
+- **It stays stopped** for the rest of the test. `run` does the same until you [let it go
+  on](paper.md#stop-after-a-long-loss).
+
+The report names the day, and shows the return without the limit beside it. Look at both. A limit that helped in the
+past was not chosen for the future, so do not pick the number that fits best. After a fall, a stopped
+strategy also misses a recovery.
+
+It measures the whole money of the test, not only the part that is invested: a strategy that buys for 10% of the
+account cannot lose 15% of it. `signal check` does not use the limit.
 
 ### Bar sizes
 

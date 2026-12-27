@@ -29,7 +29,12 @@ pub(super) enum Claim {
 pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[InstrumentId]) -> String {
     let mut ids: Vec<_> = ids.iter().map(InstrumentId::canonical).collect();
     ids.sort();
-    format!("{:?}", spec.clone().with_symbols(&ids))
+    // The loss limit is no part of what the strategy remembers.
+    let spec = stockwise_engine::TomlStrategySpec {
+        max_drawdown_pct: None,
+        ..spec.clone()
+    };
+    format!("{:?}", spec.with_symbols(&ids))
 }
 
 /// The date of a daily bar at its exchange. Sydney opens on the evening before in UTC.
@@ -818,6 +823,8 @@ impl Runner<'_> {
 
     /// Say what is left to say at the end. An error when a closing price did not come.
     fn sum_up(&mut self, round: &Round) -> Result<()> {
+        // Nothing more comes, so a share without its close does not hold this up.
+        self.look_at_losses();
         let now_ns = self.clock.now_ns();
         for (id, day) in &round.days {
             if *day == Day::Unclear {

@@ -1,0 +1,199 @@
+//! `max_drawdown_pct` in a backtest.
+
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use stockwise_engine::{
+    CostModel, FillModel, FillTiming, ReplayConfig, ReplayResult, TomlStrategySpec, run_replay,
+};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Price, RiskLimits, Side};
+
+const DAY_NS: i64 = 86_400 * 1_000_000_000;
+
+/// Daily bars that open and close at each price, the first on 1970-01-01.
+fn bars(symbol: &str, closes: &[i64]) -> Vec<Bar> {
+    let bar = |(day, close): (i64, &i64)| {
+        let price = Price::try_new(Decimal::from(*close)).unwrap();
+        Bar {
+            instrument: symbol.parse::<InstrumentId>().unwrap(),
+            open_ts_ns: day * DAY_NS + DAY_NS / 2,
+            close_ts_ns: day * DAY_NS + DAY_NS * 3 / 4,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: dec!(1000000),
+        }
+    };
+    (0..).zip(closes).map(bar).collect()
+}
+
+fn config() -> ReplayConfig {
+    ReplayConfig {
+        initial_cash: Money::new(dec!(10000), Currency::USD),
+        cost_model: CostModel::none(),
+        risk_limits: RiskLimits {
+            max_order_notional: dec!(1000000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(1000000),
+            kill_switch_armed: false,
+        },
+        allow_short: false,
+        fill_timing: FillTiming::NextOpen,
+        fill_model: FillModel::Fixed,
+        dividends: Default::default(),
+    }
+}
+
+/// Holds half of the money for two days, again and again.
+fn spec(limit: Option<&str>) -> TomlStrategySpec {
+    let limit = limit.map_or(String::new(), |pct| {
+        format!("max_drawdown_pct = \"{pct}\"\n")
+    });
+    let text = format!(
+        "name = \"t\"\nkind = \"rules\"\norder_qty = \"50\"\n{limit}entry = [\"close > 1\"]\n\
+         exit = [\"close < 1\"]\nexit_after_bars = 2\n"
+    );
+    TomlStrategySpec::from_toml(&text).unwrap()
+}
+
+fn run(spec: TomlStrategySpec, bars: &[Bar]) -> ReplayResult {
+    let mut events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+    events.sort_by_key(MarketEvent::ts_ns);
+    run_replay(spec.build().unwrap().as_mut(), &events, &config()).unwrap()
+}
+
+#[test]
+fn after_a_fall_from_the_best_day_nothing_is_bought_and_the_rest_is_sold() {
+    // Bought on day 1 at 100 for 5,000. The best close is on day 2 at 10,500, and day 3 is 9,000: 14.29% less.
+    let prices = [100, 100, 110, 80, 90, 95, 100, 100, 100];
+    let free = run(spec(None), &bars("AAPL", &prices));
+    assert_eq!(free.stopped_buying, None);
+    assert!(free.fills.len() > 3);
+    let limited = run(spec(Some("14")), &bars("AAPL", &prices));
+    let stopped = limited.stopped_buying.unwrap();
+    assert_eq!(
+        (stopped.best_at_ns, stopped.at_ns),
+        (2 * DAY_NS + DAY_NS * 3 / 4, 3 * DAY_NS + DAY_NS * 3 / 4)
+    );
+    assert_eq!(
+        (stopped.lost_pct, stopped.limit_pct),
+        (dec!(14.29), dec!(14))
+    );
+    let sides: Vec<Side> = limited.fills.iter().map(|f| f.side).collect();
+    assert_eq!(
+        sides,
+        [Side::Buy, Side::Sell],
+        "it is sold after the limit too"
+    );
+    assert_eq!(limited.fills[..], free.fills[..2]);
+    let why = limited.reject_reasons.keys().next().unwrap();
+    assert!(why.contains("max_drawdown_pct"), "{why}");
+    // Why it sold is known as without the limit.
+    let why: Vec<_> = limited.reasons.values().map(|reason| reason.kind).collect();
+    let known: Vec<_> = free
+        .reasons
+        .values()
+        .take(2)
+        .map(|reason| reason.kind)
+        .collect();
+    assert_eq!((why.len(), &why), (2, &known));
+    // A little more room, and nothing changes.
+    let same = run(spec(Some("14.3")), &bars("AAPL", &prices));
+    assert_eq!((same.fills, same.stopped_buying), (free.fills, None));
+}
+
+#[test]
+fn a_purchase_that_waits_when_the_limit_is_reached_is_cancelled() {
+    // Bought on day 1, sold on day 3 at the open of 70. The next purchase is decided on at the close of day 3.
+    let prices = [100, 100, 100, 70, 70, 70, 70];
+    let free = run(spec(None), &bars("AAPL", &prices));
+    assert_eq!(free.fills.len(), 4);
+    let limited = run(spec(Some("15")), &bars("AAPL", &prices));
+    assert_eq!(limited.stopped_buying.unwrap().lost_pct, dec!(15));
+    assert_eq!(limited.fills[..], free.fills[..2]);
+    assert!(limited.open_orders.is_empty());
+}
+
+#[test]
+fn the_value_counts_once_every_symbol_has_its_price_of_the_day() {
+    // On day 2 one falls by 30 and the other rises by as much: nothing is lost, whichever comes first.
+    let one = bars("AAPL", &[100, 100, 70, 70, 70]);
+    let other = bars("MSFT", &[100, 100, 130, 130, 130]);
+    for all in [[&one[..], &other].concat(), [&other[..], &one].concat()] {
+        let result = run(spec(Some("1")), &all);
+        assert_eq!(result.stopped_buying, None, "{:?}", result.equity_curve);
+    }
+}
+
+#[test]
+fn a_basket_keeps_its_shares_after_the_limit() {
+    let text = |limit: &str| {
+        format!(
+            "name = \"b\"\nkind = \"rebalance\"\ndrift = \"1%\"\n{limit}[weights]\nAAPL = \"40%\"\nMSFT = \"40%\"\n"
+        )
+    };
+    let all = [
+        bars("AAPL", &[100, 100, 60, 60, 200, 200, 200]),
+        bars("MSFT", &[100, 100, 90, 90, 90, 90, 90]),
+    ]
+    .concat();
+    let symbols: Vec<InstrumentId> = ["AAPL", "MSFT"].map(|s| s.parse().unwrap()).into();
+    let run = |limit: &str| {
+        let spec = TomlStrategySpec::from_toml(&text(limit)).unwrap();
+        run(spec.with_symbols(&symbols), &all)
+    };
+    let free = run("");
+    let limited = run("max_drawdown_pct = \"15\"\n");
+    assert!(limited.stopped_buying.is_some());
+    // The sale that was decided on at that close still fills. Later ones do not come.
+    let sides: Vec<Side> = limited.fills.iter().map(|f| f.side).collect();
+    assert_eq!(sides, [Side::Buy, Side::Buy, Side::Sell]);
+    assert!(free.fills.len() > 4, "{:?}", free.fills);
+}
+
+#[test]
+fn only_a_number_between_0_and_100_is_a_limit_and_the_stricter_one_counts() {
+    for bad in ["0", "-5", "100", "15%", "much", ""] {
+        let err = spec(Some(bad)).build().err().unwrap().to_string();
+        assert!(err.contains("max_drawdown_pct"), "{bad}: {err}");
+    }
+    for (own, other, both) in [
+        (Some("15"), None, Some(dec!(15))),
+        (Some("15"), Some(dec!(10)), Some(dec!(10))),
+        (Some("15"), Some(dec!(20)), Some(dec!(15))),
+        (None, Some(dec!(20)), Some(dec!(20))),
+        (None, None, None),
+    ] {
+        let spec = spec(own).with_max_drawdown(other).unwrap();
+        assert_eq!(spec.max_drawdown().unwrap(), both);
+    }
+    // It does not change what the rule says about a share.
+    assert_eq!(
+        spec(Some("15")).signal_settings(),
+        spec(None).signal_settings()
+    );
+}
+
+/// The other way round: it opens no more short positions, and buys back the one it has.
+#[test]
+fn a_strategy_that_sells_short_opens_no_more_and_buys_back() {
+    let prices = [100, 100, 95, 125, 110, 100, 100, 100, 100];
+    let short = |limit| {
+        let mut spec = spec(limit).for_backtest();
+        spec.side = Some("short".into());
+        spec.borrow_rate = Some("1%".into());
+        let config = spec.config(&config()).unwrap();
+        let events: Vec<_> = bars("AAPL", &prices)
+            .into_iter()
+            .map(MarketEvent::Bar)
+            .collect();
+        run_replay(spec.build().unwrap().as_mut(), &events, &config).unwrap()
+    };
+    let (free, limited) = (short(None), short(Some("10")));
+    assert!(free.fills.len() > 3, "{:?}", free.fills);
+    let stopped = limited.stopped_buying.unwrap();
+    assert_eq!(stopped.at_ns, 3 * DAY_NS + DAY_NS * 3 / 4);
+    let sides: Vec<Side> = limited.fills.iter().map(|f| f.side).collect();
+    assert_eq!(sides, [Side::Sell, Side::Buy]);
+    assert_eq!(limited.fills[..], free.fills[..2]);
+}

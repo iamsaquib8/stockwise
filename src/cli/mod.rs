@@ -1,6 +1,7 @@
 //! `clap` CLI definitions, output formatters, and Phase 1 handlers.
 
 mod alerts;
+mod best_days;
 pub mod bhavcopy;
 mod broker;
 mod compare;

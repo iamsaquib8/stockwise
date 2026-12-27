@@ -3,6 +3,7 @@
 //! The strategy sees finished bars only. The orders it decides on fill on later live quotes, by the
 //! same fill model as a backtest.
 
+use crate::cli::best_days::{self, BestDays};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::{hours_known, local_date, next_local_day, time_zone};
@@ -20,12 +21,13 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use stockwise_bus::hours::{self, Hours, session_day};
+use stockwise_bus::notice::{self, Kind, Notice};
 use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::calendar::{is_long, week_start};
 use stockwise_engine::{
-    Broker, ByVolume, CostModel, DEFAULT_ORDER_QTY, EngineError, LimitedBy, NewPrice, OrderSize,
-    PaperBackplane, PortfolioLedger, PriceList, Reason, SplitCheck, Strategy, StrategyKind,
-    fill::is_one_shot, price_jumped, resolve_strategy_source, step,
+    Broker, ByVolume, CostModel, DEFAULT_ORDER_QTY, EngineError, LimitedBy, LossLimit, NewPrice,
+    OrderSize, PaperBackplane, PortfolioLedger, PriceList, Reason, SplitCheck, Strategy,
+    StrategyKind, fill::is_one_shot, price_jumped, resolve_strategy_source, step,
 };
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
@@ -151,7 +153,10 @@ pub(super) async fn paper(
             .with_size(size)
             .with_context(|| format!("cannot use `--size {size}`"))?;
     }
-    let spec = spec.with_symbols(&ids);
+    let spec = spec
+        .with_max_drawdown(cfg.max_drawdown_pct)
+        .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?
+        .with_symbols(&ids);
     spec.check_limits(&cfg.risk)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     let basket = spec.kind == StrategyKind::Rebalance;
@@ -293,6 +298,7 @@ pub(super) async fn paper(
         let settings = Settings {
             once: start.transpose()?,
             pauses: Pauses::beside(&paper::db_path()),
+            best_days: BestDays::beside(&paper::db_path()),
             days: days.clone(),
             symbols: ids.clone(),
             frame,
@@ -588,6 +594,8 @@ struct Settings {
     once: Option<once::Once>,
     /// The strategies that may not buy.
     pauses: Pauses,
+    /// What each strategy had on its best day.
+    best_days: BestDays,
 }
 
 /// Regular trading hours of one instrument, taken from the session the venue names, else from its
@@ -786,6 +794,8 @@ struct RunBroker {
     last_pause: Option<Pause>,
     /// The cancelled orders that it was told of.
     told_cancelled: BTreeSet<String>,
+    /// Why it is not known how far the strategy is below its best day.
+    unjudged: Option<String>,
     prices: BTreeMap<InstrumentId, Price>,
     /// Newest quote per instrument.
     quotes: BTreeMap<InstrumentId, Tick>,
@@ -897,6 +907,7 @@ impl RunBroker {
             paused: None,
             last_pause: None,
             told_cancelled: BTreeSet::new(),
+            unjudged: None,
             prices: BTreeMap::new(),
             quotes: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -969,7 +980,8 @@ impl RunBroker {
     /// Read again whether the strategy is paused. While it is, its waiting purchases end. It hears of those that the
     /// command ended, also after a pause that is over already.
     fn read_pause(&mut self) -> Result<(), EngineError> {
-        let (now, last) = self.pauses.look(&self.name);
+        let (paused, last) = self.pauses.look(&self.name);
+        let now = paused.or(self.unjudged.clone());
         if now != self.paused {
             self.risk_notes.push(match &now {
                 Some(why) if why == PAUSED => format!(
@@ -1535,7 +1547,21 @@ struct Runner<'a> {
     left_out: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Strategy warnings and notes on odd bars already shown.
     warned: BTreeSet<String>,
+    /// How much the strategy may lose since its best day.
+    loss_limit: Option<LossLimit>,
+    /// The closes that the money of the strategy was not looked at with yet, and the newest of them.
+    closes: BTreeMap<InstrumentId, Price>,
+    unvalued: Option<Close>,
+    /// Whether the strategy placed the order with this id, as far as it was asked.
+    own_orders: BTreeMap<String, bool>,
     report: &'a mut dyn FnMut(Report<'_>),
+}
+
+/// The end of a bar: [`TimeFrame::key`] of the bar, which all symbols share, and the time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Close {
+    key: i64,
+    at_ns: i64,
 }
 
 /// Fill waiting orders, warm the strategy up on `history`, then trade each bar as it finishes
@@ -1583,6 +1609,8 @@ async fn run(
         own,
         settings.basket,
     );
+    let loss_limit = strategy.loss_limit();
+    broker.unjudged = loss_limit.and_then(|_| settings.best_days.problem());
     broker.charges = settings.charges;
     broker.limited_by = settings.frame.limited_by();
     let mut runner = Runner {
@@ -1605,6 +1633,10 @@ async fn run(
         split: false,
         left_out: BTreeSet::new(),
         warned: BTreeSet::new(),
+        loss_limit,
+        closes: BTreeMap::new(),
+        unvalued: None,
+        own_orders: BTreeMap::new(),
         report,
     };
     let mut stop = pin!(stop);
@@ -1889,6 +1921,7 @@ impl Runner<'_> {
             name,
             pauses,
             paused,
+            unjudged,
             ..
         } = &mut self.broker;
         let limits = |_: &mut Vec<String>| {
@@ -1896,7 +1929,7 @@ impl Runner<'_> {
             let mut limits = risk.for_waiting();
             // Again, after the prices were asked for. The purchases of a pause that began meanwhile wait until the
             // next look cancels them, and those of an earlier one are gone.
-            let now = pauses.look(name).0;
+            let now = pauses.look(name).0.or(unjudged.clone());
             limits.exits_only |=
                 now.is_some_and(|why| why != PAUSED || paused.as_ref() != Some(&why));
             *held = limits.exits_only;
@@ -2382,6 +2415,12 @@ impl Runner<'_> {
                     }
                 }
                 let open_ns = bar.open_ts_ns;
+                let key = frame.key(&bar.instrument, open_ns);
+                if self.unvalued.is_some_and(|before| before.key != key) {
+                    self.look_at_losses();
+                }
+                let (id, close) = (bar.instrument.clone(), bar.close);
+                let at_ns = bar.close_ts_ns;
                 if daily {
                     let id = bar.instrument.clone();
                     self.note_missing_days(&id, self.tracks[i].last_open_ns, open_ns);
@@ -2398,10 +2437,94 @@ impl Runner<'_> {
                     break 'all;
                 }
                 self.tracks[i].last_open_ns = open_ns;
+                self.closes.insert(id, close);
+                self.unvalued = Some(Close { key, at_ns });
             }
+        }
+        if self.losses_are_due() {
+            self.look_at_losses();
         }
         // The orders just placed can trade at the current quote, if it is newer than their bar.
         self.show_quotes();
+    }
+
+    /// Whether every symbol has the close that the money of the strategy is to be looked at with. One that is an
+    /// hour late is not waited for.
+    fn losses_are_due(&self) -> bool {
+        let Some(close) = self.unvalued else {
+            return false;
+        };
+        let frame = self.settings.frame;
+        let mut traded = self.tracks.iter().filter(|track| !track.reference);
+        self.clock.now_ns() - close.at_ns >= HOUR_NS
+            || traded.all(|track| frame.key(&track.id, track.last_open_ns) >= close.key)
+    }
+
+    /// Pause the strategy when it has lost too much since its best day, with the closes so far. Orders that were decided
+    /// on at that close have not filled yet, so the purchases among them end.
+    fn look_at_losses(&mut self) {
+        let (Some(close), Some(limit)) = (self.unvalued.take(), self.loss_limit) else {
+            return;
+        };
+        if let Err(e) = self.judge_losses(limit, close.at_ns) {
+            let why = format!("it is not known how far the strategy is below its best day: {e:#}");
+            self.broker.unjudged = Some(why);
+        } else {
+            self.broker.unjudged = None;
+        }
+        if let Err(e) = self.broker.read_pause() {
+            self.note(format!("warning: the paper account is not available: {e}"));
+        }
+        self.report_executions();
+    }
+
+    fn judge_losses(&mut self, limit: LossLimit, at_ns: i64) -> Result<()> {
+        let name = self.strategy.name().to_string();
+        let mut prices = self.broker.prices.clone();
+        // Only the closes of this moment: an older one can be of a share before its split.
+        for (id, close) in std::mem::take(&mut self.closes) {
+            set_price(&mut prices, id, close);
+        }
+        let dir = run_days::dir_beside(self.settings.best_days.path());
+        let known = RefCell::new(std::mem::take(&mut self.own_orders));
+        let own = |id: &str| {
+            let mut known = known.borrow_mut();
+            let own = known.get(id).copied();
+            own.unwrap_or_else(|| {
+                let own = run_days::is_order_of(&dir, &name, id);
+                known.insert(id.into(), own);
+                own
+            })
+        };
+        let money = best_days::own_money(self.broker.paper.ledger(), own, &prices);
+        self.own_orders = known.into_inner();
+        let money = money?;
+        let pauses = self.settings.pauses.of(&name)?;
+        let best_days = &self.settings.best_days;
+        let Some(stopped) = best_days.see(&name, limit, &money, &pauses, at_ns)? else {
+            return Ok(());
+        };
+        let day = |ns| {
+            let id = self.settings.symbols.first();
+            id.map_or_else(String::new, |id| local_date(id, ns).to_string())
+        };
+        let text = format!(
+            "`{name}` is {}% below its best day, {}, and `max_drawdown_pct` is {}",
+            stopped.lost_pct,
+            day(stopped.best_at_ns),
+            stopped.limit_pct
+        );
+        let (_, was_paused) =
+            self.settings
+                .pauses
+                .pause_for(&name, self.clock.now_ns(), Some(text.clone()))?;
+        if !was_paused {
+            self.note(format!("warning: {text}"));
+            let text =
+                format!("{text}. It buys nothing until you let it go on with `stockwise resume`");
+            notice::send(Notice::new(Kind::StrategyStopped, name, text));
+        }
+        Ok(())
     }
 
     /// Take the bars out of `due` whose decision needs a bar of another symbol that should be there and

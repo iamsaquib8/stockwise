@@ -2,6 +2,7 @@
 
 use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
+use crate::loss_limit::LossLimit;
 use crate::reason::Reasons;
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
@@ -132,6 +133,11 @@ pub trait Strategy: Send {
 
     /// The last rebalance that could not be made on its day. A wrapper has to pass it on.
     fn missed_rebalance(&self) -> Option<MissedRebalance> {
+        None
+    }
+
+    /// How much the strategy may lose since its best day before it buys no more. A wrapper has to pass it on.
+    fn loss_limit(&self) -> Option<LossLimit> {
         None
     }
 

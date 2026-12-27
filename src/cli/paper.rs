@@ -497,6 +497,7 @@ pub(super) async fn order_on(
             risk_limits: cfg.risk,
             risk_source: None,
             allow_short: false,
+            max_drawdown_pct: None,
             router: Some(feed),
         };
         let order = Order {

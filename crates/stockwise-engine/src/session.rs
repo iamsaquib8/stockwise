@@ -89,6 +89,20 @@ pub fn step(
     Ok(executions)
 }
 
+/// Tell `strategy` of `executions` that no market event caused.
+pub(crate) fn tell_all(
+    strategy: &mut dyn Strategy,
+    broker: &dyn Broker,
+    clock: &dyn Clock,
+    seq: &mut u64,
+    (now_ns, executions): (i64, &[ExecutionEvent]),
+) {
+    for exec in executions {
+        tell(strategy, broker, clock, MonotonicSeq(*seq), now_ns, exec);
+        *seq = seq.saturating_add(1);
+    }
+}
+
 /// Knows prices and trades nothing.
 #[derive(Default)]
 struct NoOrders {

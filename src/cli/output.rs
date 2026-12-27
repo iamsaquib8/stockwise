@@ -379,6 +379,7 @@ mod tests {
             ),
             cpcv: Some(run_cpcv(&spec, &[], &events, &cfg).unwrap()),
             breakdown: breakdown(&result, &[], &events).unwrap(),
+            loss_limit: None,
             assessment: assess(&result, &events, &cfg, Ok(bars()), 30, 0, Vec::new()).unwrap(),
             result,
         }

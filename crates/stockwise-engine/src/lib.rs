@@ -17,6 +17,7 @@ pub mod indicators;
 pub mod insights;
 pub mod ledger;
 pub mod live;
+pub mod loss_limit;
 pub mod money_weighted;
 pub mod paper;
 mod paper_copy;
@@ -61,6 +62,9 @@ pub use indicators::{
 };
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
+pub use loss_limit::{
+    BestDay, LossLimit, LossLimitEffect, StoppedBuying, loss_limit_effect, parse_max_drawdown,
+};
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing, opening_buys};
 pub use paper_copy::copy_database;
 pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};

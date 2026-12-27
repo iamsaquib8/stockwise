@@ -58,13 +58,14 @@ fn settings(
         charges: session.charges,
         by_volume: true,
         renamed: Vec::new(),
+        max_drawdown_pct: spec.max_drawdown().unwrap(),
     };
     let spec = spec.with_references(Vec::new());
     (kept, move || spec.clone().build().unwrap())
 }
 
 fn left(settings: Kept, more: Vec<Line>, to_ns: i64) -> Past {
-    let mut lines = vec![Line::Start(settings)];
+    let mut lines = vec![Line::Start(Box::new(settings))];
     lines.extend(more);
     lines.push(Line::Stop { at_ns: to_ns });
     // Through JSON, as in the file.
@@ -884,4 +885,28 @@ async fn a_week_that_was_not_over_when_run_stopped_is_not_compared() {
     assert_eq!(count("thursday", soon(short)).await, (whole, whole));
     let saturday = at("2026-04-04T13:00:00Z");
     assert_eq!(count("saturday", saturday).await, (whole + 1, whole + 1));
+}
+
+/// Nobody lets a backtest go on, so later trades are in `run` only.
+#[tokio::test(start_paused = true)]
+async fn trades_after_a_loss_limit_that_the_user_ended_have_a_reason() {
+    const HOLDS: &str = "name = \"three\"\nkind = \"rules\"\norder_qty = \"9\"\nentry = [\"close > 1\"]\n\
+                         max_drawdown_pct = \"0.2\"\nexit = [\"close < 1\"]\nexit_after_bars = 3\n";
+    let bars = us_days(30);
+    let db = Db::new("compare-loss-limit");
+    let session = Session1::daily(&bars);
+    let first = start(&db, &session, HOLDS, after(&bars, 4), after(&bars, 15)).await;
+    let ended = after(&bars, 15);
+    assert!(db.pauses().resume("three", ended).unwrap());
+    let second = start(&db, &session, HOLDS, ended, after(&bars, 18)).await;
+    let out = compared(&db, vec![first, second], &bars);
+    let market = &out["markets"][0];
+    assert!(market["in_both"].as_u64().unwrap() >= 2, "{out:#}");
+    let only = list(market, "only_run");
+    assert_eq!(only[0]["side"], "Buy", "{out:#}");
+    let reason = only[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("reached max_drawdown_pct before"),
+        "{reason}"
+    );
 }

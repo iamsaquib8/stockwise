@@ -16,6 +16,8 @@ pub enum Kind {
     /// Refused by a risk limit.
     OrderBlocked,
     DailyLoss,
+    /// A strategy has lost so much since its best day that it buys no more.
+    StrategyStopped,
     KillSwitch,
     ConnectionLost,
     ConnectionBack,
@@ -45,6 +47,7 @@ impl Kind {
             Self::OrderCancelled => "order_cancelled",
             Self::OrderBlocked => "order_blocked",
             Self::DailyLoss => "daily_loss_limit",
+            Self::StrategyStopped => "strategy_stopped",
             Self::KillSwitch => "kill_switch",
             Self::ConnectionLost => "connection_lost",
             Self::ConnectionBack => "connection_back",

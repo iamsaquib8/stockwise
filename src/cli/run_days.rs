@@ -200,34 +200,10 @@ impl Days {
         )
     }
 
-    /// Whether `strategy` placed the order `id` in a `run`. A stop of `each` and an order of `each-stop` have the same
-    /// form: the notes of the start in the id say who was on. When they are gone, it is an order of `each-stop` if there
-    /// is such a strategy here.
+    /// See [`is_order_of`].
     pub(super) fn is_order_of(&self, strategy: &str, id: &str) -> bool {
-        let stop = format!("{strategy}-stop");
-        let both = BTreeSet::from([strategy.to_string(), stop.clone()]);
-        let Some(name) = waiting::strategy_of(id, &both).filter(|name| both.contains(*name)) else {
-            return false;
-        };
-        if !name.ends_with("-stop") {
-            return true;
-        }
-        match self.who_was_on(id) {
-            Some(who) => who == strategy,
-            None => name == strategy || !self.is_known(&stop),
-        }
-    }
-
-    /// Whether a strategy with this name has decided on days of this account.
-    fn is_known(&self, strategy: &str) -> bool {
-        let file = format!("{}.json", file_name(strategy.trim()));
-        self.file.with_file_name(file).exists()
-    }
-
-    /// The strategy of the start that is in the id of an order.
-    fn who_was_on(&self, id: &str) -> Option<String> {
-        let started_ns = id.strip_prefix("run-")?.split('-').next()?;
-        run_log::strategy_at(&run_log::dir_beside(self.file.parent()?), started_ns)
+        let dir = self.file.parent();
+        dir.is_some_and(|dir| is_order_of(dir, strategy, id))
     }
 
     /// Keep `run --once` away while `run` is on. `None` while one is at work.
@@ -295,6 +271,32 @@ impl Days {
             let share = saved.shares.entry(key(id)).or_default();
             share.decided(open_ns, last_order);
         })
+    }
+}
+
+/// Whether `strategy` placed the order `id` in a `run` of the account whose days are in `dir`. A stop of `each` and an
+/// order of `each-stop` have the same form: the notes of the start in the id say who was on. When they are gone, it is an
+/// order of `each-stop` if there is such a strategy here.
+pub(super) fn is_order_of(dir: &Path, strategy: &str, id: &str) -> bool {
+    let stop = format!("{strategy}-stop");
+    let both = BTreeSet::from([strategy.to_string(), stop.clone()]);
+    let Some(name) = waiting::strategy_of(id, &both).filter(|name| both.contains(*name)) else {
+        return false;
+    };
+    if !name.ends_with("-stop") {
+        return true;
+    }
+    let started_ns = id.strip_prefix("run-").and_then(|id| id.split('-').next());
+    let who = started_ns.and_then(|ns| run_log::strategy_at(&run_log::dir_beside(dir), ns));
+    match who {
+        Some(who) => who == strategy,
+        // Whether a strategy with this name has decided on days of this account.
+        None => {
+            name == strategy
+                || !dir
+                    .join(format!("{}.json", file_name(stop.trim())))
+                    .exists()
+        }
     }
 }
 

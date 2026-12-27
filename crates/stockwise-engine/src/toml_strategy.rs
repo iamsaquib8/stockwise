@@ -3,6 +3,7 @@
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
+use crate::loss_limit::{LossLimit, LossLimited, parse_max_drawdown};
 use crate::rebalance::{self, Every, RebalanceStrategy, Weights};
 use crate::replay::ReplayConfig;
 use crate::rules::{self, RuleCondition, RuleText, RulesStrategy};
@@ -87,6 +88,9 @@ pub struct TomlStrategySpec {
     pub atr_period: Option<usize>,
     /// Exit after a position was held for this many bars. The bar it was opened on counts.
     pub exit_after_bars: Option<usize>,
+    /// Buy no more once the strategy's money is this many percent below its highest value at a close, as an exact
+    /// decimal string (`"15"` means 15%). It still sells.
+    pub max_drawdown_pct: Option<String>,
     /// Rebalance in every new period (for `rebalance`).
     pub every: Option<Every>,
     /// Rebalance when a holding is more than this many points off its target, such as `"5%"`
@@ -144,6 +148,7 @@ impl TomlStrategySpec {
             atr_stop_mult: None,
             atr_period: None,
             exit_after_bars: None,
+            max_drawdown_pct: None,
             every: None,
             drift: None,
             weights: None,
@@ -688,8 +693,35 @@ impl TomlStrategySpec {
         Ok(strategy)
     }
 
+    /// The limit of `max_drawdown_pct`.
+    pub fn max_drawdown(&self) -> Result<Option<Decimal>, EngineError> {
+        let raw = self.max_drawdown_pct.as_deref();
+        raw.map(parse_max_drawdown).transpose()
+    }
+
+    /// The strategy with the stricter one of its own limit and `other`, such as the one in the settings.
+    pub fn with_max_drawdown(mut self, other: Option<Decimal>) -> Result<Self, EngineError> {
+        let own = self.max_drawdown()?;
+        if let Some(other) = other
+            && own.is_none_or(|own| other < own)
+        {
+            self.max_drawdown_pct = Some(other.normalize().to_string());
+        }
+        Ok(self)
+    }
+
     /// Validate and instantiate this declarative spec as a boxed [`Strategy`].
     pub fn build(self) -> Result<Box<dyn Strategy>, EngineError> {
+        let pct = self.max_drawdown()?;
+        let basket = self.kind == StrategyKind::Rebalance;
+        let strategy = self.build_unlimited()?;
+        Ok(match pct {
+            Some(pct) => Box::new(LossLimited::new(strategy, LossLimit { pct, basket })),
+            None => strategy,
+        })
+    }
+
+    fn build_unlimited(self) -> Result<Box<dyn Strategy>, EngineError> {
         let trimmed_name = self.name.trim();
         if trimmed_name.is_empty() {
             return Err(EngineError::InvalidStrategySpec(

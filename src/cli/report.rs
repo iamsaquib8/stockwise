@@ -19,7 +19,7 @@ use stockwise_engine::benchmark::{
 };
 use stockwise_engine::{
     Breakdown, CpcvReport, CpcvTrial, DEFAULT_MAX_VOLUME_PCT, FillModel, FillTiming,
-    MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec,
+    LossLimitEffect, MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec,
     WalkForwardReport,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, StartingCash};
@@ -106,6 +106,9 @@ pub struct BacktestOutput {
     pub cpcv: Option<CpcvReport>,
     /// Months, shares and falls.
     pub breakdown: Breakdown,
+    /// What `max_drawdown_pct` did. `None` without such a limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss_limit: Option<LossLimitEffect>,
     #[serde(flatten)]
     pub assessment: Assessment,
 }
@@ -312,6 +315,8 @@ impl Run {
         .map(|spec| TomlStrategySpec {
             references: self.spec.references.clone(),
             may_sell_short: self.spec.may_sell_short,
+            // It can be from the settings file.
+            max_drawdown_pct: self.spec.max_drawdown_pct.clone(),
             ..spec.with_symbols(&self.ids)
         })
     }
@@ -414,6 +419,7 @@ fn spec_toml(spec: &TomlStrategySpec) -> String {
         ("order_qty", &spec.order_qty),
         ("size", &spec.size),
         ("risk_per_trade", &spec.risk_per_trade),
+        ("max_drawdown_pct", &spec.max_drawdown_pct),
     ] {
         if let Some(value) = value {
             out.push_str(&format!("{key} = {}\n", text(value)));
@@ -575,7 +581,7 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-pub(super) const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct,strategies_compared,highest_sharpe_dsr,source,last_bar";
+pub(super) const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct,strategies_compared,highest_sharpe_dsr,source,last_bar,max_drawdown_limit_pct,limit_reached_on,return_without_limit_pct";
 
 /// One summary row, then one row per cross-validated parameter set.
 fn csv(report: &BacktestOutput) -> String {
@@ -608,6 +614,7 @@ pub(super) fn csv_row(
     let mc = report.monte_carlo.as_ref();
     let bought = a.buy_and_hold.symbol.split(',').count() > a.buy_and_hold.not_bought.len();
     let held = bought.then_some(&a.buy_and_hold);
+    let limit = report.loss_limit.as_ref();
     let cells = [
         csv_escape(&report.symbol),
         csv_escape(&r.strategy),
@@ -677,6 +684,11 @@ pub(super) fn csv_row(
         ratio(deflated),
         csv_escape(&report.source),
         report.last_bar.clone(),
+        limit
+            .map(|l| l.max_drawdown_pct.to_string())
+            .unwrap_or_default(),
+        limit.and_then(|l| l.reached_on.clone()).unwrap_or_default(),
+        ratio(limit.map(|l| l.without_limit.total_return_pct)),
     ];
     cells.join(",")
 }
@@ -693,7 +705,7 @@ pub(super) fn trial_csv_row(symbol: &str, strategy: &str, trial: &CpcvTrial) -> 
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(25),
+        ",".repeat(28),
     )
 }
 
@@ -861,6 +873,20 @@ pub(super) fn short_text(output: &BacktestOutput) -> Option<String> {
     Some(text)
 }
 
+/// What `max_drawdown_pct` did, and the result without it.
+pub(super) fn loss_limit_text(limit: &LossLimitEffect) -> String {
+    let pct = limit.max_drawdown_pct;
+    let without = &limit.without_limit;
+    match (&limit.reached_on, &limit.best_day, limit.lost_pct) {
+        (Some(on), Some(best), Some(lost)) => format!(
+            "reached on {on}: {lost}% below the best day, {best}, with `max_drawdown_pct` at {pct}. Nothing was bought \
+             after that. Without the limit the return is {:.2}% and the largest drawdown {:.2}%. {}",
+            without.total_return_pct, without.max_drawdown_pct, limit.note
+        ),
+        _ => format!("`max_drawdown_pct` is {pct} and was not reached, so it changed nothing."),
+    }
+}
+
 /// Closed trades and what is still held.
 pub(super) fn trades_text(output: &BacktestOutput) -> String {
     let r = &output.result;
@@ -985,6 +1011,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
                 &format!("{} because {}. {hint}", refused.count, refused.reason),
             ));
         }
+    }
+    if let Some(limit) = &report.loss_limit {
+        out.push_str(&row("Loss limit", &loss_limit_text(limit)));
     }
     if !r.open_orders.is_empty() {
         out.push_str(&row(

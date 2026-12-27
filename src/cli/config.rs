@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use stockwise_engine::{FormatVersion, PriceList, SETTINGS_FILE_FORMAT, newer_format};
+use stockwise_engine::{
+    FormatVersion, PriceList, SETTINGS_FILE_FORMAT, newer_format, parse_max_drawdown,
+};
 use stockwise_types::{
     Currency, InstrumentId, Lot, Money, Price, Qty, RiskLimits, StartingCash, TypesError,
 };
@@ -273,6 +275,9 @@ pub struct WorkspaceConfig {
     pub risk: RiskLimits,
     /// `[paper] cash`: what each currency of a new paper account, and a backtest, begins with.
     pub starting_cash: StartingCash,
+    /// `[risk] max_drawdown_pct`: how far each strategy may fall below its best day before it buys no more. A
+    /// strategy file can only make it stricter.
+    pub max_drawdown_pct: Option<Decimal>,
     /// Price alerts for `watch --stream`, declared via `[[alerts]]`.
     pub alerts: Vec<AlertSpec>,
     /// Where `notify = ["webhook"]` posts to, unless the environment says otherwise.
@@ -342,6 +347,7 @@ impl Default for WorkspaceConfig {
             broker_quotes: false,
             broker_holdings: false,
             practice_orders: PracticeOrders::default(),
+            max_drawdown_pct: None,
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -497,6 +503,17 @@ impl WorkspaceConfig {
             });
         }
 
+        let max_drawdown_pct = match raw.risk.as_ref().and_then(|r| r.max_drawdown_pct.as_ref()) {
+            None => None,
+            Some(raw) => {
+                let pct = parse_exact_decimal("risk.max_drawdown_pct", raw)?;
+                let pct = parse_max_drawdown(&pct.to_string());
+                Some(pct.map_err(|_| ConfigError::InvalidDecimal {
+                    field: "risk.max_drawdown_pct".into(),
+                    raw: "it must be above 0 and below 100".into(),
+                })?)
+            }
+        };
         let risk = match raw.risk {
             None => defaults.risk,
             Some(r) => {
@@ -557,6 +574,7 @@ impl WorkspaceConfig {
             broker_holdings: openalgo.as_ref().is_some_and(|o| o.holdings),
             openalgo_url: openalgo.map(|o| o.url),
             practice_orders: raw.practice_orders,
+            max_drawdown_pct,
         })
     }
 
@@ -742,6 +760,7 @@ struct RawRiskLimits {
     max_order_notional: Option<ExactDecimalInput>,
     max_position_weight_pct: Option<ExactDecimalInput>,
     max_daily_loss: Option<ExactDecimalInput>,
+    max_drawdown_pct: Option<ExactDecimalInput>,
     kill_switch_armed: Option<bool>,
 }
 
@@ -776,6 +795,30 @@ mod tests {
         );
         assert!(err.to_string().contains("update stockwise"), "{err}");
         assert!(WorkspaceConfig::load_from_str("format_version = 0").is_err());
+    }
+
+    #[test]
+    fn a_loss_limit_is_a_number_between_0_and_100_and_off_unless_set() {
+        let read = |text: &str| WorkspaceConfig::load_from_str(text).map(|c| c.max_drawdown_pct);
+        assert_eq!(read("").unwrap(), None);
+        assert_eq!(read("[risk]\nkill_switch_armed = false").unwrap(), None);
+        assert_eq!(
+            read("[risk]\nmax_drawdown_pct = \"12.5\"").unwrap(),
+            Some(dec!(12.5))
+        );
+        assert_eq!(
+            read("[risk]\nmax_drawdown_pct = 15").unwrap(),
+            Some(dec!(15))
+        );
+        for bad in ["\"0\"", "\"100\"", "-5", "\"15%\"", "1.5"] {
+            assert!(
+                read(&format!("[risk]\nmax_drawdown_pct = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        // The other limits are as without it.
+        let with = WorkspaceConfig::load_from_str("[risk]\nmax_drawdown_pct = \"15\"").unwrap();
+        assert_eq!(with.risk, WorkspaceConfig::default().risk);
     }
 
     #[test]

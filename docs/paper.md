@@ -526,6 +526,31 @@ rebalances when its next bar has ended, if that was due in the meantime.
 `paused.json` beside `paper.db`. While it cannot be read, no strategy buys anything, because nobody knows
 which ones are paused. Waiting purchases are kept, and can fill once it can be read again.
 
+### Stop after a long loss
+
+```toml
+[risk]
+max_drawdown_pct = "15"
+```
+
+Once the money of a strategy is 15% below its best day, `run` and `run --once` [pause](#pause-a-strategy) it: it
+buys nothing and still sells. The limit can also be in the [strategy file](backtesting.md#a-limit-on-losses); the smaller
+number counts. There is no limit unless you set one.
+
+- **Each strategy has its own money here:** what the account had before its first trade, with what its own trades have
+  made since, open positions at their price. Another strategy or an order of yours does not count. The paper account
+  books no dividends, so a backtest can be a little ahead.
+- **It is looked at when a bar has closed** for all of its symbols. Purchases that wait then are cancelled. With several
+  symbols on bars shorter than a day, or coins, one can fill before the last symbol has its close.
+- **You get one message**, on the screen and at the targets under `notify`.
+- **It stays paused until you type `stockwise resume`.** Then the best day begins anew, so it can lose 15% again.
+- **It survives restarts.** The best day is in `best-days.json` beside `paper.db`. When that file cannot be read, a
+  strategy with a limit buys nothing until it can.
+- **A split that Yahoo names late can look like a loss** and pause the strategy. Check what you hold, then `resume`.
+- **A changed number counts from the next start of `run`.** The other limits are read again before each order.
+
+It is one more limit. The kill switch, the daily loss and the order limits are as before.
+
 ### Compare `run` with its backtest
 
 ```bash
@@ -572,6 +597,7 @@ max_order_notional = "100000"     # largest value of one order
 max_position_weight_pct = "25"    # largest share of the account in one instrument
 max_daily_loss = "5000"           # stop adding risk after losing this much today (UTC)
 kill_switch_armed = false         # true stops new risk
+# max_drawdown_pct = "15"         # stop a strategy that lost this much since its best day
 ```
 
 The values above are the defaults. A refused order says why, and `order` exits with code 1.

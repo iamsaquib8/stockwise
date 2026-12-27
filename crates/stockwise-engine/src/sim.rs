@@ -11,6 +11,7 @@ use crate::fill::{
     Match, first_price_ts_ns, is_one_shot, match_now, match_waiting, price_quote, tick_price,
 };
 use crate::ledger::PortfolioLedger;
+use crate::loss_limit::{LOST_TOO_MUCH, LossLimit};
 use crate::risk_gate::{
     RiskGate, effective_amend_order_type, expected_price, is_strictly_reducing, only_reduces,
 };
@@ -414,6 +415,10 @@ pub struct SimBroker {
     short: Option<Short>,
     /// What the volume did to paper orders, for the user.
     pub(crate) notes: Vec<String>,
+    /// The limit that ended the purchases of the strategy.
+    stopped: Option<LossLimit>,
+    /// Shown to a basket after that: without money it decides nothing, and its shares stay.
+    no_money: PortfolioLedger,
 }
 
 impl SimBroker {
@@ -452,6 +457,8 @@ impl SimBroker {
             ahead: Ahead::default(),
             short: None,
             notes: Vec::new(),
+            stopped: None,
+            no_money: PortfolioLedger::new(),
         })
     }
 
@@ -1308,6 +1315,28 @@ impl SimBroker {
         Ok(out)
     }
 
+    /// End the purchases of the strategy, because `limit` was reached. Sales go on, also those that wait. Returns
+    /// what became of the orders that wait.
+    pub(crate) fn stop_buying(&mut self, limit: LossLimit) -> Vec<ExecutionEvent> {
+        self.stopped = Some(limit);
+        let mut out = Vec::new();
+        for order in std::mem::take(&mut self.waiting) {
+            let OpenOrder {
+                instrument, side, ..
+            } = &order.order;
+            let held = self.held(instrument);
+            let closes = !held.is_zero() && held.is_sign_negative() == (*side == Side::Buy);
+            if closes || (*side == Side::Sell && !self.allow_short) {
+                self.waiting.push(order);
+            } else {
+                out.push(ExecutionEvent::Cancelled {
+                    client_order_id: order.order.client_order_id,
+                });
+            }
+        }
+        out
+    }
+
     /// Cancel the `Day` orders whose day is over at `now_ns`, for one instrument or for all.
     fn expire_day_orders(
         &mut self,
@@ -1789,6 +1818,10 @@ impl SimBroker {
         out: &mut Vec<ExecutionEvent>,
     ) -> Result<(), EngineError> {
         let id = order.client_order_id.clone();
+        if self.stopped.is_some_and(|limit| limit.basket) {
+            self.reject(&id, LOST_TOO_MUCH, out);
+            return Ok(());
+        }
         let (currency, cost_model) = self.terms.of(&order.instrument, now_ns);
         // While a share is bought back, the strategy does not sell it or buy the same again. In others it can
         // only open what the account is worth enough for.
@@ -1806,6 +1839,10 @@ impl SimBroker {
         let sign = order.side.sign();
         let (signed, same_side) = (sign * order.qty.as_decimal(), sign * working);
         if !only_reduces(&self.ledger, &order.instrument, signed, same_side) {
+            if self.stopped.is_some() && (order.side == Side::Buy || self.allow_short) {
+                self.reject(&id, LOST_TOO_MUCH, out);
+                return Ok(());
+            }
             if let Some(unpriced) = self.unpriced_holding(currency) {
                 return Err(unpriced);
             }
@@ -2451,6 +2488,9 @@ impl Broker for SimBroker {
     }
 
     fn ledger(&self) -> &PortfolioLedger {
+        if self.stopped.is_some_and(|limit| limit.basket) {
+            return &self.no_money;
+        }
         &self.ledger
     }
 

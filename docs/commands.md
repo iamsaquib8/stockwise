@@ -244,6 +244,7 @@ notify = ["desktop", "slack"]
 
 - a paper order filled, partly filled, refused or cancelled
 - an order blocked by a risk limit, and the daily loss limit reached
+- a strategy that `run` paused, because it [lost too much](paper.md#stop-after-a-long-loss) since its best day
 - the kill switch turned on, while `run` or the desk is open
 - a start of `run --once` that failed, or that came too late for a day (a missed day is not told to
   PagerDuty)
@@ -916,7 +917,7 @@ stockwise folder
 ```
 
 - **What goes there:** `paper.db`, `signals.db` (saved signals), `alerts.db` (alerts that were told), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
-  shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `cache/`, and everything else that StockWise
+  shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `best-days.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
 - **It needs a full path.** An empty value, a path such as `data` or `~/data` in quotes, or a folder that cannot
@@ -976,6 +977,7 @@ max_order_notional = "100000"
 max_position_weight_pct = "25"
 max_daily_loss = "5000"
 kill_switch_armed = false
+# max_drawdown_pct = "15"     # pause a strategy that lost this much since its best day
 
 [paper]                       # what a new paper account and a backtest begin with; else 100000
 cash = { INR = "500000", USD = "10000" }

@@ -652,7 +652,9 @@ fn price_charts(output: &BacktestOutput, run: &Run) -> String {
 fn refused_section(output: &BacktestOutput, run: &Run) -> String {
     let r = &output.result;
     let a = &output.assessment;
-    let volume = report::volume_notes(output, run);
+    let mut volume = report::volume_notes(output, run);
+    let limit = output.loss_limit.as_ref().map(report::loss_limit_text);
+    volume.extend(limit.map(|text| format!("Loss limit: {text}")));
     if r.rejected_orders == 0 && r.open_orders.is_empty() && volume.is_empty() {
         return String::new();
     }

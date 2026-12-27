@@ -20,11 +20,11 @@ use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillTiming, ReplayConfig, TomlStrategySpec,
-    benchmark::assess, benchmark::is_crypto, breakdown, cold_symbols, lead_bars,
+    benchmark::assess, benchmark::is_crypto, breakdown, cold_symbols, lead_bars, loss_limit_effect,
     monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all,
     run_replay_after, run_walk_forward, split_warmup,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty};
 use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::feeds::massive;
 use stockwise_venues::frames::Known;
@@ -456,7 +456,7 @@ fn bars_of(id: &InstrumentId, events: &[MarketEvent]) -> Vec<Bar> {
 fn load_strategies(
     args: &report::BacktestArgs,
     ids: &[InstrumentId],
-    risk: &RiskLimits,
+    cfg: &WorkspaceConfig,
 ) -> Result<Vec<TomlStrategySpec>> {
     let mut specs: Vec<TomlStrategySpec> = Vec::new();
     // Read a strategy file once, so every part of the report describes the same settings.
@@ -468,9 +468,13 @@ fn load_strategies(
                 .with_size(size)
                 .with_context(|| format!("cannot use `--size {size}`"))?;
         }
-        spec = spec.with_symbols(ids).for_backtest();
+        spec = spec
+            .with_max_drawdown(cfg.max_drawdown_pct)
+            .with_context(|| format!("failed to load strategy `{name}`"))?
+            .with_symbols(ids)
+            .for_backtest();
         spec.check_symbols()
-            .and_then(|()| spec.check_limits(risk))
+            .and_then(|()| spec.check_limits(&cfg.risk))
             .and_then(|()| spec.reference_symbols())
             .with_context(|| format!("failed to load strategy `{name}`"))?;
         if specs.iter().any(|s| s.name.trim() == spec.name.trim()) {
@@ -541,7 +545,7 @@ async fn backtest(
     if frame == TimeFrame::M1 {
         eprintln!("warning: annualised ratios (Sharpe, Sortino) assume daily bars, not 1m");
     }
-    let mut specs = load_strategies(args, &ids, &cfg.risk)?;
+    let mut specs = load_strategies(args, &ids, cfg)?;
     // Earlier bars get the indicators ready, so that the first day asked for can already trade. Several
     // strategies start on the day that suits the slowest of them.
     let warmups = specs.iter().map(TomlStrategySpec::warmup_bars);
@@ -787,6 +791,8 @@ fn test_strategy(
     if let Some(why) = args.query.no_dividends() {
         report::explain_no_dividends(&mut assessment, &why);
     }
+    let loss_limit = loss_limit_effect(spec, &result, earlier, events, replay_cfg)
+        .with_context(|| format!("the test of `{name}` without its loss limit failed"))?;
     Ok(BacktestOutput {
         symbol: String::new(),
         symbols_file: args.query.file.as_ref().map(|f| f.name().to_string()),
@@ -801,6 +807,7 @@ fn test_strategy(
         monte_carlo: mc,
         cpcv: cv,
         breakdown: Default::default(),
+        loss_limit,
         assessment,
     })
 }
@@ -1075,6 +1082,7 @@ pub(super) fn mcp_context(
         risk_limits: cfg.risk,
         risk_source: Some(std::sync::Arc::new(move || risk.current())),
         allow_short: false,
+        max_drawdown_pct: cfg.max_drawdown_pct,
         router,
     }
 }

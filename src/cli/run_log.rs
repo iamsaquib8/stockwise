@@ -5,6 +5,7 @@
 use crate::cli::error::bail_invalid;
 use crate::cli::runtime::parse_ids;
 use anyhow::{Context, Result};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -46,6 +47,9 @@ pub(super) struct Settings {
     /// Whose charges its orders paid. A file without it is from before there was a choice.
     #[serde(default)]
     pub(super) charges: PriceList,
+    /// The `max_drawdown_pct` it kept to: that of the strategy or of the settings.
+    #[serde(default)]
+    pub(super) max_drawdown_pct: Option<Decimal>,
     /// The volume limited its orders, as in a backtest. A file without it is from before that.
     #[serde(default)]
     pub(super) by_volume: bool,
@@ -87,6 +91,7 @@ impl Settings {
             charges: PriceList::default(),
             by_volume: true,
             renamed: Vec::new(),
+            max_drawdown_pct: spec.max_drawdown().unwrap_or_default(),
         }
     }
 
@@ -122,7 +127,10 @@ impl Settings {
                 spec.params_label()
             );
         }
-        Ok(self.of_today(spec).with_symbols(&self.ids()?))
+        let spec = self
+            .of_today(spec)
+            .with_max_drawdown(self.max_drawdown_pct)?;
+        Ok(spec.with_symbols(&self.ids()?))
     }
 
     /// `spec`, which is from that time, with the symbols that its shares have now.
@@ -191,7 +199,7 @@ pub(super) struct Seen {
     reason = "one line at a time, and `Start` is the first of each file"
 )]
 pub(super) enum Line {
-    Start(Settings),
+    Start(Box<Settings>),
     Bar(Seen),
     /// An order filled, at least in part.
     Filled {
@@ -253,7 +261,7 @@ impl RunLog {
         private_fs::create_dir_all(dir)?;
         let name = format!("{}-{}.jsonl", settings.started_ns, std::process::id());
         let mut file = private_fs::create_new(&dir.join(name))?;
-        write_line(&mut file, &Line::Start(settings))?;
+        write_line(&mut file, &Line::Start(Box::new(settings)))?;
         let inner = Arc::new(Inner(Mutex::new(Some(file))));
         let beating = Arc::clone(&inner);
         let beat = tokio::spawn(async move {
@@ -303,7 +311,7 @@ impl Past {
         };
         let mut past = Self {
             last_ns: settings.started_ns,
-            settings,
+            settings: *settings,
             bars: Vec::new(),
             filled: BTreeSet::new(),
             ended: BTreeMap::new(),
@@ -608,14 +616,14 @@ mod tests {
         let risk = WorkspaceConfig::default().risk;
         let new = Settings::of(5, "sma-cross", None, None, &spec, "1d", risk);
         let new = new.paying(PriceList::Zerodha);
-        let mut line = serde_json::to_value(Line::Start(new.clone())).unwrap();
+        let mut line = serde_json::to_value(Line::Start(Box::new(new.clone()))).unwrap();
         assert_eq!(line["start"]["charges"], "zerodha");
         assert_eq!(
             serde_json::from_value::<Line>(line.clone()).unwrap(),
-            Line::Start(new.clone())
+            Line::Start(Box::new(new.clone()))
         );
         line["start"].as_object_mut().unwrap().remove("charges");
-        let old = Line::Start(new.paying(PriceList::Usual));
+        let old = Line::Start(Box::new(new.paying(PriceList::Usual)));
         assert_eq!(serde_json::from_value::<Line>(line).unwrap(), old);
     }
 

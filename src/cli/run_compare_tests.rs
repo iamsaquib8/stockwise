@@ -22,7 +22,7 @@ fn settings(name: &str, started_ns: i64, size: Option<&str>) -> Settings {
 }
 
 fn past(settings: Settings, more: Vec<Line>) -> Past {
-    Past::of([Line::Start(settings)].into_iter().chain(more)).unwrap()
+    Past::of([Line::Start(Box::new(settings))].into_iter().chain(more)).unwrap()
 }
 
 fn fill(id: &str, side: Side, qty: i64, price: Decimal, ts_ns: i64) -> Fill {

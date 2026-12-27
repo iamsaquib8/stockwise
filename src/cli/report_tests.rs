@@ -82,6 +82,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         unofficial_closes: Vec::new(),
         instead: Vec::new(),
         cpcv: run_cpcv(&spec, &[], &events, &config).ok(),
+        loss_limit: None,
         result,
         walk_forward: None,
         monte_carlo: None,
@@ -545,8 +546,13 @@ fn every_format_says_the_source_and_the_last_bar() {
     assert_eq!(json["last_bar"], "2024-10-26");
     let csv = csv(&output);
     let mut rows = csv.lines();
-    assert!(rows.next().unwrap().ends_with(",source,last_bar"));
-    assert!(rows.next().unwrap().ends_with(",yahoo,2024-10-26"), "{csv}");
+    assert!(rows.next().unwrap().ends_with(
+        ",source,last_bar,max_drawdown_limit_pct,limit_reached_on,return_without_limit_pct"
+    ));
+    assert!(
+        rows.next().unwrap().ends_with(",yahoo,2024-10-26,,,"),
+        "{csv}"
+    );
 }
 
 #[test]
@@ -640,6 +646,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         risk_limits: limits,
         risk_source: None,
         allow_short: false,
+        max_drawdown_pct: None,
         router: None,
     });
     let args = serde_json::json!({ "strategy": "breakout", "symbol": "AAPL", "dividends": "off" });
