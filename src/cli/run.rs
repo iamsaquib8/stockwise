@@ -680,7 +680,9 @@ struct RunBroker {
     sessions: BTreeMap<InstrumentId, Session>,
     /// Executions that a quote caused. The strategy hears of them just before its next bar of that
     /// instrument, as in a backtest, so a trailing stop starts from the same price.
-    untold: BTreeMap<InstrumentId, Vec<ExecutionEvent>>,
+    untold: BTreeMap<InstrumentId, Vec<Untold>>,
+    /// How many fills of each order, by its id in the account, the strategy has heard of.
+    told_fills: BTreeMap<String, usize>,
     /// Instruments of the bars last given to [`Self::show_together`], until the strategy sees the
     /// first of them and hears of the fills of all.
     closed: Vec<InstrumentId>,
@@ -708,6 +710,23 @@ struct RunBroker {
 fn ordered(paper: &PaperBackplane) -> Result<BTreeMap<String, InstrumentId>, EngineError> {
     let orders = paper.open_orders()?.into_iter();
     Ok(orders.map(|o| (o.client_order_id, o.instrument)).collect())
+}
+
+/// An execution the strategy has yet to hear of.
+struct Untold {
+    /// The id of the order in the account.
+    stored_id: String,
+    /// With the id that the strategy gave the order.
+    event: ExecutionEvent,
+}
+
+impl Untold {
+    fn new(event: &ExecutionEvent, own_id: &str) -> Self {
+        Self {
+            stored_id: event.client_order_id().to_string(),
+            event: with_id(event, own_id),
+        }
+    }
 }
 
 fn with_id(event: &ExecutionEvent, id: &str) -> ExecutionEvent {
@@ -764,6 +783,7 @@ impl RunBroker {
             quotes: BTreeMap::new(),
             sessions: BTreeMap::new(),
             untold: BTreeMap::new(),
+            told_fills: BTreeMap::new(),
             closed: Vec::new(),
             trading: false,
             after_session: false,
@@ -785,8 +805,8 @@ impl RunBroker {
             if let Some(id) = waiting::strategy_order_id(event.client_order_id())
                 && let Some(about) = about.get(event.client_order_id())
             {
-                let told = with_id(&event, id);
-                self.untold.entry(about.clone()).or_default().push(told);
+                let untold = Untold::new(&event, id);
+                self.untold.entry(about.clone()).or_default().push(untold);
             }
             self.executions.push(event);
         }
@@ -1099,8 +1119,16 @@ impl Broker for RunBroker {
         }
         let mut about = std::mem::take(&mut self.closed);
         about.push(event.instrument().clone());
-        let told = about.iter().filter_map(|id| self.untold.remove(id));
-        Ok(told.flatten().collect())
+        let mut told = Vec::new();
+        for id in &about {
+            for untold in self.untold.remove(id).into_iter().flatten() {
+                if matches!(untold.event, ExecutionEvent::Filled(_)) {
+                    *self.told_fills.entry(untold.stored_id).or_default() += 1;
+                }
+                told.push(untold.event);
+            }
+        }
+        Ok(told)
     }
 
     /// A failure is reported as a refusal, because nothing was stored: the run goes on.
@@ -1455,19 +1483,28 @@ fn bar_name(id: &InstrumentId, kind: SegmentKind, open_ns: i64) -> String {
     }
 }
 
-fn describe((intent, answer): &Signal) -> String {
+/// `named` says whether to name the share: a basket decides on all of them with the last bar of the day.
+fn describe((intent, answer): &Signal, named: bool) -> String {
     let what = match intent {
         OrderIntent::Submit {
+            instrument,
             side,
             qty,
             order_type,
             ..
-        } => format!(
-            "{} {} {}",
-            format!("{side:?}").to_uppercase(),
-            qty.as_decimal(),
-            orders::price_terms(*order_type)
-        ),
+        } => {
+            let share = if named {
+                format!(" {instrument}")
+            } else {
+                String::new()
+            };
+            format!(
+                "{} {}{share} {}",
+                format!("{side:?}").to_uppercase(),
+                qty.as_decimal(),
+                orders::price_terms(*order_type)
+            )
+        }
         OrderIntent::Cancel {
             client_order_id, ..
         } => format!("cancel {client_order_id}"),
@@ -1679,9 +1716,13 @@ impl Runner<'_> {
         }
         // Fills since the last bar are told with the next one.
         for (id, fills) in &broker.fills {
-            let told: Vec<_> = fills.iter().filter_map(told_fill).collect();
-            if !told.is_empty() {
-                self.broker.untold.insert(id.clone(), told);
+            let untold = fills.iter().filter_map(|fill| {
+                let id = waiting::strategy_order_id(&fill.client_order_id)?;
+                Some(Untold::new(&ExecutionEvent::Filled(fill.clone()), id))
+            });
+            let untold: Vec<_> = untold.collect();
+            if !untold.is_empty() {
+                self.broker.untold.insert(id.clone(), untold);
             }
         }
         for (id, price) in broker.prices {
@@ -2143,7 +2184,9 @@ impl Runner<'_> {
         let said = if signals.is_empty() {
             "no signal".to_string()
         } else {
-            signals.iter().map(describe).collect::<Vec<_>>().join("; ")
+            let named = self.settings.basket;
+            let texts: Vec<_> = signals.iter().map(|s| describe(s, named)).collect();
+            texts.join("; ")
         };
         (self.report)(Report::Decision(format!("{head}: {said}")));
         self.note_warnings();

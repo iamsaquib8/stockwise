@@ -3,6 +3,9 @@
 use super::*;
 use stockwise_engine::TomlStrategySpec;
 
+#[path = "run_once_partly_tests.rs"]
+mod partly;
+
 type Build = fn() -> Box<dyn Strategy>;
 
 /// Weekday sessions without two holidays: a Thursday, and a Monday after a weekend.

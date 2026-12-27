@@ -186,7 +186,8 @@ impl Account {
     /// The account with every fill in the shares of today, as the prices are. It only follows the splits of
     /// what was held or ordered at that time.
     fn in_new_shares(&self, splits: &[Split]) -> Result<Self> {
-        let key = |f: &Fill| (f.venue_order_id.clone(), f.ts_ns);
+        // Not by `venue_order_id`: two orders can have the same.
+        let key = |f: &Fill| (f.client_order_id.clone(), f.ts_ns);
         let made: BTreeMap<_, Decimal> = (self.made.iter())
             .map(|f| (key(f), f.fill_qty.as_decimal()))
             .collect();
