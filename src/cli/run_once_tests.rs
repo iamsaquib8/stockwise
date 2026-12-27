@@ -140,6 +140,9 @@ fn count(said: &[String], text: &str) -> usize {
     said.iter().filter(|s| s.contains(text)).count()
 }
 
+#[path = "run_once_partly_tests.rs"]
+mod partly;
+
 /// The trades of a `run` that stayed on from just before the close of day 5.
 async fn stayed_on(tag: &str, on: &mut Session1, build: Build, from: i64, to: i64) -> Vec<Trade> {
     // It looks at prices less often than a real one. The first is still the open.
