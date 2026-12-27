@@ -153,7 +153,8 @@ Sells fill at the next open. Buys are sized at the close of that day and fill at
 A buy that is refused is tried again the next day.
 All symbols share one currency. Only whole shares are bought, never short. Stops, `exit_after_bars` and
 `--size` cannot be used. A target above `max_position_weight_pct` (25% by default) is refused, so an
-equal-weight basket needs at least four symbols.
+equal-weight basket needs at least four symbols. Put a long list in a text file and use
+[`--file`](commands.md#symbols-from-a-file).
 
 ## How a backtest runs
 

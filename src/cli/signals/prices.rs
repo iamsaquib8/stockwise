@@ -158,10 +158,6 @@ impl Reporter for ForSignal {
         }
     }
 
-    fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
-        Terminal.hint(id, error)
-    }
-
     fn warn(&self, text: &str) {
         Terminal.warn(text);
     }
