@@ -197,7 +197,10 @@ impl TomlStrategySpec {
             ("trailing_stop_pct", self.trailing_stop_pct.is_some()),
             ("atr_stop_mult", self.atr_stop_mult.is_some()),
             ("atr_period", self.atr_period.is_some()),
+            ("stop_loss_pct", self.stop_loss_pct.is_some()),
+            ("take_profit_pct", self.take_profit_pct.is_some()),
             ("exit_after_bars", self.exit_after_bars.is_some()),
+            ("wait_after_exit", self.wait_after_exit.is_some()),
         ];
         match unused.iter().find(|(_, set)| *set) {
             Some((name, _)) => invalid(format!(

@@ -499,6 +499,44 @@ async fn a_day_that_run_once_missed_is_named_as_late() {
     assert!(missed.iter().any(late), "{out:#}");
 }
 
+/// A run that is started again knows what was paid and when it last sold.
+#[tokio::test(start_paused = true)]
+async fn a_restart_keeps_the_stop_and_the_wait_after_a_sale() {
+    const FIXED: &str = "name = \"fixed\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > 0\"]\n\
+                         exit = [\"close < 1\"]\nstop_loss_pct = \"5\"\ntake_profit_pct = \"10\"\n\
+                         wait_after_exit = 3\n";
+    let days = us_days(20);
+    let mut prices = vec![(100, 100); 20];
+    // Bought at 100 on day 6. Day 8 reaches the target, so it is sold on day 9.
+    prices[8] = (100, 110);
+    // Days 9, 10 and 11 do not count, so the next buy is on day 13. Day 15 breaks its stop.
+    prices[15] = (100, 95);
+    let bars = priced(AAPL, &days, &prices, 0);
+    let session = Session1::daily(&bars);
+    let want = [6, 9, 13, 16].map(|day| days[day].open_ts_ns);
+    // With a start after every day, and with one that stays on.
+    for (tag, starts) in [("each", (5..19).collect::<Vec<_>>()), ("one", vec![5])] {
+        let db = Db::new(&format!("compare-fixed-{tag}"));
+        let mut past = Vec::new();
+        for (n, from) in starts.iter().enumerate() {
+            let to = starts.get(n + 1).copied().unwrap_or(19);
+            past.push(start(&db, &session, FIXED, after(&days, *from), after(&days, to)).await);
+        }
+        let fills = db.fills();
+        let sides: Vec<_> = fills.iter().map(|f| f.side).collect();
+        assert_eq!(sides, [Side::Buy, Side::Sell, Side::Buy, Side::Sell], "{tag}");
+        for (fill, day) in fills.iter().zip(want) {
+            let late = fill.ts_ns - day;
+            assert!((0..DAY_NS).contains(&late), "{tag}: {fill:?}");
+        }
+        let out = compared(&db, past, &bars);
+        let market = &out["markets"][0];
+        assert_eq!(market["in_both"], 4, "{tag}: {out:#}");
+        assert!(list(market, "only_run").is_empty(), "{tag}: {out:#}");
+        assert!(list(market, "only_backtest").is_empty(), "{tag}: {out:#}");
+    }
+}
+
 const HALVES: &str = "name = \"halves\"\nkind = \"rebalance\"\nevery = \"month\"\nmin_trade = \"0.1%\"\n\
                       [weights]\nAAPL = \"15%\"\nMSFT = \"15%\"\n";
 

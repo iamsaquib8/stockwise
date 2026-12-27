@@ -129,6 +129,12 @@ pub trait Strategy: Send {
         None
     }
 
+    /// How many more bars of `instrument` have to end until a signal to open a position in it counts, while
+    /// the strategy waits after an exit. A wrapper has to pass it on.
+    fn bars_to_wait(&self, _instrument: &InstrumentId) -> Option<usize> {
+        None
+    }
+
     /// What the user should know after a run, such as signals that gave no order. Each problem is
     /// listed once.
     fn warnings(&self) -> Vec<String> {

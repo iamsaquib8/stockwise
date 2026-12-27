@@ -136,6 +136,10 @@ impl Strategy for LastDay {
         self.inner.set_order_prefix(prefix);
     }
 
+    fn bars_to_wait(&self, instrument: &InstrumentId) -> Option<usize> {
+        self.inner.bars_to_wait(instrument)
+    }
+
     fn warnings(&self) -> Vec<String> {
         self.inner.warnings()
     }
@@ -201,6 +205,9 @@ pub struct ShareSignal {
     pub answer: Answer,
     /// Open of the bar the answer dates from, as [`read_answer`] gives it.
     pub since_ns: Option<i64>,
+    /// While the rule waits after a sale (`wait_after_exit`): how many more days have to end until a signal
+    /// to buy counts.
+    pub waits: Option<usize>,
     /// The last finished day.
     pub last_bar: Bar,
     /// Open time of the first tested bar.
@@ -365,7 +372,9 @@ pub fn test_share(
         )
     }));
     let (answer, since_ns) = read_answer(&last_day, &result, &tested);
+    let waits = last_day.bars_to_wait(&instrument);
     Ok(ShareSignal {
+        waits: waits.filter(|_| answer == Answer::Out),
         instrument,
         answer,
         since_ns,

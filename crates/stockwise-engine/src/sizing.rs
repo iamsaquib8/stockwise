@@ -404,6 +404,10 @@ impl Strategy for SizedStrategy {
         self.inner.missed_rebalance()
     }
 
+    fn bars_to_wait(&self, instrument: &InstrumentId) -> Option<usize> {
+        self.inner.bars_to_wait(instrument)
+    }
+
     fn warnings(&self) -> Vec<String> {
         let mut all = self.inner.warnings();
         all.extend(self.warnings.values().cloned());
@@ -735,6 +739,7 @@ mod tests {
             "size = '25%'",
             "risk_per_trade = '1%'\ntrailing_stop_pct = '5'",
             "risk_per_trade = '0.5%'\natr_stop_mult = 3.0",
+            "risk_per_trade = '0.5%'\nstop_loss_pct = '5'",
         ] {
             assert!(build(good).is_ok(), "{good}");
         }
@@ -746,6 +751,8 @@ mod tests {
             ("size = '101%'", "at most 100%"),
             ("size = 'half%'", "not a percentage"),
             ("risk_per_trade = '1%'", "needs a stop"),
+            // A target is no stop.
+            ("risk_per_trade = '1%'\ntake_profit_pct = '5'", "needs a stop"),
         ] {
             let Err(EngineError::InvalidStrategySpec(msg)) = build(bad) else {
                 panic!("{bad}: accepted");
@@ -779,9 +786,12 @@ mod tests {
         assert!(check("size = '25%'").is_ok());
         assert!(check("order_qty = '1'").is_ok());
         assert!(check("risk_per_trade = '1%'\ntrailing_stop_pct = '4'").is_ok());
+        assert!(check("risk_per_trade = '1%'\nstop_loss_pct = '4'").is_ok());
         for bad in [
             "size = '25.1%'",
             "risk_per_trade = '1%'\ntrailing_stop_pct = '3'",
+            // The closer stop counts.
+            "risk_per_trade = '1%'\ntrailing_stop_pct = '9'\nstop_loss_pct = '3'",
         ] {
             let err = check(bad).unwrap_err().to_string();
             assert!(err.contains("max_position_weight_pct"), "{err}");

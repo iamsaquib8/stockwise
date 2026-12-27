@@ -275,7 +275,15 @@ fn headline(signal: &ShareSignal) -> String {
         Answer::Enter => format!("your rule gave a buy signal on {since}{}", waiting("buy")),
         Answer::Exit => format!("your rule gave a sell signal on {since}{}", waiting("sale")),
         Answer::Hold => format!("your rule bought on {since}. Not a signal to buy now"),
-        Answer::Out | Answer::NoAnswer(_) => format!("your rule sold on {since}"),
+        Answer::Out | Answer::NoAnswer(_) => match signal.waits {
+            Some(1) => format!(
+                "your rule sold on {since}, and waits until 1 more day has ended before it buys again"
+            ),
+            Some(days) => format!(
+                "your rule sold on {since}, and waits until {days} more days have ended before it buys again"
+            ),
+            None => format!("your rule sold on {since}"),
+        },
     }
 }
 
@@ -538,7 +546,7 @@ pub(super) fn json(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Value
 
 /// The keys of a share in JSON, which are the columns in CSV. Without an answer only the first three
 /// have a value, the share is not counted, and there are no warnings.
-fn fields(row: &Row) -> [(&'static str, Value); 23] {
+fn fields(row: &Row) -> [(&'static str, Value); 24] {
     let tested = row.tested();
     let signal = tested.ok();
     let of = |value: &dyn Fn(&ShareSignal) -> Value| signal.map_or(Value::Null, value);
@@ -608,6 +616,7 @@ fn fields(row: &Row) -> [(&'static str, Value); 23] {
         ),
         ("saved_signal", json!(in_log)),
         ("not_saved", json!(not_saved)),
+        ("waits_days", of(&|s| json!(s.waits))),
     ]
 }
 

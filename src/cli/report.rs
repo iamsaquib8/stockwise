@@ -370,7 +370,14 @@ fn spec_toml(spec: &TomlStrategySpec) -> String {
     }
     for setting in spec.params_label().split(' ') {
         if let Some((key, value)) = setting.split_once('=') {
-            let value = if ["trailing_stop_pct", "side", "borrow_rate"].contains(&key) {
+            let quoted = [
+                "trailing_stop_pct",
+                "stop_loss_pct",
+                "take_profit_pct",
+                "side",
+                "borrow_rate",
+            ];
+            let value = if quoted.contains(&key) {
                 text(value)
             } else {
                 value.to_string()

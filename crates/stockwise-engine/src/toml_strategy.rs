@@ -12,12 +12,16 @@ use crate::sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy, parse_pct};
 use crate::strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy};
 use crate::strategy::Strategy;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use stockwise_types::{Bar, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
+
+/// A target has to be below this. It only keeps the sums within what a number can hold.
+const HIGHEST_TARGET_PCT: Decimal = dec!(100_000);
 
 /// Supported built-in declarative strategy kinds for TOML files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -52,7 +56,7 @@ pub struct TomlStrategySpec {
     /// Buy this share of account equity, such as `"25%"`.
     pub size: Option<String>,
     /// Buy so much that a fall to the first stop loses this share of account equity, such as
-    /// `"1%"`. Needs `trailing_stop_pct` or `atr_stop_mult`.
+    /// `"1%"`. Needs `trailing_stop_pct`, `stop_loss_pct` or `atr_stop_mult`.
     pub risk_per_trade: Option<String>,
     /// `"long"`, the default, or `"short"`: sell shares that are borrowed first and buy them back later. Short
     /// strategies need `borrow_rate` and work in backtests only, see [`Self::for_backtest`].
@@ -85,8 +89,15 @@ pub struct TomlStrategySpec {
     pub atr_stop_mult: Option<f64>,
     /// ATR period for `atr_stop_mult` (default 14).
     pub atr_period: Option<usize>,
+    /// Exit when a close is this many percent or more on the losing side of the average price paid, as an
+    /// exact decimal string (`"8"` means 8%).
+    pub stop_loss_pct: Option<String>,
+    /// Exit when a close is this many percent or more on the winning side of the average price paid.
+    pub take_profit_pct: Option<String>,
     /// Exit after a position was held for this many bars. The bar it was opened on counts.
     pub exit_after_bars: Option<usize>,
+    /// Open no new position for the signals of this many bars after an exit. The bar of the exit counts.
+    pub wait_after_exit: Option<usize>,
     /// Rebalance in every new period (for `rebalance`).
     pub every: Option<Every>,
     /// Rebalance when a holding is more than this many points off its target, such as `"5%"`
@@ -143,7 +154,10 @@ impl TomlStrategySpec {
             trailing_stop_pct: None,
             atr_stop_mult: None,
             atr_period: None,
+            stop_loss_pct: None,
+            take_profit_pct: None,
             exit_after_bars: None,
+            wait_after_exit: None,
             every: None,
             drift: None,
             weights: None,
@@ -351,11 +365,14 @@ impl TomlStrategySpec {
             }
             (None, None, Some(raw)) => {
                 let risk_pct = parse_pct("risk_per_trade", raw).map_err(invalid)?;
-                let (stop_pct, atr) = self.stops()?;
+                let (trailing_pct, atr) = self.stops()?;
+                // At the start both stops count from about the same price, so the closer one comes first.
+                let stops = trailing_pct.into_iter().chain(self.fixed_exits()?.0);
+                let stop_pct = stops.min();
                 if stop_pct.is_none() && atr.is_none() {
                     return Err(invalid(
-                        "risk_per_trade needs a stop to measure the risk: set trailing_stop_pct or \
-                         atr_stop_mult"
+                        "risk_per_trade needs a stop to measure the risk: set trailing_stop_pct, \
+                         stop_loss_pct or atr_stop_mult"
                             .into(),
                     ));
                 }
@@ -439,6 +456,40 @@ impl TomlStrategySpec {
         }
     }
 
+    /// Validated percentages of the stop and the target that count from the price paid.
+    fn fixed_exits(&self) -> Result<(Option<Decimal>, Option<Decimal>), EngineError> {
+        let invalid = |message| Err(EngineError::InvalidStrategySpec(message));
+        let read = |name: &str, raw: &Option<String>| {
+            let Some(raw) = raw else { return Ok(None) };
+            match Decimal::from_str(raw.trim()) {
+                Ok(pct) if pct > Decimal::ZERO => Ok(Some(pct)),
+                Ok(pct) => invalid(format!("{name} must be more than 0, got {pct}")),
+                Err(e) => invalid(format!("invalid exact decimal {name} {raw:?}: {e}")),
+            }
+        };
+        let stop = read("stop_loss_pct", &self.stop_loss_pct)?;
+        let target = read("take_profit_pct", &self.take_profit_pct)?;
+        if let Some(pct) = stop.filter(|pct| *pct >= Decimal::ONE_HUNDRED) {
+            return invalid(format!(
+                "stop_loss_pct must be between 0 and 100, got {pct}"
+            ));
+        }
+        // A price can double many times, but it cannot fall by all it is worth.
+        let short = self.short_terms()?.is_some();
+        let highest = if short {
+            Decimal::ONE_HUNDRED
+        } else {
+            HIGHEST_TARGET_PCT
+        };
+        if let Some(pct) = target.filter(|pct| *pct >= highest) {
+            return invalid(format!(
+                "take_profit_pct must be below {highest}{}, got {pct}",
+                if short { " with side = \"short\"" } else { "" }
+            ));
+        }
+        Ok((stop, target))
+    }
+
     /// Validated trailing percentage and ATR `(multiple, period)`.
     fn stops(&self) -> Result<(Option<Decimal>, Option<AtrStop>), EngineError> {
         let pct = match &self.trailing_stop_pct {
@@ -512,8 +563,19 @@ impl TomlStrategySpec {
                 self.atr_period()
             ));
         }
+        for (name, pct) in [
+            ("stop_loss_pct", &self.stop_loss_pct),
+            ("take_profit_pct", &self.take_profit_pct),
+        ] {
+            if let Some(pct) = pct {
+                label.push_str(&format!(" {name}={}", pct.trim()));
+            }
+        }
         if let Some(bars) = self.exit_after_bars {
             label.push_str(&format!(" exit_after_bars={bars}"));
+        }
+        if let Some(bars) = self.wait_after_exit {
+            label.push_str(&format!(" wait_after_exit={bars}"));
         }
         if let (Some("short"), Some(rate)) = (self.side.as_deref(), &self.borrow_rate) {
             label.push_str(&format!(" side=short borrow_rate={}", rate.trim()));
@@ -527,10 +589,15 @@ impl TomlStrategySpec {
     pub fn signal_settings(&self) -> (String, String) {
         let mut spec = self.clone();
         // "5" and "5.0" are the same stop.
-        if let Some(pct) = &mut spec.trailing_stop_pct
-            && let Ok(number) = Decimal::from_str(pct.trim())
-        {
-            *pct = number.normalize().to_string();
+        let stops = [
+            &mut spec.trailing_stop_pct,
+            &mut spec.stop_loss_pct,
+            &mut spec.take_profit_pct,
+        ];
+        for pct in stops.into_iter().flatten() {
+            if let Ok(number) = Decimal::from_str(pct.trim()) {
+                *pct = number.normalize().to_string();
+            }
         }
         let kind = match self.kind {
             StrategyKind::SmaCross => "sma_cross",
@@ -579,7 +646,8 @@ impl TomlStrategySpec {
         // Without another stop, a size from the risk waits for the ATR.
         let needs_atr = self.risk_per_trade.is_some()
             && self.atr_stop_mult.is_some()
-            && self.trailing_stop_pct.is_none();
+            && self.trailing_stop_pct.is_none()
+            && self.stop_loss_pct.is_none();
         signal.max(if needs_atr { self.atr_period() } else { 0 })
     }
 
@@ -675,6 +743,17 @@ impl TomlStrategySpec {
         }
         let (qty, size_rule) = self.sizing()?;
         let (trailing_pct, atr) = self.stops()?;
+        let (stop_loss_pct, take_profit_pct) = self.fixed_exits()?;
+        for (name, bars) in [
+            ("exit_after_bars", self.exit_after_bars),
+            ("wait_after_exit", self.wait_after_exit),
+        ] {
+            if bars == Some(0) {
+                return Err(EngineError::InvalidStrategySpec(format!(
+                    "{name} must be 1 or more"
+                )));
+            }
+        }
         let direction = match self.short_terms()? {
             Some(_) => Direction::Short,
             None => Direction::Long,
@@ -735,17 +814,30 @@ impl TomlStrategySpec {
             }
             StrategyKind::Rebalance => unreachable!("returned above"),
         };
-        let stops =
-            |inner| TrailingStopStrategy::new(inner, trailing_pct, atr).with_direction(direction);
-        let stopped: Box<dyn Strategy> = match self.exit_after_bars {
-            Some(0) => {
-                return Err(EngineError::InvalidStrategySpec(
-                    "exit_after_bars must be 1 or more".into(),
-                ));
+        let wrapped = trailing_pct.is_some()
+            || atr.is_some()
+            || stop_loss_pct.is_some()
+            || take_profit_pct.is_some()
+            || self.exit_after_bars.is_some()
+            || self.wait_after_exit.is_some();
+        let stopped: Box<dyn Strategy> = if wrapped {
+            let mut stops =
+                TrailingStopStrategy::new(strategy, trailing_pct, atr).with_direction(direction);
+            if let Some(pct) = stop_loss_pct {
+                stops = stops.with_stop_loss(pct);
             }
-            Some(bars) => Box::new(stops(strategy).with_exit_after(bars)),
-            None if trailing_pct.is_none() && atr.is_none() => strategy,
-            None => Box::new(stops(strategy)),
+            if let Some(pct) = take_profit_pct {
+                stops = stops.with_take_profit(pct);
+            }
+            if let Some(bars) = self.exit_after_bars {
+                stops = stops.with_exit_after(bars);
+            }
+            if let Some(bars) = self.wait_after_exit {
+                stops = stops.with_wait_after_exit(bars);
+            }
+            Box::new(stops)
+        } else {
+            strategy
         };
         Ok(match size_rule {
             Some(rule) => Box::new(SizedStrategy::new(stopped, rule).with_direction(direction)),
@@ -823,7 +915,6 @@ pub fn resolve_strategy(spec: &str, default_qty: Qty) -> Result<Box<dyn Strategy
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
 
     fn settings(body: &str) -> (String, String) {
         let spec: TomlStrategySpec = toml::from_str(body).unwrap();
@@ -1096,5 +1187,42 @@ mod tests {
                 .iter()
                 .all(|s| s.fast() < s.slow())
         );
+    }
+
+    #[test]
+    fn exits_from_the_price_paid_are_checked_and_named() {
+        let text = |lines: &str| {
+            format!("name = 'x'\nkind = 'breakout'\norder_qty = '1'\nlookback = 5\n{lines}")
+        };
+        let spec = |lines: &str| TomlStrategySpec::from_toml(&text(lines)).unwrap();
+        let all = "stop_loss_pct = ' 8.0 '\ntake_profit_pct = '250'\nwait_after_exit = 5";
+        assert_eq!(
+            spec(all).params_label(),
+            "lookback=5 stop_loss_pct=8.0 take_profit_pct=250 wait_after_exit=5"
+        );
+        assert_eq!(
+            spec(all).signal_settings(),
+            spec("stop_loss_pct = '8'\ntake_profit_pct = '250.00'\nwait_after_exit = 5")
+                .signal_settings()
+        );
+        // The label and the hash of a file without them stay as they were.
+        assert_eq!(spec("").params_label(), "lookback=5");
+        assert!(spec(all).build().is_ok());
+        assert!(spec(all).parameter_neighbourhood().len() > 1);
+        let short = "side = 'short'\nborrow_rate = '3%'\n";
+        for (lines, why) in [
+            ("stop_loss_pct = '0'".to_string(), "more than 0"),
+            ("stop_loss_pct = '100'".into(), "between 0 and 100"),
+            ("take_profit_pct = '-2'".into(), "more than 0"),
+            ("take_profit_pct = '100000'".into(), "below 100000"),
+            ("take_profit_pct = '8%'".into(), "invalid exact decimal"),
+            (format!("{short}take_profit_pct = '100'"), "below 100 with side"),
+            ("wait_after_exit = 0".into(), "1 or more"),
+            ("exit_after_bars = 0".into(), "1 or more"),
+        ] {
+            let built = spec(&lines).for_backtest().build();
+            let err = built.err().expect(&lines).to_string();
+            assert!(err.contains(why), "{lines}: {err}");
+        }
     }
 }

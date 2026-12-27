@@ -44,12 +44,22 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `lookback` | `breakout` | Channel length |
 | `trailing_stop_pct` | all but baskets | Sell when a close is this far below the highest close since entry |
 | `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
+| `stop_loss_pct` | all but baskets | Sell when a close is this far or more below the price you paid, such as `"8"` |
+| `take_profit_pct` | all but baskets | Sell when a close is this far or more above the price you paid, such as `"20"` |
 | `exit_after_bars` | all but baskets | Sell after the shares were held for this many bars, such as `10` |
+| `wait_after_exit` | all but baskets | After a sale, ignore the buy signals of this many bars, such as `5` |
 | `side`, `borrow_rate` | all but baskets | `side = "short"` [sells short](#selling-short), at this cost for a year |
 
 With both stops, the tighter one wins. `exit_after_bars` counts the finished bars of that symbol, from the
 one the shares were bought on, and sells at the next open. Whichever exit comes first sells everything. If
-the entry conditions still hold then, the next bar buys again; use a cross to avoid that.
+the entry conditions still hold then, the next bar buys again. Use a cross or `wait_after_exit` to avoid that.
+
+- **`stop_loss_pct` and `take_profit_pct` count from the average price paid**, without charges. They look at
+  closes and sell at the next open, like every stop here. So a target is no limit order, and a stop does not
+  promise its price: after a jump the sale can be better or worse.
+- **`wait_after_exit` counts the finished bars of that share** from the one it was sold on, whatever sold it.
+  With `1`, only the signal of the day of the sale does not count. Sales are never held back. The report says
+  after how many sales a buy was left out, and `signal check` how many days are left.
 
 Unknown keys are an error. Ready files are in `examples/strategies/`.
 
@@ -145,8 +155,8 @@ trailing_stop_pct = "10"      # optional
 - **Signals are turned around.** `sma_cross` sells short when the fast average crosses below the slow one and
   buys back when it crosses above. `rsi_reversion` and `breakout` work the same way. With `rules`, `entry` and
   `filter` say when to sell short, and `exit` when to buy back.
-- **Stops are turned around too.** A trailing stop is above the lowest close since the sale. `exit_after_bars`
-  counts as before.
+- **Stops are turned around too.** A trailing stop is above the lowest close since the sale. `stop_loss_pct` is
+  above the price of the sale and `take_profit_pct` below it. `exit_after_bars` counts as before.
 - **`borrow_rate` is required**, because no rate fits all shares. Large US companies often cost less than 1% a
   year. A share that many want to sell short can cost 50% and more. Your broker shows it.
 - **You pay the dividends** of the shares you owe.

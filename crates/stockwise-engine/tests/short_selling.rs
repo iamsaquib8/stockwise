@@ -152,6 +152,22 @@ fn a_rise_loses_and_the_loss_counts_the_borrowing() {
 }
 
 #[test]
+fn a_stop_and_a_target_from_the_price_of_the_sale_are_turned_around() {
+    // Sold at 100: the stop is 110, the target 90. Both are bought back at the next open.
+    let exits = "order_qty = \"10\"\nstop_loss_pct = \"10\"\ntake_profit_pct = \"10\"";
+    let strategy = || simple(exits).without_exit();
+    let sold = (1, Sell, dec!(10), dec!(100));
+    let start = [(100, 110), (100, 101)];
+    for (rest, price) in [
+        ([(101, 109), (109, 110), (112, 105)], dec!(112)),
+        ([(101, 91), (91, 90), (93, 95)], dec!(93)),
+    ] {
+        let result = test(&strategy(), &days(&[&start[..], &rest[..]].concat()));
+        assert_eq!(fills(&result), [sold, (4, Buy, dec!(10), price)]);
+    }
+}
+
+#[test]
 fn a_weekend_costs_three_nights() {
     let friday = 4;
     let events = vec![
