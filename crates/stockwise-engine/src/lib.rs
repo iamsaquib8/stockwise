@@ -66,7 +66,7 @@ pub use rebalance::{Every, RebalanceStrategy, Weights};
 pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_replay_on};
 pub use risk_gate::RiskGate;
 pub use rules::{RuleCondition, RulesStrategy, Watched};
-pub use session::{Broker, end_bars, step, warm_up};
+pub use session::{Broker, end_bars, ends_of_time, step, warm_up};
 pub use short::{Direction, FORCED_ID, ForcedCover, MAINTENANCE_PCT, ShortSummary, ShortTerms};
 pub use signal::{Answer, LastDay, MIN_TRADES, ShareSignal, account_for, read_answer, test_share};
 pub use signal_log::{LogEntry, Saved, SignalLog};

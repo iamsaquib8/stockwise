@@ -420,7 +420,12 @@ impl TomlStrategySpec {
             return self.check_rebalance_fields();
         }
         if let Some(name) = self.rebalance_field() {
-            return invalid(format!("`{name}` needs kind = \"rebalance\""));
+            let or = if name == "rank_by" {
+                " or max_positions"
+            } else {
+                ""
+            };
+            return invalid(format!("`{name}` needs kind = \"rebalance\"{or}"));
         }
         let rules = [&self.entry, &self.exit, &self.filter];
         if self.kind != StrategyKind::Rules && rules.iter().any(|list| list.is_some()) {
@@ -465,6 +470,15 @@ impl TomlStrategySpec {
                 .clone()
                 .filter(|_| self.max_positions.is_none()),
         }
+    }
+
+    /// Forget `max_positions` and what ranks the symbols for it. Returns whether the file had it.
+    pub(crate) fn leave_out_max_positions(&mut self) -> bool {
+        let had = self.max_positions.take().is_some();
+        if had {
+            self.rank_by = None;
+        }
+        had
     }
 
     /// What ranks the symbols for `max_positions`.
@@ -619,9 +633,7 @@ impl TomlStrategySpec {
     pub fn signal_settings(&self) -> (String, String) {
         let mut spec = self.clone();
         // A signal looks at each share alone.
-        if spec.max_positions.take().is_some() {
-            spec.rank_by = None;
-        }
+        spec.leave_out_max_positions();
         // "5" and "5.0" are the same stop.
         let stops = [
             &mut spec.trailing_stop_pct,

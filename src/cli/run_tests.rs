@@ -55,6 +55,8 @@ struct Venue {
     daily: Vec<Bar>,
     /// Extra time before the bar that opened at the first value appears.
     late: Option<(i64, i64)>,
+    /// The bars of this share come so much later than they end.
+    late_share: Option<(InstrumentId, i64)>,
     /// What a finished day closes at while its official close is late.
     unofficial: Option<Bar>,
     /// What the venue gives for the day of this bar until then, with the price before the closing auction.
@@ -213,8 +215,9 @@ impl MarketFeed for Venue {
         } else {
             &self.bars
         };
-        let late = |b: &Bar| match self.late {
-            Some((open_ns, by)) if open_ns == b.open_ts_ns => by,
+        let late = |b: &Bar| match (self.late, &self.late_share) {
+            (Some((open_ns, by)), _) if open_ns == b.open_ts_ns => by,
+            (_, Some((share, by))) if *share == b.instrument => *by,
             _ => 0,
         };
         let asked = |b: &&Bar| b.instrument == *id && (from_ns..=to_ns).contains(&b.open_ts_ns);
@@ -478,6 +481,7 @@ struct Session1 {
     bars: Vec<Bar>,
     daily: Vec<Bar>,
     late: Option<(i64, i64)>,
+    late_share: Option<(InstrumentId, i64)>,
     unofficial: Option<Bar>,
     /// What the venue gives for the day of this bar until then, with the price before the closing auction.
     before_final: Option<(Bar, i64)>,
@@ -535,6 +539,7 @@ impl Session1 {
             bars: bars.to_vec(),
             daily: bars.to_vec(),
             late: None,
+            late_share: None,
             unofficial: None,
             before_final: None,
             odd: Vec::new(),
@@ -614,6 +619,7 @@ impl Session1 {
             },
             daily: [&self.daily[..], &self.references, &self.only_held].concat(),
             late: self.late,
+            late_share: self.late_share.clone(),
             unofficial: self.unofficial.clone(),
             before_final: self.before_final.clone(),
             odd: self.odd.clone(),
@@ -644,7 +650,9 @@ impl Session1 {
             .filter(|b| {
                 let late = self.late.filter(|(open_ns, _)| *open_ns == b.open_ts_ns);
                 let late = late.filter(|_| self.frame.is_some());
-                b.close_ts_ns + late.map_or(0, |(_, by)| by) < from_ns
+                let share = self.late_share.iter().find(|(id, _)| *id == b.instrument);
+                let by = late.map_or(0, |(_, by)| by) + share.map_or(0, |(_, by)| *by);
+                b.close_ts_ns + by < from_ns
             })
             .map(|b| as_of(b, self.split.as_ref(), if self.stale { 0 } else { from_ns }))
             .collect();
@@ -2806,6 +2814,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         bars: listed.clone(),
         daily: listed,
         late: None,
+        late_share: None,
         unofficial: None,
         before_final: None,
         down,

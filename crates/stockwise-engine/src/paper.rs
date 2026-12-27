@@ -2625,6 +2625,10 @@ impl Broker for PaperBroker<'_> {
     fn last_prices(&self) -> &BTreeMap<InstrumentId, Price> {
         &self.last_prices
     }
+
+    fn waiting_orders(&self) -> Result<Vec<OpenOrder>, EngineError> {
+        self.paper.open_orders()
+    }
 }
 
 #[cfg(test)]

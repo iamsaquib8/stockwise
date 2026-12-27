@@ -552,19 +552,26 @@ async fn a_rule_with_room_for_one_share_chooses_as_its_backtest() {
     for (symbol, seed) in [("MSFT", 21), ("NVDA", 5)] {
         bars.extend(walk(symbol, seed, opens.iter().copied(), 13 * HOUR_NS / 2));
     }
-    let slow = [None, Some((AAPL, 7)), Some(("NVDA", 25))];
+    let slow = [
+        None,
+        Some((AAPL, 7)),
+        Some(("NVDA", 25)),
+        Some(("NVDA", 50)),
+    ];
     for (n, slow) in slow.into_iter().enumerate() {
         for once in [false, true] {
             let db = Db::new(&format!("compare-room-{n}-{once}"));
             let mut session = Session1::daily(&bars);
             session.picks = true;
-            session.slow = slow.map(|(symbol, by)| (inst(symbol), by * MINUTE_NS));
+            session.late_share = slow.map(|(symbol, by)| (inst(symbol), by * MINUTE_NS));
             let starts = if once {
                 let every: Vec<_> = (4..24).map(|n| after(&days, n)).collect();
                 evenings(&db, &mut session, ONE, &every).await
             } else {
-                let mid = start(&db, &session, ONE, after(&days, 4), after(&days, 14)).await;
-                let rest = start(&db, &session, ONE, after(&days, 14), after(&days, 24)).await;
+                // An hour after the close every price is there, and the choice is made.
+                let hour = |n| after(&days, n) + HOUR_NS;
+                let mid = start(&db, &session, ONE, hour(3), hour(14)).await;
+                let rest = start(&db, &session, ONE, hour(14), hour(24)).await;
                 vec![mid, rest]
             };
             let fills = db.fills();
@@ -583,6 +590,84 @@ async fn a_rule_with_room_for_one_share_chooses_as_its_backtest() {
                 "{slow:?} {once}: {out:#}"
             );
         }
+    }
+}
+
+/// The price of one share comes after the hour that a start waits. The other one is ordered by then, and the next
+/// start knows that from the account: its order keeps the place, and is not sent again.
+#[tokio::test(start_paused = true)]
+async fn the_next_start_knows_which_shares_are_ordered() {
+    let days = us_days(12);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let mut bars = days.clone();
+    bars.extend(walk("MSFT", 21, opens, 13 * HOUR_NS / 2));
+    for (max, cancelled, want) in [
+        (2, false, vec![AAPL, "MSFT"]),
+        (1, false, vec![AAPL]),
+        (1, true, vec!["MSFT"]),
+    ] {
+        let text = format!(
+            "name = \"all\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > 0\"]\n\
+             exit = [\"close < 1\"]\nmax_positions = {max}\n"
+        );
+        let tag = format!("{max}-{cancelled}");
+        let db = Db::new(&format!("room-again-{tag}"));
+        let mut session = Session1::daily(&bars);
+        (session.picks, session.once) = (true, true);
+        session.late_share = Some((inst("MSFT"), 3 * HOUR_NS));
+        let from = after(&days, 6);
+        let build = settings(&session, &text, from).1;
+        let (ended, said) = session
+            .try_run(&db, build(), from, after(&days, 6) + 2 * HOUR_NS)
+            .await;
+        assert!(ended.is_err(), "{tag}: {said:#?}");
+        let waiting = db.open().open_orders().unwrap();
+        assert_eq!(waiting.len(), 1, "{tag}: {said:#?}");
+        assert_eq!(waiting[0].instrument, inst(AAPL), "{tag}");
+        if cancelled {
+            db.open().cancel_order(&waiting[0].client_order_id).unwrap();
+        }
+        (session.loading_ns, session.decided, session.current) = (0, BTreeMap::new(), false);
+        let again = after(&days, 6) + 3 * HOUR_NS;
+        let build = settings(&session, &text, again).1;
+        let said = session
+            .run(&db, build(), again, after(&days, 6) + 6 * HOUR_NS)
+            .await;
+        let waiting = db.open().open_orders().unwrap();
+        let mut ordered: Vec<_> = waiting.iter().map(|o| o.instrument.clone()).collect();
+        ordered.sort();
+        let want: Vec<_> = want.into_iter().map(inst).collect();
+        assert_eq!(ordered, want, "{tag}: {said:#?}");
+    }
+}
+
+/// The price paid is in new shares after a split, on paper and in the backtest.
+#[tokio::test(start_paused = true)]
+async fn a_split_moves_the_stop_and_the_target_with_the_shares() {
+    const BOTH: &str = "name = \"both\"\nkind = \"rules\"\norder_qty = \"10\"\nentry = [\"close > open\"]\n\
+                        exit = [\"close < 1\"]\nstop_loss_pct = \"5\"\ntake_profit_pct = \"10\"\n";
+    let days = us_days(16);
+    for last in [94, 111] {
+        let mut prices = vec![(100, 100); 16];
+        (prices[6], prices[11]) = ((99, 100), (100, last));
+        let bars = priced(AAPL, &days, &prices, 0);
+        let split = Split {
+            instrument: inst(AAPL),
+            ex_ns: bars[9].open_ts_ns,
+            ratio: SplitRatio::try_new(5.into(), 1.into()),
+        };
+        let mut session = Session1::daily(&bars);
+        session.split = Some(split.clone());
+        let db = Db::new(&format!("compare-split-stop-{last}"));
+        let past = start_split(&db, &mut session, BOTH, after(&bars, 4), after(&bars, 15)).await;
+        let sides: Vec<_> = db.fills().iter().map(|f| f.side).collect();
+        assert_eq!(sides, [Side::Buy, Side::Sell], "{last}");
+        let more = Loaded {
+            splits: vec![split],
+            ..Loaded::default()
+        };
+        let out = compared_with(&db, vec![past], &bars, more);
+        assert_eq!(out["markets"][0]["in_both"], 2, "{last}: {out:#}");
     }
 }
 

@@ -3,8 +3,8 @@
 use crate::error::EngineError;
 use crate::rules::Screen;
 use crate::short::Direction;
-use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
-use serde::{Deserialize, Serialize};
+use crate::sim::OpenOrder;
+use crate::strategy::{MissedRebalance, Strategy, StrategyContext};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,20 +18,14 @@ struct Candidate {
     rank: Option<f64>,
 }
 
-/// What [`RoomStrategy`] cannot work out again.
-#[derive(Serialize, Deserialize)]
-struct Saved {
-    ordered: BTreeMap<InstrumentId, String>,
-    inner: Option<Value>,
-}
-
 /// Wraps a strategy so that it holds at most a number of positions.
 ///
 /// - Orders that open a position wait until all the bars that end together were seen, see
 ///   [`Strategy::on_bars_end`]. Then the ones with the highest rank get the places that are free, or the
-///   first ones in the list of symbols.
-/// - A place is taken while the position is held or ordered. One that is closed frees its place from the
-///   next bar on, as its money does.
+///   first ones in the list of symbols. When one of them gives no order, the next one gets its place.
+/// - A place is taken while the position is held or ordered. The account says so, and nothing is remembered
+///   here from one bar to the next. A position that is closed frees its place from the next bar on, as its
+///   money does.
 /// - Orders that close a position pass at once.
 pub(crate) struct RoomStrategy {
     inner: Box<dyn Strategy>,
@@ -41,15 +35,15 @@ pub(crate) struct RoomStrategy {
     ranks: Option<Screen>,
     /// Where each symbol is in the list.
     places: BTreeMap<InstrumentId, usize>,
-    /// The end of the newest bars.
-    ended_ns: i64,
-    candidates: Vec<Candidate>,
-    /// Positions that the strategy closes on the newest bars.
-    leaving: BTreeSet<InstrumentId>,
-    /// Orders that were sent to open a position and have no answer yet.
-    ordered: BTreeMap<InstrumentId, String>,
     seen: BTreeSet<InstrumentId>,
-    /// Signals that found no free place.
+    /// The bars of the last candidates have ended, so the next event begins new ones.
+    ended: bool,
+    candidates: Vec<Candidate>,
+    /// Positions that the strategy closes on these bars.
+    leaving: BTreeSet<InstrumentId>,
+    /// Orders sent at the end of these bars that nobody refused.
+    chosen: BTreeMap<InstrumentId, String>,
+    /// Signals on earlier bars that found no free place.
     left_out: usize,
 }
 
@@ -67,11 +61,11 @@ impl RoomStrategy {
             direction,
             ranks,
             places: symbols.iter().cloned().zip(0..).collect(),
-            ended_ns: i64::MIN,
+            seen: BTreeSet::new(),
+            ended: false,
             candidates: Vec::new(),
             leaving: BTreeSet::new(),
-            ordered: BTreeMap::new(),
-            seen: BTreeSet::new(),
+            chosen: BTreeMap::new(),
             left_out: 0,
         }
     }
@@ -90,6 +84,11 @@ impl RoomStrategy {
             .then(places)
             .then_with(|| a.instrument.cmp(&b.instrument))
     }
+
+    /// Signals that found no place, those of the last bars included.
+    fn without_place(&self) -> usize {
+        self.left_out + if self.ended { self.candidates.len() } else { 0 }
+    }
 }
 
 impl Strategy for RoomStrategy {
@@ -102,71 +101,68 @@ impl Strategy for RoomStrategy {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
-        let instrument = env.payload.instrument();
-        if env.payload.ts_ns() > self.ended_ns {
-            self.ended_ns = env.payload.ts_ns();
-            // Those of bars that nobody ended, as before the first day of a test.
+        if self.ended {
+            self.left_out = self.without_place();
+            self.ended = false;
             self.candidates.clear();
             self.leaving.clear();
+            self.chosen.clear();
         }
         if let Some(ranks) = &mut self.ranks {
             ranks.update(&env.payload);
         }
-        self.seen.insert(instrument.clone());
+        self.seen.insert(env.payload.instrument().clone());
         let entry = self.direction.entry();
         let mut now = Vec::new();
         for intent in self.inner.on_event(env, ctx) {
-            let OrderIntent::Submit {
+            if let OrderIntent::Submit {
                 instrument, side, ..
             } = &intent
-            else {
-                now.push(intent);
-                continue;
-            };
-            let holds = !self.direction.held(ctx, instrument).is_zero();
-            if *side == entry && !holds {
-                self.candidates.push(Candidate {
-                    instrument: instrument.clone(),
-                    rank: self.ranks.as_ref().and_then(|r| r.rank(instrument)),
-                    intent,
-                });
-            } else {
+            {
                 if *side != entry {
                     self.leaving.insert(instrument.clone());
+                } else if self.direction.held(ctx, instrument).is_zero() {
+                    self.candidates.push(Candidate {
+                        instrument: instrument.clone(),
+                        rank: self.ranks.as_ref().and_then(|r| r.rank(instrument)),
+                        intent,
+                    });
+                    continue;
                 }
-                now.push(intent);
             }
+            now.push(intent);
         }
         now
     }
 
-    fn on_bars_end(&mut self, now_ns: i64, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
-        let mut out = self.inner.on_bars_end(now_ns, ctx);
-        let holds = |i: &&InstrumentId| !self.direction.held(ctx, i).is_zero();
-        let held: BTreeSet<_> = self.seen.iter().filter(holds).cloned().collect();
-        // It is known from the account now.
-        self.ordered
-            .retain(|instrument, _| !held.contains(instrument));
-        let mut taken = held;
-        taken.extend(self.leaving.iter().cloned());
-        taken.extend(self.ordered.keys().cloned());
+    fn on_bars_end(
+        &mut self,
+        now_ns: i64,
+        waiting: &[OpenOrder],
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        self.ended = true;
+        let mut out = self.inner.on_bars_end(now_ns, waiting, ctx);
+        let entry = self.direction.entry();
+        let ordered = waiting.iter().filter(|order| order.side == entry);
+        let ordered: BTreeSet<_> = ordered.map(|order| order.instrument.clone()).collect();
+        // Such an order is on its way already.
+        self.candidates.retain(|c| !ordered.contains(&c.instrument));
+        let taken = |i: &&InstrumentId| {
+            !self.direction.held(ctx, i).is_zero()
+                || self.leaving.contains(*i)
+                || ordered.contains(*i)
+                || self.chosen.contains_key(*i)
+        };
+        let taken = self.seen.iter().filter(taken).count();
         let mut candidates = std::mem::take(&mut self.candidates);
         candidates.sort_by(|a, b| self.before(a, b));
-        for Candidate {
-            instrument, intent, ..
-        } in candidates
-        {
-            // An order that waits has its place already.
-            if !self.ordered.contains_key(&instrument) {
-                if taken.len() >= self.max {
-                    self.left_out += 1;
-                    continue;
-                }
-                taken.insert(instrument.clone());
-                let id = intent.client_order_id().to_string();
-                self.ordered.insert(instrument, id);
-            }
-            out.push(intent);
+        let free = self.max.saturating_sub(taken).min(candidates.len());
+        self.candidates = candidates.split_off(free);
+        for candidate in candidates {
+            let id = candidate.intent.client_order_id().to_string();
+            self.chosen.insert(candidate.instrument, id);
+            out.push(candidate.intent);
         }
         out
     }
@@ -177,7 +173,7 @@ impl Strategy for RoomStrategy {
             client_order_id, ..
         } = &env.payload
         {
-            self.ordered.retain(|_, id| id != client_order_id);
+            self.chosen.retain(|_, id| id != client_order_id);
         }
         self.inner.on_execution(env, ctx);
     }
@@ -193,20 +189,13 @@ impl Strategy for RoomStrategy {
         self.inner.set_order_prefix(prefix);
     }
 
+    // Which places are taken is known from the account.
     fn save(&self) -> Option<Value> {
-        let saved = Saved {
-            ordered: self.ordered.clone(),
-            inner: self.inner.save(),
-        };
-        serde_json::to_value(saved).ok()
+        self.inner.save()
     }
 
     fn restore(&mut self, saved: &Value) -> Result<(), EngineError> {
-        let saved: Saved = saved_state(saved)?;
-        self.ordered = saved.ordered;
-        saved
-            .inner
-            .map_or(Ok(()), |inner| self.inner.restore(&inner))
+        self.inner.restore(saved)
     }
 
     fn missed_rebalance(&self) -> Option<MissedRebalance> {
@@ -223,8 +212,9 @@ impl Strategy for RoomStrategy {
 
     fn left_out(&self) -> Vec<String> {
         let mut all = self.inner.left_out();
-        if self.left_out > 0 {
-            let (max, n) = (self.max, self.left_out);
+        let n = self.without_place();
+        if n > 0 {
+            let max = self.max;
             let signals = if n == 1 { "signal" } else { "signals" };
             let chosen = if self.ranks.is_some() {
                 "the highest `rank_by` came first"
@@ -240,6 +230,7 @@ impl Strategy for RoomStrategy {
 
     fn clear_warnings(&mut self) {
         self.left_out = 0;
+        self.candidates.clear();
         self.inner.clear_warnings();
     }
 }

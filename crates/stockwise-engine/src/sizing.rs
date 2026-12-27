@@ -5,6 +5,7 @@ use crate::exits::AtrStop;
 use crate::indicators::AtrState;
 use crate::ledger::PortfolioLedger;
 use crate::short::Direction;
+use crate::sim::OpenOrder;
 use crate::strategies::event_high_low_close;
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
 use rust_decimal::Decimal;
@@ -283,14 +284,14 @@ impl SizedStrategy {
     }
 
     /// Set the quantity of each of `intents` that opens a position. One in `still_open` is left out, because an
-    /// earlier order for it can still fill. Also returns the ids of those that gave no order.
+    /// earlier order for it can still fill.
     fn sized(
         &mut self,
         intents: Vec<OrderIntent>,
         still_open: Option<&InstrumentId>,
         ctx: &StrategyContext<'_>,
-    ) -> (Vec<OrderIntent>, Vec<String>) {
-        let (mut out, mut dropped) = (Vec::new(), Vec::new());
+    ) -> Vec<OrderIntent> {
+        let mut out = Vec::new();
         let entry = self.direction.entry();
         for mut intent in intents {
             if let OrderIntent::Submit {
@@ -325,14 +326,13 @@ impl SizedStrategy {
                                 };
                                 format!("{instrument}: {what} gave no order: {why}")
                             });
-                        dropped.push(client_order_id.clone());
                         continue;
                     }
                 }
             }
             out.push(intent);
         }
-        (out, dropped)
+        out
     }
 }
 
@@ -373,28 +373,39 @@ impl Strategy for SizedStrategy {
 
         let intents = self.inner.on_event(env, ctx);
         let still_open = still_open.then_some(instrument);
-        self.sized(intents, still_open, ctx).0
+        self.sized(intents, still_open, ctx)
     }
 
-    fn on_bars_end(&mut self, now_ns: i64, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
-        let intents = self.inner.on_bars_end(now_ns, ctx);
-        let open: Vec<InstrumentId> = (self.in_flight.iter())
-            .filter(|(id, buy)| buy.left(id, ctx.ledger) > Decimal::ZERO)
-            .map(|(id, _)| id.clone())
-            .collect();
-        let (again, intents) = intents
-            .into_iter()
-            .partition(|i: &OrderIntent| open.contains(i.instrument()));
-        let again: Vec<OrderIntent> = again;
-        let (out, mut dropped) = self.sized(intents, None, ctx);
-        dropped.extend(again.iter().map(|i| i.client_order_id().to_string()));
-        for client_order_id in dropped {
-            // What chose the order keeps no place for it.
-            let event = ExecutionEvent::Cancelled { client_order_id };
-            let env = EventEnvelope::new(MonotonicSeq(0), now_ns, EventPriority::Execution, event);
-            self.inner.on_execution(&env, ctx);
+    fn on_bars_end(
+        &mut self,
+        now_ns: i64,
+        waiting: &[OpenOrder],
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        loop {
+            let intents = self.inner.on_bars_end(now_ns, waiting, ctx);
+            if intents.is_empty() {
+                return intents;
+            }
+            let ids: Vec<String> = intents.iter().map(|i| i.client_order_id().into()).collect();
+            let still_open = |i: &OrderIntent| {
+                let earlier = self.in_flight.get(i.instrument());
+                earlier.is_some_and(|buy| buy.left(i.instrument(), ctx.ledger) > Decimal::ZERO)
+            };
+            let intents = intents.into_iter().filter(|i| !still_open(i)).collect();
+            let out = self.sized(intents, None, ctx);
+            let sent = |id: &String| out.iter().any(|i| i.client_order_id() == id);
+            for client_order_id in ids.into_iter().filter(|id| !sent(id)) {
+                // What chose the order can give its place to another one, and is asked again if none is left.
+                let event = ExecutionEvent::Cancelled { client_order_id };
+                let env =
+                    EventEnvelope::new(MonotonicSeq(0), now_ns, EventPriority::Execution, event);
+                self.inner.on_execution(&env, ctx);
+            }
+            if !out.is_empty() {
+                return out;
+            }
         }
-        out
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {

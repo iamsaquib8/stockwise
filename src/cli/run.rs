@@ -22,9 +22,9 @@ use stockwise_bus::hours::{self, Hours, session_day};
 use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::calendar::{is_long, week_start};
 use stockwise_engine::{
-    Broker, ByVolume, CostModel, DEFAULT_ORDER_QTY, EngineError, LimitedBy, NewPrice, OrderSize,
-    PaperBackplane, PortfolioLedger, PriceList, SplitCheck, Strategy, StrategyKind, end_bars,
-    fill::is_one_shot, price_jumped, resolve_strategy_source, step,
+    Broker, ByVolume, CostModel, DEFAULT_ORDER_QTY, EngineError, LimitedBy, NewPrice, OpenOrder,
+    OrderSize, PaperBackplane, PortfolioLedger, PriceList, SplitCheck, Strategy, StrategyKind,
+    end_bars, ends_of_time, fill::is_one_shot, price_jumped, resolve_strategy_source, step,
 };
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
@@ -66,6 +66,14 @@ const REFERENCE_MINUTE_WAIT_NS: i64 = 20 * SECOND_NS;
 /// may only be known to be over on Saturday.
 const REFERENCE_PART_WAIT_NS: i64 = LATE_MINUTE_NS + MINUTE_NS;
 const REFERENCE_WEEK_WAIT_NS: i64 = 48 * HOUR_NS;
+/// How long after its end a strategy with `max_positions` waits for the bar of each share before it chooses. Its
+/// sales do not wait. A share of which nothing is traded for some minutes has no bar for them.
+const CHOOSE_MINUTE_WAIT_NS: i64 = 20 * SECOND_NS;
+const CHOOSE_PART_WAIT_NS: i64 = MINUTE_NS;
+const CHOOSE_DAY_WAIT_NS: i64 = HOUR_NS;
+const CHOOSE_WEEK_WAIT_NS: i64 = 48 * HOUR_NS;
+/// Days that end at most this far apart are of one time.
+const CLOSES_APART_NS: i64 = 3 * HOUR_NS;
 
 /// How far back daily bars of an Indian share are asked for again. A day without trading is only known by
 /// the close before it, and by the share having a volume on other days.
@@ -532,6 +540,13 @@ enum Report<'a> {
     },
 }
 
+/// Bars that ran side by side, between whose shares the strategy still has to choose.
+struct Choosing {
+    /// The end of the first of them. A bar that opens later is of another time.
+    first_end_ns: i64,
+    seen: Vec<Decided>,
+}
+
 /// A bar that the strategy saw, what it asked for, and whether it could still trade.
 struct Decided {
     bar: Bar,
@@ -797,6 +812,8 @@ struct RunBroker {
     closed: Vec<InstrumentId>,
     /// Off while missed bars are caught up: they fill waiting orders but place none.
     trading: bool,
+    /// Shares whose bar came too late to trade on, while the strategy chooses between several.
+    late: BTreeSet<InstrumentId>,
     /// The bar being decided on is a whole session.
     after_session: bool,
     /// A time in the session that ended the newest bar of each instrument.
@@ -895,6 +912,7 @@ impl RunBroker {
             told_fills: BTreeMap::new(),
             closed: Vec::new(),
             trading: false,
+            late: BTreeSet::new(),
             after_session: false,
             opened: BTreeMap::new(),
             signals: Vec::new(),
@@ -1266,7 +1284,7 @@ impl Broker for RunBroker {
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         let id = intent.client_order_id();
-        if !self.trading {
+        if !self.trading || self.late.contains(intent.instrument()) {
             self.signals.push((intent.clone(), None));
             return Ok(not_placed(intent));
         }
@@ -1291,6 +1309,10 @@ impl Broker for RunBroker {
 
     fn last_prices(&self) -> &BTreeMap<InstrumentId, Price> {
         &self.prices
+    }
+
+    fn waiting_orders(&self) -> Result<Vec<OpenOrder>, EngineError> {
+        self.paper.open_orders()
     }
 }
 
@@ -1440,6 +1462,8 @@ struct Runner<'a> {
     warned: BTreeSet<String>,
     /// What [`Strategy::left_out`] said last.
     kept_back: Vec<String>,
+    /// Set while a strategy with `max_positions` waits for the bars of all its shares.
+    choosing: Option<Choosing>,
     report: &'a mut dyn FnMut(Report<'_>),
 }
 
@@ -1503,6 +1527,7 @@ async fn run(
         left_out: BTreeSet::new(),
         warned: BTreeSet::new(),
         kept_back: Vec::new(),
+        choosing: None,
         report,
     };
     let mut stop = pin!(stop);
@@ -1844,7 +1869,12 @@ impl Runner<'_> {
             .last()
             .map(|b| (b.instrument.clone(), (b.open_ts_ns, b.close_ts_ns)));
         let mut gaps = Vec::new();
-        for bar in history {
+        let history: Vec<_> = history.into_iter().map(MarketEvent::Bar).collect();
+        let ends = ends_of_time(&history);
+        for (event, last) in history.into_iter().zip(ends) {
+            let MarketEvent::Bar(bar) = &event else {
+                continue;
+            };
             clock.advance_to(bar.close_ts_ns)?;
             if let Some(track) = self.tracks.iter_mut().find(|t| t.id == bar.instrument) {
                 if self.settings.frame == TimeFrame::D1 && bar.open_ts_ns > now_ns - 7 * DAY_NS {
@@ -1852,15 +1882,12 @@ impl Runner<'_> {
                 }
                 track.last_open_ns = bar.open_ts_ns;
             }
-            self.broker.learn_size(&bar);
-            let event = MarketEvent::Bar(bar);
-            step(
-                self.strategy.as_mut(),
-                &mut broker,
-                &event,
-                &clock,
-                &mut self.seq,
-            )?;
+            self.broker.learn_size(bar);
+            let (strategy, end_ns) = (self.strategy.as_mut(), bar.close_ts_ns);
+            step(strategy, &mut broker, &event, &clock, &mut self.seq)?;
+            if last {
+                end_bars(strategy, &mut broker, end_ns, &clock, &mut self.seq)?;
+            }
         }
         // Fills since the last bar are told with the next one.
         for (id, fills) in &broker.fills {
@@ -2257,13 +2284,17 @@ impl Runner<'_> {
         }
         self.wait_for_references(&mut due, first_pause);
         'all: for group in side_by_side(due) {
+            // What was chosen from earlier bars is ordered before the prices of later ones are shown.
+            let later = |c: &Choosing| group[0].2.open_ts_ns >= c.first_end_ns;
+            if self.choosing.as_ref().is_some_and(later) {
+                self.choose();
+            }
             let bars: Vec<_> = group.iter().map(|(_, _, b)| b).collect();
             if let Err(e) = self.broker.show_opens(&bars) {
                 self.note(format!("warning: the paper account is not available: {e}"));
                 break;
             }
             let mut ended_ns = i64::MIN;
-            let mut seen = Vec::new();
             for n in 0..group.len() {
                 let (i, trade, bar) = group[n].clone();
                 if bar.close_ts_ns != ended_ns {
@@ -2286,31 +2317,23 @@ impl Runner<'_> {
                     ));
                     break 'all;
                 }
-                match self.on_bar(bar, trade) {
-                    Ok(decided) => seen.extend(decided),
-                    Err(e) => {
-                        // Nothing was changed: this bar and the later ones are asked for again.
-                        self.note(format!("warning: the paper account is not available: {e}"));
-                        self.end_bars(seen);
-                        break 'all;
-                    }
+                if let Err(e) = self.on_bar(bar, trade) {
+                    // Nothing was changed: this bar and the later ones are asked for again.
+                    self.note(format!("warning: the paper account is not available: {e}"));
+                    break 'all;
                 }
                 self.tracks[i].last_open_ns = open_ns;
-                // Bars that may not trade any more are chosen from apart from the others.
-                let next = group
-                    .get(n + 1)
-                    .map(|(_, trade, b)| (b.close_ts_ns, *trade));
-                if next != Some((ended_ns, trade)) {
-                    self.end_bars(std::mem::take(&mut seen));
-                }
             }
+        }
+        if self.settings.once.is_some() || !self.waits_for_others(first_pause) {
+            self.choose();
         }
         // The orders just placed can trade at the current quote, if it is newer than their bar.
         self.show_quotes();
     }
 
     /// Take the bars out of `due` whose decision needs a bar of another symbol that should be there and
-    /// is not: one that the rules look at, or one to choose from. They are asked for again after `pause`. A backtest knows every bar that ended in time, and
+    /// is not. They are asked for again after `pause`. A backtest knows every bar that ended in time, and
     /// venues can be late with one and not with the other.
     fn wait_for_references(&mut self, due: &mut Vec<(usize, bool, Bar)>, pause: i64) {
         let now_ns = self.clock.now_ns();
@@ -2321,24 +2344,15 @@ impl Runner<'_> {
             TimeFrame::W1 => REFERENCE_WEEK_WAIT_NS,
             _ => REFERENCE_PART_WAIT_NS,
         };
-        // The newest bar of a symbol: one of those just loaded, or the last one that was decided on.
-        let newest: BTreeMap<usize, i64> = (due.iter())
-            .map(|(n, _, bar)| (*n, bar.open_ts_ns))
-            .collect();
-        let newest_of = |n: usize, track: &Track| {
-            let loaded = newest.get(&n).copied();
-            loaded.map_or(track.last_open_ns, |open| open.max(track.last_open_ns))
-        };
         let mut waits = |bar: &Bar| {
             let mut waits = false;
-            let needed = |(_, t): &(usize, &Track)| t.reference || self.settings.picks;
-            for (n, track) in self.tracks.iter().enumerate().filter(needed) {
+            for (n, track) in self.tracks.iter().enumerate().filter(|(_, t)| t.reference) {
                 let newest = self
                     .session(&track.id)
                     .newest(&track.id, frame, bar.close_ts_ns + 1);
                 match newest {
                     Some((open_ns, end_ns))
-                        if is_newer(frame, &track.id, open_ns, newest_of(n, track)) =>
+                        if is_newer(frame, &track.id, open_ns, track.last_open_ns) =>
                     {
                         if now_ns - end_ns < patience {
                             waits = true;
@@ -2365,14 +2379,9 @@ impl Runner<'_> {
         }
         for (n, end_ns) in late {
             if !std::mem::replace(&mut self.tracks[n].told_late, true) {
-                let without = if self.tracks[n].reference {
-                    "decides with the bar before it"
-                } else {
-                    "chooses between the other shares"
-                };
                 self.note(format!(
                     "warning: no bar of {} that ended {} yet: its market did not open, or the venue is late. The \
-                     strategy {without}",
+                     strategy decides with the bar before it",
                     self.tracks[n].id,
                     bar_time(SegmentKind::Bars1m, end_ns)
                 ));
@@ -2380,13 +2389,59 @@ impl Runner<'_> {
         }
     }
 
-    /// Show the strategy a bar and place its orders. [`Self::end_bars`] reports what it returns.
-    fn on_bar(&mut self, bar: Bar, trade: bool) -> Result<Option<Decided>, EngineError> {
+    /// Whether a share that the strategy can choose has no bar yet of the time it chooses for. Then its venue is
+    /// asked again after `pause` at the latest. A backtest has the bars of all shares, but a share can also have none
+    /// because nothing was traded, so this ends after a while.
+    fn waits_for_others(&mut self, pause: i64) -> bool {
+        let Some(choosing) = &self.choosing else {
+            return false;
+        };
+        let first_end_ns = choosing.first_end_ns;
+        let (now_ns, frame) = (self.clock.now_ns(), self.settings.frame);
+        // Exchanges with one currency can close a little apart.
+        let (patience, apart_ns) = match frame {
+            TimeFrame::M1 => (CHOOSE_MINUTE_WAIT_NS, 0),
+            TimeFrame::D1 => (CHOOSE_DAY_WAIT_NS, CLOSES_APART_NS),
+            TimeFrame::W1 => (CHOOSE_WEEK_WAIT_NS, CLOSES_APART_NS),
+            _ => (CHOOSE_PART_WAIT_NS, 0),
+        };
+        let mut waits = false;
+        for n in 0..self.tracks.len() {
+            let track = &self.tracks[n];
+            let session = self.session(&track.id);
+            let newest = session.newest(&track.id, frame, first_end_ns + apart_ns + 1);
+            let Some((open_ns, end_ns)) = newest.filter(|(open_ns, _)| *open_ns < first_end_ns)
+            else {
+                continue;
+            };
+            if track.reference || !is_newer(frame, &track.id, open_ns, track.last_open_ns) {
+                continue;
+            }
+            let track = &mut self.tracks[n];
+            if now_ns - end_ns < patience {
+                waits = true;
+                let soon = track.first_try_ns.max(now_ns + pause);
+                track.next_try_ns = track.next_try_ns.min(soon);
+            } else if !std::mem::replace(&mut track.told_late, true) {
+                let text = format!(
+                    "warning: no bar of {} that ended {} yet: nothing was traded, or the venue is late. The strategy \
+                     chooses between the other shares",
+                    track.id,
+                    bar_time(SegmentKind::Bars1m, end_ns)
+                );
+                self.note(text);
+            }
+        }
+        waits
+    }
+
+    /// Show the strategy a bar and place its orders. With a choice to make, [`Self::choose`] reports it.
+    fn on_bar(&mut self, bar: Bar, trade: bool) -> Result<(), EngineError> {
         // A basket weighs its symbols against each other, so a close in another unit would make it trade
         // the others. Without that close it waits for a day on which all of them have one.
         if self.settings.basket && !self.broker.check_currency(&bar.instrument)? {
             self.report_executions();
-            return Ok(None);
+            return Ok(());
         }
         let frame = self.settings.frame;
         self.broker.trading = trade;
@@ -2410,22 +2465,33 @@ impl Runner<'_> {
             trade,
         };
         if self.settings.picks {
-            return Ok(Some(decided));
+            let choosing = self.choosing.get_or_insert_with(|| Choosing {
+                first_end_ns: decided.bar.close_ts_ns,
+                seen: Vec::new(),
+            });
+            choosing.seen.push(decided);
+        } else {
+            self.tell_decided(&decided);
         }
-        self.tell_decided(&decided);
-        Ok(None)
+        Ok(())
     }
 
-    /// All bars that end together were seen: let the strategy choose between their symbols, and report what
-    /// it decided on each.
-    fn end_bars(&mut self, mut seen: Vec<Decided>) {
-        let Some(now_ns) = seen.first().map(|d| d.bar.close_ts_ns) else {
+    /// Let the strategy choose between the shares whose bars ran side by side, and report what it decided on
+    /// each of them.
+    fn choose(&mut self) {
+        let Some(Choosing { mut seen, .. }) = self.choosing.take() else {
             return;
         };
+        let now_ns = seen.iter().map(|d| d.bar.close_ts_ns).max().unwrap_or(0);
+        let late = seen.iter().filter(|d| !d.trade);
+        self.broker.late = late.map(|d| d.bar.instrument.clone()).collect();
+        self.broker.trading = true;
+        self.broker.after_session = !self.settings.frame.is_intraday();
         let (strategy, broker) = (self.strategy.as_mut(), &mut self.broker);
         if let Err(e) = end_bars(strategy, broker, now_ns, self.clock, &mut self.seq) {
             self.note(format!("warning: the paper account is not available: {e}"));
         }
+        self.broker.late.clear();
         self.report_executions();
         for signal in std::mem::take(&mut self.broker.signals) {
             let own = |d: &&mut Decided| d.bar.instrument == *signal.0.instrument();

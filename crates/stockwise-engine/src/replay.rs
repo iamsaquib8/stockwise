@@ -6,7 +6,7 @@ use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
-use crate::session::{end_bars, step};
+use crate::session::{end_bars, ends_of_time, step};
 use crate::short::{ShortSummary, why_no_short};
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 use crate::stats::{deflated_sharpe, probabilistic_sharpe};
@@ -277,11 +277,11 @@ pub fn run_replay_on(
     let mut opens = &opens[..];
     let mut equity_curve: Vec<(i64, Decimal)> = Vec::with_capacity(events.len());
     let mut seq = 0;
-    let mut times: Vec<i64> = events.iter().map(MarketEvent::ts_ns).collect();
-    times.sort_unstable();
-    let mut later = times.iter().skip(1);
+    let mut in_order: Vec<&MarketEvent> = events.iter().collect();
+    in_order.sort_by_key(|event| event.ts_ns());
+    let mut ends = ends_of_time(in_order).into_iter();
     while let Some(env) = queue.pop_next(&clock) {
-        let next_ns = later.next();
+        let last = ends.next() == Some(true);
         let BusEvent::Market(event) = env.payload else {
             continue;
         };
@@ -293,7 +293,7 @@ pub fn run_replay_on(
             opens = later;
         }
         step(strategy, &mut broker, &event, &clock, &mut seq)?;
-        if next_ns != Some(&env.ts_ns) {
+        if last {
             end_bars(strategy, &mut broker, env.ts_ns, &clock, &mut seq)?;
         }
         let equity = broker.ledger.equity(currency, &broker.last_prices)?;

@@ -4,6 +4,7 @@
 use crate::error::EngineError;
 use crate::indicators::AtrState;
 use crate::short::Direction;
+use crate::sim::OpenOrder;
 use crate::strategies::event_high_low_close;
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext};
 use rust_decimal::Decimal;
@@ -273,8 +274,13 @@ impl Strategy for TrailingStopStrategy {
         intents
     }
 
-    fn on_bars_end(&mut self, now_ns: i64, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
-        self.inner.on_bars_end(now_ns, ctx)
+    fn on_bars_end(
+        &mut self,
+        now_ns: i64,
+        waiting: &[OpenOrder],
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        self.inner.on_bars_end(now_ns, waiting, ctx)
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {

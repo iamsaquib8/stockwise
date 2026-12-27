@@ -4,7 +4,7 @@ use crate::benchmark::{Assessment, assess};
 use crate::costs::PriceList;
 use crate::dividends::DividendSet;
 use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
-use crate::sim::FillTiming;
+use crate::sim::{FillTiming, OpenOrder};
 use crate::strategy::{Strategy, StrategyContext};
 use crate::toml_strategy::TomlStrategySpec;
 use crate::validation::{cold_symbols, period_count, split_warmup};
@@ -32,6 +32,10 @@ const MAX_ACCOUNT: Decimal = dec!(1_000_000_000_000);
 /// When more than this much of what a rule wanted to buy did not fill, its record cannot be compared with
 /// holding, which is bought whole.
 const MAX_UNFILLED_PCT: Decimal = dec!(10);
+
+/// What to know about a rule with `max_positions`.
+const ALONE: &str = "each share is looked at alone, so `max_positions` is not counted: your rule may have no room \
+                     for it";
 
 /// What the rule says about one share after its last finished day.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -120,8 +124,13 @@ impl Strategy for LastDay {
         intents
     }
 
-    fn on_bars_end(&mut self, now_ns: i64, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
-        let intents = self.inner.on_bars_end(now_ns, ctx);
+    fn on_bars_end(
+        &mut self,
+        now_ns: i64,
+        waiting: &[OpenOrder],
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let intents = self.inner.on_bars_end(now_ns, waiting, ctx);
         let ids = intents.iter().map(|i| i.client_order_id().to_string());
         self.ordered.extend(ids);
         intents
@@ -308,8 +317,10 @@ pub fn test_share(
     index: Result<Vec<Bar>, String>,
     charges: PriceList,
 ) -> Result<ShareSignal, String> {
-    // Sized before the warm-up is counted, so that the size in the file changes nothing.
-    let spec = spec.clone().with_size("100%").map_err(|e| e.to_string())?;
+    // Sized before the warm-up is counted, so that the size in the file changes nothing. The same goes for a
+    // limit on the number of shares, as each is looked at alone.
+    let mut spec = spec.clone().with_size("100%").map_err(|e| e.to_string())?;
+    let limited = spec.leave_out_max_positions();
     let warmup = spec.warmup_bars();
     let needed = warmup.saturating_add(MIN_BARS_AFTER_WARMUP);
     let Some(first) = bars.first().filter(|_| bars.len() >= needed) else {
@@ -382,6 +393,9 @@ pub fn test_share(
              the test, so its averages start cold and its signals can come late"
         )
     }));
+    if limited {
+        assessment.warnings.push(ALONE.into());
+    }
     let (answer, since_ns) = read_answer(&last_day, &result, &tested);
     let waits = last_day.bars_to_wait(&instrument);
     Ok(ShareSignal {

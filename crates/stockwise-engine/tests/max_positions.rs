@@ -39,7 +39,12 @@ fn spec(lines: &str) -> TomlStrategySpec {
     TomlStrategySpec::from_toml(&format!("name = 'r'\nkind = 'rules'\n{lines}")).unwrap()
 }
 
-fn test(
+fn test(lines: &str, symbols: &[&str], events: Vec<MarketEvent>) -> (ReplayResult, Vec<String>) {
+    test_with(FillModel::Fixed, lines, symbols, events)
+}
+
+fn test_with(
+    fill_model: FillModel,
     lines: &str,
     symbols: &[&str],
     mut events: Vec<MarketEvent>,
@@ -55,7 +60,7 @@ fn test(
         },
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
-        fill_model: FillModel::Fixed,
+        fill_model,
         dividends: DividendSet::default(),
     };
     let symbols: Vec<InstrumentId> = symbols.iter().map(|s| s.parse().unwrap()).collect();
@@ -143,6 +148,82 @@ fn an_order_without_shares_keeps_no_place() {
     assert!(said.iter().any(|s| s.contains("too small")), "{said:?}");
 }
 
+/// The best share can be too expensive every day, or refused for a risk limit. The next one gets its place.
+#[test]
+fn a_share_that_cannot_be_bought_blocks_no_other() {
+    use Side::Buy;
+    let events = || {
+        let mut events = Vec::new();
+        for day in 0..4 {
+            events.push(bar("AAA", day, dec!(90_000), dec!(90_001)));
+            events.push(bar("BBB", day, dec!(100), dec!(101)));
+        }
+        events
+    };
+    // Ten percent of the account is less than one AAA, and 12 of them are more than the limit for one order.
+    for size in ["size = '10%'", "order_qty = '12'"] {
+        let rule = format!("{size}\n{RISE}\nmax_positions = 1\nrank_by = 'close'");
+        let (result, said) = test(&rule, &["AAA", "BBB"], events());
+        assert_eq!(fills(&result), [(1, Buy, "BBB")], "{size}: {said:?}");
+        // From the second day on AAA finds no room, because BBB is ordered or held.
+        let left_out = said.iter().find(|s| s.contains("no room for")).unwrap();
+        assert!(left_out.contains("no room for 3 signals"), "{left_out}");
+    }
+}
+
+/// Nothing of AAA is traded for two days, so its order waits and keeps its place.
+#[test]
+fn an_order_that_waits_keeps_its_place() {
+    use Side::Buy;
+    let mut events = closes("AAA", &[101, 100, 100, 100, 100]);
+    for event in &mut events[1..3] {
+        if let MarketEvent::Bar(bar) = event {
+            bar.volume = Decimal::ZERO;
+        }
+    }
+    events.extend(closes("BBB", &[100, 101, 101, 100, 100]));
+    let rule = format!("order_qty = '1'\n{RISE}\nmax_positions = 1");
+    let by_volume = FillModel::default();
+    let (result, said) = test_with(by_volume, &rule, &["AAA", "BBB"], events);
+    assert_eq!(fills(&result), [(3, Buy, "AAA")]);
+    assert!(said[0].contains("no room for 2 signals"), "{said:?}");
+}
+
+/// Bars of one day belong together, also when those of one share end hours before the others.
+#[test]
+fn a_share_whose_day_ends_early_is_not_chosen_for_that() {
+    use Side::Buy;
+    let mut events = closes("AAA", &[100, 101, 100, 100]);
+    for event in &mut events {
+        if let MarketEvent::Bar(bar) = event {
+            bar.close_ts_ns -= DAY / 8;
+        }
+    }
+    events.extend(closes("BBB", &[100, 105, 100, 100]));
+    let rule = format!("order_qty = '1'\n{RISE}\nmax_positions = 1\nrank_by = 'return(1)'");
+    let (result, _) = test(&rule, &["AAA", "BBB"], events);
+    assert_eq!(fills(&result), [(2, Buy, "BBB")]);
+}
+
+#[test]
+fn nearby_settings_keep_the_new_keys() {
+    let spec = spec(
+        "size = '20%'\nentry = ['close > sma(6)']\nexit = ['close < sma(12)']\nstop_loss_pct = '4'\n\
+         take_profit_pct = '9'\nwait_after_exit = 2\nmax_positions = 3\nrank_by = 'return(5)'",
+    );
+    let near = spec.parameter_neighbourhood();
+    assert!(near.len() > 4, "{}", near.len());
+    for one in near {
+        let label = one.params_label();
+        assert!(
+            label.ends_with(
+                "stop_loss_pct=4 take_profit_pct=9 wait_after_exit=2 max_positions=3 rank_by=return(5)"
+            ),
+            "{label}"
+        );
+    }
+}
+
 /// Prices that go up and down without a pattern, for ten shares.
 fn random_walks(symbols: &[&str]) -> Vec<MarketEvent> {
     let mut seed = 7_u64;
@@ -227,7 +308,7 @@ fn the_file_is_checked() {
     assert_eq!(looks_at, ["^GSPC".parse().unwrap()]);
     for (lines, why) in [
         ("max_positions = 0", "1 or more"),
-        ("rank_by = 'return(126)'", "`rank_by` needs kind"),
+        ("rank_by = 'return(126)'", "or max_positions"),
         ("max_positions = 3\nrank_by = 'returns(126)'", "rank_by"),
     ] {
         let err = rule(lines).build().err().expect(lines).to_string();
@@ -240,4 +321,46 @@ fn the_file_is_checked() {
         .with_symbols(&ids);
     let err = basket.build().err().unwrap().to_string();
     assert!(err.contains("`max_positions` can't be used"), "{err}");
+}
+
+/// Bought at one close and sold at the next: the place has to be free again.
+#[test]
+fn a_place_is_free_again_when_the_shares_were_held_for_one_bar() {
+    use Side::{Buy, Sell};
+    for (timing, days) in [
+        (FillTiming::NextOpen, [1, 2, 4]),
+        (FillTiming::SameClose, [0, 1, 3]),
+    ] {
+        let mut events = closes("AAA", &[101, 40, 40, 40, 40, 40]);
+        events.extend(closes("BBB", &[100, 100, 100, 101, 100, 100]));
+        events.sort_by_key(MarketEvent::ts_ns);
+        let cfg = ReplayConfig {
+            initial_cash: Money::new(dec!(100_000), Currency::USD),
+            cost_model: CostModel::none(),
+            risk_limits: RiskLimits {
+                max_order_notional: dec!(1_000_000),
+                max_position_weight_pct: dec!(100),
+                max_daily_loss: dec!(1_000_000),
+                kill_switch_armed: false,
+            },
+            allow_short: false,
+            fill_timing: timing,
+            fill_model: FillModel::Fixed,
+            dividends: DividendSet::default(),
+        };
+        let ids: Vec<InstrumentId> = ["AAA", "BBB"].iter().map(|s| s.parse().unwrap()).collect();
+        let rule = format!("order_qty = '1'\n{RISE}\nmax_positions = 1");
+        let mut strategy = spec(&rule).with_symbols(&ids).build().unwrap();
+        let result = run_replay(strategy.as_mut(), &events, &cfg).unwrap();
+        let [bought, sold, next] = days;
+        assert_eq!(
+            fills(&result),
+            [
+                (bought, Buy, "AAA"),
+                (sold, Sell, "AAA"),
+                (next, Buy, "BBB")
+            ],
+            "{timing:?}"
+        );
+    }
 }

@@ -2,6 +2,7 @@
 
 use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
+use crate::sim::OpenOrder;
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -101,9 +102,16 @@ pub trait Strategy: Send {
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent>;
 
-    /// Called once all bars that end together, at `now_ns`, were seen. Here a strategy can choose between its
-    /// symbols, which [`Self::on_event`] shows one after the other. A wrapper has to pass it on.
-    fn on_bars_end(&mut self, _now_ns: i64, _ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
+    /// Called once all bars of one time were seen, the last of which ended at `now_ns`. Here a strategy can
+    /// choose between its symbols, which [`Self::on_event`] shows one after the other. `waiting` are the orders
+    /// that wait in the account now. After orders were answered it is called again, until it gives none: then it
+    /// can put another one in the place of one that was refused. A wrapper has to pass it on.
+    fn on_bars_end(
+        &mut self,
+        _now_ns: i64,
+        _waiting: &[OpenOrder],
+        _ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
         Vec::new()
     }
 

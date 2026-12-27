@@ -19,9 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
-    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, OrderTerms, PaperBackplane,
-    PortfolioLedger, PriceList, ReplayConfig, ReplayResult, Strategy, StrategyContext,
-    StrategyKind, TomlStrategySpec, benchmark::display_money, resolve_strategy_spec, run_replay_on,
+    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, OpenOrder, OrderTerms,
+    PaperBackplane, PortfolioLedger, PriceList, ReplayConfig, ReplayResult, Strategy,
+    StrategyContext, StrategyKind, TomlStrategySpec, benchmark::display_money,
+    resolve_strategy_spec, run_replay_on,
 };
 use stockwise_mcp::{CompareRun, Notes};
 use stockwise_types::{
@@ -659,8 +660,13 @@ impl Strategy for Noted<'_> {
         intents
     }
 
-    fn on_bars_end(&mut self, now_ns: i64, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
-        let mut intents = self.strategy.on_bars_end(now_ns, ctx);
+    fn on_bars_end(
+        &mut self,
+        now_ns: i64,
+        waiting: &[OpenOrder],
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let mut intents = self.strategy.on_bars_end(now_ns, waiting, ctx);
         // Each symbol was chosen for the signal on its own bar.
         let bars = std::mem::take(&mut self.bars);
         self.note(&mut intents, |id| bars.get(id).cloned());

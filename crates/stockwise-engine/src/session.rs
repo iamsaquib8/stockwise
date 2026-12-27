@@ -1,7 +1,9 @@
 //! The one loop that runs a [`Strategy`]: every run mode feeds its events through [`step`].
 
 use crate::error::EngineError;
+use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
+use crate::sim::OpenOrder;
 use crate::strategy::{Strategy, StrategyContext};
 use std::collections::BTreeMap;
 use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq, SimulatedClock};
@@ -34,6 +36,11 @@ pub trait Broker {
 
     /// Latest price per instrument.
     fn last_prices(&self) -> &BTreeMap<InstrumentId, Price>;
+
+    /// The orders that wait for a price now, for [`Strategy::on_bars_end`].
+    fn waiting_orders(&self) -> Result<Vec<OpenOrder>, EngineError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Run one market event through broker and strategy, and return every execution it caused.
@@ -89,8 +96,36 @@ pub fn step(
     Ok(executions)
 }
 
-/// Tell the strategy that all bars that end at `now_ns` were seen, after the last [`step`] of them, and place
-/// the orders it chooses then. `clock` and `seq` are those of [`step`].
+/// For each of `events`, which are in the order of time, whether it is the last one of its time.
+///
+/// Bars that run side by side belong together, also when they end hours apart: a share whose bars end early,
+/// as around a half day, is not alone with its signal then. They end together with the last of them. An order
+/// for the first one still comes before its next open.
+#[must_use]
+pub fn ends_of_time<'a>(events: impl IntoIterator<Item = &'a MarketEvent>) -> Vec<bool> {
+    let mut ends = Vec::new();
+    let mut first_end_ns = None;
+    for event in events {
+        let later = |end_ns| first_price_ts_ns(event) >= end_ns && event.ts_ns() > end_ns;
+        if first_end_ns.is_some_and(later) {
+            first_end_ns = None;
+            if let Some(last) = ends.last_mut() {
+                *last = true;
+            }
+        }
+        first_end_ns.get_or_insert(event.ts_ns());
+        ends.push(false);
+    }
+    if let Some(last) = ends.last_mut() {
+        *last = true;
+    }
+    ends
+}
+
+/// Tell the strategy that all bars of one time were seen, the last of which ended at `now_ns`, and place the
+/// orders it chooses then. It is called after the last [`step`] of them, with the same `clock` and `seq`.
+///
+/// After an error the strategy has heard of every order that was placed, so nothing is lost.
 pub fn end_bars(
     strategy: &mut dyn Strategy,
     broker: &mut dyn Broker,
@@ -98,17 +133,23 @@ pub fn end_bars(
     clock: &dyn Clock,
     seq: &mut u64,
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
-    let ctx = StrategyContext::new(clock, broker.ledger(), broker.last_prices());
     let mut executions = Vec::new();
-    for intent in &strategy.on_bars_end(now_ns, &ctx) {
-        executions.extend(broker.submit(intent, now_ns)?);
+    loop {
+        let waiting = broker.waiting_orders()?;
+        let ctx = StrategyContext::new(clock, broker.ledger(), broker.last_prices());
+        let intents = strategy.on_bars_end(now_ns, &waiting, &ctx);
+        if intents.is_empty() {
+            return Ok(executions);
+        }
+        for intent in &intents {
+            for exec in broker.submit(intent, now_ns)? {
+                let current = MonotonicSeq(*seq);
+                *seq = seq.saturating_add(1);
+                tell(strategy, broker, clock, current, now_ns, &exec);
+                executions.push(exec);
+            }
+        }
     }
-    for exec in &executions {
-        let current = MonotonicSeq(*seq);
-        *seq = seq.saturating_add(1);
-        tell(strategy, broker, clock, current, now_ns, exec);
-    }
-    Ok(executions)
 }
 
 /// Knows prices and trades nothing.
@@ -163,9 +204,12 @@ pub fn warm_up(
     }
     let clock = SimulatedClock::new(events.first().map_or(0, MarketEvent::ts_ns));
     let mut seq = 0;
-    for event in events {
+    for (event, last) in events.iter().zip(ends_of_time(events)) {
         clock.advance_to(event.ts_ns())?;
         step(strategy, &mut broker, event, &clock, &mut seq)?;
+        if last {
+            end_bars(strategy, &mut broker, event.ts_ns(), &clock, &mut seq)?;
+        }
     }
     strategy.clear_warnings();
     Ok(())

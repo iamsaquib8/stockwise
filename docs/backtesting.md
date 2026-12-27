@@ -58,9 +58,10 @@ the entry conditions still hold then, the next bar buys again. Use a cross or `w
 - **`stop_loss_pct` and `take_profit_pct` count from the average price paid**, without charges. They look at
   closes and sell at the next open, like every stop here. So a target is no limit order, and a stop does not
   promise its price: after a jump the sale can be better or worse.
-- **`wait_after_exit` counts the finished bars of that share** from the one it was sold on, whatever sold it.
-  With `1`, only the signal of the day of the sale does not count. Sales are never held back. The report says
-  after how many sales a buy was left out, and `signal check` how many days are left.
+- **`wait_after_exit` counts the finished bars of that share** from the one it was sold on. It waits
+  after every sale of the rule, and not after one by hand. With `1`, only the signal of the day of the sale is
+  ignored. Sales are never held back. The report says after how many sales a buy was left out, and `signal check`
+  how many days are left.
 
 Unknown keys are an error. Ready files are in `examples/strategies/`.
 
@@ -78,8 +79,9 @@ rank_by = "return(126)"       # optional: who comes first
   what a [basket](#baskets) takes. Without it, the order of your list decides, and the report says so.
 - A sale makes room from the next bar on, as its money does. Sales are never held back.
 - The report says how many signals found no room.
-- `run` waits for the closing prices of all shares before it decides on any of them, for up to an hour. Then it goes
-  on without the late ones. All shares must trade in one currency.
+- A share that cannot be bought, because it costs too much or a risk limit refuses it, gives its place to the next one.
+- `run` waits with its purchases until it has the closing prices of all shares, for up to an hour, and for a minute on
+  bars of less than a day. Then it chooses between the others. Sales go at once. All shares must trade in one currency.
 - [`signal check`](commands.md#signal) looks at each share alone and does not count this limit.
 
 ### Size

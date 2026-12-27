@@ -622,3 +622,65 @@ async fn a_week_in_india_waits_for_the_official_close_and_an_hour_does_not() {
     assert_eq!(decided.len(), 1, "{said:#?}");
     assert!(decided[0].starts_with("2026-12-18 09:45 UTC"), "{said:#?}");
 }
+
+/// Nothing of one share is traded for ten minutes now and then, so it has no bar for them. The other one is sold
+/// and bought all the same, and sales do not wait at all.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_share_holds_back_no_order_of_another() {
+    let text = "name = \"two\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > 0\"]\n\
+                exit = [\"close < 1\"]\nexit_after_bars = 1\nmax_positions = 2\n";
+    let busy = minutes(AAPL, 0, 1);
+    let mut quiet = minutes("MSFT", 3, 1);
+    let first_ns = quiet[0].open_ts_ns;
+    quiet.retain(|bar| !(20..30).contains(&((bar.open_ts_ns - first_ns) / MINUTE_NS % 50)));
+    let all = [busy, quiet].concat();
+    let mut session = by_hour(&all);
+    (session.frame, session.picks) = (Some(TimeFrame::M5), true);
+    session.daily.extend(sessions().into_iter().map(|b| Bar {
+        instrument: inst("MSFT"),
+        ..b
+    }));
+    let built = |symbol: &str| {
+        let own = all.iter().filter(|b| b.instrument == inst(symbol)).cloned();
+        TimeFrame::M5.build(own.collect(), KNOWN).unwrap()
+    };
+    let (busy, quiet) = (built(AAPL), built("MSFT"));
+    assert!(quiet.len() + 10 < busy.len());
+    let bars = [busy.clone(), quiet].concat();
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+    let spec = spec.with_symbols(&[inst(AAPL), inst("MSFT")]);
+    let build = || spec.clone().build().unwrap();
+    let db = Db::new("quiet-share");
+    let said = session
+        .run(&db, build(), soon(&busy, 4), soon(&busy, 70))
+        .await;
+    let late: Vec<_> = said.iter().filter(|s| s.contains("not sent")).collect();
+    assert!(late.is_empty(), "{late:#?}");
+    let decided = |side: Side| {
+        let word = if side == Side::Buy { ": BUY" } else { ": SELL" };
+        said.iter().filter(|s| s.contains(word)).count()
+    };
+    // Every signal of the backtest from the start on, and no other.
+    let events = bars.iter().filter(|b| {
+        b.close_ts_ns > soon(&busy, 4) && b.close_ts_ns <= soon(&busy, 70) - 2 * MINUTE_NS
+    });
+    let mut events: Vec<_> = events.cloned().map(MarketEvent::Bar).collect();
+    events.sort_by_key(MarketEvent::ts_ns);
+    let cfg = ReplayConfig {
+        initial_cash: Money::new(dec!(100000), Currency::USD),
+        cost_model: CostModel::none(),
+        risk_limits: limits(),
+        allow_short: false,
+        fill_timing: FillTiming::NextOpen,
+        fill_model: stockwise_engine::FillModel::Fixed,
+        dividends: Default::default(),
+    };
+    let tested = run_replay(build().as_mut(), &events, &cfg).unwrap();
+    let of = |side: Side| {
+        let filled = tested.fills.iter().filter(|f| f.side == side).count();
+        filled + tested.open_orders.iter().filter(|o| o.side == side).count()
+    };
+    assert!(of(Side::Sell) > 5, "{}", of(Side::Sell));
+    assert_eq!(decided(Side::Sell), of(Side::Sell), "{said:#?}");
+    assert_eq!(decided(Side::Buy), of(Side::Buy), "{said:#?}");
+}
