@@ -138,10 +138,10 @@ impl Checked<'_> {
     }
 
     /// What the person was shown about the account, without the prices, which always move.
-    fn account(&self) -> (Vec<(InstrumentId, Decimal)>, &[AccountOrder]) {
+    fn account(&self) -> (Decimal, Vec<(InstrumentId, Decimal)>, &[AccountOrder]) {
         let held = self.state.holdings.iter();
         let held = held.map(|h| (h.position.instrument.clone(), h.position.net_qty()));
-        (held.collect(), &self.state.open_orders)
+        (self.state.cash, held.collect(), &self.state.open_orders)
     }
 }
 
@@ -450,6 +450,11 @@ impl<'a> Desk<'a> {
         if now.account() != shown.account() {
             bail_rejected!(
                 "your Alpaca practice account changed since you were shown it. Nothing was sent; look at the order again"
+            );
+        }
+        if now.limits != shown.limits {
+            bail_rejected!(
+                "your risk limits changed since you were shown them. Nothing was sent; look at the order again"
             );
         }
         let claim = self.store.claim(loaded).map_err(refused)?;

@@ -363,7 +363,7 @@ async fn the_code_is_new_each_time_and_is_written_nowhere() {
 #[tokio::test]
 async fn what_changes_while_the_person_types_stops_the_order() {
     type Change = fn(&Bench);
-    let cases: [(&str, Change); 11] = [
+    let cases: [(&str, Change); 13] = [
         ("was changed while", |b| {
             let mut other = b.store.load("order1").unwrap().order;
             other.qty = dec!(40);
@@ -386,6 +386,11 @@ async fn what_changes_while_the_person_types_stops_the_order() {
         ("looser", |b| {
             b.limits.lock().unwrap().as_mut().unwrap().max_daily_loss = dec!(501);
         }),
+        // Stricter than before and still kept by this order, but not what the person was shown.
+        ("limits changed", |b| {
+            b.limits.lock().unwrap().as_mut().unwrap().max_daily_loss = dec!(499);
+        }),
+        ("account changed", |b| b.change(|s| s.cash = dec!(8000))),
         ("limits are not known", |b| {
             *b.limits.lock().unwrap() = Err("gone".into());
         }),
@@ -411,6 +416,27 @@ async fn what_changes_while_the_person_types_stops_the_order() {
         assert_eq!(bench.sent(), 0, "{why}");
         assert!(bench.store.used().is_empty(), "{why}");
     }
+}
+
+/// The limits were stricter than at staging when the person looked, and went back after that.
+#[tokio::test]
+async fn limits_loosened_after_they_were_shown_stop_the_order() {
+    let bench = Bench::new(Broker::Takes);
+    bench.buy();
+    let daily = |loss| {
+        bench
+            .limits
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .max_daily_loss = loss;
+    };
+    daily(dec!(400));
+    let mut person = Typist::new(|| daily(dec!(500)));
+    let refused = bench.confirm("order1", &mut person).await.unwrap_err();
+    assert!(refused.to_string().contains("limits changed"), "{refused}");
+    assert_eq!(bench.sent(), 0);
 }
 
 #[tokio::test]

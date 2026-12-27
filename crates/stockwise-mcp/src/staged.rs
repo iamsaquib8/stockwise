@@ -435,11 +435,21 @@ impl Store {
                     format!("order `{id}` could not be marked as used, so it was not sent: {e}")
                 }
             })?;
-        let _ = std::fs::remove_file(self.waiting_path(&id));
-        Ok(Claim {
+        let claim = Claim {
             path,
             order: loaded.order,
-        })
+        };
+        // `cancel` removes the same file. Only one of the two can, so an order that somebody was told
+        // is withdrawn is never sent.
+        if let Err(e) = std::fs::remove_file(self.waiting_path(&id)) {
+            let _ = claim.finish(Fate::NotSent {
+                reason: "it was withdrawn".into(),
+            });
+            return Err(format!(
+                "order `{id}` was withdrawn while you looked at it. Nothing was sent: {e}"
+            ));
+        }
+        Ok(claim)
     }
 }
 

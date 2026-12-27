@@ -221,6 +221,33 @@ async fn an_order_is_used_once_even_when_two_programs_try() {
     assert!(store.load(&id).is_err());
 }
 
+/// Whoever is told that an order was withdrawn must be able to rely on it.
+#[tokio::test]
+async fn an_order_is_never_both_withdrawn_and_sent() {
+    let dir = TempDir::new();
+    let (server, store, _) = server(&dir).await;
+    let id = staged(&server).await;
+    let mut order = store.load(&id).unwrap().order;
+    std::fs::remove_file(file(&dir, &id)).unwrap();
+    for n in 0..400 {
+        order.id = format!("race{n:04}");
+        let text = serde_json::to_vec(&order).unwrap();
+        std::fs::write(file(&dir, &order.id), text).unwrap();
+        let loaded = store.load(&order.id).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let (sent, withdrawn) = std::thread::scope(|scope| {
+            let claim = scope.spawn(|| {
+                start.wait();
+                store.claim(loaded).is_ok()
+            });
+            start.wait();
+            let withdrawn = store.cancel(&order.id).is_ok();
+            (claim.join().unwrap(), withdrawn)
+        });
+        assert!(sent != withdrawn, "sent: {sent}, withdrawn: {withdrawn}");
+    }
+}
+
 #[tokio::test]
 async fn a_file_changed_after_it_was_read_cannot_be_sent() {
     let dir = TempDir::new();
