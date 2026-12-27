@@ -217,6 +217,7 @@ mod tests {
         ("backtest", "json, csv"),
         ("signal check", "json, csv"),
         ("signal list", "json, csv"),
+        ("signal score", "json, csv (one row per signal)"),
         ("run", "json, csv (one record per execution event)"),
         (
             "compare",
