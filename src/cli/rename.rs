@@ -13,7 +13,7 @@ use anyhow::Result;
 use serde::Serialize;
 use std::path::Path;
 use stockwise_engine::{PaperBackplane, price_jumped};
-use stockwise_types::{Bar, InstrumentId, Price};
+use stockwise_types::{InstrumentId, Price};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{DAY_NS, now_ns, session_date};
 use stockwise_venues::{KeylessRouter, MarketFeed, ensure_supported};
@@ -156,11 +156,18 @@ fn change(
     in_account: bool,
     now_ns: i64,
 ) -> Result<()> {
-    // The imports last: without anything in the account it is by them that the command finds the share.
-    let files = || -> Result<()> {
+    let mut noted = None;
+    // The note last: `compare` and `report` go by it, also when the rest was not done.
+    let mut files = || -> Result<()> {
         held.rename([old, new])?;
-        run_log::note_rename(&run_log::dir_beside(places.paper), old, new, now_ns)?;
-        holdings::rename(places.holdings, old, new)
+        holdings::rename(places.holdings, old, new)?;
+        noted = Some(run_log::note_rename(
+            &run_log::dir_beside(places.paper),
+            old,
+            new,
+            now_ns,
+        )?);
+        Ok(())
     };
     let again = |error: anyhow::Error| {
         error.context(format!(
@@ -180,6 +187,12 @@ fn change(
             text
         })
     });
+    if renamed.is_err()
+        && let Some(noted) = noted
+    {
+        // The account could not be saved in the end.
+        noted.take_back()?;
+    }
     match (renamed, failed) {
         (_, Some(e)) => Err(again(e)),
         (renamed, None) => Ok(renamed.map(|_| ())?),
@@ -205,8 +218,8 @@ fn in_settings(cfg: &WorkspaceConfig, id: &InstrumentId) -> Vec<&'static str> {
 }
 
 /// Whether `feed` has bars of `new` from the first saved days of `old`. Then the saved ones are not needed.
-async fn has_history(feed: &dyn MarketFeed, new: &InstrumentId, first: &Bar) -> bool {
-    let from = first.open_ts_ns - DAY_NS;
+async fn has_history(feed: &dyn MarketFeed, new: &InstrumentId, first_ns: i64) -> bool {
+    let from = first_ns - DAY_NS;
     let bars = feed
         .fetch_history(new, "1d", from, from + 14 * DAY_NS)
         .await;
@@ -244,7 +257,9 @@ async fn rename(
     };
     if found.booked.is_empty() {
         let history = run_log::dir_beside(places.paper);
-        if !run_log::was_renamed(&history, old, new)? || !has_saved(places.vault, old)? {
+        let is_saved =
+            places.vault.exists() && first_saved(&Vault::open(places.vault)?, old)?.is_some();
+        if !is_saved || !run_log::was_renamed(&history, old, new)? {
             bail_invalid!(
                 "nothing in the paper account or your imported holdings is under {}",
                 found.old
@@ -333,12 +348,12 @@ async fn rename(
     Ok(found)
 }
 
-fn has_saved(vault: &Path, id: &InstrumentId) -> Result<bool> {
-    if !vault.exists() {
-        return Ok(false);
-    }
-    let (saved, _) = Vault::open(vault)?.read_undamaged(id, SegmentKind::Bars1d)?;
-    Ok(!saved.is_empty())
+/// The first day of the daily bars that are saved of `id`. By the index: the files can be gone already, when a
+/// move of them was not finished.
+fn first_saved(vault: &Vault, id: &InstrumentId) -> Result<Option<i64>> {
+    let saved = vault.list_segments(Some(&id.canonical()))?.into_iter();
+    let daily = saved.filter(|s| s.kind == SegmentKind::Bars1d);
+    Ok(daily.map(|s| s.min_ts_ns).min())
 }
 
 /// Move the saved prices of `old` out of the way, if the feed has those days under `new`. The old symbol can go
@@ -352,19 +367,18 @@ async fn set_aside(
         return Ok(None);
     }
     let vault = Vault::open(vault)?;
-    let (saved, _) = vault.read_undamaged(old, SegmentKind::Bars1d)?;
-    let Some(first) = saved.first() else {
+    let Some(first_ns) = first_saved(&vault, old)? else {
         return Ok(None);
     };
-    if !has_history(feed, new, first).await {
+    if !has_history(feed, new, first_ns).await {
         return Ok(Some(format!(
             "the price feed has no prices of {} from {}, so the saved ones of {} stay under that name",
             name(new),
-            session_date(old, first.open_ts_ns),
+            session_date(old, first_ns),
             name(old)
         )));
     }
-    let aside = vault.set_aside_listing(old, first.open_ts_ns)?;
+    let aside = vault.set_aside_listing(old, first_ns)?;
     Ok(aside.map(|aside| {
         format!(
             "what was saved of {}, also minute bars and recorded prices, is in {} now; prices of {} are downloaded \

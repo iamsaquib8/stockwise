@@ -1145,6 +1145,44 @@ fn closed_trades_of_both_symbols_and_their_split_add_up_to_the_same() {
     }
 }
 
+/// The price at which the day began decides about the loss of today. The row that has it stays.
+#[test]
+fn the_start_of_the_day_is_that_of_the_shares_that_were_held() {
+    let (old, new) = (inst("NSE:OLDNAME"), inst("NSE:NEWNAME"));
+    // Price and whether it is sure, for the old and the new symbol, and the price that has to stay.
+    for (n, (of_old, of_new, want)) in [
+        ((Some("150"), 1), (None, 1), Some("150")),
+        ((None, 1), (Some("70"), 1), Some("70")),
+        ((Some("150"), 0), (Some("70"), 1), Some("70")),
+        ((Some("150"), 1), (Some("70"), 1), Some("150")),
+        ((None, 0), (None, 1), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let account = Account::new(&format!("day-start-{n}"));
+        drop(account.open());
+        let db = Connection::open(account.path()).unwrap();
+        for (id, (price, known)) in [(&old, of_old), (&new, of_new)] {
+            db.execute(
+                "INSERT INTO day_start (day, instrument, price, known) VALUES (20808, ?1, ?2, ?3)",
+                rusqlite::params![id.canonical().to_string(), price, known],
+            )
+            .unwrap();
+        }
+        account.open().rename(&old, &new).unwrap();
+        let rows: Vec<(String, Option<String>)> = db
+            .prepare("SELECT instrument, price FROM day_start")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let want = (new.canonical().to_string(), want.map(Into::into));
+        assert_eq!(rows, [want], "{n}");
+    }
+}
+
 #[test]
 fn two_shares_do_not_become_one() {
     let account = Account::new("not-one");

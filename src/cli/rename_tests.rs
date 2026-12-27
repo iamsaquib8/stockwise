@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_engine::CostModel;
 use stockwise_types::{
-    Currency, MarketEvent, Money, OrderIntent, OrderType, Qty, SessionState, Side, Tick,
+    Bar, Currency, MarketEvent, Money, OrderIntent, OrderType, Qty, SessionState, Side, Tick,
     TimeInForce,
 };
 use stockwise_venues::{History, VenueError};
@@ -433,8 +433,18 @@ async fn a_refusal_changes_nothing_and_a_failure_is_finished_by_the_same_command
     paper.cancel_order("b").unwrap();
     drop(paper);
 
-    // Something is in the way of one file.
+    // Something is in the way of the imports. Earlier runs must not go by a rename that was not done.
     let history = run_log::dir_beside(&world.paper());
+    let lock = world.0.join("holdings/import.lock");
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir_all(&lock).unwrap();
+    let failed = change_all().unwrap_err();
+    assert!(failed.contains("run the same command again"), "{failed}");
+    assert!(!run_log::was_renamed(&history, symbols[0], symbols[1]).unwrap());
+    assert_eq!((held("OLD.NS"), held("NEW.NS")), (dec!(10), dec!(0)));
+    std::fs::remove_dir(&lock).unwrap();
+
+    // Something is in the way of the note itself.
     std::fs::write(&history, b"").unwrap();
     let failed = change_all().unwrap_err();
     assert!(failed.contains("run the same command again"), "{failed}");
@@ -464,7 +474,8 @@ fn of_two_renames_at_once_one_is_done_whole() {
         let done = std::thread::scope(|threads| {
             [threads.spawn(one), threads.spawn(one)].map(|t| t.join().unwrap())
         });
-        assert_eq!(done.iter().filter(|ok| **ok).count(), 1);
+        // The second can still find the saved prices to move, and end well too.
+        assert!(done.contains(&true));
         assert!(!world.read("groww.json").contains("OLD.NS"));
         let paper = PaperBackplane::open(&world.paper()).unwrap();
         let held = paper.ledger().position(&id("NEW.NS")).unwrap();
@@ -597,7 +608,11 @@ async fn trouble_with_the_saved_prices_does_not_hide_that_the_rename_is_done() {
         "{found:?}"
     );
     assert_eq!(world.saved("OLD.NS"), 20);
+    // The files were moved before, and only the index still names them.
+    let segments = world.vault().join("segments");
+    std::fs::rename(&segments, world.0.join("moved")).unwrap();
     world.rename(0, symbols, true).await.unwrap();
-    assert_eq!(world.saved("OLD.NS"), 0);
+    let vault = Vault::open(&world.vault()).unwrap();
+    assert!(vault.list_segments(Some(&id("OLD.NS"))).unwrap().is_empty());
     assert!(world.rename(0, symbols, true).await.is_err());
 }

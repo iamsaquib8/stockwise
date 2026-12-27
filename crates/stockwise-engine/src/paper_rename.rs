@@ -172,6 +172,16 @@ fn move_rows(conn: &Connection, old: &str, new: &str) -> Result<(), EngineError>
             AND abs(other.ex_ns - splits.ex_ns) < ?3)",
         params![old, new, SAME_SPLIT_NS],
     )?;
+    // Of one day, the row that knows what the shares were worth when it began. Without it the loss of today
+    // would change, which the daily limit goes by. Whoever held nothing then has a row without a price.
+    for (one, other) in [("?1", "?2"), ("?2", "?1")] {
+        let sql = format!(
+            "DELETE FROM day_start WHERE instrument = {other} AND EXISTS (
+                SELECT 1 FROM day_start AS o WHERE o.instrument = {one} AND o.day = day_start.day
+                AND (o.price IS NOT NULL, o.known) >= (day_start.price IS NOT NULL, day_start.known))"
+        );
+        conn.execute(&sql, [old, new])?;
+    }
     let mut newest = vec!["last_prices"];
     if has_table(conn, "split_look_prices")? {
         newest.push("split_look_prices");
