@@ -247,7 +247,7 @@ async fn a_text_is_limited_in_size_and_reads_no_file() {
         ] {
             let why = call(&server, tool, args).await.unwrap_err();
             assert!(why.contains(says), "{tool} {text:.90}: {why}");
-            assert!(!why.contains("sk-live"), "{why}");
+            assert!(!why.contains("made-up-words"), "{why}");
         }
     }
     // The check takes no path, so that it cannot be asked what a file says.
