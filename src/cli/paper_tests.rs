@@ -1048,3 +1048,29 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
         .unwrap();
     assert_eq!(held(&paper), dec!(10));
 }
+
+/// Two programs open a new account at the same moment: `run` and an AI app, or two scheduled starts.
+#[test]
+fn two_programs_that_create_an_account_give_it_its_cash_once() {
+    let folder = std::env::temp_dir().join(format!("stockwise-cash-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let path = folder.join("paper.db");
+    let programs = 8;
+    let at_once = std::sync::Barrier::new(programs);
+    std::thread::scope(|scope| {
+        for _ in 0..programs {
+            scope.spawn(|| {
+                let mut paper = PaperBackplane::open(&path).unwrap();
+                assert!(paper.cash_balances().unwrap().is_empty());
+                at_once.wait();
+                // The others may have filled the account since it was opened here.
+                start_with_cash(&mut paper, Currency::USD).unwrap();
+            });
+        }
+    });
+    let paper = open_account_at(&path, Currency::USD).unwrap();
+    let cash = [Money::new(DEFAULT_PAPER_CASH, Currency::USD)];
+    assert_eq!(paper.cash_balances().unwrap(), cash);
+    drop(paper);
+    std::fs::remove_dir_all(&folder).unwrap();
+}

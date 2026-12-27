@@ -964,7 +964,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     if let Some(Command::Alert { action }) = &cli.command {
         return alerts::commands::run(action, own_webhook).await;
     }
-    let _notifications = alerts::listen(&cfg.notify, own_webhook);
+    let _notifications = alerts::listen(&cfg.notify, own_webhook.clone());
 
     match &cli.command {
         None | Some(Command::Tui { .. }) => {
@@ -1109,7 +1109,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 }
             }
         }
-        Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
+        Some(Command::Signal { action }) => {
+            signals::execute(&cfg, action, own_webhook, format).await
+        }
         Some(Command::Run {
             strategy,
             status: true,
@@ -1161,7 +1163,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             };
             let ended = running.await;
             if *once && let Err(e) = &ended {
-                run::tell_failure(strategy, e);
+                run::tell_failure("run --once", strategy, e);
             }
             ended
         }
