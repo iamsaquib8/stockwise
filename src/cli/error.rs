@@ -45,7 +45,7 @@ macro_rules! bail_invalid {
 pub(crate) use {bail_invalid, bail_rejected};
 
 /// Stable code from the first typed error in the chain; untyped failures are `"error"`.
-fn error_code(err: &anyhow::Error) -> &'static str {
+pub(super) fn error_code(err: &anyhow::Error) -> &'static str {
     err.chain()
         .find_map(|e| {
             if let Some(e) = e.downcast_ref::<CliError>() {
@@ -139,9 +139,12 @@ mod tests {
         let cfg = crate::cli::config::WorkspaceConfig::default();
         for qty in ["-5", "0", "abc"] {
             let (side, format) = (stockwise_types::Side::Buy, crate::cli::OutputFormat::Json);
-            let limit = Some("150");
+            let prices = crate::cli::paper::Terms {
+                limit: Some("150"),
+                ..Default::default()
+            };
             let order =
-                crate::cli::paper::order(&cfg, side, "AAPL", qty, limit, true, false, format);
+                crate::cli::paper::order(&cfg, side, "AAPL", qty, prices, true, false, format);
             let err = order.await.unwrap_err();
             assert_eq!(parse(&json_error(&err)).0, "invalid_input", "{err:#}");
         }

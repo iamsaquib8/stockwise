@@ -40,6 +40,10 @@
       "description": "Only reads: fetches a live L2 order book snapshot (bids, asks, spread, mid). Informational market data only."
     },
     {
+      "name": "find_symbol",
+      "description": "Only reads: searches Yahoo Finance for symbols matching a company name and returns up to 5 candidates with symbol, name, exchange and currency. Never picks one for you; pass the exact symbol to other tools."
+    },
+    {
       "name": "list_venues",
       "description": "Only reads: lists all 11 supported venues and whether credentials are in the OS keyring. Never exposes secret values."
     },

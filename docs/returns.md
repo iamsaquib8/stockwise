@@ -7,6 +7,7 @@ earnings.
 ```bash
 stockwise holdings returns
 stockwise holdings returns --to 2026-03-31
+stockwise holdings returns --from 2026-04-01 --to 2026-12-31
 ```
 
 It needs your trades with their dates, [imported from your broker's file](commands.md#dated-trades). A list of
@@ -17,15 +18,20 @@ noticed. Shares in India only, in rupees.
 
 - **Profit** is what the shares are worth now, plus what you sold for, plus dividends, less what you put in.
   Charges are taken off.
-- **Charges** come from your broker's file. The files of Groww and Zerodha have none, so StockWise estimates them
-  with the [delivery charges of that broker](methodology.md#costs) and says for how many trades. It
-  uses today's price list for old trades too. Only the [new charge of BSE](methodology.md#costs) from 1 January
-  2027 goes by the day of the trade. Zerodha's [price list](https://zerodha.com/charges) has the depository
-  charge "per scrip" and for any quantity. StockWise counts it once for each share and day on which you sold it,
-  however many trades that took.
-- **Trades at two brokers are counted together.** The same share at both is one line, and each trade has the charges of
-  its own broker. When the holdings of one broker do not fit its trades, the share is left out for both. A share that
-  you traded only on BSE at one broker and on NSE at the other shows as two lines.
+- **Charges** come from your broker's file. Charges in a `--broker csv` file are used as written (`0` means
+  zero); without them, StockWise says that they are not known, and estimates them only if
+  `charges = "groww"` or `charges = "zerodha"` is named in your settings (and says so). The files of Groww
+  and Zerodha have none, so StockWise estimates them with the [delivery charges of that broker](methodology.md#costs)
+  and says for how many trades. It uses today's price list for old trades too. Only the
+  [new charge of BSE](methodology.md#costs) from 1 January 2027 goes by the day of the trade. Zerodha's
+  [price list](https://zerodha.com/charges) has the depository charge "per scrip" and for any quantity.
+  StockWise counts it once for each share and day on which you sold it, however many trades that took.
+- **Trades at two or more brokers are counted together.** Groww, Zerodha and `--broker csv` trades are
+  combined: the same share is one line, and each trade keeps its own charges (or estimate). When the holdings
+  of one broker do not fit its trades, the share is left out for all of them. A share that you traded only on
+  BSE at one broker and on NSE at the other shows as two lines. In `--broker csv` files without an ISIN, use
+  the same symbol (same exchange, `.NS` or `.BO`) in both the holdings and trades files, or trades on BSE and
+  holdings on NSE stay two shares.
 - **The yearly return is money-weighted**, like `XIRR` in a spreadsheet: money that was in for longer counts
   for more. A year has 365 days.
 - **There is no yearly return for less than a year.** Only days on which you held shares count: ten days this
@@ -34,6 +40,15 @@ noticed. Shares in India only, in rupees.
 - **Dividends** count for the shares you held before the ex-date, before tax, on the ex-date. The money
   arrives later. They are listed by share and calendar year.
 - **It ends on the last day with a closing price**, or on `--to`. Later trades are named and not counted yet.
+- **Choosing a first day with `--from`** starts from that date instead of your first trade. Shares you held on the
+  first day count as put in at the closing price of the trading day before (within ten days), and the index fund gets
+  the same starting money on the same day. Only trades, dividends and charges inside the period are counted, and
+  shares sold before the first day do not appear. Two periods that follow each other fit together: the end value of
+  the first is the start value of the second, and their profits add up to the profit of the whole period. If a share
+  held on the first day has no price before it (within ten days), it is left out and named. The yearly return and
+  the verdict keep their rules. When `--from` is used, a short line ("Of money put in") shows profit as a percent
+  of all money put in (including what you held at the start) next to the yearly return, and explains the difference
+  in one sentence. Without `--from`, the output stays the same as before.
 - **Splits and bonus issues** are applied to the number of shares. Yahoo's old prices are restated after a
   split, and your trades are not, so StockWise first turns the traded shares into shares of today.
 

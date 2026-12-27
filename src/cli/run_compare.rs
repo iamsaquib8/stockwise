@@ -9,7 +9,7 @@ use crate::cli::error::bail_invalid;
 use crate::cli::pause::{PAUSED, Pause, Pauses};
 use crate::cli::report::short;
 use crate::cli::run_log::{self, Past, Seen};
-use crate::cli::{OutputFormat, bhavcopy, csv_escape, history, paper, runtime};
+use crate::cli::{OutputFormat, account, bhavcopy, csv_escape, history, paper, runtime};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
 use rust_decimal::Decimal;
@@ -19,11 +19,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use stockwise_bus::EventEnvelope;
+use stockwise_engine::loss_limit::LOST_TOO_MUCH;
 use stockwise_engine::{
-    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, OpenOrder, OrderTerms,
-    PaperBackplane, PortfolioLedger, PriceList, Reason, Reasons, ReplayConfig, ReplayResult,
-    Strategy, StrategyContext, StrategyKind, TomlStrategySpec, benchmark::display_money,
-    resolve_strategy_spec, run_replay_on,
+    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, LossLimit, OpenOrder,
+    OrderTerms, PaperBackplane, PortfolioLedger, PriceList, Reason, Reasons, ReplayConfig,
+    ReplayResult, Strategy, StrategyContext, StrategyKind, TomlStrategySpec,
+    benchmark::display_money, resolve_strategy_spec, run_replay_on,
 };
 use stockwise_mcp::{CompareRun, Notes};
 use stockwise_types::{
@@ -61,6 +62,9 @@ pub(super) struct Args {
 /// The whole answer, as `--json` prints it.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Comparison {
+    /// The paper account, once there are several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     strategy: String,
     settings: String,
     size: Option<String>,
@@ -277,7 +281,9 @@ async fn comparison(
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
     let loaded = load(&feed, &vault, &chosen, report).await?;
-    compare(&chosen, &account, loaded, cfg.currency)
+    let mut comparison = compare(&chosen, &account, loaded, cfg.currency)?;
+    comparison.account = account::label();
+    Ok(comparison)
 }
 
 /// The comparison for the AI server, as `--json` prints it, with the messages about prices in it.
@@ -298,6 +304,9 @@ pub(super) async fn for_ai(cfg: &WorkspaceConfig, asked: CompareRun) -> Result<V
 }
 
 pub(super) async fn run(cfg: &WorkspaceConfig, args: &Args, format: OutputFormat) -> Result<()> {
+    if !account::is_named() {
+        ensure_one_account(args, &account::all()?)?;
+    }
     let comparison = comparison(cfg, args, &history::Terminal).await?;
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&comparison)?),
@@ -316,12 +325,48 @@ fn symbol_list(symbols: &[String]) -> String {
     short(&symbols.join(","))
 }
 
+/// The strategy that `args` name, when that can be loaded now.
+fn loaded(args: &Args) -> Option<TomlStrategySpec> {
+    let load = |typed| resolve_strategy_spec(typed, Qty::new(DEFAULT_ORDER_QTY)).ok();
+    (!args.name_only).then(|| load(args.strategy.trim()))?
+}
+
+/// Refuse to guess in which of `accounts` the strategy is meant, when the user did not say and it is not only the
+/// usual one, which is the first. Results of several accounts are never joined.
+fn ensure_one_account(args: &Args, accounts: &[account::Account]) -> Result<()> {
+    let typed = args.strategy.trim();
+    let loaded = loaded(args);
+    let name = loaded.as_ref().map_or(typed, |spec| spec.name.trim());
+    let mut ran = Vec::new();
+    for one in accounts {
+        let starts = run_log::read_all(&run_log::dir_beside(&one.path))?;
+        let named = |p: &Past| p.settings.strategy == typed || p.settings.name == name;
+        if starts.iter().any(named) {
+            ran.push(one);
+        }
+    }
+    match &ran[..] {
+        [] => Ok(()),
+        [only] if only.name.is_none() => Ok(()),
+        [only] => bail_invalid!(
+            "`{name}` has not run in the usual account, but in {}. Add `--account {}`",
+            only.text(),
+            only.id()
+        ),
+        several => {
+            let ids: Vec<&str> = several.iter().map(|a| a.id()).collect();
+            bail_invalid!(
+                "`{name}` has run in several paper accounts: {}. Add `--account` and one of them; their results are not joined",
+                ids.join(", ")
+            )
+        }
+    }
+}
+
 /// The starts that `args` mean: of the newest one that fits, and every other with its settings.
 pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<Chosen> {
     let typed = args.strategy.trim();
-    let loaded = (!args.name_only)
-        .then(|| resolve_strategy_spec(typed, Qty::new(DEFAULT_ORDER_QTY)).ok())
-        .flatten();
+    let loaded = loaded(args);
     let name = loaded.as_ref().map_or(typed, |spec| spec.name.trim());
     let named = |p: &Past| p.settings.strategy == typed || p.settings.name == name;
 
@@ -459,6 +504,14 @@ pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<C
         notes.push(
             "The risk limits changed between starts of `run`. The backtest uses those of the last start."
                 .into(),
+        );
+    }
+    if fitting
+        .iter()
+        .any(|p| p.settings.max_drawdown_pct != settings.max_drawdown_pct)
+    {
+        notes.push(
+            "`max_drawdown_pct` changed between starts of `run`. The backtest uses the one of the last start.".into(),
         );
     }
     let paid = settings.charges;
@@ -663,6 +716,10 @@ impl Noted<'_> {
 }
 
 impl Strategy for Noted<'_> {
+    fn loss_limit(&self) -> Option<LossLimit> {
+        self.strategy.loss_limit()
+    }
+
     fn name(&self) -> &str {
         self.strategy.name()
     }
@@ -823,12 +880,14 @@ fn outcome(
 }
 
 /// What the account was worth in `currency` before `ts_ns`, holdings at what they cost.
-fn worth_before(account: &Account, currency: Currency, ts_ns: i64) -> Result<Decimal> {
-    let ledger = &account.ledger;
+pub(super) fn worth_before(
+    ledger: &PortfolioLedger,
+    starting_cash: &StartingCash,
+    currency: Currency,
+    ts_ns: i64,
+) -> Result<Decimal> {
     let start = ledger.cash.get(&currency).copied();
-    let mut cash = start
-        .unwrap_or_else(|| account.starting_cash.of(currency))
-        .amount;
+    let mut cash = start.unwrap_or_else(|| starting_cash.of(currency)).amount;
     let mut then = PortfolioLedger::new();
     for fill in ledger.fills.iter().filter(|f| f.fee.currency == currency) {
         if fill.ts_ns >= ts_ns {
@@ -844,6 +903,10 @@ fn worth_before(account: &Account, currency: Currency, ts_ns: i64) -> Result<Dec
 
 /// Why `run` left out a trade while the strategy was paused.
 const WAS_PAUSED: &str = "the strategy was paused then";
+
+/// Why the backtest leaves out a trade that `run` made after the user let the strategy go on.
+const STAYS_STOPPED: &str =
+    "the backtest had reached max_drawdown_pct before, and nobody lets a backtest go on";
 
 /// Everything about one currency.
 struct Pair<'a> {
@@ -960,8 +1023,18 @@ impl Pair<'_> {
         let key = self.key(d);
         if let Some(asked) = self.noted.asked.iter().find(|a| self.key(a) == key) {
             let cut = &self.backtest.volume.cut;
+            let locked = &self.backtest.volume.locked;
             return match self.noted.ended.get(&asked.id) {
+                Some(Some(reason)) if reason == LOST_TOO_MUCH => Some(STAYS_STOPPED.into()),
                 Some(Some(reason)) => Some(format!("the backtest refused it: {reason}")),
+                _ if locked.iter().any(|l| l.client_order_id == asked.id) => Some(
+                    if started_by(self.starts, &d.id).is_some_and(|p| p.settings.price_limits) {
+                        "the share was locked at its price limit on that day".into()
+                    } else {
+                        "the share was locked at its price limit on that day, which `run` did not look at then"
+                            .into()
+                    },
+                ),
                 _ if cut.iter().any(|c| c.client_order_id == asked.id) => Some(
                     if started_by(self.starts, &d.id).is_some_and(|p| p.settings.by_volume) {
                         "too little was traded for the volume limit of the backtest".into()
@@ -972,6 +1045,10 @@ impl Pair<'_> {
                 ),
                 _ => None,
             };
+        }
+        let stopped = self.backtest.stopped_buying.as_ref();
+        if self.basket && stopped.is_some_and(|stopped| stopped.at_ns <= d.close_ns) {
+            return Some(STAYS_STOPPED.into());
         }
         if self.basket {
             // `run` cannot know what an earlier start had decided.
@@ -1164,6 +1241,7 @@ pub(super) fn compare(
     }
     notes.extend(others_note(chosen, account, start_ns, end_ns));
     Ok(Comparison {
+        account: None,
         strategy: settings.name.clone(),
         settings: settings.params.clone(),
         size: settings.size.clone(),
@@ -1267,7 +1345,12 @@ impl Test<'_> {
         }
 
         let initial = Money::new(
-            worth_before(self.account, currency, self.start_ns)?,
+            worth_before(
+                &self.account.ledger,
+                &self.account.starting_cash,
+                currency,
+                self.start_ns,
+            )?,
             currency,
         );
         if initial.amount <= Decimal::ZERO {

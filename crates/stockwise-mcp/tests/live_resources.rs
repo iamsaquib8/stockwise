@@ -857,7 +857,7 @@ async fn over_http_nobody_can_prepare_a_practice_order() {
         app.post(request).await.next().await
     };
     let tools = ask("tools/list", json!({})).await;
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 19);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 20);
     assert!(!tools.to_string().contains("practice"), "{tools}");
     let order = json!({ "side": "buy", "symbol": "AAPL", "qty": "1", "limit": "100" });
     let call = json!({ "name": "stage_practice_order", "arguments": order });
@@ -897,7 +897,11 @@ async fn an_app_that_can_only_read_sees_no_order_tools_over_stdio_and_http() {
                 continue;
             }
             let tools = answer["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 17);
+            assert_eq!(tools.len(), 18);
+            assert!(
+                tools.iter().any(|tool| tool["name"] == "find_symbol"),
+                "find_symbol must be available in --read-only mode: {tools:?}"
+            );
             for tool in tools {
                 let name = tool["name"].as_str().unwrap();
                 assert!(

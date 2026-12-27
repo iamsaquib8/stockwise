@@ -74,12 +74,17 @@ impl TestCommand {
         } else {
             match self.fill_model {
                 FillModel::Fixed => words.extend(["--slippage".into(), "fixed".into()]),
-                FillModel::SquareRoot { max_volume_pct }
-                    if max_volume_pct != DEFAULT_MAX_VOLUME_PCT =>
-                {
-                    words.extend(["--max-volume".into(), format!("{max_volume_pct}%")]);
+                FillModel::SquareRoot {
+                    max_volume_pct,
+                    price_limits,
+                } => {
+                    if max_volume_pct != DEFAULT_MAX_VOLUME_PCT {
+                        words.extend(["--max-volume".into(), format!("{max_volume_pct}%")]);
+                    }
+                    if !price_limits {
+                        words.extend(["--price-limits".into(), "off".into()]);
+                    }
                 }
-                FillModel::SquareRoot { .. } => {}
             }
         }
         if !self.dividends {
@@ -172,7 +177,7 @@ pub struct TestEntry {
     pub source: String,
     /// Name of the charges.
     pub charges: String,
-    /// When orders filled, the slippage and the volume limit.
+    /// When orders filled, the slippage, the volume limit and whether price limits counted.
     pub fill_timing: FillTiming,
     pub fill_model: FillModel,
     /// Whether dividends were counted.
@@ -561,6 +566,10 @@ mod tests {
         same.fill_model = FillModel::Fixed;
         same.dividends = false;
         assert_eq!(count(&[same]).settings, 0);
+        // Nor does it whether orders fill at a price limit: that is how the test fills, and no rule of the strategy.
+        let mut limits = entry("now");
+        limits.fill_model = limits.fill_model.with_price_limits(false);
+        assert_eq!(count(&[limits]).settings, 0);
         let mut size = entry("now");
         size.size = "2".into();
         let mut bars = entry("now");
@@ -634,6 +643,35 @@ mod tests {
         assert!(three < two, "{three} {two}");
         let idle = tested_before(&[entry("a")], &[entry("now")], &[vec![0.0; 250]], 1.0);
         assert_eq!((idle.settings, idle.deflated_sharpe), (1, None));
+    }
+
+    #[test]
+    fn the_command_names_how_orders_filled_when_that_is_not_the_usual_way() {
+        let command = |fill_model: FillModel, fill_timing| {
+            let command = TestCommand {
+                fill_model,
+                fill_timing,
+                dividends: true,
+                ..TestCommand::default()
+            };
+            let text = command.text();
+            text.split_once(" --resolution '' ")
+                .map_or("", |(_, rest)| rest)
+                .to_string()
+        };
+        let usual = FillModel::default();
+        let next = FillTiming::NextOpen;
+        assert_eq!(command(usual, next), "");
+        let off = usual.with_price_limits(false);
+        assert_eq!(command(off, next), "--price-limits off");
+        let less = FillModel::from_options(None, Some("5%"), next).unwrap();
+        assert_eq!(
+            command(less.with_price_limits(false), next),
+            "--max-volume 5% --price-limits off"
+        );
+        assert_eq!(command(FillModel::Fixed, next), "--slippage fixed");
+        // Fills at the close never look at limits.
+        assert_eq!(command(off, FillTiming::SameClose), "--fill close");
     }
 
     #[test]

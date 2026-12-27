@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::slice::from_ref;
 use std::sync::Mutex;
+use stockwise_bus::holidays::exchange_date;
 use stockwise_bus::hours;
 use stockwise_engine::benchmark::{index_name, is_crypto, market_index};
 use stockwise_engine::{CostModel, DividendSet, lead_bars};
@@ -37,6 +38,9 @@ pub(super) struct Loaded {
     pub id: InstrumentId,
     /// Finished days, those that warm the rule up included.
     pub bars: Vec<Bar>,
+    /// Open time of a regular bar for today at the exchange from the source that answered,
+    /// including a day that has not finished yet.
+    pub today_open_ns: Option<i64>,
     /// The last of `bars`, when its official close is not published yet.
     pub unofficial: Option<Bar>,
     /// Set when `bars` are from another source than usual.
@@ -233,13 +237,27 @@ async fn load_share(
         .map_or_else(|| id.clone(), |unit| id.clone().with_unit(unit));
     // Never tested without a known currency, so it must not decide about the days of others either.
     id.quote_currency()?;
+    let vault_used = match feed.backup() {
+        Some(backup) => backup.vault_of(vault, noted.instead.is_some()),
+        None => vault,
+    };
+    let today = exchange_date(&id, now_ns);
+    let from_today = |bar: &Bar| {
+        (bar.open_ts_ns <= now_ns && exchange_date(&id, bar.open_ts_ns) == today)
+            .then_some(bar.open_ts_ns)
+    };
+    // `load_saved` and the `is_finished` filter above drop an unfinished bar of today; read the
+    // vault of the source that answered so a regular price still wins over the holiday list.
+    let saved_today = vault_used
+        .read_bars(&id, KIND, now_ns.saturating_sub(2 * DAY_NS), now_ns)
+        .ok()
+        .and_then(|raw| raw.into_iter().rev().find_map(|bar| from_today(&bar)));
+    let today_open_ns = saved_today
+        .or_else(|| noted.unofficial.as_ref().and_then(from_today))
+        .or_else(|| bars.last().and_then(from_today));
     let mut dividends = DividendSet::new(!is_crypto(&CostModel::for_instrument(&id)));
     if dividends.counted {
-        let vault = match feed.backup() {
-            Some(backup) => backup.vault_of(vault, noted.instead.is_some()),
-            None => vault,
-        };
-        let (known, complete) = saved_dividends(vault, &id, KIND, tested)
+        let (known, complete) = saved_dividends(vault_used, &id, KIND, tested)
             .map_err(|e| format!("its dividends could not be read: {}", plain_error(&id, &e)))?;
         dividends.add(&id, known, complete);
     }
@@ -248,6 +266,7 @@ async fn load_share(
         unofficial: noted.unofficial.filter(|bar| bars.last() == Some(bar)),
         id,
         bars,
+        today_open_ns,
         dividends,
     })
 }

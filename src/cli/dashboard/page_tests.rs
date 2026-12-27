@@ -260,3 +260,25 @@ fn a_paper_account_that_waits_or_is_missing_never_says_yes() {
     view.paper = Account::None;
     assert!(content(&view).contains("You have no paper account yet."));
 }
+
+/// With several paper accounts the page is about one, and says so.
+#[test]
+fn the_paper_account_is_named_and_the_others_are_not_added() {
+    let mut view = ordinary();
+    let html = content(&view);
+    assert!(html.contains("<em>Paper money</em>"), "{html}");
+    let json = serde_json::to_value(&view).unwrap();
+    assert!(json.get("account").is_none() && json.get("other_accounts").is_none());
+    view.account = Some("trend".into());
+    view.other_accounts = vec!["usual".into(), "value".into()];
+    let html = content(&view);
+    assert!(
+        html.contains("<em>Paper money, account trend</em>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("which are not in here: usual, value"),
+        "{html}"
+    );
+    assert!(html.contains("dashboard --account usual"), "{html}");
+}

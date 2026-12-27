@@ -22,7 +22,7 @@ fn settings(name: &str, started_ns: i64, size: Option<&str>) -> Settings {
 }
 
 fn past(settings: Settings, more: Vec<Line>) -> Past {
-    Past::of([Line::Start(settings)].into_iter().chain(more)).unwrap()
+    Past::of([Line::Start(Box::new(settings))].into_iter().chain(more)).unwrap()
 }
 
 fn fill(id: &str, side: Side, qty: i64, price: Decimal, ts_ns: i64) -> Fill {
@@ -540,4 +540,45 @@ fn orders_with_the_same_paper_number_keep_their_own_quantity() {
         .collect();
     assert_eq!(kept[0], (dec!(12), fills[0].fill_price));
     assert_eq!(kept[1], (dec!(145), fills[1].fill_price));
+}
+
+/// Results of several accounts are never joined, and the user is not left with a guess.
+#[tokio::test]
+async fn a_strategy_in_several_accounts_needs_the_name_of_one() {
+    use crate::cli::account::Account;
+    let folder = std::env::temp_dir().join(format!("stockwise-compare-in-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let account = |name: Option<&str>| Account {
+        name: name.map(str::to_string),
+        path: folder.join(name.unwrap_or("usual")).join("paper.db"),
+    };
+    let (usual, trend, value) = (
+        account(None),
+        account(Some("trend")),
+        account(Some("value")),
+    );
+    let ran = |account: &Account, name: &str| {
+        let spec = resolve_strategy_spec(name, Qty::new(dec!(1))).unwrap();
+        let risk = WorkspaceConfig::default().risk;
+        let settings = run_log::Settings::of(1, name, None, None, &spec, "1d", risk);
+        run_log::RunLog::start(&run_log::dir_beside(&account.path), settings).unwrap();
+    };
+    let accounts = [usual.clone(), trend.clone(), value.clone()];
+    let ask = |name: &str| ensure_one_account(&args(name), &accounts).map_err(|e| e.to_string());
+    assert_eq!(ask("sma-cross"), Ok(()), "it says itself that nothing ran");
+    ran(&usual, "sma-cross");
+    ran(&trend, "rsi-reversion");
+    assert_eq!(ask("sma-cross"), Ok(()));
+    let why = ask("rsi-reversion").unwrap_err();
+    assert!(
+        why.contains("not run in the usual account") && why.contains("--account trend"),
+        "{why}"
+    );
+    ran(&value, "sma-cross");
+    let why = ask("sma-cross").unwrap_err();
+    assert!(
+        why.contains("several paper accounts: usual, value"),
+        "{why}"
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
 }

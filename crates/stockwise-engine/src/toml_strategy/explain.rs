@@ -221,6 +221,17 @@ impl TomlStrategySpec {
                 "{sells} after {bars} bars, counting the one it was {bought} on"
             ));
         }
+        if let Some(pct) = &self.max_drawdown_pct {
+            let (ends, still) = match self.kind {
+                StrategyKind::Rebalance => ("does not rebalance any more", "keeps its shares"),
+                _ if self.is_short() => ("sells short no more", "still buys back"),
+                _ => ("buys no more", "still sells"),
+            };
+            stops.push(format!(
+                "{ends} once its money is {}% below the highest value at a close, and {still}",
+                pct.trim()
+            ));
+        }
         stops
     }
     fn explain_the_rest(&self) -> Vec<String> {

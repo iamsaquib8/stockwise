@@ -6,8 +6,9 @@ use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
+use crate::loss_limit::{StoppedBuying, Watch};
 use crate::reason::Reason;
-use crate::session::{end_bars, ends_of_time, step};
+use crate::session::{end_bars, ends_of_time, step, tell_all};
 use crate::short::{ShortSummary, why_no_short};
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 use crate::stats::{deflated_sharpe, probabilistic_sharpe};
@@ -17,7 +18,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use stockwise_bus::{BusEvent, ReplayQueue, SimulatedClock};
+use stockwise_bus::{BusEvent, Clock, ReplayQueue, SimulatedClock};
 use stockwise_types::{Bar, Currency, Fill, InstrumentId, MarketEvent, Money, RiskLimits};
 
 /// Daily bars of a year. [`bars_per_year`] has the other sizes.
@@ -111,6 +112,9 @@ pub struct ReplayResult {
     /// The price at which orders filled.
     #[serde(default, skip)]
     pub fill_timing: FillTiming,
+    /// When `max_drawdown_pct` ended the purchases, if it did. [`crate::LossLimitEffect`] is for readers.
+    #[serde(skip)]
+    pub stopped_buying: Option<StoppedBuying>,
 }
 
 /// Dividends and the cost of borrowed shares in the order they were booked, for [`dividends::closed_results`].
@@ -285,6 +289,10 @@ pub fn run_replay_on(
     let mut equity_curve: Vec<(i64, Decimal)> = Vec::with_capacity(events.len());
     let mut seq = 0;
     let (mut reasons, mut most_reasons) = (BTreeMap::new(), MOST_REASONS);
+    let mut watch = strategy
+        .loss_limit()
+        .map(|limit| Watch::new(limit, cfg.initial_cash.amount, clock.now_ns()));
+    let mut stopped_buying = None;
     let mut in_order: Vec<&MarketEvent> = events.iter().collect();
     in_order.sort_by_key(|event| event.ts_ns());
     let mut ends = ends_of_time(in_order).into_iter();
@@ -293,6 +301,16 @@ pub fn run_replay_on(
         let BusEvent::Market(event) = env.payload else {
             continue;
         };
+        // Every price of the last period is in. An order decided on it has not filled yet.
+        if let Some(&(at_ns, value)) = equity_curve.last()
+            && !same_period(&event, at_ns)
+            && let Some(watching) = &mut watch
+            && let Some(stopped) = watching.see(value, at_ns)
+        {
+            let ended = broker.stop_buying(watching.limit);
+            tell_all(strategy, &broker, &clock, &mut seq, (at_ns, &ended));
+            (stopped_buying, watch) = (Some(stopped), None);
+        }
         while let Some(&(now, _)) = opens.first()
             && now < env.ts_ns
         {
@@ -315,6 +333,15 @@ pub fn run_replay_on(
     }
 
     keep_reasons(&mut reasons, &broker);
+    // The last period counts too.
+    if let (Some(watching), Some(&(at_ns, value))) = (&mut watch, equity_curve.last())
+        && let Some(stopped) = watching.see(value, at_ns)
+    {
+        let ended = broker.stop_buying(watching.limit);
+        tell_all(strategy, &broker, &clock, &mut seq, (at_ns, &ended));
+        stopped_buying = Some(stopped);
+    }
+
     let open_orders = broker.open_orders();
     let reject_reasons = broker.rejections().clone();
     let volume = broker.volume_effects();
@@ -389,6 +416,7 @@ pub fn run_replay_on(
         short,
         reasons,
         fill_timing: cfg.fill_timing,
+        stopped_buying,
     })
 }
 

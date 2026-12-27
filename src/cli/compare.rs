@@ -240,6 +240,9 @@ fn human(comparison: &Comparison, run: &Run) -> String {
 fn notes(one: &BacktestOutput) -> Vec<String> {
     let a = &one.assessment;
     let mut out: Vec<String> = a.no_trades_reason.iter().cloned().collect();
+    let limit = one.loss_limit.as_ref();
+    let reached = limit.filter(|limit| limit.reached_on.is_some());
+    out.extend(reached.map(|limit| format!("Loss limit {}", report::loss_limit_text(limit))));
     out.extend(a.warnings.iter().cloned());
     if let Some(top) = a.refused.first().filter(|_| a.no_trades_reason.is_none()) {
         let hint = top.setting.map(report::setting_hint).unwrap_or_default();

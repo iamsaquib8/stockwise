@@ -111,9 +111,10 @@ async fn made(tag: &str, trades: &[Value], paper: PaperFacts, of: &str) -> Repor
     let report = build(
         &Feed::default(),
         &holdings,
-        &Ok(paper),
+        &[(None, &Ok(paper))],
         day(of),
         ns(day(NOW)),
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -427,7 +428,15 @@ async fn a_month_is_over_when_its_last_day_has_ended_in_new_york_too() {
     let facts = Ok(facts());
     let mut over = Vec::new();
     for now in [afternoon, afternoon + 6 * 3_600 * 1_000_000_000] {
-        let report = build(&Feed::default(), &holdings, &facts, day("2026-11-01"), now).await;
+        let report = build(
+            &Feed::default(),
+            &holdings,
+            &[(None, &facts)],
+            day("2026-11-01"),
+            now,
+            None,
+        )
+        .await;
         over.push(report.unwrap().over);
     }
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -459,9 +468,16 @@ async fn early_in_a_month_there_is_no_result_of_the_month_before_in_its_place() 
     ));
     let holdings = folder("first", &real());
     let now = ns(day("2026-12-01"));
-    let report = build(&feed, &holdings, &Ok(paper), day("2026-12-01"), now)
-        .await
-        .unwrap();
+    let report = build(
+        &feed,
+        &holdings,
+        &[(None, &Ok(paper))],
+        day("2026-12-01"),
+        now,
+        None,
+    )
+    .await
+    .unwrap();
     std::fs::remove_dir_all(&holdings).unwrap();
     for title in ["Your shares", "sma-cross"] {
         let row = &part(&report, title).rows[0];
@@ -508,9 +524,10 @@ async fn with_nothing_to_report_it_says_how_to_begin() {
     let report = build(
         &Feed::default(),
         &nothing,
-        &facts,
+        &[(None, &facts)],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     let shown = text::text(&report.unwrap());
@@ -528,9 +545,10 @@ async fn with_nothing_to_report_it_says_how_to_begin() {
     let report = build(
         &Feed::default(),
         &nothing,
-        &broken,
+        &[(None, &broken)],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     assert!(text::text(&report.unwrap()).contains("the account is damaged"));
@@ -563,7 +581,7 @@ async fn the_page_is_private_and_loads_nothing() {
     let _ = std::fs::remove_dir_all(&folder);
     let path = folder.join("2026-11.html");
     assert_eq!(
-        save(&report, &folder).unwrap(),
+        save(&report, &folder, None).unwrap(),
         Saved::Written(path.clone())
     );
     let page = std::fs::read_to_string(&path).unwrap();
@@ -574,7 +592,7 @@ async fn the_page_is_private_and_loads_nothing() {
         assert_eq!((mode(&path), mode(&folder)), (0o600, 0o700));
     }
     // The same month again replaces the page and leaves nothing beside it.
-    save(&report, &folder).unwrap();
+    save(&report, &folder, None).unwrap();
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     std::fs::remove_dir_all(&folder).unwrap();
 
@@ -602,19 +620,22 @@ async fn a_failed_download_does_not_replace_a_good_page() {
     // Without a page yet, a worse one is better than none, and the next one replaces it.
     report.outage = true;
     assert_eq!(
-        save(&report, &folder).unwrap(),
+        save(&report, &folder, None).unwrap(),
         Saved::Written(path.clone())
     );
     assert_eq!(
-        save(&report, &folder).unwrap(),
+        save(&report, &folder, None).unwrap(),
         Saved::Written(path.clone())
     );
     report.outage = false;
-    save(&report, &folder).unwrap();
+    save(&report, &folder, None).unwrap();
     let good = std::fs::read_to_string(&path).unwrap();
     report.outage = true;
     report.parts.truncate(1);
-    assert_eq!(save(&report, &folder).unwrap(), Saved::Kept(path.clone()));
+    assert_eq!(
+        save(&report, &folder, None).unwrap(),
+        Saved::Kept(path.clone())
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -628,11 +649,26 @@ async fn an_outage_is_known_to_the_report() {
     };
     let facts = Ok(PaperFacts::default());
     let now = ns(day(NOW));
-    let report = build(&feed, &holdings, &facts, day("2026-11-01"), now)
-        .await
-        .unwrap();
+    let report = build(
+        &feed,
+        &holdings,
+        &[(None, &facts)],
+        day("2026-11-01"),
+        now,
+        None,
+    )
+    .await
+    .unwrap();
     let locked = Err(anyhow::anyhow!("locked"));
-    let second = build(&Feed::default(), &holdings, &locked, day("2026-11-01"), now).await;
+    let second = build(
+        &Feed::default(),
+        &holdings,
+        &[(None, &locked)],
+        day("2026-11-01"),
+        now,
+        None,
+    )
+    .await;
     std::fs::remove_dir_all(&holdings).unwrap();
     assert!(report.outage && second.unwrap().outage);
 }
@@ -660,9 +696,10 @@ async fn half(tag: &str, slow: &'static str) -> Report {
     let report = build(
         &feed,
         &holdings,
-        &Ok(paper),
+        &[(None, &Ok(paper))],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -703,7 +740,15 @@ async fn without_any_prices_there_is_an_error_and_no_page() {
     let holdings = folder("all-down", &real());
     let nothing = holdings.join("none");
     for from in [&holdings, &nothing] {
-        let report = build(&feed, from, &Ok(facts()), day("2026-11-01"), now).await;
+        let report = build(
+            &feed,
+            from,
+            &[(None, &Ok(facts()))],
+            day("2026-11-01"),
+            now,
+            None,
+        )
+        .await;
         let err = format!("{:#}", report.err().unwrap());
         assert!(err.contains("no connection"), "{err}");
     }
@@ -754,9 +799,10 @@ async fn a_split_does_not_look_like_a_sale_of_somebody_elses_shares() {
     let report = build(
         &feed,
         &holdings,
-        &Ok(paper),
+        &[(None, &Ok(paper))],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -909,6 +955,7 @@ async fn a_pause_is_named_beside_the_numbers() {
         from_ns: ns(day(from)),
         to_ns: to.map(|to| ns(day(to))),
         ended: Vec::new(),
+        limit: None,
     };
     let mut paper = facts();
     paper
@@ -931,9 +978,10 @@ async fn a_pause_is_named_beside_the_numbers() {
     let report = build(
         &Feed::default(),
         &holdings,
-        &Ok(paper),
+        &[(None, &Ok(paper))],
         day("2026-11-01"),
         now,
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -962,9 +1010,10 @@ async fn a_list_of_pauses_that_cannot_be_read_is_a_note_and_no_error() {
     let report = build(
         &Feed::default(),
         &holdings,
-        &Ok(paper),
+        &[(None, &Ok(paper))],
         day("2026-11-01"),
         now,
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -974,4 +1023,82 @@ async fn a_list_of_pauses_that_cannot_be_read_is_a_note_and_no_error() {
         text.contains("not known whether it was paused: cannot read paused.json."),
         "{text}"
     );
+}
+
+/// In two accounts nobody else trades the share, so both strategies count, each with its own money.
+#[tokio::test]
+async fn one_share_in_two_accounts_counts_in_both() {
+    let trade = |id: &str, qty| fill(id, "INFY.NS", "2025-02-03", Side::Buy, qty, dec!(200));
+    let one = |name: &str, fills| PaperFacts {
+        fills,
+        runs: runs(vec![on(name, &["INFY.NS"], "2025-02-01", NOW, &[])]),
+        ..PaperFacts::default()
+    };
+    let usual = Account {
+        name: None,
+        path: "paper.db".into(),
+    };
+    let trend = Account {
+        name: Some("trend".into()),
+        path: "accounts/trend/paper.db".into(),
+    };
+    let nothing = std::env::temp_dir().join("stockwise-monthly-no-holdings");
+    let show = async |papers: &[Paper<'_>]| {
+        let now = ns(day(NOW));
+        build(
+            &Feed::default(),
+            &nothing,
+            papers,
+            day("2026-11-01"),
+            now,
+            None,
+        )
+        .await
+        .unwrap()
+    };
+    let (own, other) = (
+        Ok(one("rsi", vec![trade("rsi-1", dec!(2))])),
+        Ok(one("rsi", vec![trade("rsi-1", dec!(3))])),
+    );
+    let report = show(&[(Some(&usual), &own), (Some(&trend), &other)]).await;
+    let titles: Vec<_> = report.parts.iter().map(|p| p.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["Your shares", "rsi, usual account", "rsi, account trend"]
+    );
+    let (first, second) = (&report.parts[1].json, &report.parts[2].json);
+    assert_eq!(
+        (&first["account"], &second["account"]),
+        (&json!("usual"), &json!("trend"))
+    );
+    assert_eq!(first["set_aside"], "401.00");
+    assert_eq!(second["set_aside"], "601.00");
+    assert_eq!(first["left_out"], json!([]));
+    assert_eq!(second["left_out"], json!([]));
+    let shown = text::text(&report);
+    assert!(shown.contains("never added together"), "{shown}");
+
+    // Alone, each is what it was without accounts.
+    let alone = show(&[(None, &other)]).await;
+    assert_eq!(alone.parts[1].title, "rsi");
+    assert_eq!(alone.parts[1].json["account"], Value::Null);
+    assert_eq!(alone.parts[1].json["profit"], second["profit"]);
+    assert!(!text::text(&alone).contains("account trend"));
+
+    // An account without a strategy is not worth a part, and one that cannot be read is named.
+    let empty = Ok(PaperFacts::default());
+    let report = show(&[(Some(&usual), &empty), (Some(&trend), &other)]).await;
+    assert_eq!(report.parts.len(), 2);
+    let report = show(&[(Some(&usual), &empty), (Some(&trend), &empty)]).await;
+    assert!(
+        report.parts[1]
+            .empty
+            .as_ref()
+            .unwrap()
+            .contains("No strategy had begun")
+    );
+    let broken = Err(anyhow::anyhow!("it is damaged"));
+    let report = show(&[(Some(&usual), &own), (Some(&trend), &broken)]).await;
+    assert_eq!(report.parts[2].title, "Paper strategies, account trend");
+    assert!(report.outage);
 }

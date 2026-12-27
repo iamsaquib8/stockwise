@@ -556,12 +556,17 @@ async fn a_waiting_order_keeps_the_charges_it_was_placed_with() {
     assert_eq!(waiting_model(&desk.file(db)), placed);
     desk.price.store(900, Ordering::Relaxed);
     let server = StockWiseMcpServer::new(desk.server(db));
+    let fills = || {
+        let paper = PaperBackplane::open(&desk.file(db)).unwrap();
+        paper.recent_fills(9).unwrap()
+    };
     call(&server, "get_paper_positions", &json!({})).await;
-
-    let fills = PaperBackplane::open(&desk.file(db))
-        .unwrap()
-        .recent_fills(9);
-    let fills = fills.unwrap();
+    if fills().len() < 2 {
+        // A quarter of an hour can begin between the look for splits and the quote. Such a quote does not count,
+        // because it can be of new shares, and the order waits for the next look.
+        call(&server, "get_paper_positions", &json!({})).await;
+    }
+    let fills = fills();
     let [late, new] = &fills[..] else {
         panic!("{fills:?}");
     };
@@ -626,5 +631,134 @@ async fn london_shares_pay_stamp_duty_whatever_the_broker() {
         assert_eq!((tested, currency), (CostModel::uk_shares(), Currency::GBP));
         // What `run` and the desk ask.
         assert_eq!(desk.cfg.charges.for_instrument(&id), CostModel::uk_shares());
+    }
+}
+
+/// `order --stop` from the command to the fill: shown first, refused on the wrong side, and filled at the price that
+/// was there when the next program looked.
+#[tokio::test]
+async fn a_stop_order_waits_and_fills_at_the_real_price() {
+    let desk = Desk::new("stop", "charges = \"zerodha\"\n").await;
+    let db = "stop.db";
+    let send = async |side, stop, limit, dry_run| {
+        let terms = paper::Terms {
+            limit,
+            stop: Some(stop),
+            note: Some("below  the support"),
+        };
+        paper::order_at(
+            desk.feed.clone(),
+            desk.file(db),
+            &desk.cfg,
+            side,
+            INFY,
+            "10",
+            terms,
+            dry_run,
+            false,
+            OutputFormat::Json,
+        )
+        .await
+    };
+    desk.order(db, Side::Buy, None, false, false).await;
+
+    for dry_run in [true, false] {
+        for (side, stop, limit, why) in [
+            (Side::Sell, "1000", None, "waits for a lower price"),
+            (Side::Buy, "900", None, "waits for a higher price"),
+            (Side::Sell, "950", Some("960"), "above the stop"),
+        ] {
+            let err = send(side, stop, limit, dry_run).await.unwrap_err();
+            assert!(err.to_string().contains(why), "{err:#}");
+        }
+    }
+    // It would wait, and intraday charges are for one day.
+    for dry_run in [true, false] {
+        let (format, prices) = (
+            OutputFormat::Json,
+            paper::Terms {
+                stop: Some("950"),
+                ..Default::default()
+            },
+        );
+        let (feed, file) = (desk.feed.clone(), desk.file(db));
+        let sent = paper::order_at(
+            feed,
+            file,
+            &desk.cfg,
+            Side::Sell,
+            INFY,
+            "10",
+            prices,
+            dry_run,
+            true,
+            format,
+        );
+        let err = sent.await.unwrap_err();
+        assert!(format!("{err:#}").contains("intraday"), "{err:#}");
+    }
+    let shown = send(Side::Sell, "950", None, true).await.unwrap().unwrap();
+    assert_eq!((shown.stop.as_deref(), shown.limit), (Some("950"), None));
+    // At the stop, with 5 basis points of slippage.
+    assert_eq!(shown.costs.unwrap().fill_price, dec!(949.525));
+    let open = || {
+        let paper = PaperBackplane::open(&desk.file(db)).unwrap();
+        paper.open_orders().unwrap()
+    };
+    assert!(open().is_empty(), "a dry run places nothing");
+
+    send(Side::Sell, "950", None, false).await.unwrap();
+    let waiting = open();
+    let trigger = px(dec!(950));
+    assert_eq!(waiting[0].order_type, OrderType::Stop { trigger });
+    assert_eq!(waiting[0].tif, TimeInForce::Gtc);
+    let notes = PaperBackplane::open(&desk.file(db)).unwrap().order_notes();
+    let notes = notes.unwrap();
+    assert_eq!(notes.len(), 1, "only the order that was placed has one");
+    let rows = paper::status_json(&[], &waiting, &notes).unwrap();
+    assert_eq!(rows[0]["note"], "below the support");
+    assert_eq!(rows[0]["order_type"], "stop");
+    assert_eq!(rows[0]["trigger_price"], "950");
+
+    // The price falls through the stop while nobody looks.
+    desk.price.store(900, Ordering::Relaxed);
+    let server = StockWiseMcpServer::new(desk.server(db));
+    call(&server, "get_paper_positions", &json!({})).await;
+    let fills = PaperBackplane::open(&desk.file(db))
+        .unwrap()
+        .recent_fills(9)
+        .unwrap();
+    assert_eq!(
+        (fills[0].side, fills[0].fill_price),
+        (Side::Sell, px(dec!(899.55)))
+    );
+    assert!(open().is_empty());
+}
+
+/// A note that is too long is refused before anything is asked for or bought.
+#[tokio::test]
+async fn an_order_with_too_long_a_note_is_not_placed() {
+    let desk = Desk::new("long-note", "charges = \"zerodha\"\n").await;
+    let note = "x".repeat(501);
+    for dry_run in [true, false] {
+        let terms = paper::Terms {
+            note: Some(&note),
+            ..Default::default()
+        };
+        let sent = paper::order_at(
+            desk.feed.clone(),
+            desk.file("note.db"),
+            &desk.cfg,
+            Side::Buy,
+            INFY,
+            "10",
+            terms,
+            dry_run,
+            false,
+            OutputFormat::Json,
+        );
+        let err = sent.await.unwrap_err();
+        assert!(err.to_string().contains("500 are the most"), "{err:#}");
+        assert!(!desk.file("note.db").exists());
     }
 }

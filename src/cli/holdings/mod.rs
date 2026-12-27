@@ -5,12 +5,15 @@
 
 mod groww;
 pub(super) mod isin;
+mod own;
 mod splits;
 mod table;
 pub(super) mod trades;
 mod zerodha;
 
-pub(super) use splits::{imported, imported_so_far};
+#[cfg(test)]
+pub(super) use splits::ImportDay;
+pub(super) use splits::{Shown, imported, imported_for_ai, imported_so_far};
 
 use super::config::{ConfigLot, WorkspaceConfig};
 use super::error::bail_invalid;
@@ -41,6 +44,7 @@ const FORMAT: u32 = 1;
 pub enum Broker {
     Groww,
     Zerodha,
+    Csv,
 }
 
 impl Broker {
@@ -48,6 +52,7 @@ impl Broker {
         match self {
             Self::Groww => "groww",
             Self::Zerodha => "zerodha",
+            Self::Csv => "csv",
         }
     }
 
@@ -55,14 +60,16 @@ impl Broker {
         match self {
             Self::Groww => "Groww",
             Self::Zerodha => "Zerodha",
+            Self::Csv => "CSV",
         }
     }
 
-    /// Whose charges the trades of its file paid.
-    pub(super) const fn price_list(self) -> PriceList {
+    /// Whose charges the trades of its file paid, or `None` when the file is broker-neutral.
+    pub(super) const fn price_list(self) -> Option<PriceList> {
         match self {
-            Self::Groww => PriceList::Groww,
-            Self::Zerodha => PriceList::Zerodha,
+            Self::Groww => Some(PriceList::Groww),
+            Self::Zerodha => Some(PriceList::Zerodha),
+            Self::Csv => None,
         }
     }
 }
@@ -106,8 +113,11 @@ pub enum HoldingsCommand {
     /// Show what your imported trades earned after charges, next to the same money in a Nifty 50 fund.
     ///
     /// It also lists the dividends you received. It is a record of the past and gives no advice.
-    #[command(after_help = "Example: stockwise holdings returns --to 2026-03-31")]
+    #[command(after_help = "Example: stockwise holdings returns --from 2026-04-01 --to 2026-12-31")]
     Returns {
+        /// First day to count (`YYYY-MM-DD`). Shares held then start at the previous close.
+        #[arg(long)]
+        from: Option<String>,
         /// Last day to count (`YYYY-MM-DD`). Default: the last day with a closing price.
         #[arg(long)]
         to: Option<String>,
@@ -146,7 +156,7 @@ struct Snapshot {
 pub(super) fn folder() -> Result<PathBuf> {
     // A test must never see the holdings of the person who runs it.
     #[cfg(test)]
-    return Ok(super::paper::db_path().with_file_name("holdings"));
+    return Ok(super::account::shared("holdings"));
     #[cfg(not(test))]
     stockwise_types::folders::settings_dir()
         .map(|dir| dir.join("holdings"))
@@ -270,19 +280,26 @@ pub(super) fn rename(folder: &Path, old: &InstrumentId, new: &InstrumentId) -> R
     }
     alone(folder, || {
         let mut all = all_imported(folder)?;
+        let mut has_any = false;
         let mut chosen = Vec::new();
         for one in &all {
             let shares = one.snapshot.iter().flat_map(|s| &s.holdings);
             let shares = shares.map(|h| (&h.symbol, &h.isin));
             let trades = one.trades.iter().map(|t| (&t.symbol, &t.isin));
-            let own = shares.chain(trades).filter(|(symbol, _)| **symbol == old);
-            chosen.extend(own.map(|(_, isin)| (isin.clone(), new.clone())));
+            for (_, isin) in shares.chain(trades).filter(|(symbol, _)| **symbol == old) {
+                has_any = true;
+                if !isin.is_empty() {
+                    chosen.push((isin.clone(), new.clone()));
+                }
+            }
         }
-        if chosen.is_empty() {
+        if !has_any {
             return Ok(());
         }
         // First, because without a share under the old symbol nobody would come back for it.
-        isin::add(&folder.join(SYMBOLS), &chosen, Vec::new())?;
+        if !chosen.is_empty() {
+            isin::add(&folder.join(SYMBOLS), &chosen, Vec::new())?;
+        }
         for one in &mut all {
             let shares = one.snapshot.iter_mut().flat_map(|s| &mut s.holdings);
             let mut shares: Vec<_> = shares.filter(|h| h.symbol == old).collect();
@@ -395,6 +412,7 @@ async fn look(
     let read = match broker {
         Broker::Groww => groww::holdings(&tables),
         Broker::Zerodha => zerodha::holdings(&tables),
+        Broker::Csv => own::holdings(&tables),
     };
     let read = match read {
         Ok(read) => read,
@@ -427,11 +445,21 @@ async fn look(
     {
         bail_invalid!("`--match {isin}=...`: this ISIN is not in the file");
     }
-    // Without a cost there is no gain to show, so its symbol is not asked for.
+    fn qualified(h: &groww::Held) -> Option<&str> {
+        h.symbol
+            .as_deref()
+            .filter(|s| s.ends_with(".NS") || s.ends_with(".BO"))
+    }
+    let chosen = |isin: &str| matches.iter().any(|(given, _)| given == isin);
+    // The symbol that is known for an ISIN goes before that of the file: the share can have a new one since.
+    let known: BTreeMap<String, String> = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    // Without a cost there is no gain to show, so its symbol is not asked for. A share that
+    // already carries `.NS` or `.BO` needs no lookup unless `--match` overrides it.
     let shares: Vec<isin::Share<'_>> = read
         .held
         .iter()
         .filter(|h| h.average_price.is_some() && h.unsure.is_none())
+        .filter(|h| qualified(h).is_none() || chosen(&h.isin) || known.contains_key(&h.isin))
         .map(|h| isin::Share {
             isin: &h.isin,
             name: &h.name,
@@ -447,7 +475,11 @@ async fn look(
         left_out: Vec::new(),
     };
     for held in read.held {
-        let symbol = symbols.get(&held.isin).cloned();
+        let symbol = symbols
+            .get(&held.isin)
+            .filter(|_| !held.isin.is_empty())
+            .cloned()
+            .or_else(|| qualified(&held).map(|s| Ok(s.to_string())));
         match (held.average_price, symbol) {
             (Some(average_price), Some(Ok(symbol))) => new.holdings.push(Holding {
                 isin: held.isin,
@@ -591,7 +623,7 @@ fn check_symbols<'a>(
     shares: impl Iterator<Item = (&'a String, &'a String)>,
 ) -> Result<()> {
     let known: BTreeMap<String, String> = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
-    for (isin, symbol) in shares {
+    for (isin, symbol) in shares.filter(|(isin, _)| !isin.is_empty()) {
         if let Some(now) = known.get(isin).filter(|now| *now != symbol) {
             bail_invalid!(
                 "{symbol} was renamed to {now} while this import was waiting, so nothing was saved; run the \
@@ -615,6 +647,16 @@ fn save(folder: &Path, found: &Found) -> Result<()> {
         }
         let shares = found.new.holdings.iter();
         check_symbols(folder, shares.map(|h| (&h.isin, &h.symbol)))?;
+        let pairs: Vec<(&str, String)> = found
+            .new
+            .holdings
+            .iter()
+            .filter(|h| !h.isin.is_empty())
+            .map(|h| (h.isin.as_str(), h.symbol.clone()))
+            .collect();
+        if !pairs.is_empty() {
+            isin::add(&folder.join(SYMBOLS), &[], pairs)?;
+        }
         write_json(&snapshot_path(folder, broker), &found.new)
     })
 }
@@ -635,8 +677,10 @@ pub(super) async fn run(
         HoldingsCommand::Trades { file, broker, yes } => {
             return trades::run(file, *broker, *yes, format).await;
         }
-        HoldingsCommand::Returns { to } => {
-            return super::returns::run(&folder()?, to.as_deref(), format).await;
+        HoldingsCommand::Returns { from, to } => {
+            let charges = super::returns::named_price_list(cfg.charges);
+            let (from, to) = (from.as_deref(), to.as_deref());
+            return super::returns::run(&folder()?, from, to, charges, format).await;
         }
     };
     let folder = folder()?;

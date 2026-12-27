@@ -57,14 +57,16 @@ fn settings(
         last_fill: None,
         charges: session.charges,
         by_volume: true,
+        price_limits: true,
         renamed: Vec::new(),
+        max_drawdown_pct: spec.max_drawdown().unwrap(),
     };
     let spec = spec.with_references(Vec::new());
     (kept, move || spec.clone().build().unwrap())
 }
 
 fn left(settings: Kept, more: Vec<Line>, to_ns: i64) -> Past {
-    let mut lines = vec![Line::Start(settings)];
+    let mut lines = vec![Line::Start(Box::new(settings))];
     lines.extend(more);
     lines.push(Line::Stop { at_ns: to_ns });
     // Through JSON, as in the file.
@@ -463,6 +465,9 @@ async fn evenings(db: &Db, session: &mut Session1, text: &str, evenings: &[i64])
     }
     starts
 }
+
+#[path = "stop_order_tests.rs"]
+mod stop_orders;
 
 /// The first start decides on a day that ended before it. That day counts as well.
 #[tokio::test(start_paused = true)]
@@ -1265,4 +1270,74 @@ async fn a_week_that_was_not_over_when_run_stopped_is_not_compared() {
     assert_eq!(count("thursday", soon(short)).await, (whole, whole));
     let saturday = at("2026-04-04T13:00:00Z");
     assert_eq!(count("saturday", saturday).await, (whole + 1, whole + 1));
+}
+
+/// An Indian share that is locked at its price limit on some days.
+#[tokio::test(start_paused = true)]
+async fn locked_days_are_no_difference_and_an_order_that_only_run_filled_on_one_is_explained() {
+    const EACH: &str = "name = \"each\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > 0\"]\n\
+                        exit = [\"close < 1\"]\nexit_after_bars = 1\n";
+    let bars = once_tests::limit_days::locked_days();
+    // From here on, a buy meets the upper limit and a sale the lower one.
+    let evening = |n: usize| bars[n].close_ts_ns + 40 * MINUTE_NS;
+    let db = Db::new("compare-locked");
+    let session = Session1::daily(&bars);
+    let past = start(&db, &session, EACH, evening(6), evening(17)).await;
+    let out = compared(&db, vec![past], &bars);
+    let market = &out["markets"][0];
+    assert!(db.fills().len() > 5, "{out:#}");
+    assert_eq!(market["in_both"], db.fills().len(), "{out:#}");
+    assert!(list(market, "only_run").is_empty(), "{out:#}");
+    assert!(list(market, "only_backtest").is_empty(), "{out:#}");
+
+    // The source showed `run` a second price on the first locked day, and corrected it later.
+    let mut other = bars.clone();
+    other[8].high = px(other[8].high.as_decimal() + dec!(0.05));
+    let db = Db::new("compare-unlocked");
+    let session = Session1::daily(&other);
+    let mut past = start(&db, &session, EACH, evening(6), evening(9)).await;
+    for limits in [true, false] {
+        past.settings.price_limits = limits;
+        let out = compared(&db, vec![past.clone()], &bars);
+        let text = list(&out["markets"][0], "only_run")[0].to_string();
+        let why = "the share was locked at its price limit on that day";
+        assert!(text.contains(why), "{out:#}");
+        let old = text.contains("which `run` did not look at then");
+        assert_eq!(old, !limits, "{out:#}");
+    }
+}
+
+/// Nobody lets a backtest go on, so later trades are in `run` only.
+#[tokio::test(start_paused = true)]
+async fn trades_after_a_loss_limit_that_the_user_ended_have_a_reason() {
+    const HOLDS: &str = "name = \"three\"\nkind = \"rules\"\norder_qty = \"9\"\nentry = [\"close > 1\"]\n\
+                         max_drawdown_pct = \"0.2\"\nexit = [\"close < 1\"]\nexit_after_bars = 3\n";
+    let bars = us_days(30);
+    let db = Db::new("compare-loss-limit");
+    let session = Session1::daily(&bars);
+    let first = start(&db, &session, HOLDS, after(&bars, 4), after(&bars, 15)).await;
+    let ended = after(&bars, 15);
+    assert!(db.pauses().resume("three", ended).unwrap());
+    let second = start(&db, &session, HOLDS, ended, after(&bars, 18)).await;
+    let out = compared(&db, vec![first.clone(), second.clone()], &bars);
+    let market = &out["markets"][0];
+    assert!(market["in_both"].as_u64().unwrap() >= 2, "{out:#}");
+    let only = list(market, "only_run");
+    assert_eq!(only[0]["side"], "Buy", "{out:#}");
+    let reason = only[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("reached max_drawdown_pct before"),
+        "{reason}"
+    );
+    // Another limit in the settings of one start is said.
+    let said = |out: &Value| {
+        out["notes"]
+            .to_string()
+            .contains("`max_drawdown_pct` changed")
+    };
+    assert!(!said(&out), "{out:#}");
+    let mut before = first;
+    before.settings.max_drawdown_pct = Some(dec!(0.1));
+    let out = compared(&db, vec![before, second], &bars);
+    assert!(said(&out), "{out:#}");
 }

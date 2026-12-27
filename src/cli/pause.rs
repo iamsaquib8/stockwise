@@ -36,6 +36,9 @@ pub(super) struct Pause {
     /// The ids of the waiting purchases that it ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) ended: Vec<String>,
+    /// What the strategy had lost, when `max_drawdown_pct` paused it and not the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) limit: Option<String>,
 }
 
 impl Pause {
@@ -136,6 +139,16 @@ impl Pauses {
 
     /// Pause `strategy` from now on. Returns since when it is, and whether it was before.
     pub(super) fn pause(&self, strategy: &str, now_ns: i64) -> Result<(i64, bool)> {
+        self.pause_for(strategy, now_ns, None)
+    }
+
+    /// [`Self::pause`], with what the strategy had lost when `max_drawdown_pct` asks for it.
+    pub(super) fn pause_for(
+        &self,
+        strategy: &str,
+        now_ns: i64,
+        limit: Option<String>,
+    ) -> Result<(i64, bool)> {
         self.change(|saved| {
             if let Some(pause) = saved.now(strategy) {
                 return (pause.from_ns, true);
@@ -145,6 +158,7 @@ impl Pauses {
                 from_ns: now_ns,
                 to_ns: None,
                 ended: Vec::new(),
+                limit,
             });
             (now_ns, false)
         })

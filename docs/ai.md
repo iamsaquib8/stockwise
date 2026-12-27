@@ -40,6 +40,9 @@ your settings file, or with `mcp` alone if you have none. For your own folder ad
 stockwise connect cursor --read-only
 ```
 
+**This limits what an app can change, not what it can see.** If you have switched on [your real shares](#your-real-shares), the
+app and the company behind it see those with `--read-only` too. The option itself never switches them on.
+
 The app can then look at everything and test strategies, but it gets no tool that changes the paper account or
 prepares an order. **Use this if `stockwise run` trades a strategy on your paper account.** One order by an
 assistant in the middle of a long run changes the cash and the positions of the strategy, and
@@ -60,6 +63,19 @@ again: `connect` says so when an app that could only read gets all tools. To sta
 computer can still use the `stockwise` commands. The Claude Desktop extension (`.mcpb`) always has all tools, so connect
 `claude-desktop` with the command instead.
 
+### A paper account for an AI app
+
+If you made [several paper accounts](paper.md#an-account-for-each-strategy), an app uses the usual one. To give it another, add the
+account to the arguments of the server in the settings of that app, after `mcp`:
+
+```json
+"args": ["mcp", "--account", "trend"]
+```
+
+- The app is told the name, and answers about the paper account have it in `account`. It cannot see or use the other accounts.
+- [Orders for your Alpaca practice account](#orders-for-your-alpaca-practice-account) are offered only with the usual account.
+- Connecting the app again with `stockwise connect` takes your change out.
+
 ## HTTP
 
 ```bash
@@ -71,11 +87,12 @@ any program on your machine can call it.
 
 ## Tools
 
-There are 19 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 17.
+There are 20 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 18.
+Three more read [your real shares](#your-real-shares), only if you allow it.
 
 | What it does | Tools |
 |---|---|
-| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `check_strategy`, `get_paper_fills`, `preview_order` |
+| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `find_symbol`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `check_strategy`, `get_paper_fills`, `preview_order` |
 | Changes saved price history | `vault_pull`, `run_backtest`, `compare_paper_run`, `get_saved_signals` with `score` |
 | Changes saved price history and the signal log | `check_signals` |
 | Changes the paper account | `get_paper_positions` (corrects splits and fills waiting orders first), `cancel_paper_order` |
@@ -86,6 +103,12 @@ No tool sends an order to a broker.
 A tool that fails answers with `isError`, a `message` and a `code`, the same codes as
 [`--json` errors](commands.md#options-for-every-command), such as `not_found` for a share that
 the price feed does not have. `error` repeats the message for apps that read it there.
+
+`find_symbol` sends a company name to Yahoo Finance's search and returns up to 5 candidates with
+symbol, company name, exchange and currency (left blank with a note when not known). It never picks
+a match by itself; pass the exact `symbol` to other tools. When another tool fails because a symbol
+is not known or is ambiguous, its error names up to 3 matching symbols like the terminal command
+does.
 
 A refused order can come in two ways, so an app has to look for both. `place_paper_order` answers with a `Rejected`
 `event` and its reason when the order reached the paper account and a limit blocked it. It answers with an error and
@@ -151,7 +174,7 @@ the rule did on that share. Name the rule and the shares, or a group of your set
 answer. The order is that of the command and never the best record first.
 
 With a group, the app learns which shares you listed in it, and a name that is no group tells it the names of your groups.
-StockWise does not tell it which of these shares you really own.
+StockWise tells it which of these shares you really own only if you [allow that](#your-real-shares).
 
 **The answers are saved in your signal log**, once for each rule, share and day, as the command does. No tool changes or
 deletes a saved signal. The app can leave the saving out with `save`, for example when it only tries something. An app
@@ -177,6 +200,47 @@ and never over HTTP. The account has no real money. See
 Only you can send one, by typing a code that `stockwise order confirm` shows in your terminal. The assistant never
 gets that code. An assistant that can also run programs on your computer can start that command itself and read
 the code: nothing in StockWise can prevent that.
+
+### Your real shares
+
+An AI app sees your paper account and not your real shares. You can allow it to read those too, with this line in the
+`config.toml` of your settings folder (`stockwise folder` shows where that is):
+
+```toml
+[ai_apps]
+real_holdings = true
+```
+
+**Think before you add it. Your AI app, and the company behind it, then see:**
+
+- your current holdings, imported or typed under `[[lots]]`: each share with quantity, cost, value and gain
+- the dated trades that you imported: day, buy or sale, quantity, price and charges
+- what your shares earned: the whole result of [`stockwise holdings returns`](returns.md), in total and for each share
+
+Only an AI model that runs on your own computer keeps these numbers there. Nobody can take back what an app has sent.
+
+| Tool | What it returns |
+|---|---|
+| `get_real_holdings` | The numbers of `stockwise watch --portfolio`, at prices of the free sources. `splits` names the shares whose number was corrected for a split or bonus issue, and those to check with your broker |
+| `get_real_trades` | The dated trades of one share, newest first, as traded |
+| `get_real_returns` | The numbers, the verdict and the notes of `stockwise holdings returns` |
+
+They only read. Your name, your client code, your broker, order ids and file names are in no answer and no error.
+
+- **It is off until you add the line,** and then the tools do not exist: an app cannot see whether you have imported
+  anything. `connect` does not ask about it and never adds it. No tool can add it.
+- **Only your own settings file counts.** The line does nothing in a `./stockwise.toml` or in another file that you name with
+  `--config`, because such a file may come from somebody else. The server prints a note then. StockWise uses one settings
+  file: if your AI app was connected with a `stockwise.toml` of a project, it does not read your `config.toml`. Connect it
+  again from a folder without one.
+- **Start your AI app again after you add the line.** When you remove it, the tools stop at once.
+- **They are there with [`--read-only`](#reading-only) too.** That option limits what an app can change, not what it can see. It
+  does not switch them on: without the line they do not exist with it either.
+- **Never over HTTP,** where any program on your computer could ask, also not with `--read-only`.
+- An assistant that can also run programs or change files on your computer can read the imported files or add the line
+  itself. Nothing in StockWise can prevent that.
+
+The answers are a record of the past and no advice.
 
 ## Resources
 
@@ -221,4 +285,5 @@ position are accepted.
 
 An assistant can be wrong. Check its numbers with the CLI. StockWise gives no advice, and neither
 should an answer built on it. The assistant you connect can see your paper account, your risk limits,
-your watch list, and the strategies that `run` trades now, with their last decision, order and warning.
+your watch list, and the strategies that `run` trades now, with their last decision, order and warning. It sees your
+real shares only if you [allow it](#your-real-shares).

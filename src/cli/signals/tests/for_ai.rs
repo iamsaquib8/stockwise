@@ -28,7 +28,10 @@ async fn answer(feed: &Feed, vault: &TempVault, save: Result<(), &'static str>) 
     };
     let (log, clock) = (vault.0.join("signals.db"), || feed.now_ns);
     let log = save.map(|()| log.as_path());
-    let charges = PriceList::Usual;
+    let charges = (
+        PriceList::Usual,
+        &stockwise_bus::holidays::ExtraDays::default(),
+    );
     checked(feed, &vault.1, charges, &request, log, feed.now_ns, &clock).await
 }
 

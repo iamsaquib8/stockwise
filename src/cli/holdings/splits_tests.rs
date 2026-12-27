@@ -158,7 +158,14 @@ async fn see(folder: &Folder, cfg: &WorkspaceConfig, feed: &Feed, now: &str) -> 
     let before = feed.asked.lock().unwrap().len();
     let saved = folder.saved();
     let looked = asked(feed, &saved, Some(&cache), cfg, at(now), || told = true);
-    let (cfg, _, changes) = looked.await.unwrap();
+    let (shown, failure) = looked.await.unwrap();
+    let changes = shown.changes(failure.as_deref());
+    // An AI app gets the shares and not the lines.
+    assert_eq!(shown.split.len(), shown.splits.len());
+    for ((_, corrected), line) in shown.split.iter().zip(&shown.splits) {
+        assert_eq!(*corrected, line.contains(" are shown as "), "{line}");
+    }
+    let cfg = shown.cfg;
     // The user hears of a wait, and only of a wait.
     assert_eq!(told, feed.asked.lock().unwrap().len() > before);
     let lots = cfg.lots.iter();
@@ -500,4 +507,46 @@ async fn a_share_with_a_new_symbol_gets_its_split_once() {
         let (lots, said) = see(&folder, &cfg, &feed, NOW).await;
         assert_eq!((lots, said), (vec![(dec!(28), dec!(550))], vec![]));
     }
+}
+
+/// CSV holdings have no date (`as_of: None`), so they take part in split checks like any other undated import:
+/// recent splits are named without guessing a correction, and older ones are not.
+#[tokio::test]
+async fn csv_holdings_without_a_date_name_recent_splits_without_guessing() {
+    let tables =
+        super::super::table::parse(b"symbol,quantity,average_price\nA.NS,10,1500\n").unwrap();
+    let read = super::super::own::holdings(&tables).unwrap();
+    assert_eq!(read.as_of, None);
+    let own = (read.held[0].quantity, read.held[0].average_price.unwrap());
+
+    let folder = Folder::new("splits-csv");
+    save(&folder, Broker::Csv, None, &[("A.NS", own.0, own.1)]);
+    let bonus = ("A.NS", "2026-12-10", dec!(2), dec!(1));
+    let (lots, said) = see(
+        &folder,
+        &WorkspaceConfig::default(),
+        &Feed::with(&[bonus]),
+        NOW,
+    )
+    .await;
+    assert_eq!(lots, [own]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("2 for 1 on 2026-12-10")
+            && said[0].contains("Your CSV file has no date")
+            && said[0].contains("nothing was corrected"),
+        "{said:?}"
+    );
+
+    let old_folder = Folder::new("splits-csv-old");
+    save(&old_folder, Broker::Csv, None, &[("A.NS", own.0, own.1)]);
+    let long_ago = ("A.NS", "2026-08-10", dec!(2), dec!(1));
+    let (lots, said) = see(
+        &old_folder,
+        &WorkspaceConfig::default(),
+        &Feed::with(&[long_ago]),
+        NOW,
+    )
+    .await;
+    assert_eq!((lots, said), (vec![own], vec![]));
 }

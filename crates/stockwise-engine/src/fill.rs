@@ -54,6 +54,51 @@ pub fn price_quote(instrument: InstrumentId, price: Price, ts_ns: i64) -> Market
     })
 }
 
+/// The type of an order with these prices of the user's own.
+#[must_use]
+pub const fn order_type_of(limit: Option<Price>, stop: Option<Price>) -> OrderType {
+    match (stop, limit) {
+        (Some(trigger), Some(limit)) => OrderType::StopLimit { trigger, limit },
+        (Some(trigger), None) => OrderType::Stop { trigger },
+        (None, Some(price)) => OrderType::Limit { price },
+        (None, None) => OrderType::Market,
+    }
+}
+
+/// Why a new stop order makes no sense while the price is `last`: it would trade at once, or it could never get
+/// its limit. A sentence for the user.
+#[must_use]
+pub fn stop_mistake(order_type: OrderType, side: Side, last: Price) -> Option<String> {
+    let (trigger, limit) = match order_type {
+        OrderType::Stop { trigger } => (trigger, None),
+        OrderType::StopLimit { trigger, limit } => (trigger, Some(limit)),
+        OrderType::Market | OrderType::Limit { .. } => return None,
+    };
+    if triggered(side, last, trigger) {
+        return Some(match side {
+            Side::Sell => format!(
+                "a stop to sell waits for a lower price, and the price of {last} is not above the stop of {trigger}; \
+                 set a lower stop, or sell without one"
+            ),
+            Side::Buy => format!(
+                "a stop to buy waits for a higher price, and the price of {last} is not below the stop of {trigger}; \
+                 set a higher stop, or buy without one"
+            ),
+        });
+    }
+    let limit = limit.filter(|limit| !within_limit(side, trigger, *limit))?;
+    Some(match side {
+        Side::Sell => format!(
+            "the limit of {limit} is above the stop of {trigger}, so the order would not sell when the price falls to \
+             the stop; set the limit at the stop or below it"
+        ),
+        Side::Buy => format!(
+            "the limit of {limit} is below the stop of {trigger}, so the order would not buy when the price rises to \
+             the stop; set the limit at the stop or above it"
+        ),
+    })
+}
+
 /// Whether `price` has reached a stop's trigger.
 fn triggered(side: Side, price: Price, trigger: Price) -> bool {
     match side {

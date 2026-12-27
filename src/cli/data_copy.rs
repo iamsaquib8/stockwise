@@ -7,6 +7,8 @@
 //! which the next `run --once` finds in the account. The other way round a day could be noted whose orders are
 //! missing, and it would be lost.
 
+use super::account::{self, Account};
+use super::best_days::BestDays;
 use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
 use super::pause::Pauses;
@@ -35,11 +37,25 @@ const SHOWN: usize = 5;
 /// Where everything is.
 #[derive(Debug, Clone)]
 pub(super) struct Places {
+    /// The usual paper account.
     pub(super) account: PathBuf,
+    /// Those that the user made beside it.
+    pub(super) others: Vec<Account>,
     pub(super) signals: PathBuf,
     pub(super) holdings: Option<PathBuf>,
     pub(super) settings: Option<PathBuf>,
     pub(super) vault: PathBuf,
+}
+
+impl Places {
+    /// Every paper account, and its folder in the copy.
+    fn accounts(&self) -> impl Iterator<Item = (&Path, PathBuf)> {
+        let others = self.others.iter().map(|a| {
+            let folder = Path::new(account::FOLDER).join(a.id());
+            (a.path.as_path(), folder)
+        });
+        std::iter::once((self.account.as_path(), PathBuf::new())).chain(others)
+    }
 }
 
 /// One thing in the copy.
@@ -200,7 +216,7 @@ impl Draft {
     }
 
     /// Copy the files of a folder that end in `extension`. The rest are locks and drafts of other programs.
-    fn files(&self, from: &Path, to: &str, extension: &str) -> Result<usize> {
+    fn files(&self, from: &Path, to: &Path, extension: &str) -> Result<usize> {
         let cannot = || format!("cannot read {}", from.display());
         let entries = match fs::read_dir(from) {
             Ok(entries) => entries,
@@ -212,7 +228,7 @@ impl Draft {
             let path = entry.with_context(cannot)?.path();
             let wanted = path.extension().is_some_and(|e| e == extension);
             if let (true, Some(name)) = (wanted && path.is_file(), path.file_name())
-                && self.file(&path, &Path::new(to).join(name))?
+                && self.file(&path, &to.join(name))?
             {
                 count += 1;
             }
@@ -221,7 +237,7 @@ impl Draft {
     }
 
     /// Copy and check a database, also while other programs write it.
-    fn database(&self, from: &Path, to: &str) -> Result<bool> {
+    fn database(&self, from: &Path, to: impl AsRef<Path>) -> Result<bool> {
         if !exists(from)? || from.metadata().is_ok_and(|about| about.len() == 0) {
             return Ok(false);
         }
@@ -233,27 +249,38 @@ impl Draft {
         Ok(true)
     }
 
-    /// What `run` notes. Before the [account](Self::account): see the top of this file.
+    /// What `run` notes for each account. Before the [accounts](Self::accounts): see the top of this file.
     pub(super) fn notes(&mut self, places: &Places) -> Result<()> {
-        // `compare` takes a start for one of another account when the account lacks one of its fills.
-        let folder = run_log::dir_beside(&places.account);
-        let mut history = self.files(&folder, "run-history", "jsonl")?;
-        // New symbols of shares, by which earlier starts are found.
-        let renames = Path::new("run-history").join(RENAMES);
-        history += usize::from(self.file(&folder.join(RENAMES), &renames)?);
-        let days = self.files(&run_days::dir_beside(&places.account), "run-days", "json")?;
-        self.add("run_notes", history + days);
+        let mut copied = 0;
+        for (account, to) in places.accounts() {
+            // `compare` takes a start for one of another account when the account lacks one of its fills.
+            let folder = run_log::dir_beside(account);
+            let history = to.join("run-history");
+            copied += self.files(&folder, &history, "jsonl")?;
+            // New symbols of shares, by which earlier starts are found.
+            copied += usize::from(self.file(&folder.join(RENAMES), &history.join(RENAMES))?);
+            copied += self.files(&run_days::dir_beside(account), &to.join("run-days"), "json")?;
+        }
+        self.add("run_notes", copied);
         Ok(())
     }
 
-    /// The paper account, after the [notes](Self::notes), and then the pauses. A pause is saved before it cancels
-    /// orders, so a copy without its orders has the pause: otherwise the strategy would buy again there.
-    pub(super) fn account(&mut self, places: &Places) -> Result<()> {
-        let copied = self.database(&places.account, "paper.db")?;
-        self.add("paper_account", usize::from(copied));
-        let pauses = Pauses::beside(&places.account);
-        let paused = self.file(pauses.path(), Path::new("paused.json"))?;
-        self.add("paused_strategies", usize::from(paused));
+    /// The paper accounts, after the [notes](Self::notes), and then the pauses of each. A pause is saved before it
+    /// cancels orders, so a copy without its orders has the pause: otherwise the strategy would buy again there.
+    pub(super) fn accounts(&mut self, places: &Places) -> Result<()> {
+        let (mut accounts, mut paused, mut best) = (0, 0, 0);
+        for (account, to) in places.accounts() {
+            accounts += usize::from(self.database(account, to.join("paper.db"))?);
+            // Without it, a strategy could lose as much again in the copy as its limit says. Before the pauses: after a
+            // `resume` that only they know of, the best day begins anew, and not the other way round.
+            let best_days = BestDays::beside(account);
+            best += usize::from(self.file(best_days.path(), &to.join("best-days.json"))?);
+            let pauses = Pauses::beside(account);
+            paused += usize::from(self.file(pauses.path(), &to.join("paused.json"))?);
+        }
+        self.add("paper_account", accounts);
+        self.add("paused_strategies", paused);
+        self.add("best_days", best);
         Ok(())
     }
 
@@ -269,14 +296,14 @@ impl Draft {
             Err(why) => self.lacks("the notes of which alerts were told", &why),
         }
         if let Some(folder) = &places.holdings {
-            let files = self.files(folder, "holdings", "json")?;
+            let files = self.files(folder, Path::new("holdings"), "json")?;
             self.add("holdings", files);
         }
         let log = TestLog::beside(&places.account);
         let log = self.file(log.path(), Path::new("tested.jsonl"))?;
         self.add("tested", usize::from(log));
         let reports = places.account.with_file_name("reports");
-        let reports = self.files(&reports, "reports", "html")?;
+        let reports = self.files(&reports, Path::new("reports"), "html")?;
         self.add("reports", reports);
         if let Some(settings) = &places.settings {
             let settings = self.file(settings, Path::new("config.toml"))?;
@@ -368,7 +395,7 @@ impl Draft {
         let folder = self.folder.join(to);
         let mut tries = 0;
         let done = loop {
-            if !self.database(&from.join("catalog.db"), &format!("{to}/catalog.db"))? {
+            if !self.database(&from.join("catalog.db"), Path::new(to).join("catalog.db"))? {
                 return Ok(0);
             }
             let done = copy_segments(from, &folder, &keep)
@@ -440,7 +467,7 @@ fn remove(folder: &Path) -> Result<()> {
 fn copy(target: &Path, places: &Places, recorded: bool, now_ns: i64) -> Result<Report> {
     let mut draft = Draft::begin(target, places)?;
     draft.notes(places)?;
-    draft.account(places)?;
+    draft.accounts(places)?;
     draft.rest(places, recorded, now_ns)?;
     draft.finish()
 }
@@ -451,6 +478,8 @@ fn human(report: &Report) -> String {
         let (name, unit) = match piece.name {
             "run_notes" => ("notes of `run`", "files"),
             "paused_strategies" => ("list of paused strategies", ""),
+            "best_days" => ("best days of your strategies", ""),
+            "paper_account" if piece.count > 1 => ("paper accounts", "accounts"),
             "paper_account" => ("paper account", ""),
             "saved_signals" => ("saved signals", ""),
             "alert_notes" => ("alerts that were told", ""),
@@ -525,6 +554,7 @@ pub(super) fn run(
     let own = WorkspaceConfig::default_config_paths().into_iter().nth(1);
     let places = Places {
         account: paper::db_path(),
+        others: account::all()?.split_off(1),
         signals: signals::log_path(),
         holdings: holdings::folder().ok(),
         settings: own.clone(),

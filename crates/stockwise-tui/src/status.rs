@@ -1,9 +1,13 @@
 //! What a row's price is worth right now: streamed, polled, late, failing, or simply closed.
 
-use crate::app::WatchRow;
+use crate::app::{DeskState, WatchRow};
 use crate::totals::fmt_age;
+use stockwise_bus::holidays::{
+    DayStatus, ExtraDays, closed_holiday, day_status, exchange_date, list_ended_notes,
+    next_holiday_items, session_window_ns,
+};
 use stockwise_bus::hours::{session_day, session_ns};
-use stockwise_types::SessionState;
+use stockwise_types::{InstrumentId, SessionState};
 use stockwise_venues::{SymbolStatus, route_venue};
 
 const MINUTE_NS: i64 = 60_000_000_000;
@@ -23,26 +27,60 @@ pub(crate) enum Market {
     Early,
     /// After the regular session.
     Late,
+    /// Full-day closure on a known exchange holiday (when no regular price exists for today).
+    Holiday,
     Closed,
 }
 
 impl WatchRow {
+    /// Known holiday name for today at the exchange, unless a regular price from today wins.
+    pub(crate) fn holiday_name(&self, now_ns: i64, extra: &ExtraDays) -> Option<String> {
+        let today = exchange_date(&self.instrument, now_ns);
+        if self.last.is_some()
+            && self.price_ts_ns > 0
+            && exchange_date(&self.instrument, self.price_ts_ns) == today
+        {
+            return None;
+        }
+        closed_holiday(&self.instrument, today, extra)
+    }
+
     /// The feed's word where it gives one, otherwise read from the age of the last trade:
     /// the chart feed marks every share quote as regular trading.
-    pub(crate) fn market(&self, now_ns: i64) -> Market {
+    pub(crate) fn market_with(&self, now_ns: i64, extra: &ExtraDays) -> Market {
         match self.session {
             SessionState::PreMarket => return Market::Early,
             SessionState::PostMarket => return Market::Late,
-            SessionState::Closed => return Market::Closed,
+            SessionState::Closed => {
+                if route_venue(&self.instrument) == "yahoo"
+                    && self.last.is_some()
+                    && self.holiday_name(now_ns, extra).is_some()
+                {
+                    return Market::Holiday;
+                }
+                return Market::Closed;
+            }
             SessionState::Regular => {}
         }
         let age = now_ns.saturating_sub(self.price_ts_ns);
         if self.last.is_none() || route_venue(&self.instrument) != "yahoo" || age < QUIET_NS {
             return Market::Open;
         }
+        if self.holiday_name(now_ns, extra).is_some() {
+            return Market::Holiday;
+        }
         // By the exchange and not by the currency: London lists funds in dollars.
-        let today = session_day(&self.instrument, now_ns);
-        let open = session_ns(&self.instrument, today).is_none_or(|open| open.contains(&now_ns));
+        let local_date = exchange_date(&self.instrument, now_ns);
+        let open = match day_status(&self.instrument, local_date, extra) {
+            DayStatus::SpecialSession { .. } => {
+                session_window_ns(&self.instrument, local_date, extra)
+                    .is_none_or(|window| window.contains(&now_ns))
+            }
+            _ => {
+                let today = session_day(&self.instrument, now_ns);
+                session_ns(&self.instrument, today).is_none_or(|open| open.contains(&now_ns))
+            }
+        };
         if age < LAST_SESSION_NS && open {
             Market::Quiet
         } else {
@@ -50,9 +88,10 @@ impl WatchRow {
         }
     }
 
-    /// Mark and word for the STATE column. The mark says how the price arrives, the word
-    /// what to make of it, so that neither depends on colour.
-    pub(crate) fn state_label(&self, now_ns: i64) -> &'static str {
+    /// Mark and word for the STATE column, accounting for user-added `[[holidays]]` entries.
+    /// The mark says how the price arrives, the word what to make of it, so that neither depends
+    /// on colour.
+    pub(crate) fn state_label_with(&self, now_ns: i64, extra: &ExtraDays) -> &'static str {
         if self.error.is_some() {
             return "✕ failing";
         }
@@ -63,7 +102,9 @@ impl WatchRow {
             return "! stale";
         }
         let streaming = self.status == SymbolStatus::Streaming;
-        match (self.market(now_ns), streaming) {
+        match (self.market_with(now_ns, extra), streaming) {
+            (Market::Holiday, true) => "● holiday",
+            (Market::Holiday, false) => "○ holiday",
             (Market::Closed, true) => "● closed",
             (Market::Closed, false) => "○ closed",
             (Market::Early, true) => "● pre-mkt",
@@ -78,8 +119,9 @@ impl WatchRow {
         }
     }
 
-    /// The same in a sentence, for the selected row.
-    pub(crate) fn state_detail(&self, now_ns: i64) -> String {
+    /// The same in a sentence, for the selected row, accounting for user-added `[[holidays]]`
+    /// entries.
+    pub(crate) fn state_detail_with(&self, now_ns: i64, extra: &ExtraDays) -> String {
         let name = self.instrument.symbol();
         let age = fmt_age(now_ns.saturating_sub(self.price_ts_ns));
         if let Some(error) = &self.error {
@@ -94,7 +136,13 @@ impl WatchRow {
         if self.stale {
             return format!("{name}: no answer from {}, price is {age} old", self.venue);
         }
-        match self.market(now_ns) {
+        match self.market_with(now_ns, extra) {
+            Market::Holiday => {
+                let why = self
+                    .holiday_name(now_ns, extra)
+                    .map_or_else(String::new, |holiday| format!(" ({holiday})"));
+                format!("{name}: holiday{why}, last trade {age} ago")
+            }
             Market::Closed => format!("{name}: market closed, last trade {age} ago"),
             Market::Quiet => format!("{name}: no trade for {age}"),
             Market::Early => format!("{name}: pre-market price, {age} old"),
@@ -108,6 +156,26 @@ impl WatchRow {
             },
         }
     }
+}
+
+/// Summary lines for the desk naming the next known holiday per market on screen and any
+/// built-in holiday list that has ended.
+pub(crate) fn holiday_lines(state: &DeskState) -> Vec<String> {
+    if state.now_ns <= 0 {
+        return Vec::new();
+    }
+    let ids: Vec<InstrumentId> = state.rows().map(|r| r.instrument.clone()).collect();
+    let mut lines = Vec::new();
+    let next = next_holiday_items(&ids, state.now_ns, &state.holidays);
+    if !next.is_empty() {
+        let parts: Vec<String> = next
+            .into_iter()
+            .map(|h| format!("{} {} {}", h.market, h.date.format("%-d %b %Y"), h.name))
+            .collect();
+        lines.push(format!("Next holiday: {}", parts.join(" · ")));
+    }
+    lines.extend(list_ended_notes(&ids, state.now_ns));
+    lines
 }
 
 #[cfg(test)]
@@ -130,22 +198,42 @@ mod tests {
 
     #[test]
     fn a_closed_market_is_not_called_stale_or_broken() {
-        assert_eq!(row("AAPL", 17 * HOUR_NS).state_label(NOW), "○ closed");
-        assert_eq!(row("RELIANCE.NS", 4 * HOUR_NS).state_label(NOW), "○ closed");
-        assert_eq!(row("^NSEI", 4 * HOUR_NS).state_label(NOW), "○ closed");
-        let detail = row("AAPL", 17 * HOUR_NS).state_detail(NOW);
+        let extra = ExtraDays::default();
+        assert_eq!(
+            row("AAPL", 17 * HOUR_NS).state_label_with(NOW, &extra),
+            "○ closed"
+        );
+        assert_eq!(
+            row("RELIANCE.NS", 4 * HOUR_NS).state_label_with(NOW, &extra),
+            "○ closed"
+        );
+        assert_eq!(
+            row("^NSEI", 4 * HOUR_NS).state_label_with(NOW, &extra),
+            "○ closed"
+        );
+        let detail = row("AAPL", 17 * HOUR_NS).state_detail_with(NOW, &extra);
         assert_eq!(detail, "AAPL: market closed, last trade 17h ago");
 
         // An open market with a rare trade is not closed, and crypto never is.
         let an_hour_later = NOW + HOUR_NS;
-        assert_eq!(row("AAPL", 0).state_label(an_hour_later), "○ no trade");
-        assert_eq!(row("AAPL", MINUTE_NS).state_label(NOW), "○ polled");
-        assert_eq!(row("BTC-USD", 17 * HOUR_NS).state_label(NOW), "○ polled");
+        assert_eq!(
+            row("AAPL", 0).state_label_with(an_hour_later, &extra),
+            "○ no trade"
+        );
+        assert_eq!(
+            row("AAPL", MINUTE_NS).state_label_with(NOW, &extra),
+            "○ polled"
+        );
+        assert_eq!(
+            row("BTC-USD", 17 * HOUR_NS).state_label_with(NOW, &extra),
+            "○ polled"
+        );
     }
 
     #[test]
     fn a_dollar_fund_in_london_keeps_the_hours_of_london() {
         use stockwise_types::{Qty, QuoteUnit, Tick};
+        let extra = ExtraDays::default();
         let label = |unit: &str, now: i64| {
             let mut row = row("CSPX.L", 0);
             let id: stockwise_types::InstrumentId = "CSPX.L".parse().unwrap();
@@ -158,7 +246,7 @@ mod tests {
                 ask: None,
                 session: SessionState::Regular,
             });
-            row.state_label(now)
+            row.state_label_with(now, &extra)
         };
         // 10:00 and 17:00 in London, where trading ends at 16:30.
         let (open, closed) = (NOW - 258 * MINUTE_NS, NOW + 162 * MINUTE_NS);
@@ -170,32 +258,114 @@ mod tests {
 
     #[test]
     fn the_feed_decides_the_session_when_it_names_one() {
+        let extra = ExtraDays::default();
         let mut row = row("AAPL", MINUTE_NS);
         row.session = SessionState::PreMarket;
-        assert_eq!(row.state_label(NOW), "○ pre-mkt");
+        assert_eq!(row.state_label_with(NOW, &extra), "○ pre-mkt");
         row.session = SessionState::PostMarket;
         row.status = SymbolStatus::Streaming;
-        assert_eq!(row.state_label(NOW), "● after-hrs");
+        assert_eq!(row.state_label_with(NOW, &extra), "● after-hrs");
         row.session = SessionState::Closed;
-        assert_eq!(row.state_label(NOW), "● closed");
+        assert_eq!(row.state_label_with(NOW, &extra), "● closed");
     }
 
     #[test]
     fn every_feed_problem_has_its_own_word() {
+        let extra = ExtraDays::default();
         let mut row = row("BTC-USD", 0);
         row.status = SymbolStatus::Streaming;
-        assert_eq!(row.state_label(NOW), "● live");
+        assert_eq!(row.state_label_with(NOW, &extra), "● live");
         row.status = SymbolStatus::Polling;
         row.stream_error = Some("reset".into());
-        assert_eq!(row.state_label(NOW), "↯ dropped");
+        assert_eq!(row.state_label_with(NOW, &extra), "↯ dropped");
         assert!(
-            row.state_detail(NOW)
+            row.state_detail_with(NOW, &extra)
                 .contains("polling until it is back (reset)")
         );
         row.stale = true;
-        assert_eq!(row.state_label(NOW), "! stale");
+        assert_eq!(row.state_label_with(NOW, &extra), "! stale");
         row.error = Some("HTTP 500".into());
-        assert_eq!(row.state_label(NOW), "✕ failing");
-        assert!(row.state_detail(NOW).contains("HTTP 500"));
+        assert_eq!(row.state_label_with(NOW, &extra), "✕ failing");
+        assert!(row.state_detail_with(NOW, &extra).contains("HTTP 500"));
+    }
+
+    #[test]
+    fn a_known_holiday_is_named_and_a_price_wins_over_it() {
+        let extra = ExtraDays::default();
+        // 26 Jan 2026 05:30 UTC = 11:00 IST (Republic Day on NSE).
+        let republic = 1_769_405_400_000_000_000_i64;
+        let mut infy = row("INFY.NS", 0);
+        // Last trade was on Friday 23 Jan 2026 (66h earlier).
+        infy.price_ts_ns = republic - 66 * HOUR_NS;
+        assert_eq!(infy.state_label_with(republic, &extra), "○ holiday");
+        assert!(
+            infy.state_detail_with(republic, &extra)
+                .contains("Republic Day"),
+            "{}",
+            infy.state_detail_with(republic, &extra)
+        );
+        // A regular price from today wins over the holiday list.
+        infy.price_ts_ns = republic - MINUTE_NS;
+        assert_eq!(infy.state_label_with(republic, &extra), "○ polled");
+        assert!(
+            !infy
+                .state_detail_with(republic, &extra)
+                .contains("Republic Day")
+        );
+    }
+
+    #[test]
+    fn desk_shows_next_holiday_and_list_ended_note() {
+        use crate::{DeskState, WatchGroupState};
+        use stockwise_bus::holidays::{ExtraDay, HolidayScope};
+        use stockwise_types::Currency;
+
+        let groups = vec![WatchGroupState::new(
+            "core",
+            vec!["INFY.NS".parse().unwrap(), "NYSE:IBM".parse().unwrap()],
+        )];
+        let mut state = DeskState::new(groups, Currency::USD, 1000);
+        // 2026-12-27 10:00 UTC
+        state.now_ns = 1_798_365_600_000_000_000;
+        let lines = holiday_lines(&state);
+        assert_eq!(
+            lines,
+            vec!["Next holiday: NSE 26 Jan 2027 Republic Day · NYSE 1 Jan 2027 New Year's Day"]
+        );
+
+        state.holidays = ExtraDays::new(vec![ExtraDay {
+            scope: HolidayScope::Nse,
+            date: stockwise_bus::holidays::NaiveDate::from_ymd_opt(2027, 1, 12).unwrap(),
+            name: "Local test day".into(),
+            session: None,
+        }]);
+        let lines = holiday_lines(&state);
+        assert_eq!(
+            lines,
+            vec!["Next holiday: NSE 12 Jan 2027 Local test day · NYSE 1 Jan 2027 New Year's Day"]
+        );
+
+        // 2028-01-03 12:00 UTC (after last year of built-in list)
+        state.now_ns = 1_830_513_600_000_000_000;
+        state.holidays = ExtraDays::default();
+        let ended = holiday_lines(&state);
+        assert_eq!(ended.len(), 2, "{ended:?}");
+        assert!(ended[0].contains("NSE holiday list ended after 2027"));
+        assert!(ended[1].contains("NYSE holiday list ended after 2027"));
+    }
+
+    #[test]
+    fn special_weekend_session_uses_its_announced_hours() {
+        let extra = ExtraDays::default();
+        // Sunday 1 Feb 2026: Budget session 09:15–15:30 IST = 03:45–10:00 UTC.
+        // 10:00 IST = 04:30 UTC (inside session), with last trade 40 min earlier.
+        let during = 1_769_920_200_000_000_000_i64;
+        let mut infy = row("INFY.NS", 0);
+        infy.price_ts_ns = during - 40 * MINUTE_NS;
+        assert_eq!(infy.state_label_with(during, &extra), "○ no trade");
+        // After close (16:00 IST = 10:30 UTC).
+        let after = 1_769_941_800_000_000_000_i64;
+        infy.price_ts_ns = after - 40 * MINUTE_NS;
+        assert_eq!(infy.state_label_with(after, &extra), "○ closed");
     }
 }

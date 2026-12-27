@@ -13,21 +13,26 @@ mod tell;
 use crate::cli::alerts::Courier;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
-use crate::cli::exchange_time::{hours_known, time_zone};
+use crate::cli::exchange_time::hours_known;
 use crate::cli::history::{DAY_NS, date_range, now_ns};
 use crate::cli::symbol_file::SymbolFile;
 use crate::cli::{OutputFormat, paper, report, run, symbols};
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::DateTime;
+use chrono::{DateTime, Datelike};
 use clap::{ArgGroup, Args, Subcommand};
 pub(super) use for_ai::answer as answer_ai;
 use list::Wanted;
 pub(super) use log::log_path;
 use log::{IS_OTHER_PERIOD, NOT_ASKED, keep, leave_out};
 pub(super) use output::{csv_line, wrapped};
-use prices::{Prices, is_weekend, load};
+use prices::{Prices, load};
 use std::path::PathBuf;
 use std::slice::from_ref;
+use stockwise_bus::holidays::{
+    DayStatus, ExtraDays, closed_holiday, day_status, exchange_date, exchange_tz, is_trading_day,
+    list_ended_notes, session_window_ns,
+};
+use stockwise_bus::hours::session_ns;
 use stockwise_engine::benchmark::market_index;
 use stockwise_engine::{
     Answer, DEFAULT_ORDER_QTY, LogEntry, PriceList, Saved, ShareSignal, SignalLog, StrategyKind,
@@ -119,6 +124,8 @@ pub(super) struct Row {
     pub instead: Option<Instead>,
     /// Whether the market has opened since the last finished day. `None` when its hours are not known.
     pub opened_since: Option<bool>,
+    /// Today's known exchange holiday name, if closed and no regular price exists for today.
+    pub holiday: Option<String>,
     /// What became of the answer in the signal log, or why it was not saved. `None` without an answer.
     pub saved: Option<Result<Saved, &'static str>>,
 }
@@ -270,16 +277,20 @@ async fn checked(
     } = request(cfg, &args, began_ns)?;
     let vault = Vault::open(&paper::vault_dir())?;
     let router = KeylessRouter::new()?.with_backup(Backup::new(vault.root()));
-    let mut rows = check(
+    let mut rows = check_with_holidays(
         &router,
         &vault,
         (&spec, cfg.charges),
+        &cfg.holidays,
         &ids,
         from_ns,
         began_ns,
         &now_ns,
     )
     .await;
+    for note in list_ended_notes(&ids, began_ns) {
+        eprintln!("note: {note}");
+    }
     if let Some(file) = &file {
         name_lines(&mut rows, file);
     }
@@ -335,7 +346,8 @@ fn request(cfg: &WorkspaceConfig, args: &CheckArgs, now_ns: i64) -> Result<Reque
         bail_invalid!("`--from` is in the future");
     }
     Ok(Request {
-        spec: rule(strategy)?,
+        // It is not used, and the answer says so also when it is from the settings.
+        spec: rule(strategy)?.with_max_drawdown(cfg.max_drawdown_pct)?,
         ids,
         file,
         from_ns,
@@ -394,13 +406,15 @@ fn rule(strategy: &str) -> Result<TomlStrategySpec> {
     Ok(spec)
 }
 
-/// Test `spec` on each of `ids` from `from_ns` on, with the days that ended by `now_ns`. A long list
-/// loads for minutes, so `clock` tells the time after that. The rows come in the order in which they
-/// are shown.
-pub(super) async fn check(
+/// Test `spec` on each of `ids` from `from_ns` on, with the days that ended by `now_ns`, accounting
+/// for user-added `[[holidays]]` entries. A long list loads for minutes, so `clock` tells the time
+/// after that. The rows come in the order in which they are shown.
+#[expect(clippy::too_many_arguments)]
+pub(super) async fn check_with_holidays(
     feed: &dyn MarketFeed,
     vault: &Vault,
     (spec, charges): (&TomlStrategySpec, PriceList),
+    extra: &ExtraDays,
     ids: &[InstrumentId],
     from_ns: i64,
     now_ns: i64,
@@ -411,7 +425,7 @@ pub(super) async fn check(
     let loaded_ns = clock();
     let mut rows = Vec::with_capacity(shares.len());
     for (id, loaded) in shares {
-        let (mut unofficial, mut opened, mut instead) = (false, None, None);
+        let (mut unofficial, mut opened, mut instead, mut holiday) = (false, None, None, None);
         let signal = loaded.and_then(|share| {
             let index = market_index(from_ref(&share.id))
                 .and_then(|symbol| indices.get(&(symbol, share.dividends.is_total_return())))
@@ -419,10 +433,20 @@ pub(super) async fn check(
                 .unwrap_or_else(|| Err(report::NO_INDEX.into()));
             unofficial = share.unofficial.is_some();
             instead = share.instead;
-            opened = share
-                .bars
-                .last()
-                .and_then(|last| opened_since(&share.id, last, loaded_ns));
+            opened = share.bars.last().and_then(|last| {
+                opened_since_with(&share.id, last, loaded_ns, extra, share.today_open_ns)
+            });
+            let today = exchange_date(&share.id, loaded_ns);
+            let has_today_bar = share
+                .today_open_ns
+                .is_some_and(|open_ts_ns| exchange_date(&share.id, open_ts_ns) == today)
+                || share
+                    .bars
+                    .last()
+                    .is_some_and(|last| exchange_date(&share.id, last.open_ts_ns) == today);
+            if !has_today_bar {
+                holiday = closed_holiday(&share.id, today, extra);
+            }
             test_share(
                 spec,
                 &share.id,
@@ -439,6 +463,7 @@ pub(super) async fn check(
             unofficial,
             instead,
             opened_since: opened,
+            holiday,
             saved: None,
         });
     }
@@ -448,15 +473,35 @@ pub(super) async fn check(
 
 /// Whether the market of `id` has opened since its bar `last`, so that the next open is gone. `None`
 /// when its hours are not known.
+#[cfg(test)]
 fn opened_since(id: &InstrumentId, last: &Bar, now_ns: i64) -> Option<bool> {
+    opened_since_with(id, last, now_ns, &ExtraDays::default(), None)
+}
+
+fn opened_since_with(
+    id: &InstrumentId,
+    last: &Bar,
+    now_ns: i64,
+    extra: &ExtraDays,
+    today_open_ns: Option<i64>,
+) -> Option<bool> {
     if !hours_known(id) {
         return None;
     }
+    let tz = exchange_tz(id);
     let local = |ts_ns| {
         let utc = DateTime::from_timestamp_nanos(ts_ns);
-        time_zone(id).local_at(utc).naive_local()
+        tz.local_at(utc).naive_local()
     };
     let (open, now) = (local(last.open_ts_ns), local(now_ns));
+    // A regular price from the source after `last`'s day proves the market opened, even if the
+    // day is on the holiday list.
+    if let Some(today_open) = today_open_ns
+        && today_open <= now_ns
+        && exchange_date(id, today_open) > open.date()
+    {
+        return Some(true);
+    }
     let mut first = open.date() + chrono::Days::new(1);
     // `load` refuses a share that lacks a trading day of its index, so a weekday that is over and
     // has no bar was a holiday.
@@ -465,7 +510,21 @@ fn opened_since(id: &InstrumentId, last: &Bar, now_ns: i64) -> Option<bool> {
     }
     let next = first
         .iter_days()
-        .find(|day| id.is_crypto_pair() || !is_weekend(*day))?;
+        .find(|day| is_trading_day(id, *day, extra))?;
+    if matches!(
+        day_status(id, next, extra),
+        DayStatus::SpecialSession { .. }
+    ) {
+        let window = session_window_ns(id, next, extra)?;
+        return Some(window.start <= now_ns);
+    }
+    if matches!(
+        day_status(id, open.date(), extra),
+        DayStatus::SpecialSession { .. }
+    ) && let Some(window) = session_ns(id, i64::from(next.num_days_from_ce() - 719_163))
+    {
+        return Some(window.start <= now_ns);
+    }
     Some(next.and_time(open.time()) <= now)
 }
 

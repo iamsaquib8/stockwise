@@ -23,8 +23,14 @@ pub(super) struct Saved {
 }
 
 impl Saved {
-    /// Add a trade. Charges that its file does not name are estimated from `list`.
-    pub(super) fn add(&mut self, trade: &Trade, list: PriceList) -> Result<()> {
+    /// Start a new broker's trades so depository charges are never shared across two brokers.
+    pub(super) fn next_broker(&mut self) {
+        self.at_zerodha.clear();
+    }
+
+    /// Add a trade. Charges that its file does not name are estimated from `list`, or left unknown.
+    /// Returns whether `list` was used to estimate charges.
+    pub(super) fn add(&mut self, trade: &Trade, list: Option<PriceList>) -> Result<bool> {
         /// Far above any real trade, and far below where the arithmetic ends.
         const LARGEST: Decimal = dec!(1_000_000_000_000);
         let usable = trade.quantity > Decimal::ZERO
@@ -44,11 +50,13 @@ impl Saved {
                 trade.currency
             );
             self.leave_out(trade.date, plain_name(&instrument), why);
-            return Ok(());
+            return Ok(false);
         }
-        let charge = match trade.charges {
-            Some(known) => Charge::Known(known),
-            None => {
+        let mut estimated = false;
+        let charge = match (trade.charges, list) {
+            (Some(known), _) => Charge::Known(known),
+            (None, Some(list)) => {
+                estimated = true;
                 let noon = trade.date.and_time(NOON_IN_INDIA).and_utc();
                 let noon_ns = noon.timestamp_nanos_opt().unwrap_or(i64::MAX);
                 let delivery = list.for_instrument(&instrument).at(noon_ns);
@@ -66,6 +74,7 @@ impl Saved {
                     charges(trade.value)
                 })
             }
+            (None, None) => Charge::Unknown,
         };
         self.trades.push(DatedTrade {
             instrument,
@@ -75,7 +84,7 @@ impl Saved {
             value: trade.value,
             charge,
         });
-        Ok(())
+        Ok(estimated)
     }
 
     fn leave_out(&mut self, day: NaiveDate, share: String, why: String) {
@@ -112,7 +121,7 @@ mod tests {
                 charges: None,
             };
             let mut saved = Saved::default();
-            saved.add(&trade, list).unwrap();
+            saved.add(&trade, Some(list)).unwrap();
             match saved.trades[0].charge {
                 Charge::Estimated(charge) => charge,
                 ref other => panic!("{other:?}"),

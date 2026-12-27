@@ -3,6 +3,7 @@
 //! `run --once` keeps what it needs for the next start. The paper account itself has the orders and fills.
 
 use crate::cli::error::bail_rejected;
+use crate::cli::run_log;
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use stockwise_types::{InstrumentId, private_fs};
+use stockwise_venues::waiting;
 
 /// Everything known of one strategy.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -198,16 +200,10 @@ impl Days {
         )
     }
 
-    /// The names by which [`strategy_of`](stockwise_venues::waiting::strategy_of) tells an order of `strategy`: its own, and
-    /// the one with `-stop` when there is such a strategy here too.
-    pub(super) fn names(&self, strategy: &str) -> BTreeSet<String> {
-        let stop = format!("{strategy}-stop");
-        let file = self
-            .file
-            .with_file_name(format!("{}.json", file_name(stop.trim())));
-        let mut names = BTreeSet::from([strategy.to_string()]);
-        names.extend(file.exists().then_some(stop));
-        names
+    /// See [`is_order_of`].
+    pub(super) fn is_order_of(&self, strategy: &str, id: &str) -> bool {
+        let dir = self.file.parent();
+        dir.is_some_and(|dir| is_order_of(dir, strategy, id))
     }
 
     /// Keep `run --once` away while `run` is on. `None` while one is at work.
@@ -275,6 +271,36 @@ impl Days {
             let share = saved.shares.entry(key(id)).or_default();
             share.decided(open_ns, last_order);
         })
+    }
+}
+
+/// Whether `strategy` placed the order `id` in a `run` of the account whose days are in `dir`. A stop of `each` and an
+/// order of `each-stop` have the same form: the notes of the start in the id say who was on. When they are gone, it is an
+/// order of `each-stop` if there is such a strategy here.
+pub(super) fn is_order_of(dir: &Path, strategy: &str, id: &str) -> bool {
+    let stop = format!("{strategy}-stop");
+    let both = BTreeSet::from([strategy.to_string(), stop.clone()]);
+    // The whole name: `each-stop-stop-1` is an order of neither.
+    let name = waiting::strategy_order_id(id).and_then(|id| Some(id.rsplit_once('-')?.0));
+    let known =
+        waiting::strategy_of(id, &both).filter(|_| name.is_some_and(|name| both.contains(name)));
+    let Some(name) = known else {
+        return false;
+    };
+    if !name.ends_with("-stop") {
+        return true;
+    }
+    let started_ns = id.strip_prefix("run-").and_then(|id| id.split('-').next());
+    let who = started_ns.and_then(|ns| run_log::strategy_at(&run_log::dir_beside(dir), ns));
+    match who {
+        Some(who) => who == strategy,
+        // Whether a strategy with this name has decided on days of this account.
+        None => {
+            name == strategy
+                || !dir
+                    .join(format!("{}.json", file_name(stop.trim())))
+                    .exists()
+        }
     }
 }
 
@@ -376,6 +402,21 @@ impl Renaming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without any notes and files.
+    #[test]
+    fn an_order_of_a_third_strategy_belongs_to_neither() {
+        let dir = Path::new("nowhere/run-days");
+        for (id, each, stop) in [
+            ("run-1-each-1", true, false),
+            ("run-1-each-stop-1", true, true),
+            ("run-1-each-stop-stop-1", false, true),
+            ("run-1-each-stop-stop-stop-1", false, false),
+        ] {
+            assert_eq!(is_order_of(dir, "each", id), each, "{id}");
+            assert_eq!(is_order_of(dir, "each-stop", id), stop, "{id}");
+        }
+    }
 
     #[test]
     fn names_of_strategies_do_not_meet_in_one_file() {

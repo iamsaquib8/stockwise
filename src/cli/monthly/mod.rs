@@ -5,14 +5,17 @@ mod paper_side;
 mod text;
 mod watch;
 
+use super::account::{self, Account};
+use super::config::WorkspaceConfig;
 use super::error::{CliError, bail_invalid};
 use super::returns::show::{self, long_day};
-use super::{OutputFormat, history, holdings, paper, returns};
+use super::{OutputFormat, history, holdings, returns};
 use anyhow::{Context, Result};
 use chrono::{Datelike, Months, NaiveDate};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use stockwise_engine::PriceList;
 use stockwise_engine::benchmark::display_money;
 use stockwise_engine::returns::Returns;
 use stockwise_engine::verdict::Verdict;
@@ -78,6 +81,27 @@ enum Saved {
 }
 
 impl Part {
+    /// Say in which paper account it is.
+    fn of_account(&mut self, account: &Account) {
+        self.title = match &account.name {
+            Some(name) => format!("{}, account {name}", self.title),
+            None => format!("{}, usual account", self.title),
+        };
+        self.json["account"] = json!(account.id());
+        // What to do about an account that cannot be read has to be done there.
+        if let (Some(name), Some(said)) = (&account.name, &mut self.empty) {
+            let update = "`stockwise order positions`";
+            *said = said.replace(
+                update,
+                &format!("`stockwise order positions --account {name}`"),
+            );
+            self.json["note"] = json!(said);
+        }
+        self.about.push(
+            "Each paper account is judged alone, with its own money. They are never added together.".into(),
+        );
+    }
+
     /// One without numbers.
     fn empty(kind: Kind, title: String, said: String) -> Self {
         let money = if kind == Kind::Real { "real" } else { "paper" };
@@ -201,8 +225,9 @@ async fn real_part(
     month: NaiveDate,
     end: Option<NaiveDate>,
     now_ns: i64,
+    settings_charges: Option<PriceList>,
 ) -> Result<(Part, bool)> {
-    let report = match returns::report(feed, folder, end, now_ns).await {
+    let report = match returns::report(feed, folder, end, now_ns, settings_charges).await {
         Ok(report) => report,
         Err(error) if error.downcast_ref::<CliError>().is_some() => {
             let part = Part::empty(Kind::Real, REAL.into(), format!("{error}."));
@@ -271,12 +296,16 @@ fn add(
     }
 }
 
+/// A paper account and what is in it. Without a name when there is only the usual one.
+pub(super) type Paper<'a> = (Option<&'a Account>, &'a Result<PaperFacts>);
+
 pub(super) async fn build(
     feed: &dyn MarketFeed,
     holdings: &Path,
-    paper: &Result<PaperFacts>,
+    papers: &[Paper<'_>],
     month: NaiveDate,
     now_ns: i64,
+    settings_charges: Option<PriceList>,
 ) -> Result<Report> {
     let next = month.checked_add_months(Months::new(1));
     let last = next.and_then(|d| d.pred_opt()).context("no such month")?;
@@ -284,28 +313,35 @@ pub(super) async fn build(
     let end = Some(last).filter(|last| *last < watch::day_of(now_ns));
     let mut down = None;
     let mut parts = Vec::new();
-    let real = real_part(feed, holdings, month, end, now_ns).await;
+    let real = real_part(feed, holdings, month, end, now_ns, settings_charges).await;
     let real = real.map(|(part, outage)| (vec![part], outage));
     let mut outage = add(&mut parts, real, (Kind::Real, REAL), &mut down)?;
     let none = |said: String| Part::empty(Kind::Paper, PAPER.into(), said);
-    match paper {
-        Err(error) => {
-            outage = true;
-            parts.push(none(format!(
-                "The paper account cannot be read: {error:#}."
-            )));
-        }
-        Ok(facts) => {
-            let before = parts.len();
-            let strategies = paper_side::parts(feed, facts, month, end, now_ns).await;
-            outage |= add(&mut parts, strategies, (Kind::Paper, PAPER), &mut down)?;
-            if parts.len() == before {
-                parts.push(none(
-                    "No strategy had begun by then. `stockwise run` starts one with paper money."
-                        .into(),
-                ));
+    let before = parts.len();
+    for (account, paper) in papers {
+        let first = parts.len();
+        match paper {
+            Err(error) => {
+                outage = true;
+                parts.push(none(format!(
+                    "The paper account cannot be read: {error:#}."
+                )));
+            }
+            Ok(facts) => {
+                let strategies = paper_side::parts(feed, facts, month, end, now_ns).await;
+                outage |= add(&mut parts, strategies, (Kind::Paper, PAPER), &mut down)?;
             }
         }
+        if let Some(account) = account {
+            for part in &mut parts[first..] {
+                part.of_account(account);
+            }
+        }
+    }
+    if parts.len() == before {
+        parts.push(none(
+            "No strategy had begun by then. `stockwise run` starts one with paper money.".into(),
+        ));
     }
     // With numbers on one side the page is worth having. With none, the failure is the answer.
     if let Some(error) = down.filter(|_| parts.iter().all(|p| p.empty.is_some())) {
@@ -358,9 +394,11 @@ fn json(report: &Report) -> Value {
     })
 }
 
-/// Save the page in `folder`, readable only by the user. One that misses something does not replace one that did not.
-fn save(report: &Report, folder: &Path) -> Result<Saved> {
-    let path = folder.join(format!("{}.html", report.month.format("%Y-%m")));
+/// Save the page in `folder`, readable only by the user. One that misses something does not replace one that did not,
+/// and one about a single paper account, `only`, has a name of its own.
+fn save(report: &Report, folder: &Path, only: Option<&str>) -> Result<Saved> {
+    let only = only.map(|name| format!("-{name}")).unwrap_or_default();
+    let path = folder.join(format!("{}{only}.html", report.month.format("%Y-%m")));
     let good = || std::fs::read_to_string(&path).is_ok_and(|old| !old.contains(page::INCOMPLETE));
     if report.outage && good() {
         return Ok(Saved::Kept(path));
@@ -374,22 +412,36 @@ fn save(report: &Report, folder: &Path) -> Result<Saved> {
 }
 
 /// `stockwise report`.
-pub(super) async fn run(typed: Option<&str>, open: bool, format: OutputFormat) -> Result<()> {
+pub(super) async fn run(
+    typed: Option<&str>,
+    open: bool,
+    cfg: &WorkspaceConfig,
+    format: OutputFormat,
+) -> Result<()> {
     if format == OutputFormat::Csv {
         bail_invalid!("`report` has no CSV output; use `--json`");
     }
     let now_ns = history::now_ns();
     let month = month(typed, watch::day_of(now_ns))?;
-    let account = paper::db_path();
-    let facts = paper_side::read(&account);
+    let several = account::all()?.len() > 1;
+    let accounts = account::shown()?;
+    let facts: Vec<_> = accounts.iter().map(|a| paper_side::read(&a.path)).collect();
+    let named = accounts.iter().map(|a| several.then_some(a));
+    let papers: Vec<Paper<'_>> = named.zip(&facts).collect();
     let feed = KeylessRouter::new().context("failed to initialize the price feed")?;
-    let report = build(&feed, &holdings::folder()?, &facts, month, now_ns).await?;
+    let charges = returns::named_price_list(cfg.charges);
+    let folder = holdings::folder()?;
+    let report = build(&feed, &folder, &papers, month, now_ns, charges).await?;
     if format == OutputFormat::Json {
         println!("{}", serde_json::to_string_pretty(&json(&report))?);
         return Ok(());
     }
     print!("{}", text::text(&report));
-    let page = match save(&report, &account.with_file_name("reports"))? {
+    let page = match save(
+        &report,
+        &account::shared("reports"),
+        account::label().filter(|_| account::is_named()).as_deref(),
+    )? {
         Saved::Written(page) => {
             println!("\nPage: {}", page.display());
             page

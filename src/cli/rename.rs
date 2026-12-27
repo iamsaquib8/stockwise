@@ -5,11 +5,12 @@
 //! which there is no price any more. Nobody publishes a list of new symbols that StockWise may read, so the
 //! user names both, sees what would change, and agrees.
 
+use crate::cli::account::{self, Account};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, bail_invalid, bail_rejected};
 use crate::cli::run_days::{self, Renaming};
 use crate::cli::{OutputFormat, holdings, own, paper, run_log, symbols};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use std::path::Path;
 use stockwise_engine::{PaperBackplane, price_jumped};
@@ -23,10 +24,14 @@ const STILL_ON_NS: i64 = 20 * 60 * 1_000_000_000;
 
 /// Where everything is kept.
 struct Places<'a> {
-    paper: &'a Path,
+    /// Every paper account: a share has its new symbol in all of them.
+    papers: &'a [Account],
     holdings: &'a Path,
     vault: &'a Path,
 }
+
+/// What is booked in one account, and the last price known there.
+type InPaper = (Option<String>, Option<Price>);
 
 /// What is there under the old symbol.
 #[derive(Debug, Serialize)]
@@ -108,11 +113,11 @@ fn ensure_same_money(
 ///
 /// An error when it cannot be the same share as `new`, which the feed names `quoted`.
 fn in_paper(
-    path: &Path,
+    paper: &Account,
     [old, new]: [&InstrumentId; 2],
     quoted: &InstrumentId,
-) -> Result<(Option<String>, Option<Price>)> {
-    let Some(account) = PaperBackplane::look(path)? else {
+) -> Result<InPaper> {
+    let Some(account) = PaperBackplane::look(&paper.path)? else {
         return Ok((None, None));
     };
     let fills = &account.ledger().fills;
@@ -125,13 +130,32 @@ fn in_paper(
     account.check_rename(old, new)?;
     ensure_same_money(&account, old, quoted)?;
     let held = account.ledger().position(old).map(|p| p.net_qty());
+    let own = paper.name.as_ref().map(|name| format!(" {name}"));
     let text = format!(
-        "paper account: {} held, {fills} fill(s), {orders} waiting order(s)",
+        "paper account{}: {} held, {fills} fill(s), {orders} waiting order(s)",
+        own.unwrap_or_default(),
         held.unwrap_or_default().normalize()
     );
     let check = account.split_check_of(old)?;
     let last = check.and_then(|c| c.seen.max_by_time(c.looked));
     Ok((Some(text), last))
+}
+
+/// [`in_paper`] for every account.
+fn in_papers(
+    papers: &[Account],
+    symbols: [&InstrumentId; 2],
+    quoted: &InstrumentId,
+) -> Result<Vec<InPaper>> {
+    let each = papers.iter().map(|paper| {
+        let found = in_paper(paper, symbols, quoted);
+        // The usual one alone needs no name.
+        match &paper.name {
+            Some(_) => found.with_context(|| paper.text()),
+            None => found,
+        }
+    });
+    each.collect()
 }
 
 trait Newer {
@@ -146,11 +170,47 @@ impl Newer for Option<(Price, i64)> {
     }
 }
 
+/// [`change`] for one account after the other. When one fails, those before it are done, and the same command does the
+/// rest.
+fn change_all(
+    places: &Places<'_>,
+    held: &[Renaming],
+    symbols: [&InstrumentId; 2],
+    booked: &[InPaper],
+    now_ns: i64,
+) -> Result<()> {
+    let mut done: Vec<&str> = Vec::new();
+    for ((paper, held), (own, _)) in places.papers.iter().zip(held).zip(booked) {
+        let changed = change(
+            &paper.path,
+            places.holdings,
+            held,
+            symbols,
+            own.is_some(),
+            now_ns,
+        );
+        if let Err(why) = changed {
+            return Err(if done.is_empty() {
+                why
+            } else {
+                why.context(format!(
+                    "the share is renamed in the paper accounts {} and not yet in {}; run the same command again",
+                    done.join(", "),
+                    paper.id()
+                ))
+            });
+        }
+        done.push(paper.id());
+    }
+    Ok(())
+}
+
 /// Change every place. A refusal of the account comes before anything is changed. When a file cannot be
 /// written after that, the account stays as it was, and the same command does the rest: each step can be done
 /// twice. Nothing is put back, because another program may have written the same file since.
 fn change(
-    places: &Places<'_>,
+    paper: &Path,
+    holdings: &Path,
     held: &Renaming,
     [old, new]: [&InstrumentId; 2],
     in_account: bool,
@@ -160,9 +220,9 @@ fn change(
     // The note last: `compare` and `report` go by it, also when the rest was not done.
     let mut files = || -> Result<()> {
         held.rename([old, new])?;
-        holdings::rename(places.holdings, old, new)?;
+        holdings::rename(holdings, old, new)?;
         noted = Some(run_log::note_rename(
-            &run_log::dir_beside(places.paper),
+            &run_log::dir_beside(paper),
             old,
             new,
             now_ns,
@@ -180,7 +240,7 @@ fn change(
         return files().map_err(again);
     }
     let mut failed = None;
-    let renamed = PaperBackplane::open(places.paper)?.rename_with(old, new, || {
+    let renamed = PaperBackplane::open(paper)?.rename_with(old, new, || {
         files().map_err(|e| {
             let text = format!("{e:#}");
             failed = Some(e);
@@ -242,24 +302,27 @@ async fn rename(
     }
     // Before a mistyped symbol gets a holding.
     let quote = symbols::suggest(new, feed.fetch_quote(new).await).await?;
-    let (paper, last) = in_paper(places.paper, [old, new], &quote.instrument)?;
+    let papers = in_papers(places.papers, [old, new], &quote.instrument)?;
     let imported = holdings::booked(places.holdings, old, new)?;
     let mut found = Found {
         old: name(old),
         new: name(new),
-        booked: paper
+        booked: papers
             .iter()
-            .cloned()
+            .filter_map(|(booked, _)| booked.clone())
             .chain(imported.iter().cloned())
             .collect(),
         notes: Vec::new(),
         renamed: false,
     };
     if found.booked.is_empty() {
-        let history = run_log::dir_beside(places.paper);
         let is_saved =
             places.vault.exists() && first_saved(&Vault::open(places.vault)?, old)?.is_some();
-        if !is_saved || !run_log::was_renamed(&history, old, new)? {
+        let mut was_renamed = false;
+        for paper in places.papers {
+            was_renamed |= run_log::was_renamed(&run_log::dir_beside(&paper.path), old, new)?;
+        }
+        if !is_saved || !was_renamed {
             bail_invalid!(
                 "nothing in the paper account or your imported holdings is under {}",
                 found.old
@@ -277,10 +340,12 @@ async fn rename(
         }
         return Ok(found);
     }
-    let days = run_days::dir_beside(places.paper);
-    ensure_no_run(places.paper, [old, new])?;
-    if let Err(share) = Renaming::hold(&days, [old, new], false)? {
-        return Err(still_on(&share));
+    for paper in places.papers {
+        ensure_no_run(&paper.path, [old, new])?;
+        let days = run_days::dir_beside(&paper.path);
+        if let Err(share) = Renaming::hold(&days, [old, new], false)? {
+            return Err(still_on(&share));
+        }
     }
     if feed.fetch_quote(old).await.is_ok() {
         found.notes.push(format!(
@@ -289,7 +354,8 @@ async fn rename(
             found.old
         ));
     }
-    if let Some(last) = last.filter(|last| price_jumped(*last, quote.last)) {
+    let mut last = papers.iter().filter_map(|(_, last)| *last);
+    if let Some(last) = last.find(|last| price_jumped(*last, quote.last)) {
         found.notes.push(format!(
             "the last price known of {} is {last}, and {} is at {} now. After a split that is right; \
              without one they may be two companies",
@@ -319,22 +385,29 @@ async fn rename(
         return Ok(found);
     }
     // Kept until all is renamed, so that no `run` begins in between.
-    let held = match Renaming::hold(&days, [old, new], true)? {
-        Ok(held) => held,
-        Err(share) => return Err(still_on(&share)),
-    };
+    let mut held = Vec::new();
+    for paper in places.papers {
+        match Renaming::hold(&run_days::dir_beside(&paper.path), [old, new], true)? {
+            Ok(own) => held.push(own),
+            Err(share) => return Err(still_on(&share)),
+        }
+    }
     // The answer can take a while, and it was about what was shown.
-    ensure_no_run(places.paper, [old, new])?;
-    if in_paper(places.paper, [old, new], &quote.instrument)?.0 != paper
-        || holdings::booked(places.holdings, old, new)? != imported
-    {
+    for paper in places.papers {
+        ensure_no_run(&paper.path, [old, new])?;
+    }
+    let texts = |papers: &[InPaper]| -> Vec<Option<String>> {
+        papers.iter().map(|(booked, _)| booked.clone()).collect()
+    };
+    let now = in_papers(places.papers, [old, new], &quote.instrument)?;
+    if texts(&now) != texts(&papers) || holdings::booked(places.holdings, old, new)? != imported {
         bail_rejected!(
             "what is booked under {} changed while this waited, so nothing was renamed; run the command again",
             found.old
         );
     }
     // The time of now: a `run` can have started and ended while the question waited.
-    change(places, &held, [old, new], paper.is_some(), now_ns())?;
+    change_all(places, &held, [old, new], &papers, now_ns())?;
     found.renamed = true;
     // From here on the rename is done, whatever happens to the saved prices.
     match set_aside(feed, places.vault, [old, new]).await {
@@ -411,7 +484,7 @@ pub(super) async fn run(
 ) -> Result<()> {
     let (old, new) = (symbols::parse(old)?, symbols::parse(new)?);
     let places = Places {
-        paper: &paper::db_path(),
+        papers: &account::all()?,
         holdings: &holdings::folder()?,
         vault: &paper::vault_dir(),
     };

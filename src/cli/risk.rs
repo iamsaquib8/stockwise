@@ -1,5 +1,6 @@
 //! The `[risk]` limits as the settings file has them now, for programs that keep running.
 
+use super::account;
 use super::config::{ConfigError, WorkspaceConfig};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -135,15 +136,40 @@ impl RiskSource {
 
 /// The text of the settings file, the names of the limits it sets, and all limits.
 fn read(path: &Path) -> Result<(String, BTreeSet<String>, RiskLimits), ConfigError> {
+    read_for(path, account::current().name.as_deref())
+}
+
+/// [`read`] for the paper account `account`.
+fn read_for(
+    path: &Path,
+    account: Option<&str>,
+) -> Result<(String, BTreeSet<String>, RiskLimits), ConfigError> {
     let text = std::fs::read_to_string(path)?;
-    let limits = WorkspaceConfig::load_from_str(&text)?.risk;
-    let table: toml::Table = toml::from_str(&text)?;
-    let mut said = BTreeSet::new();
-    if let Some(risk) = table.get("risk").and_then(toml::Value::as_table) {
-        said.insert("[risk]".to_string());
-        said.extend(risk.keys().map(|key| format!("`{key}` in [risk]")));
-    }
+    let limits = WorkspaceConfig::load_from_str(&text)?
+        .in_account(account)
+        .risk;
+    let said = said_in(&toml::from_str(&text)?, account);
     Ok((text, said, limits))
+}
+
+/// The names of the limits that the settings set for `account`.
+fn said_in(settings: &toml::Table, account: Option<&str>) -> BTreeSet<String> {
+    let mut said = BTreeSet::new();
+    let mut read = |table: Option<&toml::Value>, name: &str| {
+        if let Some(risk) = table.and_then(toml::Value::as_table) {
+            said.insert(name.to_string());
+            said.extend(risk.keys().map(|key| format!("`{key}` in {name}")));
+        }
+    };
+    read(settings.get("risk"), "[risk]");
+    if let Some(account) = account {
+        let own = settings.get("accounts").and_then(|all| all.get(account));
+        read(
+            own.and_then(|own| own.get("risk")),
+            &format!("[accounts.{account}.risk]"),
+        );
+    }
+    said
 }
 
 /// Whether nobody has written to the file for a moment and it still says `text`, seen `since`.
@@ -189,6 +215,29 @@ fn stricter(a: &RiskLimits, b: &RiskLimits) -> RiskLimits {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    /// So that a limit of an account which is gone from the file is missed as one under `[risk]` is.
+    #[test]
+    fn the_limits_of_an_account_are_read_with_the_common_ones() {
+        let file =
+            std::env::temp_dir().join(format!("stockwise-risk-own-{}.toml", std::process::id()));
+        let text =
+            "[risk]\nmax_daily_loss = \"900\"\n[accounts.a.risk]\nmax_order_notional = \"70\"\n";
+        std::fs::write(&file, text).unwrap();
+        let (_, said, limits) = read_for(&file, None).unwrap();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(limits.max_daily_loss, dec!(900));
+        assert_ne!(limits.max_order_notional, dec!(70));
+        let (_, said, limits) = read_for(&file, Some("a")).unwrap();
+        assert!(
+            said.contains("`max_order_notional` in [accounts.a.risk]"),
+            "{said:?}"
+        );
+        assert!(said.contains("`max_daily_loss` in [risk]"), "{said:?}");
+        assert_eq!(limits.max_daily_loss, dec!(900));
+        assert_eq!(limits.max_order_notional, dec!(70));
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn a_change_of_the_file_counts_at_once_and_a_broken_file_is_an_error() {

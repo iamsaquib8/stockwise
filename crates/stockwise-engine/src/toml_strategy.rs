@@ -8,6 +8,7 @@ use crate::calendar::BarSize;
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
+use crate::loss_limit::{LossLimit, LossLimited, parse_max_drawdown};
 use crate::rebalance::{self, Every, RebalanceStrategy, Weights};
 use crate::replay::ReplayConfig;
 use crate::room::RoomStrategy;
@@ -103,6 +104,9 @@ pub struct TomlStrategySpec {
     pub take_profit_pct: Option<String>,
     /// Exit after a position was held for this many bars. The bar it was opened on counts.
     pub exit_after_bars: Option<usize>,
+    /// Buy no more once the strategy's money is this many percent below its highest value at a close, as an exact
+    /// decimal string (`"15"` means 15%). It still sells.
+    pub max_drawdown_pct: Option<String>,
     /// Open no new position for the signals of this many bars after an exit. The bar of the exit counts.
     pub wait_after_exit: Option<usize>,
     /// Hold at most this many symbols at once. When more of them give a signal on one bar, `rank_by` decides,
@@ -170,6 +174,7 @@ impl TomlStrategySpec {
             stop_loss_pct: None,
             take_profit_pct: None,
             exit_after_bars: None,
+            max_drawdown_pct: None,
             wait_after_exit: None,
             max_positions: None,
             every: None,
@@ -771,20 +776,23 @@ impl TomlStrategySpec {
         with_hash(format!("{kind} {params}"))
     }
 
-    /// [`Self::signal_settings`] for a test on several symbols: another `max_positions` makes another choice of them.
+    /// [`Self::signal_settings`] with what a signal of one share leaves out: `max_positions`, which chooses between
+    /// symbols, and `max_drawdown_pct`, which looks at the money.
     #[must_use]
     pub fn test_settings(&self) -> (String, String) {
-        let settings = self.signal_settings();
-        let Some(max) = self.max_positions else {
-            return settings;
-        };
-        let rank = self.rank_by.as_deref().unwrap_or("none");
-        let rank: Vec<&str> = rank.split_whitespace().collect();
-        with_hash(format!(
-            "{} max_positions={max} rank_by={}",
-            settings.0,
-            rank.join(" ")
-        ))
+        let (mut settings, _) = self.signal_settings();
+        if let Some(max) = self.max_positions {
+            let rank = self.rank_by.as_deref().unwrap_or("none");
+            let rank: Vec<&str> = rank.split_whitespace().collect();
+            settings.push_str(&format!(" max_positions={max} rank_by={}", rank.join(" ")));
+        }
+        if let Some(raw) = &self.max_drawdown_pct {
+            // "15" and "15.0" are the same limit.
+            let pct = parse_max_drawdown(raw);
+            let pct = pct.map_or_else(|_| raw.trim().into(), |pct| pct.normalize().to_string());
+            settings.push_str(&format!(" max_drawdown_pct={pct}"));
+        }
+        with_hash(settings)
     }
 
     /// Bars needed before the strategy can emit its first signal.
@@ -887,8 +895,35 @@ impl TomlStrategySpec {
         Ok(strategy)
     }
 
+    /// The limit of `max_drawdown_pct`.
+    pub fn max_drawdown(&self) -> Result<Option<Decimal>, EngineError> {
+        let raw = self.max_drawdown_pct.as_deref();
+        raw.map(parse_max_drawdown).transpose()
+    }
+
+    /// The strategy with the stricter one of its own limit and `other`, such as the one in the settings.
+    pub fn with_max_drawdown(mut self, other: Option<Decimal>) -> Result<Self, EngineError> {
+        let own = self.max_drawdown()?;
+        if let Some(other) = other
+            && own.is_none_or(|own| other < own)
+        {
+            self.max_drawdown_pct = Some(other.normalize().to_string());
+        }
+        Ok(self)
+    }
+
     /// Validate and instantiate this declarative spec as a boxed [`Strategy`].
     pub fn build(self) -> Result<Box<dyn Strategy>, EngineError> {
+        let pct = self.max_drawdown()?;
+        let basket = self.kind == StrategyKind::Rebalance;
+        let strategy = self.build_unlimited()?;
+        Ok(match pct {
+            Some(pct) => Box::new(LossLimited::new(strategy, LossLimit { pct, basket })),
+            None => strategy,
+        })
+    }
+
+    fn build_unlimited(self) -> Result<Box<dyn Strategy>, EngineError> {
         let trimmed_name = self.name.trim();
         if trimmed_name.is_empty() {
             return Err(EngineError::InvalidStrategySpec(
@@ -1148,6 +1183,7 @@ mod tests {
             take_profit_pct: _,
             wait_after_exit: _,
             max_positions: _,
+            max_drawdown_pct: _,
             every: _,
             drift: _,
             weights: _,
@@ -1283,10 +1319,13 @@ mod tests {
             let [one, other] = [one, other].map(|body| settings(&format!("name='t'\n{body}")));
             assert_ne!(one.1, other.1, "`{field}` is not in {}", other.0);
         }
-        // These choose between symbols, so they count in the list of backtests, and not for a signal of one share.
+        // They count in the list of backtests, and not for a signal, which looks at one share and at no money.
         for (one, other) in [
             ("", "max_positions=2"),
             ("max_positions=2", "max_positions=3"),
+            ("", "max_drawdown_pct='15'"),
+            ("max_drawdown_pct='15'", "max_drawdown_pct='14'"),
+            ("max_positions=2", "max_positions=2\nmax_drawdown_pct='15'"),
             ("max_positions=2", "max_positions=2\nrank_by='return(126)'"),
             (
                 "max_positions=2\nrank_by='return(126)'",
@@ -1302,6 +1341,11 @@ mod tests {
                 assert_ne!(one.test_settings().1, other.test_settings().1, "{other:?}");
             }
         }
+        let limited = |pct: &str| {
+            let text = format!("name='t'\norder_qty='1'\n{rules}\nmax_drawdown_pct='{pct}'");
+            TomlStrategySpec::from_toml(&text).unwrap().test_settings()
+        };
+        assert_eq!(limited("15"), limited(" 15.0 "));
         // Without them there is one kind of settings.
         let plain =
             TomlStrategySpec::from_toml(&format!("name='t'\norder_qty='1'\n{rules}")).unwrap();

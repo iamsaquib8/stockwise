@@ -1,6 +1,6 @@
 //! The latest backtest, kept for the dashboard.
 
-use super::paper;
+use super::account;
 use super::report::{self, BacktestOutput, Run};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -13,7 +13,7 @@ use stockwise_venues::backup::NOT_KEPT;
 const MAX_POINTS: usize = 200;
 
 pub(super) fn path() -> PathBuf {
-    paper::db_path().with_file_name("last-backtest.json")
+    account::shared("last-backtest.json")
 }
 
 /// Keep `output` for later. A backtest must not fail because of this, so a problem is a warning. One with

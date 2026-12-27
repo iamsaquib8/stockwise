@@ -97,3 +97,31 @@ fn a_test_without_results_is_listed_and_shows_none() {
         assert!(row["tests"][0][key].is_null(), "{key}: {row}");
     }
 }
+
+#[test]
+fn a_test_says_whether_orders_filled_at_a_price_limit() {
+    let with = |symbol: &str, model: FillModel| {
+        let mut one = test("x");
+        one.symbols = vec![symbol.into()];
+        one.fill_model = model;
+        let row = json(&[&one])["tests"][0]["price_limits"].clone();
+        let shown = text(vec![one], false, true);
+        (row, shown.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    let (on, off) = (
+        FillModel::default(),
+        FillModel::default().with_price_limits(false),
+    );
+    let told = "fills on days locked at a price limit too";
+    for (symbol, model, row, is_told) in [
+        ("AUTO:TINY.NS", on, json!(true), false),
+        ("AUTO:TINY.NS", off, json!(false), true),
+        // Without such limits there is nothing to say.
+        ("AUTO:AAPL", off, Value::Null, false),
+        ("AUTO:TINY.NS", FillModel::Fixed, Value::Null, false),
+    ] {
+        let (found, shown) = with(symbol, model);
+        assert_eq!(found, row, "{symbol} {model:?}");
+        assert_eq!(shown.contains(told), is_told, "{symbol} {model:?}: {shown}");
+    }
+}

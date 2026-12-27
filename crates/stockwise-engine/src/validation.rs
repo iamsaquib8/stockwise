@@ -538,7 +538,13 @@ pub struct CpcvReport {
     pub embargo: usize,
     /// Probability of backtest overfitting across all splits.
     pub pbo: PboResult,
+    /// What was tested in another way than the strategy itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
+
+/// A set that stopped early would stand still in all later periods, which says nothing about its numbers.
+const WITHOUT_LIMIT: &str = "the parameter sets were tested without max_drawdown_pct, because one that stops early trades in no later period";
 
 /// Replay every parameter set around `spec` over `events` and cross-validate picking the best one. The
 /// `earlier` events only get the indicators ready, as for the run itself; what they are too few for is
@@ -563,9 +569,14 @@ pub fn run_cpcv_all(
     events: &[MarketEvent],
     cfg: &ReplayConfig,
 ) -> Result<CpcvReport, EngineError> {
+    let limited = strategies.iter().any(|s| s.max_drawdown_pct.is_some());
     let specs: Vec<TomlStrategySpec> = strategies
         .iter()
-        .flat_map(TomlStrategySpec::parameter_neighbourhood)
+        .map(|strategy| TomlStrategySpec {
+            max_drawdown_pct: None,
+            ..strategy.clone()
+        })
+        .flat_map(|strategy| strategy.parameter_neighbourhood())
         .collect();
     let warmup = specs
         .iter()
@@ -660,6 +671,7 @@ pub fn run_cpcv_all(
         embargo: gap,
         pbo,
         trials,
+        note: limited.then(|| WITHOUT_LIMIT.into()),
     })
 }
 
@@ -1269,5 +1281,25 @@ mod tests {
         assert_ne!(a.return_p50_pct, c.return_p50_pct);
         assert_eq!(monte_carlo_bootstrap(&[], 10, 1), None);
         assert_eq!(monte_carlo_bootstrap(&returns, 0, 1), None);
+    }
+
+    /// A set that stopped early would stand still in all later periods, which says nothing about its numbers.
+    #[test]
+    fn cpcv_compares_the_settings_without_a_limit_on_losses() {
+        let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(20))).unwrap();
+        let limited = TomlStrategySpec {
+            max_drawdown_pct: Some("0.5".into()),
+            ..spec.clone()
+        };
+        let events = wavy_events(&["AAPL"], 400);
+        let [free, stopped] =
+            [&spec, &limited].map(|s| run_cpcv(s, &[], &events, &cpcv_cfg()).unwrap());
+        assert_eq!(free.note, None);
+        assert!(stopped.note.unwrap().contains("max_drawdown_pct"));
+        assert_eq!(
+            serde_json::to_value(&free.trials).unwrap(),
+            serde_json::to_value(&stopped.trials).unwrap()
+        );
+        assert_eq!(free.pbo.pbo, stopped.pbo.pbo);
     }
 }

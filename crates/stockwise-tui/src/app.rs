@@ -9,7 +9,7 @@ use rust_decimal_macros::dec;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use stockwise_engine::{OpenOrder, OrderSize, QuoteDate, StartPrice};
+use stockwise_engine::{LONGEST_NOTE, OpenOrder, OrderSize, QuoteDate, StartPrice};
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, Qty, RiskLimits,
     SessionState, Side, Split, SplitRatio, Tick,
@@ -330,7 +330,13 @@ pub struct OrderTicket {
     pub qty: String,
     /// Editable limit price string (empty means `OrderType::Market`).
     pub limit: String,
-    /// Currently focused input field (`0`: Symbol, `1`: Qty, `2`: Limit).
+    /// Editable stop price string (empty means that the order does not wait for one).
+    pub stop: String,
+    /// Why the user places the order, in their own words.
+    pub note: String,
+    /// The limit is the last price that the ticket was opened with, and not one that was typed.
+    pub(crate) limit_is_last: bool,
+    /// Currently focused input field (`0`: Symbol, `1`: Qty, `2`: Limit, `3`: Stop, `4`: Note).
     pub focused_field: usize,
     /// Validation or risk-gate rejection message shown inside the modal.
     pub error: Option<String>,
@@ -342,8 +348,13 @@ pub struct OrderTicket {
 }
 
 impl OrderTicket {
-    /// Number of editable text fields in the ticket (`Symbol`, `Qty`, `Limit`).
-    pub const FIELD_COUNT: usize = 3;
+    /// Number of editable text fields in the ticket (`Symbol`, `Qty`, `Limit`, `Stop`, `Note`).
+    pub const FIELD_COUNT: usize = 5;
+
+    /// Whether letters go into the field that has the focus, and do not choose the side.
+    const fn takes_letters(&self) -> bool {
+        matches!(self.focused_field, 0 | 4)
+    }
 
     /// Initialize an order ticket pre-populated with `instrument` and optional reference price.
     #[must_use]
@@ -355,6 +366,9 @@ impl OrderTicket {
             limit: reference
                 .map(|p| p.as_decimal().normalize().to_string())
                 .unwrap_or_default(),
+            stop: String::new(),
+            note: String::new(),
+            limit_is_last: reference.is_some(),
             focused_field: 1,
             error: None,
             status: None,
@@ -370,16 +384,35 @@ impl OrderTicket {
             return;
         }
         self.qty.clear();
-        self.error = Some("A split was found: check the quantity. Enter to go on".into());
+        let prices = match self.old_prices() {
+            prices if prices.is_empty() => prices,
+            prices => format!(" and{prices}"),
+        };
+        self.error = Some(format!(
+            "A split was found: check the quantity{prices}. Enter to go on"
+        ));
         self.status = None;
         self.unread_split = true;
+    }
+
+    /// The prices of the ticket, to be checked after a split: " the limit of 80 and the stop of 90". They stay:
+    /// without its stop the order would not wait, and they may have been typed for the new shares.
+    pub(crate) fn old_prices(&self) -> String {
+        let prices = [("limit", &self.limit), ("stop", &self.stop)].into_iter();
+        let prices = prices.filter(|(_, price)| !price.trim().is_empty());
+        let prices: Vec<_> = prices
+            .map(|(name, price)| format!(" the {name} of {}", price.trim()))
+            .collect();
+        prices.join(" and")
     }
 
     fn focused_buf_mut(&mut self) -> &mut String {
         match self.focused_field {
             0 => &mut self.symbol,
             1 => &mut self.qty,
-            _ => &mut self.limit,
+            2 => &mut self.limit,
+            3 => &mut self.stop,
+            _ => &mut self.note,
         }
     }
 
@@ -416,6 +449,16 @@ impl OrderTicket {
                 }
             }
         };
+        let stop_raw = self.stop.trim();
+        let stop = match Decimal::from_str(stop_raw) {
+            _ if stop_raw.is_empty() => None,
+            Ok(p) if p > Decimal::ZERO => Some(p),
+            _ => {
+                self.error = Some("Stop price must be positive (or blank for none)".into());
+                self.status = None;
+                return None;
+            }
+        };
         self.error = None;
         self.status = Some("Submitting paper order...".into());
         Some(DeskCommand::SubmitOrder {
@@ -423,6 +466,8 @@ impl OrderTicket {
             side: self.side,
             qty,
             limit,
+            stop,
+            note: (!self.note.trim().is_empty()).then(|| self.note.clone()),
         })
     }
 }
@@ -440,6 +485,10 @@ pub enum DeskCommand {
         qty: Decimal,
         /// Optional limit price (`None` = market order).
         limit: Option<Decimal>,
+        /// The price to wait for, for a stop order.
+        stop: Option<Decimal>,
+        /// The user's note on the order.
+        note: Option<String>,
     },
     /// Emergency kill switch toggled to armed (`true`) or disarmed (`false`).
     KillSwitchToggled(bool),
@@ -482,6 +531,8 @@ pub struct DeskState {
     pub last_updated: Option<String>,
     /// Rows for paper positions in symbols that no group lists, so that they are priced too.
     pub(crate) unlisted: Vec<WatchRow>,
+    /// The name of the paper account, when there are several.
+    pub account: Option<String>,
     /// Paper holdings whose newest price is in another unit than they were booked in, and why that
     /// price does not value them.
     pub(crate) changed_units: BTreeMap<InstrumentId, String>,
@@ -531,6 +582,8 @@ pub struct DeskState {
     pub order_sizes: BTreeMap<InstrumentId, Result<OrderSize, String>>,
     /// Exchange rates for the converted total.
     pub fx: FxRates,
+    /// User-added holidays and special sessions from `stockwise.toml`.
+    pub holidays: stockwise_bus::holidays::ExtraDays,
     /// Wall-clock time of this frame, from which ages are measured.
     pub now_ns: i64,
     /// The line to find a share, while it is open. Then every letter goes into it.
@@ -564,6 +617,7 @@ impl DeskState {
             status_line: String::new(),
             last_updated: None,
             unlisted: Vec::new(),
+            account: None,
             changed_units: BTreeMap::new(),
             bars_note: String::new(),
             bars_odd: String::new(),
@@ -588,6 +642,7 @@ impl DeskState {
             order_ticket: None,
             order_sizes: BTreeMap::new(),
             fx: FxRates::default(),
+            holidays: stockwise_bus::holidays::ExtraDays::default(),
             now_ns: 0,
             search: None,
             last_search: String::new(),
@@ -1072,6 +1127,9 @@ impl DeskState {
                     side: Side::Buy,
                     qty: String::new(),
                     limit: String::new(),
+                    stop: String::new(),
+                    note: String::new(),
+                    limit_is_last: false,
                     focused_field: 0,
                     error: None,
                     status: None,
@@ -1265,16 +1323,17 @@ impl DeskState {
             KeyCode::Enter => ticket.validate_and_build(),
             KeyCode::Backspace => {
                 ticket.focused_buf_mut().pop();
+                ticket.limit_is_last &= ticket.focused_field != 2;
                 ticket.error = None;
                 None
             }
-            KeyCode::Char(c @ ('b' | 'B')) if ticket.focused_field != 0 || ctrl_or_alt => {
+            KeyCode::Char(c @ ('b' | 'B')) if !ticket.takes_letters() || ctrl_or_alt => {
                 let _ = c;
                 ticket.side = Side::Buy;
                 ticket.error = None;
                 None
             }
-            KeyCode::Char(c @ ('s' | 'S')) if ticket.focused_field != 0 || ctrl_or_alt => {
+            KeyCode::Char(c @ ('s' | 'S')) if !ticket.takes_letters() || ctrl_or_alt => {
                 let _ = c;
                 ticket.side = Side::Sell;
                 ticket.error = None;
@@ -1294,6 +1353,19 @@ impl DeskState {
                     }
                     2 if c.is_ascii_digit() || (c == '.' && !ticket.limit.contains('.')) => {
                         ticket.limit.push(c);
+                        ticket.limit_is_last = false;
+                        ticket.error = None;
+                    }
+                    3 if c.is_ascii_digit() || (c == '.' && !ticket.stop.contains('.')) => {
+                        // The last price is on the wrong side of any stop, and nobody typed it.
+                        if std::mem::take(&mut ticket.limit_is_last) {
+                            ticket.limit.clear();
+                        }
+                        ticket.stop.push(c);
+                        ticket.error = None;
+                    }
+                    4 if !c.is_control() && ticket.note.chars().count() < LONGEST_NOTE => {
+                        ticket.note.push(c);
                         ticket.error = None;
                     }
                     _ => {}
@@ -1462,5 +1534,81 @@ mod tests {
         press(&mut state, 'a');
         assert_eq!(state.account(), Account::Paper);
         assert!(state.status_line.contains("only the paper account"));
+    }
+
+    #[test]
+    fn a_ticket_with_a_stop_forgets_the_limit_that_nobody_typed() {
+        let last = Price::try_new(Decimal::from(1100)).unwrap();
+        let typed = |text: &str, state: &mut DeskState| {
+            for c in text.chars() {
+                state.handle_key(KeyEvent::from(KeyCode::Char(c)));
+            }
+        };
+        let mut state = DeskState::new(Vec::new(), Currency::USD, 5_000);
+        state.order_ticket = Some(OrderTicket::for_instrument(
+            &"AAPL".parse().unwrap(),
+            Some(last),
+        ));
+        typed("s10", &mut state);
+        for _ in 0..2 {
+            state.handle_key(KeyEvent::from(KeyCode::Tab));
+        }
+        typed("1050", &mut state);
+        let sent = state.handle_key(KeyEvent::from(KeyCode::Enter));
+        let Some(DeskCommand::SubmitOrder {
+            side, limit, stop, ..
+        }) = sent
+        else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(
+            (side, limit, stop),
+            (Side::Sell, None, Some(Decimal::from(1050)))
+        );
+
+        // A limit of the user's own stays.
+        state.order_ticket = Some(OrderTicket::for_instrument(&"AAPL".parse().unwrap(), None));
+        typed("s10", &mut state);
+        state.handle_key(KeyEvent::from(KeyCode::Tab));
+        typed("1040", &mut state);
+        state.handle_key(KeyEvent::from(KeyCode::Tab));
+        typed("1050", &mut state);
+        let sent = state.handle_key(KeyEvent::from(KeyCode::Enter));
+        let Some(DeskCommand::SubmitOrder { limit, stop, .. }) = sent else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(
+            (limit, stop),
+            (Some(Decimal::from(1040)), Some(Decimal::from(1050)))
+        );
+    }
+
+    #[test]
+    fn a_note_takes_every_letter_and_does_not_choose_the_side() {
+        let mut state = DeskState::new(Vec::new(), Currency::USD, 5_000);
+        state.order_ticket = Some(OrderTicket::for_instrument(&"AAPL".parse().unwrap(), None));
+        let typed = |text: &str, state: &mut DeskState| {
+            for c in text.chars() {
+                state.handle_key(KeyEvent::from(KeyCode::Char(c)));
+            }
+        };
+        typed("10", &mut state);
+        for _ in 0..3 {
+            state.handle_key(KeyEvent::from(KeyCode::Tab));
+        }
+        let note = "Breakout, stop at 1050 ₹";
+        typed(note, &mut state);
+        let sent = state.handle_key(KeyEvent::from(KeyCode::Enter));
+        let Some(DeskCommand::SubmitOrder {
+            side, note: got, ..
+        }) = sent
+        else {
+            panic!("{sent:?}")
+        };
+        assert_eq!((side, got.as_deref()), (Side::Buy, Some(note)));
+
+        typed(&"x".repeat(600), &mut state);
+        let ticket = state.order_ticket.as_ref().unwrap();
+        assert_eq!(ticket.note.chars().count(), LONGEST_NOTE);
     }
 }

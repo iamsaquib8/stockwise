@@ -17,13 +17,16 @@ pub mod indicators;
 pub mod insights;
 pub mod ledger;
 pub mod live;
+pub mod loss_limit;
 pub mod money_weighted;
 pub mod paper;
 mod paper_copy;
+mod paper_notes;
 mod paper_rename;
 mod paper_splits;
 pub mod paper_trades;
 mod paper_units;
+pub mod price_limit;
 pub mod reason;
 pub mod rebalance;
 pub mod replay;
@@ -63,8 +66,12 @@ pub use indicators::{
 };
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
+pub use loss_limit::{
+    BestDay, LossLimit, LossLimitEffect, StoppedBuying, loss_limit_effect, parse_max_drawdown,
+};
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing, opening_buys};
 pub use paper_copy::copy_database;
+pub use paper_notes::{LONGEST_NOTE, OrderNote, clean_note};
 pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};
 pub use paper_trades::{RoundTrip, TripState};
 pub use reason::{Reason, ReasonKind, Reasons};
@@ -99,7 +106,7 @@ pub use validation::{
     run_cpcv_all, run_walk_forward, split_warmup, walk_forward_choice, walk_forward_splits,
 };
 pub use volume::{
-    CutOrder, DEFAULT_MAX_VOLUME_PCT, FillModel, LimitedBy, OrderSize, VolumeEffects,
+    CutOrder, DEFAULT_MAX_VOLUME_PCT, FillModel, LimitedBy, LockedOrder, OrderSize, VolumeEffects,
 };
 
 /// Crate identifier used during workspace initialization checks.
