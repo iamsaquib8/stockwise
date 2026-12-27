@@ -799,10 +799,14 @@ mod tests {
             );
         }
         let json = serde_json::to_string(&FillModel::default()).unwrap();
-        assert_eq!(json, r#"{"name":"square-root","max_volume_pct":"10"}"#);
         assert_eq!(
-            serde_json::from_str::<FillModel>(&json).unwrap(),
-            FillModel::default()
+            json,
+            r#"{"name":"square-root","max_volume_pct":"10","price_limits":true}"#
         );
+        let read = |json: &str| serde_json::from_str::<FillModel>(json).unwrap();
+        assert_eq!(read(&json), FillModel::default());
+        // Results saved by older versions did not look at price limits.
+        let old = r#"{"name":"square-root","max_volume_pct":"10"}"#;
+        assert_eq!(read(old), FillModel::default().with_price_limits(false));
     }
 }

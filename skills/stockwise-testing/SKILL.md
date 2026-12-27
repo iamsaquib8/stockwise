@@ -112,6 +112,10 @@ than the plain backtest alone. Use an earlier `from` for more history.
   has the default limit of 10% and the cost that grows with the size of the order.
   A paper order placed by hand has that cost too when it is a market order and the
   volume is known, and the volume does not limit it.
+- `volume.locked` lists orders for Indian shares that did not fill because the share was
+  locked at its daily price limit, found from daily prices alone. Some such days are missed.
+  `--price-limits off` (`price_limits` for `run_backtest`) fills them, which nobody could have
+  done; do not switch to it to make a result look better.
 - `side = "short"` in a strategy file sells short, in backtests only, and needs
   `borrow_rate`, the cost of borrowing for a year. Do not make a rate up: ask the
   user for the one of their broker. Indian shares are refused. `short` in the JSON
