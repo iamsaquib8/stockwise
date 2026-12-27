@@ -63,10 +63,17 @@ fn open_account_at(path: &Path, cfg: &WorkspaceConfig) -> Result<PaperBackplane>
     let mut paper = PaperBackplane::open(path)
         .with_context(|| format!("failed to open paper ledger at {}", path.display()))?;
     paper.set_starting_cash(cfg.starting_cash.clone());
-    if paper.cash_balances()?.is_empty() {
-        paper.begin_currency(cfg.currency)?;
-    }
+    start_with_cash(&mut paper, cfg.currency)?;
     Ok(paper)
+}
+
+/// Give a new account its starting cash. Another program can do so at the same moment, and the cash must be
+/// there once.
+fn start_with_cash(paper: &mut PaperBackplane, default_currency: Currency) -> Result<()> {
+    if paper.cash_balances()?.is_empty() {
+        paper.begin_currency(default_currency)?;
+    }
+    Ok(())
 }
 
 pub(super) fn new_order_id(prefix: &str) -> String {
