@@ -53,6 +53,8 @@ pub struct News {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queued {
     pub id: i64,
+    /// When it was found.
+    pub queued_ns: i64,
     pub news: News,
 }
 
@@ -125,7 +127,8 @@ impl SignalLog {
         let mut queued = Vec::new();
         {
             let mut query = tx.prepare(&format!(
-                "SELECT id, strategy, settings, settings_hash, instrument, answer, reason, day, since
+                "SELECT id, strategy, settings, settings_hash, instrument, answer, reason, day, since,
+                    queued_ns
                  FROM news WHERE {free} ORDER BY id"
             ))?;
             let mut rows = query.query(limits)?;
@@ -136,6 +139,7 @@ impl SignalLog {
                 let since: Option<String> = row.get(8)?;
                 queued.push(Queued {
                     id: row.get(0)?,
+                    queued_ns: row.get(9)?,
                     news: News {
                         strategy: text(1)?,
                         settings: text(2)?,

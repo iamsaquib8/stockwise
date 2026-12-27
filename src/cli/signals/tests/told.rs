@@ -173,6 +173,26 @@ async fn no_answer_is_told_once_until_there_is_one_again() {
 }
 
 #[tokio::test]
+async fn a_late_no_answer_names_the_day_of_its_check() {
+    let vault = TempVault::new("told-late-none");
+    let mut feed = a_day();
+    let mut told = Told::new(&["404 Gone", "200 OK"]).await;
+    feed.down = vec!["LT.NS"];
+    start(&feed, &vault, &["LT.NS"], &told, &[Target::Webhook]).await;
+    let text = |messages: Vec<Value>| messages[0]["message"].as_str().unwrap().to_string();
+    let first = text(told.messages());
+    assert!(
+        first.contains("NO ANSWER for LT.NS: ") && !first.contains("(check of"),
+        "{first}"
+    );
+    feed.down.clear();
+    feed.now_ns += DAY_NS;
+    start(&feed, &vault, &["LT.NS"], &told, &[Target::Webhook]).await;
+    let late = text(told.messages());
+    assert!(late.contains(" (check of 5 Mar 2026)."), "{late}");
+}
+
+#[tokio::test]
 async fn a_reason_does_not_name_the_folder_of_the_user() {
     let vault = TempVault::new("told-home");
     let feed = a_day();

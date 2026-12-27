@@ -10,7 +10,7 @@ use crate::cli::error::bail_invalid;
 use crate::cli::report::short;
 use crate::cli::run::without_home;
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -127,7 +127,8 @@ pub(super) async fn tell(
         let mut sent = 0;
         for (hash, queued) in &rules {
             let ids: Vec<i64> = queued.iter().map(|one| one.id).collect();
-            let news: Vec<&News> = queued.iter().map(|one| &one.news).collect();
+            let news: Vec<News> = queued.iter().map(|one| dated(one, clock())).collect();
+            let news: Vec<&News> = news.iter().collect();
             // The same for a second try, so that a webhook can leave out a repeat.
             let id = format!(
                 "signals-{}-{}-{}",
@@ -155,6 +156,18 @@ pub(super) async fn tell(
     }
     out.failed.dedup();
     Ok(out)
+}
+
+/// The news of `one`. A reason from an earlier day says when that was, or it would read like today's.
+fn dated(one: &Queued, now_ns: i64) -> News {
+    let mut news = one.news.clone();
+    let day = |ns| DateTime::from_timestamp_nanos(ns).date_naive();
+    if let Answer::NoAnswer(why) = &mut news.answer
+        && day(one.queued_ns) < day(now_ns)
+    {
+        why.push_str(&format!(" (check of {})", day_text(day(one.queued_ns))));
+    }
+    news
 }
 
 /// `names` with commas, at most `most` of them.
