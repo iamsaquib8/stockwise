@@ -1,7 +1,7 @@
 //! Prices of the symbols that strategy rules look at without trading them: which ones a test needs, and
 //! what the user should know about them. The command and the AI server load the bars themselves.
 
-use crate::history::{DAY_NS, day_of, warmup_lead_ns};
+use crate::history::{DAY_NS, session_date, warmup_lead_ns};
 use anyhow::{Result, bail};
 use stockwise_engine::{TomlStrategySpec, lead_bars};
 use stockwise_types::{Bar, InstrumentId, MarketEvent};
@@ -66,7 +66,7 @@ impl Needed {
             warnings.push(format!(
                 "the last price of {} is from {}, and the rules use it until the end of the test",
                 name(id),
-                day_of(last.open_ts_ns)
+                session_date(id, last.open_ts_ns)
             ));
         }
         Ok(warnings)

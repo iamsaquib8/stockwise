@@ -18,7 +18,7 @@ use stockwise_types::{Bar, InstrumentId, Price, Qty, Side};
 pub const DEFAULT_MAX_VOLUME_PCT: Decimal = dec!(10);
 
 /// Traded bars that the usual volume and the usual move are measured over.
-const WINDOW: usize = 20;
+pub(crate) const WINDOW: usize = 20;
 
 /// The size of an order never costs more than this share of the price.
 const MAX_IMPACT: f64 = 0.5;

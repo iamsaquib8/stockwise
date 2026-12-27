@@ -978,8 +978,8 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             "source": source,
             "currency": bars.first().and_then(|b| Some(b.instrument.quote_currency().ok()?.code().to_string())),
             "count": bars.len(),
-            "first_day": bars.first().map(|b| history::day_of(b.open_ts_ns)),
-            "last_day": bars.last().map(|b| history::day_of(b.open_ts_ns)),
+            "first_day": bars.first().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
+            "last_day": bars.last().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
             "note": note,
             "bars": bars.iter().map(bar_to_json).collect::<Vec<_>>(),
             "disclaimer": DISCLAIMER,
@@ -1138,7 +1138,7 @@ async fn tool_vault_pull(ctx: &McpContext, args: &Map<String, Value>) -> Result<
     let instrument = parse_instrument(symbol)?;
     let resolution = optional_str(args, "resolution").unwrap_or("1d");
     let kind = parse_bar_kind(resolution)?;
-    let (from, to) = date_args(args)?;
+    let (from, to) = history::range_of(&instrument, date_args(args)?);
     let router = ctx
         .router
         .as_ref()
@@ -1171,8 +1171,8 @@ async fn tool_vault_pull(ctx: &McpContext, args: &Map<String, Value>) -> Result<
         "new_bars": synced.new_bars,
         "redownloaded": synced.redownloaded,
         "bars_in_range": bars.len(),
-        "first_day": bars.first().map(|b| history::day_of(b.open_ts_ns)),
-        "last_day": bars.last().map(|b| history::day_of(b.open_ts_ns)),
+        "first_day": bars.first().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
+        "last_day": bars.last().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
         "notes": notes.take(),
         "disclaimer": DISCLAIMER,
     }))
@@ -1535,7 +1535,10 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     ctx.charges.for_all(&ids, ctx.default_currency)?;
 
     let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
-    let range = date_args(args)?;
+    let asked = date_args(args)?;
+    // The symbols are of one market, but a coin can be quoted in its currency too.
+    let starts = ids.iter().map(|id| history::range_of(id, asked).0);
+    let first = starts.min().flatten();
     let notes = Notes::default();
     if kind != SegmentKind::Bars1d {
         notes.push("annualised ratios (Sharpe, Sortino) assume daily bars, not 1m".into());
@@ -1571,6 +1574,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
     let mut all_events: Vec<MarketEvent> = Vec::new();
     for id in &mut ids {
+        let range = history::range_of(id, asked);
         let bars = backtest_bars(ctx, &vault, id, kind, range, lead_ns, &notes).await?;
         if bars.is_empty() {
             return Err(format!(
@@ -1604,7 +1608,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     };
     // Bars that end together keep the order in which the symbols were given, as in the CLI.
     all_events.sort_by_key(MarketEvent::ts_ns);
-    let (earlier, events) = split_warmup(all_events, range.0, warmup);
+    let (earlier, events) = split_warmup(all_events, first, warmup);
     if events.is_empty() {
         return Err(format!("no bars of {symbols} in the asked dates"));
     }
