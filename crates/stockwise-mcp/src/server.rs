@@ -125,6 +125,8 @@ pub struct StockWiseMcpServer {
     compare_run: Option<RunComparer>,
     /// Where orders for the Alpaca practice account wait; `None` unless the user turned that on.
     staged: Option<Store>,
+    /// See [`Self::reading_only`].
+    read_only: bool,
 }
 
 /// The subscriptions of one connection, by URI. They end with it.
@@ -171,6 +173,7 @@ impl StockWiseMcpServer {
             session: Arc::default(),
             compare_run: None,
             staged: None,
+            read_only: false,
         }
     }
 
@@ -190,7 +193,18 @@ impl StockWiseMcpServer {
         self
     }
 
+    /// Offer no tool that changes the paper account or prepares an order, also not those of
+    /// [`Self::staging`]. Price history can still be downloaded, because a backtest needs it.
+    #[must_use]
+    pub fn reading_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
     fn tools(&self) -> Vec<Tool> {
+        if self.read_only {
+            return crate::read_only::tools();
+        }
         let mut tools = all_tools();
         if self.staged.is_some() {
             tools.extend(crate::staged::tools());
@@ -284,7 +298,16 @@ impl StockWiseMcpServer {
         name: &str,
         args: &Map<String, Value>,
     ) -> Result<Value, DispatchError> {
+        // First, so that no code of a tool that is not offered runs.
+        if self.read_only
+            && let Some(refused) = crate::read_only::refusal(name)
+        {
+            return Err(DispatchError::Tool(refused));
+        }
         crate::arguments::check(&self.tools(), name, args).map_err(DispatchError::Tool)?;
+        if self.read_only && name == "get_paper_positions" {
+            return crate::read_only::positions(&self.ctx).map_err(DispatchError::Tool);
+        }
         if let Some(store) = &self.staged
             && crate::staged::TOOL_NAMES.contains(&name)
         {
@@ -367,7 +390,11 @@ pub enum DispatchError {
 #[allow(deprecated)]
 impl ServerHandler for StockWiseMcpServer {
     fn get_info(&self) -> ServerConfig {
-        let broker = if self.staged.is_some() {
+        let broker = if self.read_only {
+            "The user connected this app for reading only: no tool places, prepares or cancels an order, \
+             and none changes the paper account. Do not do it another way, such as with `stockwise order` \
+             in a terminal."
+        } else if self.staged.is_some() {
             "You can prepare an order for the user's Alpaca practice account (no real money) with \
              stage_practice_order, but only the user can send it, in their own terminal. Never run \
              `stockwise order confirm` or type its code yourself."

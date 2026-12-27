@@ -668,18 +668,22 @@ more than the balances. See [OpenAlgo](brokers.md#openalgo).
 ```bash
 stockwise mcp
 stockwise mcp --transport http --port 8787
+stockwise mcp --read-only
 ```
 
-The MCP server. `--transport` is `stdio` (default) or `http`. See [MCP and AI hosts](ai.md).
+The MCP server. `--transport` is `stdio` (default) or `http`. With `--read-only` it has no tool that changes the paper
+account or prepares an order. See [MCP and AI hosts](ai.md).
 
 ## connect
 
 ```bash
 stockwise connect --list
 stockwise connect claude-code
+stockwise connect claude-code --read-only
 ```
 
-Registers the MCP server with an AI host. Without a host, or with `--list`, it changes nothing.
+Registers the MCP server with an AI host. Without a host, or with `--list`, it changes nothing. `--read-only` registers it
+[for reading only](ai.md#reading-only).
 
 ## Symbols
 

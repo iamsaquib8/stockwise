@@ -867,6 +867,52 @@ async fn over_http_nobody_can_prepare_a_practice_order() {
     assert_eq!(venue.requests.load(SeqCst), 0);
 }
 
+#[tokio::test]
+async fn an_app_that_can_only_read_sees_no_order_tools_over_stdio_and_http() {
+    let dir = TempDir::new();
+    let (_, ctx) = online(&dir, 100).await;
+    let server = StockWiseMcpServer::new(ctx).staging().reading_only();
+    let http = HttpApp::connect(&serve(server.clone()).await).await;
+    let (mut stdio, hello) = App::connect(server).await;
+    let about = hello["result"]["instructions"].as_str().unwrap();
+    assert!(about.contains("for reading only"), "{about}");
+    let order = json!({ "side": "buy", "symbol": "AAPL", "qty": "1", "limit": "100" });
+    let place = json!({ "name": "place_paper_order", "arguments": order });
+    let stage = json!({ "name": "stage_practice_order", "arguments": order });
+    for (method, params) in [
+        ("tools/list", json!({})),
+        ("tools/call", place),
+        ("tools/call", stage),
+    ] {
+        let over_stdio = stdio.request(method, params.clone()).await;
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let over_http = http.post(request).await.next().await;
+        for answer in [&over_stdio["result"], &over_http["result"]] {
+            if method == "tools/call" {
+                assert_eq!(answer["isError"], true, "{answer}");
+                let said = &answer["structuredContent"];
+                assert_eq!(said["code"], "rejected", "{answer}");
+                let why = said["message"].as_str().unwrap();
+                assert!(why.contains("--read-only"), "{why}");
+                continue;
+            }
+            let tools = answer["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 14);
+            for tool in tools {
+                let name = tool["name"].as_str().unwrap();
+                assert!(
+                    !name.contains("place") && !name.contains("cancel"),
+                    "{name}"
+                );
+                // Nor does a text send the model to a tool that is not there.
+                assert!(!tool.to_string().contains("place_paper_order"), "{tool}");
+                assert!(!tool.to_string().contains("practice"), "{tool}");
+            }
+        }
+    }
+    assert!(!dir.0.join("paper.db").exists() && !dir.0.join("staged").exists());
+}
+
 fn idle_soon() -> StreamSettings {
     StreamSettings {
         idle: Duration::from_millis(900),

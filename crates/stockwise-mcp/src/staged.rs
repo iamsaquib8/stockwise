@@ -551,7 +551,7 @@ pub(crate) fn tools() -> Vec<Tool> {
 }
 
 /// `2026-12-24T05:55:00Z`
-fn time(ns: i64) -> String {
+pub(crate) fn time(ns: i64) -> String {
     let secs = ns.div_euclid(SECOND_NS);
     let of_day = secs.rem_euclid(86_400);
     let day = stockwise_venues::history::day_of(ns);
