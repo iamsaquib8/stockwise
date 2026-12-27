@@ -70,11 +70,11 @@ impl DeskState {
                 line.typed.pop();
                 self.find_first();
             }
-            KeyCode::Char(c) if !ctrl_or_alt && c.is_ascii_graphic() => {
-                if line.typed.len() < MOST_LETTERS {
-                    line.typed.push(c.to_ascii_uppercase());
-                    self.find_first();
-                }
+            KeyCode::Char(c)
+                if !ctrl_or_alt && c.is_ascii_graphic() && line.typed.len() < MOST_LETTERS =>
+            {
+                line.typed.push(c.to_ascii_uppercase());
+                self.find_first();
             }
             _ => {}
         }
