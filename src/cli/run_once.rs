@@ -433,7 +433,10 @@ impl Runner<'_> {
                     let Some(own) = waiting::strategy_order_id(id) else {
                         continue;
                     };
-                    for event in self.broker.paper.outcome(id)? {
+                    // An order that takes several days gets a fill on each. The saved state has the earlier ones.
+                    let heard = kept.told_fills.get(id).copied().unwrap_or(0);
+                    self.broker.told_fills.insert(id.clone(), heard);
+                    for event in self.broker.paper.outcome(id)?.into_iter().skip(heard) {
                         let filled = matches!(event, ExecutionEvent::Filled(_));
                         if !filled {
                             notes.push(format!(
@@ -444,9 +447,9 @@ impl Runner<'_> {
                         }
                         // Those of other strategies are known from the bars and the account.
                         if !filled || self.settings.basket {
-                            let told = with_id(&event, own);
                             let untold = &mut self.broker.untold;
-                            untold.entry(instrument.clone()).or_default().push(told);
+                            let of_share = untold.entry(instrument.clone()).or_default();
+                            of_share.push(Untold::new(&event, own));
                         }
                     }
                 }
@@ -477,7 +480,7 @@ impl Runner<'_> {
         loop {
             for track in &mut self.tracks {
                 // The pauses of a `run` that stays on are too long here.
-                track.next_try_ns = track.next_try_ns.min(track.wanted_ns + MINUTE_NS);
+                track.next_try_ns = track.next_try_ns.min(track.first_try_ns);
                 if !self.broker.sessions.contains_key(&track.id) {
                     self.session_due_ns.remove(&track.id);
                 }
@@ -583,7 +586,15 @@ impl Runner<'_> {
                 let failed = answer.and_then(|bars| bars.as_ref().err());
                 // Without any price of that day its market did not open.
                 if failed.is_some() || priced_ns.is_none_or(|ns| ns >= open_ns - slack) {
-                    let why = failed.map_or(String::new(), |why| format!(" ({why})"));
+                    let why = match failed {
+                        Some(why) => format!(" ({why})"),
+                        None if now_ns < track.first_try_ns => format!(
+                            ", because it can change until the closing auction is over and free prices show it, \
+                             {} UTC",
+                            DateTime::from_timestamp_nanos(track.first_try_ns).format("%H:%M")
+                        ),
+                        None => String::new(),
+                    };
                     let day = day_of(&track.id, open_ns);
                     lacks(format!("no closing price of {} for {day}{why}", track.id));
                 }
@@ -711,6 +722,9 @@ impl Runner<'_> {
                 orders.insert(id, order.instrument);
             }
         }
+        let told_fills = self.broker.told_fills.iter();
+        let told_fills = told_fills.filter(|(id, _)| orders.contains_key(*id));
+        let told_fills = told_fills.map(|(id, n)| (id.clone(), *n)).collect();
         let newest_ns = opens.values().max().copied().unwrap_or(0);
         let last = last_order(&self.broker.paper, self.strategy.name(), newest_ns)?;
         let last_fill = self.broker.paper.ledger().fills.last();
@@ -721,6 +735,7 @@ impl Runner<'_> {
             opens: opens.clone(),
             state: self.strategy.save(),
             orders,
+            told_fills,
         };
         let missed = late.iter().map(|(i, open_ns)| {
             let id = &self.tracks[*i].id;

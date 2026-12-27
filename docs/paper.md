@@ -106,6 +106,42 @@ To end the test, close the terminal or run `unset STOCKWISE_DATA_DIR`. The folde
 
 **Not apart:** broker keys are in the keyring of your system, which every folder shares.
 
+## A copy of your data
+
+```bash
+stockwise folder copy ~/stockwise-copy
+```
+
+This saves a copy in a new folder, also while `run` or the desk is open. A test over some months is worth one
+now and then.
+
+- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals,
+  imported holdings and trades, reports, your settings, and prices from your own files.
+- **Not in it** are prices that StockWise can download again. Recorded prices and old minute bars are no longer
+  available anywhere. The output names them if you have any, and `--recorded` adds them. Strategy files that you wrote and a
+  `stockwise.toml` outside StockWise's own folder stay where they are, so copy those yourself.
+- **It is private.** On Linux and macOS only you can read it. Broker keys are not in it, but the settings are copied
+  as they are, also an address in `alert_webhook`, which works like a password.
+- **Nothing is overwritten.** The folder must not exist yet. Until the copy is whole and its databases are checked, the
+  folder has `.unfinished` in its name. One that stays, for example after a power cut, can be deleted.
+
+To see what is in it, or to go on with it, name the copy as [the folder for everything](commands.md#one-folder-for-everything):
+
+```bash
+stockwise --data-dir ~/stockwise-copy order status
+```
+
+That works on the copy and can change it, for example fill an order that waits. To keep the copy as it is, make a
+copy of it first and use that one: `stockwise --data-dir ~/stockwise-copy folder copy ~/stockwise-again`.
+
+**To go back to a copy,** stop every `run` and the timer of `run --once`. Then use the copy in all your commands,
+with `--data-dir` or `STOCKWISE_DATA_DIR`, and write `--data-dir` with its full path
+[into the timer](#let-the-computer-start-it). `run --once` goes on from there: no day is traded twice. Days since the
+copy that it cannot decide on any more are named as missed. The data from before stays where it was.
+
+If a `run --once` was at work while you copied, its day can look interrupted in the copy. The next start says so
+and does not decide on that day again. A basket is then brought to its target weights again.
+
 ## Currencies
 
 Each currency has its own cash. Orders work for US, NSE and BSE, crypto, Xetra, Milan, Madrid,
@@ -191,7 +227,24 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
   For this the first quotes wait up to a minute for each other. Money from a sale counts from the next bar.
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
 - It decides when a bar ends, so a daily run must be on at the market's close, or be started
-  [once a day](#once-a-day).
+  [once a day](#once-a-day). In India it decides [at 16:00](#the-closing-price-in-india).
+
+### The closing price in India
+
+Since 7 December 2026 the official close of large NSE shares comes from an auction after normal trading. Trading
+ends at 15:30 and the auction at 15:45, and Yahoo's prices are up to 15 minutes late. So a day counts as finished
+from **16:00 Indian time** on, for every share and index of NSE and BSE, whether it has the auction or not. Until
+then `run`, `signal check`, `backtest`, `vault pull`, alerts on indicators and the backtests of the AI server use
+the day before.
+
+- **For Indian shares, `run --once` is the safest way**, started at 16:00 or later. An earlier start after 15:30
+  waits until 16:00 and says so.
+- **A `run` that stays on decides at 16:00.** One that is stopped before has not decided on the day. Started again
+  before 16:00 it still does.
+- **An order that `run` decides on that day fills at the next open,** never at the price of the auction.
+- **If you used a build from before this rule,** the prices saved in the afternoon can have an early close for the
+  newest day. The next download replaces it, so there is nothing to do. Trades of a paper account and saved
+  signals stay as they are; [`compare`](#compare-run-with-its-backtest) can show a difference on such a day.
 
 ### Once a day
 
@@ -218,6 +271,8 @@ and holidays.
   the prices of all.
 - **For a long list** use [`--file`](commands.md#symbols-from-a-file), with the full path of the file when the
   computer starts it. A changed list is a changed setting for a basket, so it rebalances at once.
+  A sale that is still waiting then is finished first, with its old quantity. That share gets to its new weight at
+  the next rebalance.
 - **When a `run` is on for only some of the symbols**, it fails and decides nothing. Start it without those.
 - It works with daily bars and with shares. Coins trade without a break, so leave `run` on for them.
 
@@ -253,6 +308,7 @@ Name a strategy, as in `stockwise run sma-cross --status`, to see only that one:
   until when a start of `--once` still counts.
 
 There is no list of holidays. A day counts when the share has a price of it, so a holiday is not a missed day.
+In India a day counts [from 16:00 there](#the-closing-price-in-india), when `run` decides on it.
 Without a connection, or when a closing price is late, the output says that it is not known.
 
 A strategy that you stopped on purpose stays in the list as behind. One that you started again without some of its
@@ -269,8 +325,8 @@ that a `run` without `--once` missed are found with the prices, so without a con
 
 StockWise installs nothing by itself. Ready files with made-up paths are in
 [`examples/run-once`](../examples/run-once). Use full paths, and times that are after the close and before
-the next open all year, also when the clocks change. Two times a day, one in the evening and one in the
-morning, give it a second chance.
+the next open all year, also when the clocks change. For Indian shares take 16:00 Indian time or later. Two
+times a day, one in the evening and one in the morning, give it a second chance.
 
 These start in no particular folder, so put your settings into `stockwise/config.toml` in the
 [config directory](commands.md#configuration), or name the file with `--config`. With `notify` in there you
@@ -389,8 +445,9 @@ kill_switch_armed = false         # true stops new risk
 
 The values above are the defaults. A refused order says why, and `order` exits with code 1.
 
-- Limits are checked when an order is placed. The kill switch and the daily loss are checked again
-  when it fills.
+- Limits are checked when an order is placed, the weight at the last price. The kill switch and the daily loss are
+  checked again when it fills. The weight is not, so a position can end a little above its limit: refusing a buy
+  because the price moved a little would make the limit a matter of luck.
 - Every name of a share is one position: `INFY.NS` and `NSE:INFY`, or `AAPL` and `NASDAQ:AAPL`. The
   same company on another exchange, such as `INFY.BO`, is a different one.
 - Coins count per venue: `BTC-USD`, `COINBASE:BTC-USD` and `BINANCE:BTCUSDT` are three positions, each

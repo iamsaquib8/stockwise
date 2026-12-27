@@ -459,9 +459,14 @@ fn why(c: &Counted<'_>, converted: Option<Decimal>, base: Currency, rate: Decima
         );
     };
     let each = last - prev;
+    // A third of a penny would read as nothing.
+    let decimals = match cents(last) {
+        few if round(each, few).is_zero() => few.max(4),
+        enough => enough,
+    };
     let mut out = format!(
         "{units} × {} = {}",
-        signed(each, &write(each, c.currency, cents(last))),
+        signed(each, &write(each, c.currency, decimals)),
         signed(change, &write(change, c.currency, 2))
     );
     if let Some(converted) = converted {

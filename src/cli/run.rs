@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
+use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock, hours};
 use stockwise_engine::{
     Broker, ByVolume, CostModel, DEFAULT_ORDER_QTY, EngineError, LimitedBy, NewPrice, OrderSize,
     PaperBackplane, PortfolioLedger, PriceList, SplitCheck, Strategy, StrategyKind,
@@ -52,6 +52,9 @@ const DAY_NS: i64 = 24 * HOUR_NS;
 const AFTER_CLOSE_NS: i64 = 2 * HOUR_NS;
 /// How long after the close a venue's last price stands in for the official close at the earliest.
 const LAST_PRICE_SETTLED_NS: i64 = 5 * MINUTE_NS;
+/// Why `run` does not decide on an Indian day as soon as normal trading ends.
+const INDIA_WAITS: &str = "note: a day in India is decided on 30 minutes after normal trading, at 16:00 there. Its \
+     closing price can come from an auction that ends at 15:45, and free prices are up to 15 minutes late";
 /// How long after its end a bar that the rules look at is waited for, before a decision goes without
 /// it. Orders on daily bars fill at the next open, orders on minute bars right away.
 const REFERENCE_DAY_WAIT_NS: i64 = HOUR_NS;
@@ -680,7 +683,9 @@ struct RunBroker {
     sessions: BTreeMap<InstrumentId, Session>,
     /// Executions that a quote caused. The strategy hears of them just before its next bar of that
     /// instrument, as in a backtest, so a trailing stop starts from the same price.
-    untold: BTreeMap<InstrumentId, Vec<ExecutionEvent>>,
+    untold: BTreeMap<InstrumentId, Vec<Untold>>,
+    /// How many fills of each order, by its id in the account, the strategy has heard of.
+    told_fills: BTreeMap<String, usize>,
     /// Instruments of the bars last given to [`Self::show_together`], until the strategy sees the
     /// first of them and hears of the fills of all.
     closed: Vec<InstrumentId>,
@@ -708,6 +713,23 @@ struct RunBroker {
 fn ordered(paper: &PaperBackplane) -> Result<BTreeMap<String, InstrumentId>, EngineError> {
     let orders = paper.open_orders()?.into_iter();
     Ok(orders.map(|o| (o.client_order_id, o.instrument)).collect())
+}
+
+/// An execution the strategy has yet to hear of.
+struct Untold {
+    /// The id of the order in the account.
+    stored_id: String,
+    /// With the id that the strategy gave the order.
+    event: ExecutionEvent,
+}
+
+impl Untold {
+    fn new(event: &ExecutionEvent, own_id: &str) -> Self {
+        Self {
+            stored_id: event.client_order_id().to_string(),
+            event: with_id(event, own_id),
+        }
+    }
 }
 
 fn with_id(event: &ExecutionEvent, id: &str) -> ExecutionEvent {
@@ -764,6 +786,7 @@ impl RunBroker {
             quotes: BTreeMap::new(),
             sessions: BTreeMap::new(),
             untold: BTreeMap::new(),
+            told_fills: BTreeMap::new(),
             closed: Vec::new(),
             trading: false,
             after_session: false,
@@ -785,8 +808,8 @@ impl RunBroker {
             if let Some(id) = waiting::strategy_order_id(event.client_order_id())
                 && let Some(about) = about.get(event.client_order_id())
             {
-                let told = with_id(&event, id);
-                self.untold.entry(about.clone()).or_default().push(told);
+                let untold = Untold::new(&event, id);
+                self.untold.entry(about.clone()).or_default().push(untold);
             }
             self.executions.push(event);
         }
@@ -1070,7 +1093,8 @@ impl RunBroker {
             .prices
             .get(instrument)
             .ok_or_else(|| EngineError::MissingReferencePrice(instrument.clone()))?;
-        let costs = self.costs(instrument);
+        // By the day of the decision, as in a backtest. The order may count from the next day on.
+        let costs = self.costs(instrument).at(decided_ns);
         self.paper.set_allow_short(false);
         let answer = self.paper.submit_for_next_price(
             &intent,
@@ -1099,8 +1123,16 @@ impl Broker for RunBroker {
         }
         let mut about = std::mem::take(&mut self.closed);
         about.push(event.instrument().clone());
-        let told = about.iter().filter_map(|id| self.untold.remove(id));
-        Ok(told.flatten().collect())
+        let mut told = Vec::new();
+        for id in &about {
+            for untold in self.untold.remove(id).into_iter().flatten() {
+                if matches!(untold.event, ExecutionEvent::Filled(_)) {
+                    *self.told_fills.entry(untold.stored_id).or_default() += 1;
+                }
+                told.push(untold.event);
+            }
+        }
+        Ok(told)
     }
 
     /// A failure is reported as a refusal, because nothing was stored: the run goes on.
@@ -1233,6 +1265,8 @@ struct Track {
     /// End of the bar being asked for, and how often it was not there yet.
     wanted_ns: i64,
     misses: u32,
+    /// Not asked for before: until then its close can still change.
+    first_try_ns: i64,
     next_try_ns: i64,
     failing: bool,
     /// The user knows that this bar is late.
@@ -1303,6 +1337,7 @@ async fn run(
         last_open_ns,
         wanted_ns: 0,
         misses: 0,
+        first_try_ns: 0,
         next_try_ns: 0,
         failing: false,
         told_late: false,
@@ -1420,6 +1455,16 @@ fn drop_unsettled(bars: &mut Vec<Bar>, unofficial: Option<Bar>, now_ns: i64) -> 
     None
 }
 
+/// From when on a strategy can decide on `bar`. A `run` that was started before that is in time for it.
+fn decidable_ns(kind: SegmentKind, bar: &Bar) -> i64 {
+    match kind {
+        SegmentKind::Bars1d => {
+            hours::close_final_ns(&bar.instrument, bar.open_ts_ns, bar.close_ts_ns)
+        }
+        _ => bar.close_ts_ns,
+    }
+}
+
 /// Bars in the order of time, those that run side by side in one group. As in a backtest, bars that
 /// end together keep the order of the symbols. Around a half day the bars of one day can end hours
 /// apart, and an order that fills at the open of one must not know the close of another.
@@ -1455,19 +1500,28 @@ fn bar_name(id: &InstrumentId, kind: SegmentKind, open_ns: i64) -> String {
     }
 }
 
-fn describe((intent, answer): &Signal) -> String {
+/// `named` says whether to name the share: a basket decides on all of them with the last bar of the day.
+fn describe((intent, answer): &Signal, named: bool) -> String {
     let what = match intent {
         OrderIntent::Submit {
+            instrument,
             side,
             qty,
             order_type,
             ..
-        } => format!(
-            "{} {} {}",
-            format!("{side:?}").to_uppercase(),
-            qty.as_decimal(),
-            orders::price_terms(*order_type)
-        ),
+        } => {
+            let share = if named {
+                format!(" {instrument}")
+            } else {
+                String::new()
+            };
+            format!(
+                "{} {}{share} {}",
+                format!("{side:?}").to_uppercase(),
+                qty.as_decimal(),
+                orders::price_terms(*order_type)
+            )
+        }
         OrderIntent::Cancel {
             client_order_id, ..
         } => format!("cancel {client_order_id}"),
@@ -1633,7 +1687,7 @@ impl Runner<'_> {
         // A bar that ended while the history was loading is still to be decided on.
         history.retain(|b| match self.settings.decided.get(&b.instrument) {
             Some(open_ns) => b.open_ts_ns <= *open_ns,
-            None => b.close_ts_ns <= self.settings.started_ns,
+            None => decidable_ns(self.settings.kind, b) <= self.settings.started_ns,
         });
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
         let mut broker = WarmUp::default();
@@ -1679,9 +1733,13 @@ impl Runner<'_> {
         }
         // Fills since the last bar are told with the next one.
         for (id, fills) in &broker.fills {
-            let told: Vec<_> = fills.iter().filter_map(told_fill).collect();
-            if !told.is_empty() {
-                self.broker.untold.insert(id.clone(), told);
+            let untold = fills.iter().filter_map(|fill| {
+                let id = waiting::strategy_order_id(&fill.client_order_id)?;
+                Some(Untold::new(&ExecutionEvent::Filled(fill.clone()), id))
+            });
+            let untold: Vec<_> = untold.collect();
+            if !untold.is_empty() {
+                self.broker.untold.insert(id.clone(), untold);
             }
         }
         for (id, price) in broker.prices {
@@ -1720,6 +1778,10 @@ impl Runner<'_> {
             gaps.clear();
         } else {
             self.note(running);
+            let indian = |t: &Track| t.id.is_indian_market();
+            if kind == SegmentKind::Bars1d && self.tracks.iter().any(indian) {
+                self.note(INDIA_WAITS.to_string());
+            }
         }
         for (id, before_ns, after_ns) in gaps {
             self.note_missing_days(&id, before_ns, after_ns);
@@ -1759,11 +1821,13 @@ impl Runner<'_> {
                 return Some((now_ns.div_euclid(MINUTE_NS) + 1) * MINUTE_NS);
             }
             let (open, end) = session.next(now_ns)?;
-            Some(if kind == SegmentKind::Bars1m {
-                open + MINUTE_NS
-            } else {
-                end
-            })
+            if kind == SegmentKind::Bars1m {
+                return Some(open + MINUTE_NS);
+            }
+            // One that has just ended can still be waited for.
+            let wait_ns = hours::close_final_ns(id, open, end) - end;
+            let (_, end) = session.next(now_ns - wait_ns)?;
+            Some(end + wait_ns)
         });
         ends.min()
             .map_or("when its market opens".to_string(), |ts| {
@@ -1848,7 +1912,13 @@ impl Runner<'_> {
                 track.wanted_ns = end_ns;
                 track.misses = 0;
                 track.told_late = false;
-                track.next_try_ns = end_ns + if minutes { 3 * SECOND_NS } else { MINUTE_NS };
+                track.first_try_ns = if minutes {
+                    end_ns + 3 * SECOND_NS
+                } else {
+                    let settled_ns = hours::close_final_ns(&track.id, open_ns, end_ns);
+                    settled_ns.max(end_ns + MINUTE_NS)
+                };
+                track.next_try_ns = track.first_try_ns;
             }
             if now_ns < track.next_try_ns {
                 continue;
@@ -1879,7 +1949,12 @@ impl Runner<'_> {
                 leave_out_idle(&track.id, kind, &[], &odd, bars);
                 odd.retain(|o| series_key(kind, o.open_ts_ns) > last);
                 bars.retain(|b| {
-                    b.close_ts_ns <= now_ns
+                    let ended = if minutes {
+                        b.close_ts_ns <= now_ns
+                    } else {
+                        hours::is_final_day(b, now_ns)
+                    };
+                    ended
                         && series_key(kind, b.open_ts_ns) > last
                         // Yahoo stamps the minute still forming with its last trade, and adds the
                         // closing price as a minute after the session.
@@ -1989,7 +2064,9 @@ impl Runner<'_> {
                         // A signal is only worth its order while its bar is the latest.
                         let in_time = match &self.settings.once {
                             Some(once) => once.in_time.contains(&id),
-                            None => bar.close_ts_ns > self.settings.started_ns,
+                            None => {
+                                decidable_ns(self.settings.kind, &bar) > self.settings.started_ns
+                            }
                         };
                         let trade = n == newest && in_time;
                         due.push((i, trade, bar));
@@ -2143,7 +2220,9 @@ impl Runner<'_> {
         let said = if signals.is_empty() {
             "no signal".to_string()
         } else {
-            signals.iter().map(describe).collect::<Vec<_>>().join("; ")
+            let named = self.settings.basket;
+            let texts: Vec<_> = signals.iter().map(|s| describe(s, named)).collect();
+            texts.join("; ")
         };
         (self.report)(Report::Decision(format!("{head}: {said}")));
         self.note_warnings();

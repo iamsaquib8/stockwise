@@ -916,3 +916,40 @@ fn an_order_from_before_a_split_is_judged_in_new_shares() {
     let paid = (fill.fill_price.as_decimal() / dec!(10) - dec!(1)) * dec!(10_000);
     assert_eq!(paid.round_dp(3), before.round_dp(3));
 }
+
+/// A basket tries the rest of a cut buy again, and does not when the cash was not enough. So whoever asks later
+/// has to hear which of the two it was.
+#[test]
+fn the_rest_of_a_cut_buy_was_cancelled_and_not_refused_also_when_asked_later() {
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let cash = Money::new(dec!(10_000_000), Currency::USD);
+    paper.deposit(cash).unwrap();
+    let past = moving(&["AAPL"], quiet, 0);
+    let size = OrderSize::from_bars(past.iter().map(|d| &d[0].whole)).unwrap();
+    let costs = CostModel {
+        size: Some(size.limited(LimitedBy::Day)),
+        ..CostModel::none()
+    };
+    let none = BTreeMap::new();
+    let (at, usd) = (px(dec!(100)), Currency::USD);
+    let order = market("big", "AAPL", Buy, 900);
+    let eligible_ns = open_ns(21) - MINUTE_NS;
+    paper
+        .submit_for_next_price(&order, at, usd, &costs, &risk(), &none, eligible_ns)
+        .unwrap();
+    // 5,000 shares are traded that day.
+    let today = day("AAPL", 21, dec!(100), dec!(90), &[1_000; 5], 0).whole;
+    let ended_ns = today.close_ts_ns;
+    let heard = paper
+        .on_volume([today], false, &risk(), &none, ended_ns)
+        .unwrap();
+    let [
+        ExecutionEvent::Filled(fill),
+        ExecutionEvent::Cancelled { .. },
+    ] = &heard[..]
+    else {
+        panic!("{heard:?}");
+    };
+    assert_eq!(fill.fill_qty.as_decimal(), dec!(500));
+    assert_eq!(paper.outcome("big").unwrap(), heard);
+}
