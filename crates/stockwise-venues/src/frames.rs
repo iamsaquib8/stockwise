@@ -870,6 +870,32 @@ mod tests {
         assert!(weeks("2026-01-26T01:00:00Z").is_empty());
     }
 
+    /// What [`crate::history::load_bars`] gives of saved days, an early one of an older version among them.
+    #[test]
+    fn a_week_in_india_is_there_once_the_close_of_friday_is_final() {
+        let opens = [14, 15, 16, 17, 18].map(|d| format!("2026-12-{d}T03:45:00Z"));
+        let mut bars = days("INFY.NS", &opens.each_ref().map(String::as_str));
+        for bar in &mut bars {
+            bar.close_ts_ns = bar.open_ts_ns + 375 * MINUTE_NS - 1;
+        }
+        let friday = &bars[4];
+        let (open, end) = (friday.open_ts_ns, friday.close_ts_ns);
+        let last_ns = stockwise_bus::hours::close_final_ns(&friday.instrument, open, end);
+        assert!(last_ns > end);
+        let weeks = |now: i64| {
+            let mut used = bars.clone();
+            used.retain(|b| crate::history::has_ended(SegmentKind::Bars1d, b, now));
+            let known = Known {
+                now,
+                ..known(LATER)
+            };
+            times(TimeFrame::W1, used, known)
+        };
+        assert!(weeks(end + 1).is_empty());
+        assert!(weeks(last_ns - 1).is_empty());
+        assert_eq!(weeks(last_ns), [pair("12-14 03:45", "12-18 10:00")]);
+    }
+
     #[test]
     fn an_exchange_without_known_hours_has_weeks_and_no_hours() {
         let id: InstrumentId = "FNZ.NZ".parse().unwrap();

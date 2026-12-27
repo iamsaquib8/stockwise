@@ -558,7 +558,7 @@ async fn a_start_on_friday_evening_trades_no_week_that_had_ended() {
     assert_eq!(trades(&db.fills(), &short), want[..1], "{said:#?}");
 }
 
-/// Friday's official close in Mumbai comes from an auction after 15:30, and is there from 16:00 on. The week
+/// Friday's official close in Mumbai comes from an auction after 15:30, and is there some time later. The week
 /// waits for it, and the last hour of a day, which leaves the auction out, does not.
 #[tokio::test(start_paused = true)]
 async fn a_week_in_india_waits_for_the_official_close_and_an_hour_does_not() {
@@ -572,17 +572,18 @@ async fn a_week_in_india_waits_for_the_official_close_and_an_hour_does_not() {
     session.poll_secs = Some(60);
     let end = weeks[1].close_ts_ns + 1;
     assert_eq!(end, at("2026-12-18T10:00:00Z"));
-    for (minutes, count) in [(29, 0), (32, 1)] {
-        let db = Db::new(&format!("mumbai-week-{minutes}"));
-        let until = end + minutes * MINUTE_NS;
+    let last_ns = hours::close_final_ns(&inst(RELIANCE), end - length, end);
+    assert!(last_ns > end);
+    let first_end = format!("ends at {}", bar_time(SegmentKind::Bars1m, last_ns));
+    for (minutes, count) in [(-1, 0), (2, 1)] {
+        let db = Db::new(&format!("mumbai-week-{count}"));
+        let until = last_ns + minutes * MINUTE_NS;
         let said = session.run(&db, quick(), end - HOUR_NS, until).await;
         assert_eq!(decisions(&said).len(), count, "{minutes} {said:#?}");
+        assert!(said[0].contains(&first_end), "{said:#?}");
         assert!(
-            said[0].contains("ends at 2026-12-18 10:30 UTC"),
-            "{said:#?}"
-        );
-        assert!(
-            said.iter().any(|s| s.contains("at 16:00 there")),
+            said.iter()
+                .any(|s| s.contains("a day in India is decided on")),
             "{said:#?}"
         );
     }

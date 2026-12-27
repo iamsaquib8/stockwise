@@ -206,8 +206,8 @@ Only minutes and days are saved, so all sizes come from the same prices, splits 
 - **Hours begin with the session.** In New York they begin at 9:30, 10:30 and so on, in Mumbai at 9:15, in London at
   8:00 and in Sydney at 10:00, on the clock of the exchange. The last one can be shorter: in New York it has
   30 minutes. Coins have hours of UTC.
-- **Prices outside of the regular session are left out**, the closing auction in London and Sydney included. The last
-  hour can therefore close at another price than the day.
+- **Prices outside of the regular session are left out**, the closing auctions in India, London and Sydney included. The
+  last hour can therefore close at another price than the day.
 - **A week ends with its last trading day**, for shares Friday or the day before a holiday. The rare session on a
   Saturday or Sunday belongs to the next week. A week of coins goes from Monday to Sunday in UTC.
 - **Too little history is refused.** Yahoo keeps minutes for about 30 days, which is about 140 hours of a US share. A
