@@ -13,6 +13,7 @@ use crate::today::{
     CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, after_close,
     event_day, order_day, session_day, utc_day_index, within_day,
 };
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1072,7 +1073,7 @@ pub struct PaperBackplane {
     starts: BTreeMap<InstrumentId, StartPrice>,
     clock_in_doubt: bool,
     /// Set when the file is read without locks: where it is and its state before.
-    plain_file: Option<(std::path::PathBuf, Option<FileState>)>,
+    plain_file: Option<PlainFile>,
     /// Whether this is the account whose orders the alert targets hear about.
     told: bool,
     /// Whose splits are not known; see [`Self::set_unknown_splits`].
@@ -1085,6 +1086,41 @@ pub struct PaperBackplane {
 
 /// What changes when a database file is written: its change counter, size and time.
 type FileState = ([u8; 4], u64, std::time::SystemTime);
+type PlainFile = (std::path::PathBuf, Option<FileState>);
+
+/// Open the account at `path` so that nothing can change it, and nothing appears beside it while nobody
+/// writes. Then its state is returned as well: see [`PaperBackplane::is_current`].
+fn read_only_connection(path: &Path) -> Result<(Connection, Option<PlainFile>), EngineError> {
+    // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
+    let path = &path.canonicalize().map_err(|source| EngineError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let mut plain_file = None;
+    // Reading a WAL file normally creates its helper files, so while nobody writes it is read
+    // as a plain file, without locks. See `is_current` for a program that starts writing.
+    let conn = if Path::new(&wal).exists() {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+    } else {
+        plain_file = Some((path.clone(), file_state(path)));
+        let plain = path.to_string_lossy();
+        let plain = plain
+            .trim_start_matches(r"\\?\")
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        #[cfg(windows)]
+        let plain = format!("/{}", plain.replace('\\', "/"));
+        Connection::open_with_flags(
+            format!("file:{plain}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?
+    };
+    conn.busy_timeout(Duration::from_secs(1))?;
+    Ok((conn, plain_file))
+}
 
 /// `None` while another program has the file open for writing, or when it cannot be read.
 fn file_state(path: &Path) -> Option<FileState> {
@@ -1242,34 +1278,7 @@ impl PaperBackplane {
         if !path.exists() {
             return Ok(None);
         }
-        // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
-        let path = &path.canonicalize().map_err(|source| EngineError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let mut wal = path.as_os_str().to_owned();
-        wal.push("-wal");
-        let mut plain_file = None;
-        // Reading a WAL file normally creates its helper files, so while nobody writes it is read
-        // as a plain file, without locks. See `is_current` for a program that starts writing.
-        let conn = if Path::new(&wal).exists() {
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-        } else {
-            plain_file = Some((path.clone(), file_state(path)));
-            let plain = path.to_string_lossy();
-            let plain = plain
-                .trim_start_matches(r"\\?\")
-                .replace('%', "%25")
-                .replace('?', "%3f")
-                .replace('#', "%23");
-            #[cfg(windows)]
-            let plain = format!("/{}", plain.replace('\\', "/"));
-            Connection::open_with_flags(
-                format!("file:{plain}?immutable=1"),
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-            )?
-        };
-        conn.busy_timeout(Duration::from_secs(1))?;
+        let (conn, plain_file) = read_only_connection(path)?;
         let found = schema_version(&conn)?;
         if found != SCHEMA_VERSION {
             return Err(EngineError::OlderPaperLedger {
@@ -1295,6 +1304,39 @@ impl PaperBackplane {
         };
         look.reload_ledger()?;
         Ok(Some(look))
+    }
+
+    /// The account at `path` as it is now, in memory. The file is not created, changed or brought to
+    /// another format, so this also shows an account of an earlier version. `None` when there is no
+    /// account yet.
+    pub fn look(path: &Path) -> Result<Option<Self>, EngineError> {
+        const TRIES: usize = 3;
+        for _ in 0..TRIES {
+            // SQLite makes an empty file before it writes the first account.
+            if !path.exists() || path.metadata().is_ok_and(|about| about.len() == 0) {
+                return Ok(None);
+            }
+            let (from, plain_file) = read_only_connection(path)?;
+            // Said in terms of the file, not of the copy.
+            schema_version(&from)?;
+            let mut look = Self::open_in_memory()?;
+            let copied = Backup::new(&from, &mut look.conn).and_then(|copy| copy.step(-1));
+            look.plain_file = plain_file;
+            if !look.is_current() {
+                continue;
+            }
+            if copied? != StepResult::Done {
+                continue;
+            }
+            look.plain_file = None;
+            prepare_schema(&mut look.conn, None)?;
+            look.conn.pragma_update(None, "query_only", true)?;
+            look.reload_ledger()?;
+            return Ok(Some(look));
+        }
+        let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+        let why = "another program is changing the paper account right now; try again";
+        Err(rusqlite::Error::SqliteFailure(busy, Some(why.into())).into())
     }
 
     /// Whether all that was read since [`Self::open_read_only`] is from one state of the account.

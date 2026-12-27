@@ -861,6 +861,35 @@ async fn webhook_posts_json_and_refuses_redirects() {
 }
 
 #[test]
+fn an_indicator_level_in_pence_never_fires_on_bars_in_pounds() {
+    let pence = stockwise_types::QuoteUnit::from_feed("GBp").unwrap();
+    let price = Price::try_new(dec!(1.2705)).unwrap();
+    let id: InstrumentId = "VOD.L".parse().unwrap();
+    let bar = Bar {
+        instrument: id.with_unit(pence),
+        open_ts_ns: NOW - 86_400 * 1_000_000_000,
+        close_ts_ns: NOW - 1,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: dec!(50),
+    };
+    for (when, fires) in [
+        ("VOD.L close < 126", false),
+        ("VOD.L 126 > sma(1)", false),
+        ("VOD.L close < 1.3", true),
+        // Not a price, so the number means what it says.
+        ("VOD.L volume < 126", true),
+    ] {
+        let mut alerts = alert(when);
+        let fired = alerts.list[0].check_data(&Data::Bars(vec![bar.clone()]));
+        assert_eq!(fired.is_some(), fires, "{when}");
+        assert_eq!(alerts.list[0].small_said, !fires, "{when}");
+    }
+}
+
+#[test]
 fn a_level_in_pence_never_fires_on_a_price_in_pounds() {
     let pence = stockwise_types::QuoteUnit::from_feed("GBp").unwrap();
     for (when, fires) in [("VOD.L < 120", false), ("VOD.L > 1.2", true)] {

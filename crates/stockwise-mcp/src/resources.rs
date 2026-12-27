@@ -4,7 +4,8 @@ use rmcp::ErrorData;
 use rmcp::model::{ReadResourceResult, Resource, ResourceContents, ResourceTemplate};
 use serde_json::{Value, json};
 
-use crate::server::{DISCLAIMER, McpContext, tool_get_paper_positions};
+use crate::orders;
+use crate::server::{DISCLAIMER, McpContext, saved_positions};
 use crate::streams::{BOOK_URI, QUOTES_URI, RISK_URI, RUNS_URI};
 
 const POSITIONS_URI: &str = "stockwise://paper/positions";
@@ -86,20 +87,16 @@ pub(crate) fn read(ctx: &McpContext, uri: &str) -> Result<ReadResourceResult, Er
 }
 
 fn positions(ctx: &McpContext) -> Result<Value, String> {
-    // Opening the ledger creates it, so a missing one is reported as empty instead.
-    let exists = ctx
-        .paper_db_path
-        .try_exists()
-        .map_err(|e| format!("failed to check paper ledger: {e}"))?;
-    let mut value = if exists {
-        tool_get_paper_positions(ctx)?
-    } else {
-        json!({
+    let paper = orders::look(ctx)?;
+    let exists = paper.is_some();
+    let mut value = match paper {
+        Some(paper) => saved_positions(&paper)?,
+        None => json!({
             "paper_only": true,
             "cash_balances": [],
             "positions": [],
             "disclaimer": DISCLAIMER,
-        })
+        }),
     };
     value["ledger_exists"] = json!(exists);
     Ok(value)

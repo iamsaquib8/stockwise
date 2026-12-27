@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    Candidate, CostModel, DividendSet, FillModel, FillTiming, MonteCarloSummary, PriceList,
-    ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
+    Candidate, CostModel, DividendSet, FillModel, FillTiming, MonteCarloSummary, PaperBackplane,
+    PriceList, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
     benchmark::{Assessment, assess, covers_window, is_crypto, market_index, total_return_index},
     cold_symbols, compare_candidates, lead_bars, monte_carlo_bootstrap, period_count,
     resolve_strategy_spec, run_cpcv_all, run_replay_after, run_walk_forward, split_warmup,
@@ -1930,8 +1930,12 @@ async fn tool_settled_positions(ctx: &McpContext) -> Result<Value, String> {
 }
 
 /// The ledger as saved, without checking waiting orders.
-pub(crate) fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String> {
-    let paper = orders::open(ctx)?;
+fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String> {
+    saved_positions(&orders::open(ctx)?)
+}
+
+/// What [`tool_get_paper_positions`] says about `paper`.
+pub(crate) fn saved_positions(paper: &PaperBackplane) -> Result<Value, String> {
     let cash_balances = paper
         .cash_balances()
         .map_err(|e| format!("failed to read paper cash balances: {e}"))?;
@@ -1953,17 +1957,13 @@ pub(crate) fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String
 fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
     let order_id = optional_str(args, "order_id");
     let limit = optional_usize(args, "limit", 50, 1, 500)?;
-    // Opening the ledger would create it, and this tool only reads.
-    let exists = ctx
-        .paper_db_path
-        .try_exists()
-        .map_err(|e| format!("failed to check paper ledger: {e}"))?;
-    let fills = if exists {
-        orders::open(ctx)?
+    let paper = orders::look(ctx)?;
+    let exists = paper.is_some();
+    let fills = match paper {
+        Some(paper) => paper
             .recent_fills_filtered(order_id, limit)
-            .map_err(|e| format!("failed to read paper fills: {e}"))?
-    } else {
-        Vec::new()
+            .map_err(|e| format!("failed to read paper fills: {e}"))?,
+        None => Vec::new(),
     };
     Ok(json!({
         "paper_only": true,
@@ -2104,7 +2104,6 @@ mod tests {
     use rust_decimal_macros::dec;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use stockwise_engine::PaperBackplane;
     use stockwise_types::{OrderIntent, OrderType, TimeInForce};
     use stockwise_venues::{BinanceFeed, CoinbaseFeed, MemoryKeyring, YahooFeed};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -47,6 +47,20 @@ pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane>
     open_account_at(&db_path(), default_currency)
 }
 
+/// The account as it is now, for a view that must not create or change it, and its cash. Without an
+/// account that is what a new one starts with.
+pub(super) fn look_at_account(default_currency: Currency) -> Result<(PaperBackplane, Vec<Money>)> {
+    let path = db_path();
+    let paper = PaperBackplane::look(&path)
+        .with_context(|| format!("failed to read paper ledger at {}", path.display()))?;
+    let paper = paper.map_or_else(PaperBackplane::open_in_memory, Ok)?;
+    let mut cash = paper.cash_balances()?;
+    if cash.is_empty() {
+        cash.push(Money::new(DEFAULT_PAPER_CASH, default_currency));
+    }
+    Ok((paper, cash))
+}
+
 fn open_account_at(path: &Path, default_currency: Currency) -> Result<PaperBackplane> {
     let mut paper = PaperBackplane::open(path)
         .with_context(|| format!("failed to open paper ledger at {}", path.display()))?;
