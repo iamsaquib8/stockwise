@@ -556,12 +556,17 @@ async fn a_waiting_order_keeps_the_charges_it_was_placed_with() {
     assert_eq!(waiting_model(&desk.file(db)), placed);
     desk.price.store(900, Ordering::Relaxed);
     let server = StockWiseMcpServer::new(desk.server(db));
+    let fills = || {
+        let paper = PaperBackplane::open(&desk.file(db)).unwrap();
+        paper.recent_fills(9).unwrap()
+    };
     call(&server, "get_paper_positions", &json!({})).await;
-
-    let fills = PaperBackplane::open(&desk.file(db))
-        .unwrap()
-        .recent_fills(9);
-    let fills = fills.unwrap();
+    if fills().len() < 2 {
+        // A quarter of an hour can begin between the look for splits and the quote. Such a quote does not count,
+        // because it can be of new shares, and the order waits for the next look.
+        call(&server, "get_paper_positions", &json!({})).await;
+    }
+    let fills = fills();
     let [late, new] = &fills[..] else {
         panic!("{fills:?}");
     };
