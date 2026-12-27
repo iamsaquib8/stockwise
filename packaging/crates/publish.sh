@@ -2,7 +2,7 @@
 # Publish the workspace crates to crates.io: packaging/crates/publish.sh VERSION
 # Versions already on crates.io are skipped, so a run that stopped half way can be repeated.
 # Run `cargo package --workspace --locked` first: it compiles every crate as it will be
-# published, so nothing is compiled here, while the crates.io token is in the environment.
+# published. Nothing is compiled here, where the crates.io token is in the environment.
 set -eu
 version=${1:?usage: publish.sh VERSION}
 

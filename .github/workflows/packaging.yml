@@ -146,16 +146,17 @@ jobs:
       - run: shellcheck packaging/linux/build-packages.sh
       - run: cargo build --release --locked --target x86_64-unknown-linux-gnu
       - run: packaging/linux/build-packages.sh x86_64-unknown-linux-gnu dist
+      # Not under target/: the Rust cache brings that folder back in the next run.
       - name: Pack this build like a release
         run: |
-          packaging/archive.sh target/x86_64-unknown-linux-gnu/release/stockwise x86_64-unknown-linux-gnu target/try
+          packaging/archive.sh target/x86_64-unknown-linux-gnu/release/stockwise x86_64-unknown-linux-gnu try
           echo "VERSION=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_ENV"
       - name: Pack, install and run the npm packages
-        run: packaging/npm/try.sh "$VERSION" linux-x64 target/try target/try/npm
+        run: packaging/npm/try.sh "$VERSION" linux-x64 try try/npm
       - name: Audit, install and test the Homebrew formula
         run: |
           eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-          packaging/homebrew/try.sh "$VERSION" x86_64-unknown-linux-gnu target/try target/try/brew
+          packaging/homebrew/try.sh "$VERSION" x86_64-unknown-linux-gnu try try/brew
       - name: Install the .deb
         run: |
           dpkg-deb --info dist/stockwise_amd64.deb
@@ -211,27 +212,28 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked --target "$TARGET"
+      # Not under target/: the Rust cache brings that folder back in the next run.
       - name: Pack this build like a release
         run: |
           binary=target/$TARGET/debug/stockwise
           if [ "$RUNNER_OS" = Windows ]; then binary=$binary.exe; fi
-          packaging/archive.sh "$binary" "$TARGET" target/try
+          packaging/archive.sh "$binary" "$TARGET" try
           echo "VERSION=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_ENV"
       - name: Pack, install and run the npm packages
-        run: packaging/npm/try.sh "$VERSION" "$PLATFORM" target/try target/try/npm
+        run: packaging/npm/try.sh "$VERSION" "$PLATFORM" try try/npm
       - name: Audit, install and test the Homebrew formula
         if: runner.os == 'macOS'
-        run: packaging/homebrew/try.sh "$VERSION" "$TARGET" target/try target/try/brew
+        run: packaging/homebrew/try.sh "$VERSION" "$TARGET" try try/brew
       - name: Validate the winget files
         if: runner.os == 'Windows'
         run: |
-          mkdir target/try/sums
+          mkdir try/sums
           for asset in x86_64-unknown-linux-gnu.tar.gz aarch64-unknown-linux-gnu.tar.gz \
             x86_64-apple-darwin.tar.gz aarch64-apple-darwin.tar.gz x86_64-pc-windows-msvc.zip; do
-            cp "target/try/stockwise-$TARGET.zip.sha256" "target/try/sums/stockwise-$asset.sha256"
+            cp "try/stockwise-$TARGET.zip.sha256" "try/sums/stockwise-$asset.sha256"
           done
-          packaging/render.sh "$VERSION" target/try/sums target/try/dist
-          winget validate --manifest "target/try/dist/winget/manifests/i/iamsaquib8/StockWise/$VERSION"
+          packaging/render.sh "$VERSION" try/sums try/dist
+          winget validate --manifest "try/dist/winget/manifests/i/iamsaquib8/StockWise/$VERSION"
 
   android:
     name: Android (Termux) build

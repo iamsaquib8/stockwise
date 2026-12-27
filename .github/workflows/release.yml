@@ -193,7 +193,7 @@ jobs:
     permissions:
       contents: read
       id-token: write # crates.io trusted publishing
-    needs: build
+    needs: [build, check-crates]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     if: startsWith(github.ref, 'refs/tags/v')
@@ -204,10 +204,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
         with:
           toolchain: stable
-      # Compiles every crate as it will be published, before the first upload and
-      # before the job has a crates.io token.
-      - name: Package and check the crates
-        run: cargo package --workspace --locked
       # The first publication of a crate name needs an API token. Later ones can
       # use trusted publishing: see packaging/README.md.
       - name: Check for CARGO_REGISTRY_TOKEN
@@ -228,6 +224,23 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.trusted.outputs.token }}
         run: packaging/crates/publish.sh "${GITHUB_REF_NAME#v}"
+
+  # Compiles every crate as it will be published. A job of its own, because build
+  # scripts run here and must not be able to ask for a crates.io token.
+  check-crates:
+    name: package the crates
+    needs: check-version
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: stable
+      - run: cargo package --workspace --locked
 
   # Builds the npm packages from the release archives and publishes them with
   # trusted publishing (no token). Off unless the repository variable
