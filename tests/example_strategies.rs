@@ -35,3 +35,35 @@ fn every_example_strategy_loads() {
     }
     assert!(loaded > 0, "no strategy files in {}", dir.display());
 }
+
+/// The sample portfolio is a settings file, and unknown keys are refused.
+#[test]
+fn the_sample_portfolio_loads() {
+    let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sample-portfolio");
+    let home = std::env::temp_dir().join(format!("stockwise-sample-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_stockwise"))
+        .args(["--json", "dashboard"])
+        .current_dir(sample)
+        .env("HOME", &home)
+        .env("STOCKWISE_DATA_DIR", &home)
+        // Nothing may be downloaded, so the holdings have no price but are named.
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env_remove("https_proxy")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let said = String::from_utf8_lossy(&out.stdout);
+    for symbol in [
+        "RELIANCE.NS",
+        "TCS.NS",
+        "HDFCBANK.NS",
+        "INFY.NS",
+        "AAPL",
+        "MSFT",
+    ] {
+        assert!(said.contains(symbol), "{symbol}: {out:?}");
+    }
+}

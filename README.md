@@ -74,7 +74,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Get one page a month: shares, paper strategies, index | `stockwise report` | [Commands](docs/commands.md#report) |
 | Get alerts | `stockwise watch --stream --alert`, `stockwise alert` | [Commands](docs/commands.md#alerts) |
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
-| See what your rule says today, and how good it has been | `stockwise signal check` | [Commands](docs/commands.md#signal) |
+| See what your rule says today, and how good it has been | `stockwise signal check`, `stockwise signal list` | [Commands](docs/commands.md#signal) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
 | Compare several strategies | `stockwise backtest sma-cross breakout` | [Compare](docs/backtesting.md#compare-several-strategies) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
@@ -85,11 +85,12 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Test on your own prices | `stockwise vault import` | [Data](docs/data.md#your-own-prices) |
 | Check an order from Zerodha's Kite CLI | `stockwise order check` | [Commands](docs/commands.md#check-a-kite-order-before-you-send-it) |
 | Ask your AI app | `stockwise connect` | [AI apps](docs/ai.md) |
+| Try orders in an Alpaca practice account | `stockwise order confirm` | [Practice orders](docs/brokers.md#your-alpaca-practice-account) |
 
 ## What it does not do yet
 
-- It does not place real orders.
-- The broker connectors are unverified.
+- It does not trade with real money. The only orders it can send to a broker go to an Alpaca practice account, and you confirm each one in a terminal.
+- The broker connectors are unverified. That includes the one for the Alpaca practice account.
 - Backtests can [sell short](docs/backtesting.md#selling-short). `run` cannot.
 - The free price feeds can be late, wrong or unavailable. When one fails, `watch` shows the last price it saw with its age, and orders are refused.
 - The full list is under [current limits](docs/backtesting.md#current-limits). Plans are in the [roadmap](ROADMAP.md).
