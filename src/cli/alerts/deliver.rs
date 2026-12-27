@@ -12,6 +12,9 @@ const TITLE: &str = "StockWise alert";
 const PAGERDUTY: &str = "https://events.pagerduty.com/v2/enqueue";
 /// No message is longer than this, however long the text from outside was.
 const MAX_CHARS: usize = 600;
+/// One about changed signals names up to 100 shares. Discord takes 2,000 characters, and some of
+/// these become two.
+pub(crate) const MAX_NEWS_CHARS: usize = 1_600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Target {
@@ -55,8 +58,8 @@ impl Target {
         })
     }
 
-    /// PagerDuty wakes people, so fills, cancellations, one symbol without prices and a day that is
-    /// gone do not go there.
+    /// PagerDuty wakes people, so fills, cancellations, signals, one symbol without prices and a day
+    /// that is gone do not go there.
     pub(crate) fn wants(self, kind: Kind) -> bool {
         let routine = matches!(
             kind,
@@ -66,6 +69,7 @@ impl Target {
                 | Kind::SymbolLost
                 | Kind::SymbolBack
                 | Kind::RunMissed
+                | Kind::SignalsChanged
         );
         !(self == Self::PagerDuty && routine)
     }
@@ -144,9 +148,23 @@ pub(crate) fn address(target: Target, saved: &str) -> Result<Address, String> {
 
 /// One line, of a bounded length, that mentions nobody: symbols and errors come from outside.
 pub(crate) fn clean(text: &str) -> String {
+    clean_to(MAX_CHARS, text)
+}
+
+/// The message of `notice`, cleaned.
+fn message(notice: &Notice) -> String {
+    let most = if notice.kind == Kind::SignalsChanged {
+        MAX_NEWS_CHARS
+    } else {
+        MAX_CHARS
+    };
+    clean_to(most, &notice.message)
+}
+
+fn clean_to(most: usize, text: &str) -> String {
     let mut out = String::new();
     for (n, c) in text.chars().enumerate() {
-        if n == MAX_CHARS {
+        if n == most {
             out.push('…');
             break;
         }
@@ -165,16 +183,16 @@ pub(crate) fn clean(text: &str) -> String {
 }
 
 /// Slack reads `<…>` as links and mentions.
-fn slack_text(text: &str) -> String {
-    clean(text)
+fn slack_text(cleaned: &str) -> String {
+    cleaned
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-fn discord_text(text: &str) -> String {
+fn discord_text(cleaned: &str) -> String {
     let mut out = String::new();
-    for c in clean(text).chars() {
+    for c in cleaned.chars() {
         if matches!(
             c,
             '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '[' | ']' | '<'
@@ -223,7 +241,7 @@ fn details(notice: &Notice) -> serde_json::Map<String, Value> {
 
 /// What is posted to `address`. `id` is the same when a delivery is tried again.
 pub(crate) fn body(address: &Address, notice: &Notice, id: &str) -> Value {
-    let message = notice.message.as_str();
+    let message = &message(notice);
     let late = late(notice);
     let at = DateTime::<Utc>::from(notice.at).to_rfc3339_opts(SecondsFormat::Secs, true);
     let nobody = json!({ "parse": [] });
@@ -235,7 +253,7 @@ pub(crate) fn body(address: &Address, notice: &Notice, id: &str) -> Value {
             body.entry("time").or_insert_with(|| at.into());
             body.insert("event".into(), notice.kind.name().into());
             body.insert("id".into(), id.into());
-            body.insert("message".into(), clean(message).into());
+            body.insert("message".into(), message.as_str().into());
             // Slack reads `text` and Discord `content`, for those who point this at them.
             body.insert("text".into(), (slack_text(message) + &late).into());
             body.insert("content".into(), (discord_text(message) + &late).into());
@@ -248,7 +266,7 @@ pub(crate) fn body(address: &Address, notice: &Notice, id: &str) -> Value {
         }
         // No `parse_mode`: the text is shown as it is.
         Address::Telegram { chat, .. } => {
-            json!({ "chat_id": chat.expose(), "text": clean(message) + &late })
+            json!({ "chat_id": chat.expose(), "text": message.clone() + &late })
         }
         Address::PagerDuty { key, .. } => {
             let (action, dedup) = match notice.kind {
@@ -283,7 +301,7 @@ pub(crate) fn body(address: &Address, notice: &Notice, id: &str) -> Value {
                 "event_action": action,
                 "dedup_key": dedup,
                 "payload": {
-                    "summary": clean(message),
+                    "summary": message,
                     "timestamp": at,
                     "source": "stockwise",
                     "severity": severity,
@@ -394,7 +412,7 @@ pub(super) async fn post(url: &str, body: &Value, tells_repeats: bool) -> Result
 pub(crate) async fn deliver(address: &Address, notice: &Notice, id: &str) -> Result<(), Failure> {
     let url = match address {
         Address::Desktop => {
-            let shown = notify_desktop(clean(&notice.message) + &late(notice)).await;
+            let shown = notify_desktop(message(notice) + &late(notice)).await;
             return shown.map_err(|why| Failure {
                 why,
                 passing: false,

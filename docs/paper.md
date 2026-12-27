@@ -270,6 +270,26 @@ asleep or off.
 30 7 * * *  /home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once >> /home/you/run-once.log 2>&1
 ```
 
+#### `signal check` once a day
+
+The computer can also start [`signal check`](commands.md#signal) and send you
+[a message](commands.md#a-message-when-a-signal-changes) when your rule changed to ENTER or EXIT. It places no order.
+Everything above about paths, settings and times holds for it too. With cron, for Indian shares on a computer that is
+set to Indian time:
+
+```text
+30 16 * * 1-5  /home/you/.local/bin/stockwise signal check /home/you/strategies/trend.toml --symbols INFY.NS,TCS.NS --tell-changes >> /home/you/signals.log 2>&1
+0 8 * * 2-6    /home/you/.local/bin/stockwise signal check /home/you/strategies/trend.toml --symbols INFY.NS,TCS.NS --tell-changes >> /home/you/signals.log 2>&1
+```
+
+- **The first time is after the close**, at least 20 minutes, because a day counts as finished only then.
+- **The second time is before the next open.** It sends what did not go out the evening before, and says nothing else twice.
+- For launchd and systemd, take the files in [`examples/run-once`](../examples/run-once). Give them another name and
+  label, and replace the arguments after the program with those above.
+- cron and systemd may not reach your keyring. Then set the address in the environment, such as
+  `STOCKWISE_ALERT_SLACK`, in a file that only you can read.
+- Send yourself a test first: `stockwise alert test slack`.
+
 ### Compare `run` with its backtest
 
 ```bash
