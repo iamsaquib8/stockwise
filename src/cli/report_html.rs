@@ -1,5 +1,6 @@
 //! The page `backtest --report` saves: one file, no scripts, nothing loaded from the network.
 
+use crate::cli::exchange_time::local_date;
 use crate::cli::report::{self, BacktestOutput, GENERATOR, Line, Run};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate};
@@ -487,6 +488,10 @@ fn costs_text(run: &Run) -> String {
         if !pct.is_zero() {
             parts.push(format!("{name} {pct}%"));
         }
+    }
+    if let Some(new) = c.exchange_change {
+        let day = local_date(&run.ids[0], new.from_ns).format("%-d %B %Y");
+        parts.push(format!("exchange charge {}% from {day} on", new.pct));
     }
     if !c.dp_per_sell.is_zero() {
         parts.push(format!("depository charge {} a sale", c.dp_per_sell));

@@ -469,6 +469,9 @@ async fn starts_once_a_day_made_the_same_trades() {
     assert!(list(market, "only_backtest").is_empty(), "{out:#}");
 }
 
+#[path = "new_charge_tests.rs"]
+mod new_charge;
+
 /// Two evenings without a start.
 #[tokio::test(start_paused = true)]
 async fn a_day_that_run_once_missed_is_named_as_late() {

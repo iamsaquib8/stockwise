@@ -102,18 +102,27 @@ The model follows the instrument. Percentages are of the order value.
 | `crypto-bps` | Crypto | 10 basis points | 10 basis points |
 | `in-delivery` | NSE/BSE | Brokerage (lower of 20 or 0.1%), STT 0.1% each side, exchange, SEBI, stamp duty, GST 18%, DP charge 15.93 per sell | 5 basis points |
 | `in-intraday` | NSE/BSE with `--intraday` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, exchange, SEBI, stamp duty, GST | 5 basis points |
-| `zerodha-delivery` | NSE/BSE with `charges = "zerodha"`, and `order check` | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
+| `zerodha-delivery` | NSE/BSE with `charges = "zerodha"`, and `order check` | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE, 0.003% from 1 January 2027), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
 | `zerodha-intraday` | The same with `--intraday`, or MIS in `order check` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
-| `groww-delivery` | NSE/BSE with `charges = "groww"` | Brokerage (lower of 20 or 0.1%, at least 5, or 2.5% of an order under 200), STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 23.60 on every sell, or 4.13 under 100 | 5 basis points |
+| `groww-delivery` | NSE/BSE with `charges = "groww"` | Brokerage (lower of 20 or 0.1%, at least 5, or 2.5% of an order under 200), STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE, 0.003% from 1 January 2027), SEBI, stamp duty, GST 18%, depository 23.60 on every sell, or 4.13 under 100 | 5 basis points |
 | `groww-intraday` | The same with `--intraday` | The same brokerage, STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
 
 The Zerodha rates are from [its price list](https://zerodha.com/charges), read on 23 December 2026.
 The Groww rates are from [its price page](https://groww.in/pricing) and a
 [help page](https://groww.in/help/brokerage-and-taxes/charges-for-delivery/what-are-the-different-charges-mentioned-in-the-report),
 read on 26 December 2026. See [what is assumed](#what-is-assumed-for-groww).
-BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST. The symbol does not tell the group, so
-the price lists of brokers always use 0.00375%; `order check` says so. The `in-` models use 0.00297% for
-both exchanges.
+
+**BSE lowers its charge on 1 January 2027**, from 375 to 300 rupees per crore on each side, for groups A, B, E, F,
+FC, G, GC, NS, NT, W and T. This is from
+[BSE's notice 20261217-21](https://www.bseindia.com/downloads/UploadDocs/Notices/20261217-21/20261217-21.pdf) and
+[Zerodha's bulletin](https://zerodha.com/marketintel/bulletin/465704/revision-in-bse-transaction-charges-from-january-1-2027),
+read on 27 December 2026. The day in India on which an order is placed decides, also in a backtest and in `holdings
+returns`. For `run` and a backtest that is the day of the bar on which it was decided. You need not restart anything
+at New Year. An order that already waits then keeps 0.00375%.
+
+Other groups pay more and keep their rates: 0.1% for X, XT and Z and 1% for SS and ST. For ZP, Zerodha's price list says
+0.1% and Groww's 1%. The symbol does not tell the group, so the price lists of brokers always use the lower rate above;
+`order check` says so. The `in-` models use 0.00297% for both exchanges.
 
 ### Your broker's charges
 
