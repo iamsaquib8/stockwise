@@ -233,14 +233,14 @@ fn settings(text: &str) -> Result<[Option<String>; 5]> {
     let spec = TomlStrategySpec::from_toml(text)?;
     crate::strategy_text::check(&spec, None)?;
     let (_, hash) = spec.signal_settings();
-    // The hash of a basket has not all of it.
-    let basket = format!(
-        "{:?} {:?} {:?} {:?}",
-        spec.weights, spec.min_trade, spec.hold_if, spec.rank_by
+    // The hash is about the signals of one share, so it has neither all of a basket nor `max_positions`.
+    let several = format!(
+        "{:?} {:?} {:?} {:?} {:?}",
+        spec.weights, spec.min_trade, spec.hold_if, spec.rank_by, spec.max_positions
     );
     Ok([
         Some(hash),
-        Some(basket),
+        Some(several),
         spec.size,
         spec.order_qty,
         spec.risk_per_trade,
@@ -679,6 +679,7 @@ mod tests {
             &json!("sma-cross"),
             &json!("sma-cross")
         ));
+        assert!(!same(&format!("{rules}\nmax_positions = 3")));
         // The server refuses to sell short without a rate.
         assert!(!same(&format!("{rules}\nside = 'short'")));
 
