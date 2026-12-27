@@ -35,7 +35,7 @@ arithmetic. Quotes for US and Indian shares and crypto need no key.
 
 Commands: `stockwise tui` (the default), `stockwise watch`,
 `stockwise statusbar`, `stockwise vault`, `stockwise backtest`,
-`stockwise signal check`, `stockwise run`, `stockwise compare`,
+`stockwise signal`, `stockwise run`, `stockwise compare`,
 `stockwise order`, `stockwise venue`, `stockwise mcp`, `stockwise connect`.
 
 ## What the User's Rule Says Today
@@ -65,6 +65,10 @@ stockwise signal check ./my-rule.toml --group india --json
   would get is gone.
 - Never turn an answer into advice, such as "buy", "sell" or "you should", and
   never rank shares by their record. It is the output of a rule the user chose.
+- Every answer is saved in the user's signal log, once for each rule, share and
+  day. `stockwise signal list --all --json` shows the saved ones. Use `--no-log`
+  when you only try something out. There is no command to change or delete one:
+  never edit or remove `signals.db` yourself.
 
 ## Symbols and Currencies
 
