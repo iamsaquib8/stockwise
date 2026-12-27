@@ -7,9 +7,9 @@ use rust_decimal_macros::dec;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use stockwise_engine::{OpenOrder, QuoteDate, StartPrice};
+use stockwise_engine::{OpenOrder, OrderSize, QuoteDate, StartPrice};
 use stockwise_types::{
-    Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, RiskLimits,
+    Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, Qty, RiskLimits,
     SessionState, Side, SplitRatio, Tick,
 };
 use stockwise_venues::{SymbolState, SymbolStatus, close_for, route_venue};
@@ -499,6 +499,9 @@ pub struct DeskState {
     pub recent_fills: Vec<Fill>,
     /// Active modal order ticket, if opened.
     pub order_ticket: Option<OrderTicket>,
+    /// What the size of a market order costs, by share, or why that is not known. The runner looks it up
+    /// for the open ticket.
+    pub order_sizes: BTreeMap<InstrumentId, Result<OrderSize, String>>,
     /// Exchange rates for the converted total.
     pub fx: FxRates,
     /// Wall-clock time of this frame, from which ages are measured.
@@ -541,6 +544,7 @@ impl DeskState {
             holdings_group: None,
             recent_fills: Vec::new(),
             order_ticket: None,
+            order_sizes: BTreeMap::new(),
             fx: FxRates::default(),
             now_ns: 0,
             should_quit: false,
@@ -977,6 +981,36 @@ impl DeskState {
         self.order_ticket = Some(ticket);
     }
 
+    /// The share of the open ticket, when its order would be a market order.
+    pub(crate) fn sized_by_ticket(&self) -> Option<InstrumentId> {
+        let ticket = self.order_ticket.as_ref()?;
+        // While the symbol is typed it names other shares.
+        if ticket.focused_field == 0 || !ticket.limit.trim().is_empty() {
+            return None;
+        }
+        let id = InstrumentId::from_str(&ticket.symbol.trim().to_ascii_uppercase()).ok()?;
+        Some(self.identified(id))
+    }
+
+    /// What the open ticket says about the size of its order.
+    pub(crate) fn size_line(&self) -> Option<String> {
+        let id = self.sized_by_ticket()?;
+        let qty = Decimal::from_str(self.order_ticket.as_ref()?.qty.trim()).ok()?;
+        let size = match self.order_sizes.get(&id) {
+            None => return Some("Reading how much is traded...".into()),
+            Some(Err(_)) => return Some("Size not checked, volume not known".into()),
+            Some(Ok(size)) => size,
+        };
+        let price = self.order_quote(&id).ok()?;
+        let share = size.impact_bps(Qty::new(qty)) / Decimal::ONE_HUNDRED;
+        let cost = price.as_decimal().checked_mul(qty)?.checked_mul(share)? / Decimal::ONE_HUNDRED;
+        Some(format!(
+            "Size costs {}, {}%",
+            cost.round_dp(2),
+            share.round_dp(3).normalize()
+        ))
+    }
+
     /// Close the order ticket modal without submitting.
     pub fn close_order_ticket(&mut self) {
         self.order_ticket = None;
@@ -1165,7 +1199,7 @@ fn cmp_opt_desc(a: Option<Decimal>, b: Option<Decimal>) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stockwise_types::{Lot, Qty};
+    use stockwise_types::Lot;
 
     fn position(symbol: &str, qty: Decimal, cost: Decimal) -> Position {
         let mut position = Position::new(symbol.parse().unwrap(), Currency::USD, Decimal::ONE);

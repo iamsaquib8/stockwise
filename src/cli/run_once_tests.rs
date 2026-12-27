@@ -286,7 +286,7 @@ async fn a_late_start_fills_at_the_open_and_names_the_days_it_missed() {
     let fills = db.fills();
     assert_eq!(fills.len(), 1, "{said:#?}");
     assert_eq!(fills[0].ts_ns, days[7].open_ts_ns);
-    let first = CostModel::for_instrument(&inst(AAPL)).try_fill_price(Side::Buy, days[7].open);
+    let first = paid(Side::Buy, 1, days[7].open, &days[..7]);
     assert_eq!(Some(fills[0].fill_price), first);
     let day = |n: usize| bar_time(SegmentKind::Bars1d, days[n].open_ts_ns);
     for n in [7, 8] {

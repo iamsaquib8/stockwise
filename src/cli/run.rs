@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::{
-    Broker, DEFAULT_ORDER_QTY, EngineError, NewPrice, PaperBackplane, PortfolioLedger, PriceList,
-    SplitCheck, Strategy, StrategyKind, fill::is_one_shot, price_jumped, resolve_strategy_source,
-    step,
+    Broker, ByVolume, CostModel, DEFAULT_ORDER_QTY, EngineError, LimitedBy, NewPrice, OrderSize,
+    PaperBackplane, PortfolioLedger, PriceList, SplitCheck, Strategy, StrategyKind,
+    fill::is_one_shot, price_jumped, resolve_strategy_source, step,
 };
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
@@ -80,6 +80,14 @@ const RELOAD_PAUSE: Duration = Duration::from_secs(60);
 
 /// A pause of the loop longer than this means the computer slept.
 const SLEPT_NS: i64 = 5 * MINUTE_NS;
+
+/// After a minute has ended, its volume can still change for so long.
+const VOLUME_SETTLED_NS: i64 = 10 * SECOND_NS;
+
+/// Shares whose volume is asked for one after the other before quotes are looked at again.
+const VOLUMES_AT_ONCE: usize = 5;
+/// Longest the loop waits for one of those answers.
+const VOLUME_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `run` on the paper account, until Ctrl+C or, with `once`, until the finished day is decided on.
 #[allow(clippy::too_many_arguments)]
@@ -685,6 +693,12 @@ struct RunBroker {
     signals: Vec<Signal>,
     executions: Vec<ExecutionEvent>,
     basket: bool,
+    /// What the finished bars say about the trading of each symbol, for the size of an order.
+    sizes: BTreeMap<InstrumentId, OrderSize>,
+    /// Which volume limits an order, as in a backtest on the same bars.
+    limited_by: LimitedBy,
+    /// Symbols whose orders are known to have no volume to judge them by.
+    unsized_orders: BTreeSet<InstrumentId>,
     /// Shown to a basket while it may not trade: without money it decides nothing, so a rebalance
     /// stays due until its orders can be sent.
     no_money: PortfolioLedger,
@@ -757,6 +771,9 @@ impl RunBroker {
             signals: Vec::new(),
             executions: Vec::new(),
             basket,
+            sizes: BTreeMap::new(),
+            limited_by: LimitedBy::Day,
+            unsized_orders: BTreeSet::new(),
             no_money: PortfolioLedger::default(),
         }
     }
@@ -883,7 +900,8 @@ impl RunBroker {
         for order in self.paper.open_orders()? {
             let id = order.instrument;
             let one_shot = is_one_shot(order.order_type, order.tif);
-            if order.side != Side::Buy || !one_shot || order.placed_ns > now_ns {
+            let priced = order.by_volume.is_some_and(|by| by.priced.is_some());
+            if order.side != Side::Buy || !one_shot || priced || order.placed_ns > now_ns {
                 continue;
             }
             let (priced, lacking) = buys.entry(id.infer_currency(self.fallback)).or_default();
@@ -932,6 +950,38 @@ impl RunBroker {
             self.take_price(bar.instrument.clone(), bar.close)?;
         }
         self.closed = bars.iter().map(|b| b.instrument.clone()).collect();
+        Ok(())
+    }
+
+    /// Take in a finished bar for the size of later orders.
+    fn learn_size(&mut self, bar: &Bar) {
+        let size = self.sizes.entry(bar.instrument.clone()).or_default();
+        size.learn(bar);
+    }
+
+    /// The charges of the next order in `instrument`, with the same rules for its size as a backtest has.
+    fn costs(&mut self, instrument: &InstrumentId) -> CostModel {
+        let size = self.sizes.get(instrument).filter(|size| size.is_known());
+        if size.is_none() && self.unsized_orders.insert(instrument.clone()) {
+            self.risk_notes.push(format!(
+                "note: it is not known how much of {instrument} is traded, so the size of its orders is not checked: \
+                 they fill whole, at the fixed slippage"
+            ));
+        }
+        CostModel {
+            size: size.map(|size| size.clone().limited(self.limited_by)),
+            ..self.charges.for_instrument(instrument)
+        }
+    }
+
+    /// Count finished minutes for the orders that have their price and wait for the volume.
+    fn count_volume(&mut self, minutes: Vec<Bar>, now_ns: i64) -> Result<(), EngineError> {
+        let Some(limits) = self.waiting_limits() else {
+            return Ok(());
+        };
+        let about = ordered(&self.paper)?;
+        let events = waiting::on_volume(&mut self.paper, minutes, limits, &self.prices, now_ns)?;
+        self.record(&about, events);
         Ok(())
     }
 
@@ -1020,12 +1070,13 @@ impl RunBroker {
             .prices
             .get(instrument)
             .ok_or_else(|| EngineError::MissingReferencePrice(instrument.clone()))?;
+        let costs = self.costs(instrument);
         self.paper.set_allow_short(false);
         let answer = self.paper.submit_for_next_price(
             &intent,
             reference,
             currency,
-            &self.charges.for_instrument(instrument),
+            &costs,
             &self.risk.gate(),
             &marks,
             self.tradable_from(instrument, decided_ns),
@@ -1044,6 +1095,7 @@ impl Broker for RunBroker {
         self.price(event, now_ns)?;
         if let MarketEvent::Bar(bar) = event {
             self.opened.insert(bar.instrument.clone(), bar.open_ts_ns);
+            self.learn_size(bar);
         }
         let mut about = std::mem::take(&mut self.closed);
         about.push(event.instrument().clone());
@@ -1220,6 +1272,8 @@ struct Runner<'a> {
     split_priced_ns: BTreeMap<InstrumentId, i64>,
     /// When to ask again for a share that had no answer, and whether the user knows. Its prices wait.
     split_retry: BTreeMap<InstrumentId, (i64, bool)>,
+    /// When to count the volume of a share again whose orders wait for it, and how often that was done.
+    volume_due: BTreeMap<InstrumentId, (i64, u32)>,
     /// A share the strategy trades or looks at was split.
     split: bool,
     /// Days of an instrument that the user knows were left out.
@@ -1266,6 +1320,9 @@ async fn run(
     strategy.set_order_prefix(&prefix);
     let mut broker = RunBroker::new(account, risk, settings.fallback, prefix, settings.basket);
     broker.charges = settings.charges;
+    if settings.kind == SegmentKind::Bars1m {
+        broker.limited_by = LimitedBy::Bar;
+    }
     let mut runner = Runner {
         settings,
         strategy,
@@ -1282,6 +1339,7 @@ async fn run(
         without_quotes: BTreeSet::new(),
         split_priced_ns: BTreeMap::new(),
         split_retry: BTreeMap::new(),
+        volume_due: BTreeMap::new(),
         split: false,
         left_out: BTreeSet::new(),
         warned: BTreeSet::new(),
@@ -1319,6 +1377,10 @@ async fn run(
         }
         runner.drain_quotes();
         runner.on_bars(fetched);
+        tokio::select! {
+            () = &mut stop => return Ok(Ended::Stopped),
+            counted = runner.count_volume() => counted?,
+        }
         runner.follow_quotes()?;
         let wait = Duration::from_nanos(runner.wait_ns().unsigned_abs());
         let quote = tokio::select! {
@@ -1453,6 +1515,9 @@ impl Runner<'_> {
     fn report_executions(&mut self) {
         for note in std::mem::take(&mut self.broker.risk_notes) {
             self.note(note);
+        }
+        for note in self.broker.paper.take_size_notes() {
+            self.note(format!("note: {note}"));
         }
         for event in std::mem::take(&mut self.broker.executions) {
             (self.report)(Report::Execution(&event));
@@ -1602,6 +1667,7 @@ impl Runner<'_> {
                 }
                 track.last_open_ns = bar.open_ts_ns;
             }
+            self.broker.learn_size(&bar);
             let event = MarketEvent::Bar(bar);
             step(
                 self.strategy.as_mut(),
@@ -2264,6 +2330,85 @@ impl Runner<'_> {
         });
     }
 
+    /// Book the orders that have their price as soon as enough was traded for them. The bar of the day settles
+    /// the others.
+    async fn count_volume(&mut self) -> Result<()> {
+        let mut waits: BTreeMap<InstrumentId, i64> = BTreeMap::new();
+        // Orders that no bar of this run settles: another one left them, in a share or with a limit that this
+        // one does not follow.
+        let mut left = BTreeSet::new();
+        for order in self.broker.paper.open_orders()? {
+            if let Some(ByVolume {
+                limited_by,
+                priced: Some((_, priced_ns)),
+            }) = order.by_volume
+            {
+                let followed = |t: &Track| !t.reference && t.id == order.instrument;
+                let own = limited_by == self.broker.limited_by && self.tracks.iter().any(followed);
+                if !own {
+                    left.insert(order.instrument.clone());
+                } else if limited_by == LimitedBy::Bar {
+                    continue;
+                }
+                let first = waits.entry(order.instrument).or_insert(priced_ns);
+                *first = priced_ns.min(*first);
+            }
+        }
+        self.volume_due.retain(|id, _| waits.contains_key(id));
+        let mut look_back = false;
+        let mut asked = 0;
+        for (id, priced_ns) in waits {
+            // The others are due as well and come in the next round.
+            if asked == VOLUMES_AT_ONCE {
+                break;
+            }
+            let now_ns = self.clock.now_ns();
+            let minute_ns = priced_ns.div_euclid(MINUTE_NS) * MINUTE_NS;
+            let first = (minute_ns + MINUTE_NS + VOLUME_SETTLED_NS, 0);
+            let due = self.volume_due.entry(id.clone()).or_insert(first);
+            // Until it is known whether it was split, nothing of its new session counts.
+            if now_ns < due.0 || self.split_retry.contains_key(&id) {
+                continue;
+            }
+            // Once a minute at first, and up to four times an hour for one that takes the whole day.
+            *due = (
+                now_ns + (MINUTE_NS << due.1.saturating_sub(2).min(4)),
+                due.1 + 1,
+            );
+            if left.contains(&id) {
+                look_back = true;
+                continue;
+            }
+            let opened_ns = self.broker.bar_open(&id, false, priced_ns);
+            let from_ns = opened_ns.unwrap_or(minute_ns).min(minute_ns);
+            asked += 1;
+            let asking = self.feed.fetch_history(&id, "1m", from_ns, now_ns);
+            let Ok(Ok(history)) = tokio::time::timeout(VOLUME_TIMEOUT, asking).await else {
+                // The venue is slow, down, or was asked too often. Leave it alone for a while.
+                let later_ns = self.clock.now_ns() + MINUTE_NS;
+                for (due_ns, _) in self.volume_due.values_mut() {
+                    *due_ns = later_ns.max(*due_ns);
+                }
+                break;
+            };
+            let mut minutes = history.bars;
+            minutes.sort_by_key(|bar| bar.open_ts_ns);
+            minutes.retain(|bar| {
+                bar.open_ts_ns % MINUTE_NS == 0
+                    && bar.close_ts_ns - bar.open_ts_ns < MINUTE_NS
+                    && bar.close_ts_ns + VOLUME_SETTLED_NS <= now_ns
+            });
+            if !minutes.is_empty() {
+                self.broker.count_volume(minutes, now_ns)?;
+                self.report_executions();
+            }
+        }
+        if look_back {
+            self.catch_up().await?;
+        }
+        Ok(())
+    }
+
     /// Follow every instrument that is held, ordered or traded while its market is open.
     fn follow_quotes(&mut self) -> Result<()> {
         let now_ns = self.clock.now_ns();
@@ -2320,6 +2465,11 @@ impl Runner<'_> {
         }
         for track in self.tracks.iter().filter(|t| t.next_try_ns > now_ns) {
             until = until.min(track.next_try_ns);
+        }
+        // One that waits for the look for splits is not counted before that.
+        let blocked = |id: &InstrumentId| self.split_retry.contains_key(id);
+        for (_, (due_ns, _)) in self.volume_due.iter().filter(|(id, _)| !blocked(id)) {
+            until = until.min(*due_ns);
         }
         (until - now_ns).max(SECOND_NS / 20)
     }
