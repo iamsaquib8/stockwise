@@ -7,7 +7,7 @@ use crate::cli::{OutputFormat, YesNo, bhavcopy, runtime, symbols};
 use anyhow::{Context, Result};
 use std::path::Path;
 use stockwise_types::{Bar, InstrumentId, QuoteUnit};
-use stockwise_vault::{BadRow, CsvBars, OwnPrices, SegmentKind, read_bars_csv};
+use stockwise_vault::{BadRow, CsvBars, OwnPrices, SegmentKind, VaultError, read_bars_csv};
 use stockwise_venues::history::without_hole;
 
 /// Where the prices of a backtest are from, for a reader.
@@ -167,8 +167,14 @@ pub fn load_bars(
     let mut bars = own
         .vault()
         .read_bars(id, kind, start, to.unwrap_or(i64::MAX))
-        .with_context(|| {
-            format!("cannot read your own prices of {id}; load the file again with `--replace`")
+        .map_err(|e| {
+            // Loading the file again would delete one that only a newer StockWise can read.
+            let advice = if matches!(e, VaultError::NewerSegment(_)) {
+                ""
+            } else {
+                "; load the file again with `--replace`"
+            };
+            anyhow::Error::from(e).context(format!("cannot read your own prices of {id}{advice}"))
         })?;
     if let Some(from) = from {
         bars.drain(..without_hole(&bars, from, kind));

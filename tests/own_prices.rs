@@ -222,6 +222,57 @@ fn damaged_own_prices_are_never_replaced_by_downloaded_ones() {
     assert_eq!(home.ok(&["vault", "export", "AAPL"]), downloaded);
 }
 
+/// Such a file is not damaged, so no advice may make the user overwrite it.
+#[test]
+fn prices_from_a_newer_version_are_kept_and_not_called_damaged() {
+    let home = Home::new("newer");
+    save_downloaded(&home.vault(), "AAPL", 300);
+    home.write("mine.csv", &csv(0..200));
+    let import = ["vault", "import", "AAPL", "mine.csv", "--split-adjusted"];
+    home.ok(&[&import[..], &["yes"]].concat());
+    let files = |root: PathBuf| -> Vec<PathBuf> {
+        let vault = Vault::open(&root).unwrap();
+        let listed = vault.list_segments(None).unwrap();
+        listed.iter().map(|s| root.join(&s.rel_path)).collect()
+    };
+    let (own, saved) = (files(home.vault().join("own")), files(home.vault()));
+    for file in [&own[2], &saved[2]] {
+        let mut bytes = std::fs::read(file).unwrap();
+        bytes[..4].copy_from_slice(b"SWV2");
+        std::fs::write(file, bytes).unwrap();
+    }
+    let test = [&["--json"], TEST, &["AAPL"]].concat();
+    for args in [
+        &["--json", "vault", "verify", "--own"][..],
+        &["--json", "vault", "verify"],
+        &test,
+    ] {
+        let err = home.fails(args);
+        assert!(err.contains("update stockwise"), "{args:?}: {err}");
+        assert!(err.contains("\"invalid_input\""), "{args:?}: {err}");
+        for wrong in ["--replace", "vault pull", "damaged", "again"] {
+            assert!(!err.contains(wrong), "{args:?}: {err}");
+        }
+    }
+    // A damaged file beside it still gets its advice, and the count is right.
+    std::fs::write(&own[0], "junk").unwrap();
+    std::fs::write(&saved[0], "junk").unwrap();
+    for (args, advice) in [
+        (&["vault", "verify", "--own"][..], "1 file(s) with your own"),
+        (&["vault", "verify"], "1 vault segment(s) failed"),
+    ] {
+        let err = home.fails(args);
+        assert!(err.contains(advice), "{args:?}: {err}");
+        assert!(
+            err.contains("note: 1 price file(s) are from a newer"),
+            "{err}"
+        );
+    }
+    for file in [&own[2], &saved[2]] {
+        assert_eq!(std::fs::read(file).unwrap()[..4], *b"SWV2");
+    }
+}
+
 #[test]
 fn an_exported_file_loads_without_changes() {
     let home = Home::new("export");

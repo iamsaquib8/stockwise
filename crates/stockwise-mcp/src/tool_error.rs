@@ -3,6 +3,7 @@
 use std::error::Error;
 use stockwise_engine::EngineError;
 use stockwise_types::{TypesError, folders::FolderError};
+use stockwise_vault::VaultError;
 use stockwise_venues::VenueError;
 
 /// Why a tool gave no result.
@@ -98,6 +99,13 @@ pub fn error_code(err: &(dyn Error + 'static)) -> Option<&'static str> {
         Some(venue_code(e))
     } else if let Some(e) = err.downcast_ref::<EngineError>() {
         Some(engine_code(e))
+    } else if let Some(e) = err.downcast_ref::<VaultError>() {
+        // Like any other file of a newer version.
+        let newer = matches!(
+            e,
+            VaultError::NewerSegment(_) | VaultError::NewerCatalog { .. }
+        );
+        newer.then_some("invalid_input")
     } else if let Some(e) = err.downcast_ref::<std::io::Error>() {
         Some(io_code(e))
     } else if let Some(e) = err.downcast_ref::<FolderError>() {
@@ -123,7 +131,8 @@ fn engine_code(err: &EngineError) -> &'static str {
         | EngineError::InvalidStrategySpec(_)
         | EngineError::TomlInlineParse(_)
         | EngineError::TomlParse { .. }
-        | EngineError::NewerStrategyFile { .. } => "invalid_input",
+        | EngineError::NewerStrategyFile { .. }
+        | EngineError::NewerPaperLedger { .. } => "invalid_input",
         EngineError::OrderNotFound(_) => "not_found",
         EngineError::Io { source, .. } | EngineError::PaperFolder { source, .. } => io_code(source),
         EngineError::PaperCopy { .. } => "io",

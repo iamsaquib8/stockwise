@@ -15,10 +15,12 @@ use stockwise_types::{Dividend, InstrumentId, private_fs};
 /// an older version would misread, because an older version refuses the file then.
 const SCHEMA_VERSION: i64 = 1;
 
-const SCHEMA_SQL: &str = "
+const SETTINGS_SQL: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+";
 
+const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS instruments (
     venue TEXT NOT NULL,
     symbol TEXT NOT NULL,
@@ -162,27 +164,32 @@ impl Catalog {
 
     fn init(mut conn: Connection, vault_root: Option<&Path>) -> Result<Self, VaultError> {
         // Before anything is changed in it.
-        let found = schema_version(&conn)?;
-        conn.execute_batch(SCHEMA_SQL)
+        schema_version(&conn)?;
+        conn.execute_batch(SETTINGS_SQL)
+            .map_err(|err| sqlite_err("set up catalog".to_string(), err))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin catalog transaction".to_string(), err))?;
+        // Again, now that no other program can convert it: a newer one may just have.
+        let found = schema_version(&tx)?;
+        tx.execute_batch(SCHEMA_SQL)
             .map_err(|err| sqlite_err("initialize catalog schema".to_string(), err))?;
-        Self::migrate_segment_scales(&mut conn, vault_root)?;
+        Self::migrate_segment_scales(&tx, vault_root)?;
         if found < SCHEMA_VERSION {
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(|err| sqlite_err("write catalog version".to_string(), err))?;
         }
+        tx.commit()
+            .map_err(|err| sqlite_err("commit catalog transaction".to_string(), err))?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
     fn migrate_segment_scales(
-        conn: &mut Connection,
+        tx: &Connection,
         vault_root: Option<&Path>,
     ) -> Result<(), VaultError> {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| sqlite_err("begin scale migration transaction".to_string(), err))?;
-
         let columns: Vec<String> = {
             let mut stmt = tx
                 .prepare("PRAGMA table_info(segments)")
@@ -289,8 +296,6 @@ impl Catalog {
             }
         }
 
-        tx.commit()
-            .map_err(|err| sqlite_err("commit scale migration transaction".to_string(), err))?;
         Ok(())
     }
 

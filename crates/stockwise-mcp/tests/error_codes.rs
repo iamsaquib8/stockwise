@@ -79,6 +79,23 @@ async fn each_kind_of_failure_has_its_code() {
 }
 
 #[tokio::test]
+async fn saved_data_of_a_newer_version_is_refused_like_a_newer_file() {
+    let dir = TempDir::new();
+    let ctx = offline(&dir);
+    std::fs::create_dir_all(&ctx.vault_dir).unwrap();
+    for path in [ctx.vault_dir.join("catalog.db"), ctx.paper_db_path.clone()] {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("PRAGMA user_version = 99").unwrap();
+    }
+    for tool in ["vault_list", "get_paper_positions"] {
+        let why = failure(&ctx, tool, json!({})).await;
+        assert_eq!(why.code, "invalid_input", "{tool}: {why}");
+        assert!(why.message.contains("has format 99"), "{tool}: {why}");
+        assert!(why.message.contains("update stockwise"), "{tool}: {why}");
+    }
+}
+
+#[tokio::test]
 async fn an_order_that_cannot_be_checked_is_rejected_and_an_unknown_share_not_found() {
     let dir = TempDir::new();
     let mut ctx = online(&dir, |path| path.contains("AAPL").then(|| priced(100))).await;

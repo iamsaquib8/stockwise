@@ -98,6 +98,9 @@ pub struct VerifyResult {
     pub ok: bool,
     /// Error description when `ok == false`.
     pub error: Option<String>,
+    /// `ok` is `false` only because a newer StockWise wrote the file, so it must not be replaced.
+    #[serde(skip)]
+    pub newer: bool,
 }
 
 /// Local market-data vault combining partitioned `.swv` files and a SQLite WAL catalog.
@@ -562,11 +565,13 @@ impl Vault {
                         segment,
                         ok: true,
                         error: None,
+                        newer: false,
                     },
                     Err(err) => VerifyResult {
                         segment,
                         ok: false,
                         error: Some(err.to_string()),
+                        newer: matches!(err, VaultError::NewerSegment(_)),
                     },
                 }
             })

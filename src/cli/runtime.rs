@@ -328,7 +328,17 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                 .map(|(id, _)| id);
             let results = vault.verify_all(filter.as_ref())?;
             emit_verify(format, &results)?;
-            let failed = results.iter().filter(|r| !r.ok).count();
+            let newer = results.iter().filter(|r| r.newer).count();
+            let failed = results.iter().filter(|r| !r.ok).count() - newer;
+            if newer > 0 {
+                let keep = format!(
+                    "{newer} price file(s) are from a newer StockWise; keep them, and update stockwise to read them"
+                );
+                if failed == 0 {
+                    bail_invalid!("{keep}");
+                }
+                eprintln!("note: {keep}");
+            }
             if *own && failed > 0 {
                 bail!(
                     "{failed} file(s) with your own prices are damaged; load them again with `stockwise vault import` and `--replace`"
