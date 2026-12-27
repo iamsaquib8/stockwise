@@ -14,9 +14,10 @@ full reference.
 | `--data-dir <FOLDER>` | Save everything in [this folder](#one-folder-for-everything) |
 | `--json` | JSON output |
 | `--csv` | CSV output (not together with `--json`) |
+| `--output-version <N>` | For scripts, with `--json` or `--csv`: fail unless the output has [version](stability.md#version-numbers) `N`, today `1` |
 | `-h, --help` | Help. `stockwise -V` prints the version |
 
-With `--json`, a failed command prints `{"error": {"code": "...", "message": "..."}}` on stderr.
+With `--json`, a failed command prints `{"error": {"code": "...", "message": "..."}}` as the last line on stderr.
 Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`,
 `rate_limited`, `venue`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
 failure.
@@ -387,6 +388,7 @@ Local market data. See [Data and vault](data.md).
 | `stockwise vault import <SYMBOL> <FILE>` | Load [your own prices](data.md#your-own-prices) from a CSV file. `--split-adjusted yes` or `no` (required), `--resolution`, `--currency <CODE>`, `--replace` |
 | `stockwise vault ls` | `--own`: the prices from your own files |
 | `stockwise vault verify` | `--symbol <SYMBOL>`, `--own` |
+| `stockwise vault check [SYMBOL]` | [Missing days and odd jumps](data.md#missing-days-and-odd-jumps) in the saved daily prices. `--file <LIST>`, `--own` |
 | `stockwise vault export <SYMBOL>` | `--format csv` (default) or `json`, `--out <FILE>` |
 
 ## backtest
@@ -621,7 +623,8 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
 it [once a day](paper.md#once-a-day). `--paper` is the default. `--live` is
-refused: StockWise does not trade with real money. `--headless` is accepted and has no effect.
+refused: StockWise does not trade with real money. `--headless` has no
+effect and is [deprecated](stability.md#how-changes-are-announced).
 
 ## compare
 
@@ -745,7 +748,7 @@ when input or output is not a terminal, nothing waits for an answer: the matches
 
 `backtest --own-prices` searches nothing and suggests only shares whose prices you loaded.
 
-`vault verify` and `vault export` read what is saved and search nothing. They offer a list only for
+`vault verify`, `vault check` and `vault export` read what is saved and search nothing. They offer a list only for
 built-in names with several listings, such as `HDFC`. An export stops if nothing is saved for the share
 you pick.
 
@@ -790,7 +793,8 @@ not open it. While it is set and `STOCKWISE_DATA_DIR` is not, each command print
 
 Optional. StockWise reads `./stockwise.toml`, or else `stockwise/config.toml` in your OS config
 directory (`~/.config` on Linux, `~/Library/Application Support` on macOS), or `config.toml` in
-[your own folder](#one-folder-for-everything). Unknown keys are an error, so a 0.8.2 config file is refused.
+[your own folder](#one-folder-for-everything). Unknown keys are an error, so a 0.8.2 config file is refused. The
+file may start with `format_version = 1`; see [version numbers](stability.md#version-numbers).
 
 ```toml
 refresh_ms = 1000
