@@ -5,6 +5,7 @@ use stockwise_engine::EngineError;
 use stockwise_types::{TypesError, folders::FolderError};
 use stockwise_vault::VaultError;
 use stockwise_venues::VenueError;
+use stockwise_venues::references::TooFewBars;
 
 /// Why a tool gave no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +103,8 @@ pub fn error_code(err: &(dyn Error + 'static)) -> Option<&'static str> {
     } else if let Some(e) = err.downcast_ref::<VaultError>() {
         // Like any other file of a newer version.
         e.is_newer().then_some("invalid_input")
+    } else if err.is::<TooFewBars>() {
+        Some("invalid_input")
     } else if let Some(e) = err.downcast_ref::<std::io::Error>() {
         Some(io_code(e))
     } else if let Some(e) = err.downcast_ref::<FolderError>() {

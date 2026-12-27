@@ -463,7 +463,7 @@ Local market data. See [Data and vault](data.md).
 
 | Command | Options |
 |---|---|
-| `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m`, `--from`, `--to` (`YYYY-MM-DD`), `--source nse` or `bse` |
+| `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m` ([other sizes](backtesting.md#bar-sizes) are built from these), `--from`, `--to` (`YYYY-MM-DD`), `--source nse` or `bse` |
 | `stockwise vault pull --file <LIST>` | The [symbols in a file](#symbols-from-a-file), with `--resolution`, `--from`, `--to`. A symbol that fails does not stop the others |
 | `stockwise vault pull --market nse` | `--from`, `--to`: the whole market's daily files |
 | `stockwise vault record [SYMBOLS]...` | `--duration-secs <N>` (default 10) |
@@ -487,7 +487,7 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--symbols` | Symbols to test. Else `-w`, then the config groups, then `AAPL,NVDA` |
 | `--file <LIST>` | The [symbols in a file](#symbols-from-a-file), instead of `--symbols` |
 | `--from`, `--to` | First and last day (`YYYY-MM-DD`) |
-| `--resolution` | `1d` (default) or `1m` |
+| `--resolution` | [Bar size](backtesting.md#bar-sizes): `1m`, `5m`, `15m`, `30m`, `1h`, `1d` (default) or `1w` |
 | `--size` | `25%` of the account, or a quantity |
 | `--fill` | `next-open` (default) or `close` |
 | `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
@@ -709,6 +709,8 @@ it [once a day](paper.md#once-a-day). `--status` trades nothing and shows whethe
 [still running](paper.md#is-it-still-running). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` has no
 effect and is [deprecated](stability.md#how-changes-are-announced).
+
+`--resolution` takes the same [bar sizes](backtesting.md#bar-sizes) as `backtest`. `--once` needs `1d`.
 
 ## compare
 

@@ -74,7 +74,11 @@ backtest](methodology.md#large-orders), from the volumes of the last 20 days wit
 - **An order of `run`** gets at most 10% of the volume, exactly as in a backtest. Its price is that of the first
   quote. It is booked with that price as soon as 10% of what was traded so far covers it, which for most
   shares is a minute or two after the open. Until then `order status` shows it as waiting with its price. A
-  larger one is settled when the day is over, or on minute bars at the end of that minute.
+  larger one is settled when the day is over. On other [bar sizes](backtesting.md#bar-sizes) it is the volume of that
+  bar that counts, and the order is settled when that minute, hour or week is over.
+- **On weekly bars** the volume of the whole week counts, so an order can wait until Friday and still gets the price of
+  Monday's open. A backtest does the same. For an order that is large next to the volume of a day, both are better than
+  real trading would be.
 - **The rest** of a cut order behaves as in a backtest: that of a buy is cancelled, and a sale goes on at the
   next open until everything is sold.
 - **For many shares** the volume is asked for five shares at a time, so that new quotes do not wait for it. An order
@@ -242,8 +246,9 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
 stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 ```
 
-`run` paper-trades a strategy on the same finished bars that `backtest` uses (`--resolution 1d` or
-`1m`) and fills on live quotes, within [the volume limit of a backtest](#the-size-of-an-order).
+`run` paper-trades a strategy on the same finished bars that `backtest` uses, of any
+[bar size](backtesting.md#bar-sizes), and fills on live quotes, within
+[the volume limit of a backtest](#the-size-of-an-order).
 
 - It says at once how many symbols it loads. A terminal then shows the place of each symbol. Without a
   terminal, a load that takes longer than a few seconds prints a line now and then. All of this goes to
@@ -255,6 +260,13 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
 - It decides when a bar ends, so a daily run must be on at the market's close, or be started
   [once a day](#once-a-day). In India it decides [at 16:00](#the-closing-price-in-india).
+- **Bars of 5 minutes to an hour** are over once their last minute is there, or a later one. When neither
+  comes, for example because nothing trades, `run` waits half an hour. Yahoo gives some exchanges 15 to 20 minutes
+  late, London and Sydney among them, so the decision comes that much later than in a backtest.
+- **A weekly run** must be on when Friday's closing price comes, soon after the close and in India at 16:00. Its
+  orders fill at the next open. When Friday is a holiday, the week counts as over on Saturday at 12:00 UTC, so
+  leave `run` on until then. That is for shares. A week of coins ends with Sunday, on Monday at 00:00 UTC.
+- **It does not start** when the free source has fewer bars of that size than the strategy needs.
 
 ### The closing price in India
 
@@ -268,6 +280,7 @@ the day before.
   waits until 16:00 and says so.
 - **A `run` that stays on decides at 16:00.** One that is stopped before has not decided on the day. Started again
   before 16:00 it still does.
+- **Bars shorter than a day** leave the auction out. The last one of a day ends at 15:30 and does not wait for it.
 - **An order that `run` decides on that day fills at the next open,** never at the price of the auction.
 - **If you used a build from before this rule,** the prices saved in the afternoon can have an early close for the
   newest day. The next download replaces it, so there is nothing to do. Trades of a paper account and saved
@@ -453,6 +466,8 @@ the paper account.
 - **Splits** are no difference: trades from before one are shown in new shares, and a note names it. A strategy
   that buys a fixed number of shares buys old ones in the backtest too until that day. If the price source
   cannot be asked, a note says that a split would show as a difference.
+- **Every [bar size](backtesting.md#bar-sizes)** of `run` can be compared. `--resolution` picks one when you ran the
+  strategy on several.
 - **Several currencies** give one result each, because each has its own cash. Symbols of one currency share its
   cash and pay their own charges, such as AAPL and BTC-USD.
 
