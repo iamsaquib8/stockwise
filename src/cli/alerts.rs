@@ -6,7 +6,9 @@ mod deliver;
 mod notify;
 mod triggers;
 
-pub(super) use self::deliver::Target;
+#[cfg(test)]
+pub(super) use self::deliver::address;
+pub(super) use self::deliver::{MAX_NEWS_CHARS, Target};
 use self::notify::{Notifier, Resolve};
 use self::triggers::{Data, Indicator, Need};
 use crate::cli::config::AlertSpec;
@@ -734,6 +736,43 @@ fn resolve(target: Target, webhook: Option<&str>) -> Result<deliver::Address, St
     notify::lookup(target, env, config.map(str::to_string), &OsKeyring)
 }
 
+/// How long to wait for a keyring that may be asking a user who is not there.
+const KEYRING: Duration = Duration::from_secs(20);
+
+/// Sends one message at a time and says whether it arrived, for a command that has to know.
+pub(super) struct Courier(Resolve);
+
+impl Courier {
+    /// `webhook` is the one of the user's own settings.
+    pub(super) fn new(webhook: Option<String>) -> Self {
+        Self::with(Arc::new(move |target| resolve(target, webhook.as_deref())))
+    }
+
+    pub(super) fn with(resolve: Resolve) -> Self {
+        Self(resolve)
+    }
+
+    /// `id` is the same when a message is sent again. The error never quotes the address.
+    pub(super) async fn send(
+        &self,
+        target: Target,
+        notice: Notice,
+        id: &str,
+    ) -> Result<(), String> {
+        let (found, address) = tokio::sync::oneshot::channel();
+        let resolve = Arc::clone(&self.0);
+        // On a thread of its own: the program can end while the keyring still waits.
+        std::thread::spawn(move || found.send(resolve(target)));
+        let address = match tokio::time::timeout(KEYRING, address).await {
+            Ok(Ok(address)) => address?,
+            Ok(Err(_)) => return Err("its address could not be read".into()),
+            Err(_) => return Err("the keyring did not answer".into()),
+        };
+        let sent = deliver::deliver(&address, &notice, id).await;
+        sent.map_err(|failure| failure.why)
+    }
+}
+
 /// Send what happens (paper orders, risk limits, price feeds) to the targets of `notify` until the
 /// returned value is dropped. A wrong setting only warns: it must not stop a command that trades.
 pub(super) fn listen(names: &[String], webhook: Option<String>) -> Option<Notifier> {
@@ -755,4 +794,4 @@ pub(super) fn listen(names: &[String], webhook: Option<String>) -> Option<Notifi
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::cli) mod tests;
