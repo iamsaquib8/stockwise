@@ -736,3 +736,20 @@ fn money_that_goes_round_in_one_day_is_set_aside_once() {
     assert_eq!(r.set_aside, Some(dec!(1000)));
     assert_eq!((r.value, r.profit), (dec!(1000), dec!(0)));
 }
+
+/// Nothing was in when the fund had no price, so nobody needs to know it.
+#[test]
+fn a_month_that_begins_with_nothing_needs_no_older_price_of_the_fund() {
+    let mut fund = flat(dec!(50));
+    let gap = day("2024-06-04")..day("2024-06-16");
+    fund.prices.retain(|d, _| !gap.contains(d));
+    let trades = [
+        buy("TCS.NS", "2024-05-01", dec!(10), dec!(100)),
+        sell("TCS.NS", "2024-05-15", dec!(10), dec!(100)),
+        buy("TCS.NS", "2024-06-16", dec!(10), dec!(100)),
+    ];
+    let shares = [("TCS.NS", flat(dec!(100)))];
+    let r = run(&trades, &shares, &fund, "2024-06-30");
+    assert_eq!(r.months.len(), 1, "{:?}", r.notes);
+    assert!(r.months[0].abs() < 1e-12, "{:?}", r.months);
+}

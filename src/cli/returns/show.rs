@@ -292,7 +292,7 @@ pub(in crate::cli) fn json(report: &Report) -> Value {
         "profit": own(r.profit),
         "yearly": r.yearly,
         "charges": {
-            "total": exact(r.charges),
+            "total": own(r.charges),
             "trades": r.trades,
             "estimated_trades": r.charges_estimated,
         },

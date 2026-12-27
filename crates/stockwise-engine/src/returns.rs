@@ -675,7 +675,13 @@ fn growth(
         let now = value(day)?;
         if capital > 0.0 {
             grown.own *= (now + moved.out.to_f64()?) / capital;
-            grown.index *= (quiet * level(day)? / level(before)? + into) / capital;
+            // With nothing in, no price of the day before is needed.
+            let carried = if quiet > 0.0 {
+                quiet * level(day)? / level(before)?
+            } else {
+                0.0
+            };
+            grown.index *= (carried + into) / capital;
             invested = true;
         }
         (at, worth) = (day, now);

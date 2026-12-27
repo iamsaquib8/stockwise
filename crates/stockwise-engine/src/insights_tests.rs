@@ -670,6 +670,14 @@ fn coins_are_not_called_shares() {
 }
 
 #[test]
+fn a_change_of_less_than_a_penny_is_not_shown_as_zero() {
+    let vodafone = share("VOD.L", Currency::GBP, dec!(100), dec!(1.2705), dec!(1.267));
+    let c = changes(&[vodafone], Currency::GBP, &[], None);
+    let why = &c.groups[0].bars[0].why;
+    assert!(why.starts_with("100 shares × +£0.0035 = +£0.35."), "{why}");
+}
+
+#[test]
 fn small_prices_keep_enough_digits_to_add_up() {
     let mut doge = usd("DOGE-USD", dec!(1000), dec!(0.131), dec!(0.127));
     doge.coin = true;

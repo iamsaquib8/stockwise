@@ -481,3 +481,13 @@ async fn zerodhas_shares_are_matched_by_their_symbol_and_join_those_of_groww() {
     let shares: Vec<Decimal> = lots.iter().map(|lot| lot.qty.as_decimal()).collect();
     assert_eq!(shares, [dec!(100), dec!(10), dec!(10)]);
 }
+
+/// Else every later file would be older than this one, and refused.
+#[tokio::test]
+async fn a_file_from_the_future_is_refused() {
+    let (feed, _) = yahoo().await;
+    let folder = Folder::new("future");
+    let err = import(&feed, &folder, &file("20-10-2126", ROWS)).await;
+    let err = err.unwrap_err().to_string();
+    assert!(err.contains("2126-10-20, which is in the future"), "{err}");
+}

@@ -131,6 +131,10 @@ fn other_segments_are_left_out_and_counted() {
         file.other_segments,
         counts.map(|(name, n)| (name.to_string(), n)).into()
     );
+    // What cannot be a segment is refused and not printed.
+    let shifted = text.replace(",NSE,CDS,", ",NSE,ABCDE1234F,");
+    let err = book(&shifted).unwrap_err();
+    assert!(err.contains("segment") && !err.contains("ABCDE"), "{err}");
     // A file with nothing else is no error.
     let only = book(&format!("{head}\n{}\n", text.lines().nth(4).unwrap())).unwrap();
     assert!(only.trades.is_empty());
