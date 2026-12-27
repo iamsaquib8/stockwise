@@ -150,6 +150,8 @@ notify = ["desktop", "slack"]
 - the kill switch turned on, while `run` or the desk is open
 - a start of `run --once` that failed, or that came too late for a day (a missed day is not told to
   PagerDuty)
+- with `signal check --tell-changes`, a [rule that changed](#a-message-when-a-signal-changes) to ENTER or EXIT, or a
+  check that failed. Signals are not told to PagerDuty
 - a price feed lost, and back, while prices stream (`watch --stream`, `vault record`, `run`, the
   desk). A feed is lost when it answers for none of the symbols you follow. One symbol that keeps
   failing while others have prices is told by its name, and not to PagerDuty
@@ -438,6 +440,7 @@ Name the shares in one of three ways, at most 100 in one check:
 | `--file <LIST>` | The [symbols in a file](#symbols-from-a-file) |
 | `--from` | First day to test (`YYYY-MM-DD`). Default: 5 years ago. Such a check is not saved |
 | `--no-log` | Do not save the answers |
+| `--tell-changes` | [Send one message](#a-message-when-a-signal-changes) about what changed |
 
 | Answer | Meaning |
 |---|---|
@@ -459,6 +462,7 @@ Name the shares in one of three ways, at most 100 in one check:
   "trades too little" and is not counted.
 - **A day counts as finished 20 minutes after the close**, because free prices can be late and the closing auction can
   still move them. Until then the answer is that of the day before. Coins do not wait: their day ends at midnight UTC.
+  A day in India counts from [16:00 there](paper.md#the-closing-price-in-india).
 - **Old prices give no answer.** A share that lacks the last trading day of its market gets NO ANSWER, and so does
   every share whose prices could not be updated or whose market has no price from the last 5 days.
 - **Markets without an index here**, which are all but the US and India, need a price from the last weekday before today,
@@ -535,6 +539,38 @@ it. On Windows it has the permissions of its folder.
 `settings_hash` and `version`. An ENTER or EXIT whose `since` is before `day` was still waiting, because too little was traded.
 `--csv` has the same names as columns.
 
+### A message when a signal changes
+
+```bash
+stockwise signal check ./my-sma.toml --group india --tell-changes
+```
+
+With `--tell-changes`, one message goes to the [targets](#targets) in `notify` when your rule changed to ENTER or EXIT since
+the signal saved before. Without the option `signal check` sends nothing.
+
+```text
+Signals of your rule my-sma. ENTER on 5 Mar 2026: INFY.NS, TCS.NS. EXIT on 5 Mar 2026: LT.NS. NO ANSWER for
+SBIN.NS: no price for 5 Mar 2026. This is the output of a rule you chose, not advice.
+```
+
+- **One message for all shares of a check.** When nothing changed, nothing is sent.
+- **The same day is not told twice**, however often you check. A signal that waits, because too little was traded, is
+  told once. On the first check of a share, an ENTER or EXIT is told too.
+- **NO ANSWER is told as that**, with the reason. While it lasts it is told once, and again only after there was an answer.
+- **A day without a check.** When your rule bought or sold in the meantime, the message says so under "Between two checks",
+  with the day. The price of that day is gone.
+- **When a target does not take the message**, the command says so and ends with exit code 1. The next start with
+  `--tell-changes` sends it again, with its day, and only to that target. If the target took the message but its reply got
+  lost, it comes twice; a `webhook` sees that from the same `id`.
+- **When the check itself fails**, such as for a rule file that cannot be read, or when nothing can be saved, a message
+  about that goes out at each start.
+- When a corrected price gives another answer later on the same day, the log keeps the first one and nothing more is sent.
+- `pagerduty` gets failed checks but no signals, because it wakes people. `desktop` can cut off a long message.
+- The message goes to a service of somebody else, such as Slack, and names your rule and the shares. It has no quantity and
+  no price. `webhook` gets the settings of the rule too, as `settings`, and the lists `changes` and `no_answer`.
+
+[Let the computer start it](paper.md#signal-check-once-a-day) once a day.
+
 ### How saved signals turned out
 
 ```bash
@@ -587,7 +623,8 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 [Paper trading](paper.md#run). `--size` is the size of each buy, as for [`backtest`](#backtest).
 `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
-it [once a day](paper.md#once-a-day). `--paper` is the default. `--live` is
+it [once a day](paper.md#once-a-day). `--status` trades nothing and shows whether each paper strategy is
+[still running](paper.md#is-it-still-running). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` has no
 effect and is [deprecated](stability.md#how-changes-are-announced).
 
@@ -727,6 +764,15 @@ stockwise folder
 Shows where the paper account, saved prices, [saved signals](#saved-signals), imported holdings, settings and cache are, and whether a setting chose the place.
 The settings line has the file in use, or `none`.
 
+### Copy your data
+
+```bash
+stockwise folder copy ~/stockwise-copy
+```
+
+Saves [a copy of your data](paper.md#a-copy-of-your-data) in a new folder, also while StockWise runs. `--recorded` adds recorded
+prices and old minute bars. `--json` has `folder`, `copied`, `left_out` and `notes`.
+
 ### One folder for everything
 
 By default these are in the usual folders of your computer. To put everything into one folder instead, name it
@@ -769,7 +815,7 @@ default_mode = "paper"        # "live" is refused
 # charges = "zerodha"         # or "groww": your broker's price list for NSE and BSE
 # alert_webhook = "https://..."
 # quotes = "openalgo"         # ask your own OpenAlgo server first for NSE and BSE prices
-# notify = ["desktop"]        # paper orders, risk limits, price feeds and `run --once`
+# notify = ["desktop"]        # paper orders, risk limits, price feeds, `run --once`, `signal check --tell-changes`
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]

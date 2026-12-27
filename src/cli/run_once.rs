@@ -37,17 +37,22 @@ fn day_of(id: &InstrumentId, open_ns: i64) -> String {
     local_date(id, open_ns).to_string()
 }
 
-/// Tell the targets of `notify` that a start failed: nobody may be looking.
-pub(in crate::cli) fn tell_failure(strategy: &str, error: &anyhow::Error) {
+/// Tell the targets of `notify` that a start of `command` failed: nobody may be looking.
+pub(in crate::cli) fn tell_failure(command: &str, strategy: &str, error: &anyhow::Error) {
     // Not the folders of the user, which messages to others need not show.
     let name = std::path::Path::new(strategy).file_stem();
     let name = name.map_or(strategy.into(), |name| name.to_string_lossy());
-    let mut text = format!("`run --once` of {name} failed: {error:#}");
-    if let Some(home) = stockwise_types::folders::user_home().filter(|home| home.parent().is_some())
-    {
-        text = text.replace(&*home.to_string_lossy(), "~");
-    }
+    let text = without_home(&format!("`{command}` of {name} failed: {error:#}"));
     notice::send(Notice::new(Kind::RunFailed, name, text));
+}
+
+/// `text` without the folder of the user, whose name a message to others need not show.
+pub(in crate::cli) fn without_home(text: &str) -> String {
+    let home = stockwise_types::folders::user_home().filter(|home| home.parent().is_some());
+    home.map_or_else(
+        || text.to_string(),
+        |home| text.replace(&*home.to_string_lossy(), "~"),
+    )
 }
 
 /// Refuse what one start a day cannot trade.
@@ -472,7 +477,7 @@ impl Runner<'_> {
         loop {
             for track in &mut self.tracks {
                 // The pauses of a `run` that stays on are too long here.
-                track.next_try_ns = track.next_try_ns.min(track.wanted_ns + MINUTE_NS);
+                track.next_try_ns = track.next_try_ns.min(track.first_try_ns);
                 if !self.broker.sessions.contains_key(&track.id) {
                     self.session_due_ns.remove(&track.id);
                 }
@@ -578,7 +583,15 @@ impl Runner<'_> {
                 let failed = answer.and_then(|bars| bars.as_ref().err());
                 // Without any price of that day its market did not open.
                 if failed.is_some() || priced_ns.is_none_or(|ns| ns >= open_ns - slack) {
-                    let why = failed.map_or(String::new(), |why| format!(" ({why})"));
+                    let why = match failed {
+                        Some(why) => format!(" ({why})"),
+                        None if now_ns < track.first_try_ns => format!(
+                            ", because it can change until the closing auction is over and free prices show it, \
+                             {} UTC",
+                            DateTime::from_timestamp_nanos(track.first_try_ns).format("%H:%M")
+                        ),
+                        None => String::new(),
+                    };
                     let day = day_of(&track.id, open_ns);
                     lacks(format!("no closing price of {} for {day}{why}", track.id));
                 }

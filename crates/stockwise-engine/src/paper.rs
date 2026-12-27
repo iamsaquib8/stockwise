@@ -1108,7 +1108,9 @@ type PlainFile = (std::path::PathBuf, Option<FileState>);
 
 /// Open the account at `path` so that nothing can change it, and nothing appears beside it while nobody
 /// writes. Then its state is returned as well: see [`PaperBackplane::is_current`].
-fn read_only_connection(path: &Path) -> Result<(Connection, Option<PlainFile>), EngineError> {
+pub(crate) fn read_only_connection(
+    path: &Path,
+) -> Result<(Connection, Option<PlainFile>), EngineError> {
     // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
     let path = &path.canonicalize().map_err(|source| EngineError::Io {
         path: path.display().to_string(),
@@ -1141,7 +1143,7 @@ fn read_only_connection(path: &Path) -> Result<(Connection, Option<PlainFile>), 
 }
 
 /// `None` while another program has the file open for writing, or when it cannot be read.
-fn file_state(path: &Path) -> Option<FileState> {
+pub(crate) fn file_state(path: &Path) -> Option<FileState> {
     use std::io::Read;
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");

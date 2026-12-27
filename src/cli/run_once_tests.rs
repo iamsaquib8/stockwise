@@ -3,6 +3,9 @@
 use super::*;
 use stockwise_engine::TomlStrategySpec;
 
+#[path = "run_copy_tests.rs"]
+mod copies;
+
 type Build = fn() -> Box<dyn Strategy>;
 
 /// Weekday sessions without two holidays: a Thursday, and a Monday after a weekend.
@@ -1283,4 +1286,31 @@ async fn a_buy_that_is_held_up_ends_with_the_next_decision() {
         .map(|p| (p.instrument.symbol(), p.net_qty()))
         .collect();
     assert_eq!(held, [(AAPL, dec!(3)), ("NVDA", dec!(10))], "{said:#?}");
+}
+
+/// Started soon after normal trading in India, it waits for the price of the closing auction and says so.
+#[tokio::test(start_paused = true)]
+async fn a_start_before_the_closing_auction_is_over_waits_for_it() {
+    let days = indian_days(12);
+    let build: Build = || {
+        from_file(
+            "name='each'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']\nexit_after_bars=1",
+            &[RELIANCE],
+        )
+    };
+    let end = days[6].close_ts_ns;
+    let mut early = days[6].clone();
+    early.close = early.low;
+    for (n, minutes) in [1, 9, 29, 31].into_iter().enumerate() {
+        let db = Db::new(&format!("auction-once-{n}"));
+        let mut once = session(&days, false);
+        once.before_final = Some((early.clone(), end + 16 * MINUTE_NS));
+        let said = starts(&mut once, &db, build, &[end + minutes * MINUTE_NS]).await;
+        assert_eq!(db.open().open_orders().unwrap().len(), 1, "{said:#?}");
+        let close = days[6].close.as_decimal();
+        assert_eq!(count(&said, &format!("close {close}")), 1, "{said:#?}");
+        let why = "until the closing auction is over and free prices show it, 10:";
+        assert_eq!(count(&said, why), usize::from(minutes < 30), "{said:#?}");
+        assert_eq!(count(&said, "missed"), 0, "{said:#?}");
+    }
 }
