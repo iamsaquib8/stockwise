@@ -427,17 +427,20 @@ fn paid(side: Side, qty: i64, price: Price, before: &[Bar]) -> Option<Price> {
     costs.try_fill_price(side, price)
 }
 
-struct Db(PathBuf);
+/// The folder of an account, and what its currencies begin with.
+struct Db(PathBuf, StartingCash);
 
 impl Db {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("stockwise-run-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Self(dir)
+        Self(dir, StartingCash::default())
     }
 
     fn open(&self) -> PaperBackplane {
-        PaperBackplane::open(&self.0.join("paper.db")).unwrap()
+        let mut paper = PaperBackplane::open(&self.0.join("paper.db")).unwrap();
+        paper.set_starting_cash(self.1.clone());
+        paper
     }
 
     fn fills(&self) -> Vec<Fill> {
@@ -3108,6 +3111,9 @@ async fn a_split_of_a_share_that_is_only_held_is_no_loss() {
 
 #[path = "run_once_tests.rs"]
 mod once_tests;
+
+#[path = "run_rename_open_tests.rs"]
+mod renamed_meanwhile;
 
 #[path = "run_loop_compare_tests.rs"]
 mod compared;

@@ -18,8 +18,8 @@ use stockwise_engine::{
     CostModel, EngineError, OpenOrder, OrderSize, PaperBackplane, SplitCheck, price_jumped,
 };
 use stockwise_types::{
-    Bar, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent,
-    OrderType, Price, Qty, RiskLimits, SessionState, Side, Split, Tick, TimeInForce,
+    Bar, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderBookL2, OrderIntent, OrderType,
+    Price, Qty, RiskLimits, SessionState, Side, Split, StartingCash, Tick, TimeInForce,
 };
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::waiting::{self, Missed};
@@ -38,9 +38,6 @@ const IDLE_REDRAW: Duration = Duration::from_millis(500);
 const BARS_REFRESH: Duration = Duration::from_secs(15);
 /// How often the limits on screen are read again. Orders do not wait for this.
 const LIMITS_REFRESH: Duration = Duration::from_secs(1);
-/// Starting paper cash of each currency, the same as the `stockwise order` command's.
-const DEFAULT_PAPER_CASH: rust_decimal::Decimal =
-    rust_decimal::Decimal::from_parts(100_000, 0, 0, false, 0);
 /// A pause of the loop longer than this means the computer slept.
 const SLEPT_NS: i64 = 5 * 60 * 1_000_000_000;
 /// No session has a break this long.
@@ -785,9 +782,16 @@ pub async fn run_desk(
     router: KeylessRouter,
     mut risk: LiveRisk,
     paper_db_path: PathBuf,
+    starting_cash: StartingCash,
 ) -> Result<()> {
     let mut paper = PaperBackplane::open(&paper_db_path)?;
+    paper.set_starting_cash(starting_cash);
     sync_paper_state(&mut state, &mut paper)?;
+    for cash in paper.cash_balances()? {
+        if let Some(note) = paper.starting_cash_note(cash.currency)? {
+            state.status_line = note;
+        }
+    }
 
     if paper.clock_in_doubt() {
         state.status_line = waiting::CLOCK_IN_DOUBT.into();
@@ -1072,11 +1076,10 @@ fn submit_order(
         return;
     }
 
-    let cash = Money::new(DEFAULT_PAPER_CASH, currency);
     // An order that is refused for its currency must not leave cash in it behind.
     let seeded = paper.currency_conflict(&inst).and_then(|why| match why {
         Some(_) => Ok(false),
-        None => paper.ensure_currency_cash(cash),
+        None => paper.begin_currency(currency),
     });
     match seeded {
         Ok(false) => {}
@@ -1227,6 +1230,7 @@ mod tests {
     use super::*;
     use ratatui::crossterm::event::KeyCode;
     use rust_decimal_macros::dec;
+    use stockwise_types::Money;
 
     #[test]
     fn odd_days_are_named_newest_first() {

@@ -29,7 +29,7 @@ use stockwise_engine::{
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, Price, Qty,
-    SessionState, Side, Tick,
+    SessionState, Side, StartingCash, Tick,
 };
 use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::frames::{Known, LATE_MINUTE_NS};
@@ -206,10 +206,18 @@ pub(super) async fn paper(
     for (id, bars) in &references {
         ensure_ready(frame, id, bars, spec.reference_warmup_bars())?;
     }
-    let mut account = paper::open_account(cfg.currency)?;
+    let mut account = paper::open_account(cfg)?;
     for id in &ids {
         if let Some(why) = account.currency_conflict(id)? {
             bail_rejected!("{why}");
+        }
+    }
+    let used: BTreeSet<_> = (ids.iter())
+        .map(|id| id.infer_currency(cfg.currency))
+        .collect();
+    for currency in used {
+        if let Some(note) = account.starting_cash_note(currency)? {
+            eprintln!("note: {note}");
         }
     }
     let mut costs = ids.iter().map(|id| cfg.charges.for_instrument(id));
@@ -342,7 +350,7 @@ pub(super) async fn paper(
                 () = tokio::time::sleep(RELOAD_PAUSE) => {}
             }
         };
-        (strategy, account) = (build()?, paper::open_account(cfg.currency)?);
+        (strategy, account) = (build()?, paper::open_account(cfg)?);
     }
 }
 
@@ -1165,8 +1173,7 @@ impl RunBroker {
                 } else if let Some(why) = unknown {
                     bail!(why);
                 } else {
-                    self.paper
-                        .ensure_currency_cash(Money::new(paper::DEFAULT_PAPER_CASH, currency))?;
+                    self.paper.begin_currency(currency)?;
                 }
                 let mut intent = renamed(intent, format!("{}-{client_order_id}", self.prefix));
                 if let OrderIntent::Submit { instrument: id, .. } = &mut intent {
@@ -1682,9 +1689,7 @@ impl Runner<'_> {
         // A strategy may size its first order by the cash in its symbol's currency.
         for id in &self.settings.symbols {
             let currency = id.infer_currency(self.settings.fallback);
-            self.broker
-                .paper
-                .ensure_currency_cash(Money::new(paper::DEFAULT_PAPER_CASH, currency))?;
+            self.broker.paper.begin_currency(currency)?;
         }
         self.catch_up().await?;
         if !self.settings.current && self.saved_before_a_split(&history)? {
@@ -1795,8 +1800,11 @@ impl Runner<'_> {
         if !self.settings.basket {
             for id in &self.settings.symbols {
                 let currency = id.infer_currency(self.settings.fallback);
-                let cash = Money::new(paper::DEFAULT_PAPER_CASH, currency);
-                broker.ledger.set_cash(cash);
+                // As the account began, so that a restart does not depend on a setting of today.
+                let began = self.broker.paper.began_with(currency)?;
+                let cash = began.filter(|cash| cash.amount > Decimal::ZERO);
+                let default = Money::new(StartingCash::DEFAULT, currency);
+                broker.ledger.set_cash(cash.unwrap_or(default));
             }
             // In the shares that trade now, as the bars are.
             for fill in self.broker.paper.ledger().fills.iter().cloned() {

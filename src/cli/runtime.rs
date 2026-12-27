@@ -642,7 +642,10 @@ async fn backtest(
     }
     let ready = period_count(&earlier);
     let replay_cfg = ReplayConfig {
-        initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
+        initial_cash: match args.cash {
+            Some(cash) => Money::new(cash, base_currency),
+            None => cfg.starting_cash.of(base_currency),
+        },
         cost_model: base_cost_model,
         risk_limits: cfg.risk,
         allow_short: false,
@@ -963,8 +966,9 @@ pub async fn run_tui(
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let paper_path = paper::db_path();
     // Ensure default paper cash is seeded before opening the desk.
-    let _ = paper::open_account(cfg.currency)?;
-    stockwise_tui::run_desk(state, router, super::risk::live(cfg, config), paper_path).await
+    let _ = paper::open_account(cfg)?;
+    let risk = super::risk::live(cfg, config);
+    stockwise_tui::run_desk(state, router, risk, paper_path, cfg.starting_cash.clone()).await
 }
 
 /// Give the chart the imported trades and the names of the strategies. A damaged file must not keep the desk
@@ -1064,6 +1068,7 @@ pub(super) fn mcp_context(
         vault_dir: paper::vault_dir(),
         paper_db_path: paper::db_path(),
         default_currency: cfg.currency,
+        starting_cash: cfg.starting_cash.clone(),
         charges: cfg.charges,
         risk_limits: cfg.risk,
         risk_source: Some(std::sync::Arc::new(move || risk.current())),

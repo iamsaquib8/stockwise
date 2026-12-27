@@ -26,7 +26,7 @@ use stockwise_engine::{
 use stockwise_mcp::{CompareRun, Notes};
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
-    Price, Qty, RiskLimits, Side, Split,
+    Price, Qty, RiskLimits, Side, Split, StartingCash,
 };
 use stockwise_vault::Vault;
 use stockwise_venues::frames::{self, LATE_MINUTE_NS};
@@ -161,6 +161,8 @@ pub(super) struct Account {
     pub(super) made: Vec<Fill>,
     /// Ids of the orders that wait for a price.
     pub(super) waiting: BTreeSet<String>,
+    /// What a currency that it does not have yet begins with.
+    pub(super) starting_cash: StartingCash,
 }
 
 impl Account {
@@ -176,6 +178,7 @@ impl Account {
                 ledger: paper.ledger().clone(),
                 made,
                 waiting: waiting.map(|o| o.client_order_id).collect(),
+                starting_cash: StartingCash::default(),
             };
             if paper.is_current() {
                 return Ok(read);
@@ -251,7 +254,10 @@ async fn comparison(
     // The history first: `run` writes to it only after the account has the fill, so the account has every
     // trade in it.
     let starts = run_log::read_all(&run_log::dir_beside(&path))?;
-    let account = Account::read(&path)?;
+    let account = Account {
+        starting_cash: cfg.starting_cash.clone(),
+        ..Account::read(&path)?
+    };
     let mut chosen = choose(starts, args, &account)?;
     chosen.notes.extend(charges_note(&chosen, cfg.charges));
     let feed = KeylessRouter::new()?;
@@ -765,9 +771,12 @@ fn outcome(
 }
 
 /// What the account was worth in `currency` before `ts_ns`, holdings at what they cost.
-fn worth_before(ledger: &PortfolioLedger, currency: Currency, ts_ns: i64) -> Result<Decimal> {
-    let start = ledger.cash.get(&currency);
-    let mut cash = start.map_or(paper::DEFAULT_PAPER_CASH, |money| money.amount);
+fn worth_before(account: &Account, currency: Currency, ts_ns: i64) -> Result<Decimal> {
+    let ledger = &account.ledger;
+    let start = ledger.cash.get(&currency).copied();
+    let mut cash = start
+        .unwrap_or_else(|| account.starting_cash.of(currency))
+        .amount;
     let mut then = PortfolioLedger::new();
     for fill in ledger.fills.iter().filter(|f| f.fee.currency == currency) {
         if fill.ts_ns >= ts_ns {
@@ -1184,8 +1193,10 @@ impl Test<'_> {
             return Ok(None);
         }
 
-        let ledger = &self.account.ledger;
-        let initial = Money::new(worth_before(ledger, currency, self.start_ns)?, currency);
+        let initial = Money::new(
+            worth_before(self.account, currency, self.start_ns)?,
+            currency,
+        );
         if initial.amount <= Decimal::ZERO {
             bail_invalid!(
                 "the paper account had no money in {} when `run` started, so a backtest cannot begin with the same",
@@ -1238,6 +1249,7 @@ impl Test<'_> {
             backtest: &backtest,
             noted: &noted,
         };
+        let ledger = &self.account.ledger;
         let by_run = trades(&side.asked_by_run, &ledger.fills, self.frame, until_ns)?;
         let by_test = trades(&noted.asked, &backtest.fills, self.frame, until_ns)?;
         let (only_run, only_backtest, in_both, different_quantity) = side.split(&by_run, &by_test);

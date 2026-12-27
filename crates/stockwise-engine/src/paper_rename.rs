@@ -10,7 +10,8 @@ use crate::paper::{PaperBackplane, load_fills};
 use rusqlite::{Connection, OptionalExtension, params};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use stockwise_types::InstrumentId;
+use std::collections::{BTreeMap, BTreeSet};
+use stockwise_types::{InstrumentId, Price};
 
 /// Two splits of one share this close are one, as when it is booked.
 const SAME_SPLIT_NS: i64 = 10 * 86_400 * 1_000_000_000;
@@ -213,6 +214,58 @@ fn move_rows(conn: &Connection, old: &str, new: &str) -> Result<(), EngineError>
     let sql = "DELETE FROM split_checks WHERE instrument IN (?1, ?2)";
     conn.execute(sql, [old, new])?;
     Ok(())
+}
+
+/// The shares that another program renamed while this one had the account open.
+///
+/// A desk or a `run` hands over the prices of all holdings with each order and each quote, by the symbols that it
+/// knows. After a rename it has the price of the share, but under the old symbol, and nobody tells it. Without
+/// this the holding would count as one without a price, and an order of another share would be cancelled.
+#[derive(Debug, Default)]
+pub(crate) struct Renamed(BTreeMap<InstrumentId, InstrumentId>);
+
+impl Renamed {
+    /// Compare the account as it was `before` with that of `now`. A trade never changes its share, so one with
+    /// another symbol was renamed.
+    pub(crate) fn see(&mut self, before: &PortfolioLedger, now: &PortfolioLedger) {
+        for (was, is) in before.fills.iter().zip(&now.fills) {
+            let same = was.client_order_id == is.client_order_id && was.ts_ns == is.ts_ns;
+            if !same || was.instrument == is.instrument {
+                continue;
+            }
+            for later in self.0.values_mut().filter(|id| **id == was.instrument) {
+                *later = is.instrument.clone();
+            }
+            self.0.insert(was.instrument.clone(), is.instrument.clone());
+        }
+    }
+
+    /// Let the price that the caller has under an old symbol count for the holding under the new one, with all that
+    /// is known of that price. Only until the caller has one of the new symbol, and not when the old one is
+    /// held again: then it is another share.
+    pub(crate) fn price(
+        &self,
+        ledger: &PortfolioLedger,
+        prices: &mut BTreeMap<InstrumentId, Price>,
+        times: &mut BTreeMap<InstrumentId, i64>,
+        not_current: &mut BTreeSet<InstrumentId>,
+    ) {
+        for (old, new) in &self.0 {
+            if ledger.position(old).is_some() || prices.contains_key(new) {
+                continue;
+            }
+            let Some(price) = prices.remove(old) else {
+                continue;
+            };
+            prices.insert(new.clone(), price);
+            if let (Some(ts_ns), false) = (times.get(old).copied(), times.contains_key(new)) {
+                times.insert(new.clone(), ts_ns);
+            }
+            if not_current.contains(old) {
+                not_current.insert(new.clone());
+            }
+        }
+    }
 }
 
 impl PaperBackplane {
