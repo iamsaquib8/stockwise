@@ -981,7 +981,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         None | Some(Command::Tui { .. }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             if format == OutputFormat::Human {
-                let (cfg, _, notes) = holdings::imported(&cfg).await?;
+                let (cfg, _, notes) = holdings::imported(&cfg, false).await?;
                 runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols, notes).await
             } else {
                 runtime::run_watch(&cfg, &effective_symbols, false, format, None).await
@@ -996,7 +996,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *paper {
                 return portfolio::run_watch(&cfg, true, format).await;
             }
-            let (cfg, dates, changes) = holdings::imported(&cfg).await?;
+            let (cfg, dates, changes) = holdings::imported(&cfg, false).await?;
             portfolio::run_watch(&cfg, false, format).await?;
             for note in dates.into_iter().chain(changes) {
                 eprintln!("note: {note}");
@@ -1013,7 +1013,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let cfg = if *paper {
                 cfg
             } else {
-                let (cfg, _, notes) = holdings::imported(&cfg).await?;
+                let (cfg, _, notes) = holdings::imported(&cfg, false).await?;
                 // A bar shows one line, and somebody who types the command sees why it changed.
                 if std::io::stderr().is_terminal() {
                     notes.iter().for_each(|note| eprintln!("note: {note}"));

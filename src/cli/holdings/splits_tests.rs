@@ -41,6 +41,8 @@ struct Feed {
     last_bar: &'static str,
     priced: &'static str,
     down: bool,
+    /// How long an answer takes.
+    takes: Duration,
     asked: Mutex<Vec<String>>,
 }
 
@@ -51,6 +53,7 @@ impl Feed {
             last_bar: "2026-12-21",
             priced: NOW,
             down: false,
+            takes: Duration::ZERO,
             asked: Mutex::default(),
         }
     }
@@ -95,6 +98,7 @@ impl MarketFeed for Feed {
         to_ns: i64,
     ) -> Result<History, VenueError> {
         self.asked.lock().unwrap().push(id.symbol().to_string());
+        tokio::time::sleep(self.takes).await;
         if self.down {
             return Err(VenueError::Disconnected("no connection".into()));
         }
@@ -150,9 +154,13 @@ type Seen = (Vec<(Decimal, Decimal)>, Vec<String>);
 
 async fn see(folder: &Folder, cfg: &WorkspaceConfig, feed: &Feed, now: &str) -> Seen {
     let cache = folder.0.join("cache/splits.json");
-    let (cfg, _, changes) = asked(feed, &folder.saved(), Some(&cache), cfg, at(now))
-        .await
-        .unwrap();
+    let mut told = false;
+    let before = feed.asked.lock().unwrap().len();
+    let saved = folder.saved();
+    let looked = asked(feed, &saved, Some(&cache), cfg, at(now), || told = true);
+    let (cfg, _, changes) = looked.await.unwrap();
+    // The user hears of a wait, and only of a wait.
+    assert_eq!(told, feed.asked.lock().unwrap().len() > before);
     let lots = cfg.lots.iter();
     let lots = lots.map(|l| (l.qty.as_decimal(), l.unit_cost.as_decimal()));
     (lots.collect(), changes)
@@ -392,14 +400,49 @@ async fn each_share_is_asked_for_once_a_day() {
     save(&folder, Broker::Groww, Some("2026-11-01"), &shares);
     see(&folder, &cfg, &feed, "2026-12-23T05:00:00Z").await;
     assert_eq!(feed.asked(), 2);
-    // Without a connection the known split still counts, and the rest is said once. It does not try the others.
+    // Without a connection the known split still counts, and the rest is said once.
     feed.down = true;
     let (lots, said) = see(&folder, &cfg, &feed, "2026-12-24T05:00:00Z").await;
     assert_eq!(lots, [(dec!(20), dec!(750)), (dec!(1), dec!(5))]);
-    assert_eq!((feed.asked(), said.len()), (1, 2), "{said:?}");
+    assert_eq!((feed.asked(), said.len()), (2, 2), "{said:?}");
     assert!(
         said[1].contains("not known") && said[1].contains("A.NS, B.NS"),
         "{said:?}"
     );
     assert!(said[1].contains("no connection"), "{said:?}");
+}
+
+/// Forty shares, and one second for each answer: eight rounds of five fit into the ten seconds. One after the other,
+/// thirty of them would have to wait for the next view.
+#[tokio::test(start_paused = true)]
+async fn many_shares_are_asked_for_a_few_at_a_time() {
+    let folder = Folder::new("splits-many");
+    let names: Vec<String> = (10..50).map(|n| format!("S{n}.NS")).collect();
+    let shares: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), dec!(10), dec!(1500)))
+        .collect();
+    save(&folder, Broker::Groww, Some("2026-12-01"), &shares);
+    let mut feed = Feed::with(&[("S49.NS", "2026-12-10", dec!(2), dec!(1))]);
+    feed.takes = Duration::from_secs(1);
+    let cfg = WorkspaceConfig::default();
+    let began = Instant::now();
+    let (lots, said) = see(&folder, &cfg, &feed, NOW).await;
+    assert_eq!(began.elapsed().as_secs(), 8);
+    assert_eq!((feed.asked(), said.len()), (40, 1), "{said:?}");
+    assert_eq!(lots[38..], [(dec!(10), dec!(1500)), (dec!(20), dec!(750))]);
+
+    // Without a connection it stops after the first few.
+    feed.down = true;
+    see(&folder, &cfg, &feed, "2026-12-23T06:30:00Z").await;
+    assert_eq!(feed.asked(), 5);
+    // A source that never answers holds a view up for ten seconds, and the next one goes on.
+    (feed.down, feed.takes) = (false, Duration::from_secs(60));
+    let began = Instant::now();
+    let (_, said) = see(&folder, &cfg, &feed, "2026-12-23T06:30:00Z").await;
+    assert_eq!(began.elapsed().as_secs(), 10);
+    assert!(
+        said.last().unwrap().contains("the price source is slow"),
+        "{said:?}"
+    );
 }

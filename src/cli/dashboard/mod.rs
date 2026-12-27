@@ -82,7 +82,7 @@ impl App {
                 Box::pin(async move {
                     // Reading the answers again says what is wrong.
                     if let Ok(cfg) = load_config(config.as_deref()) {
-                        let _ = holdings::imported(&cfg).await;
+                        let _ = holdings::imported(&cfg, true).await;
                     }
                 })
             }),

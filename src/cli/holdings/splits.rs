@@ -12,6 +12,7 @@ use clap::ValueEnum;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use stockwise_bus::hours;
@@ -19,11 +20,14 @@ use stockwise_engine::returns::plain_name;
 use stockwise_types::{InstrumentId, SplitRatio, private_fs};
 use stockwise_venues::history::now_ns;
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
+use tokio::time::{Instant, error::Elapsed};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 /// Longest a view waits for all answers, and for one. The next view asks for the rest.
 const TIMEOUT: Duration = Duration::from_secs(10);
 const ONE_TIMEOUT: Duration = Duration::from_secs(4);
+/// How many shares are asked for at the same time.
+const AT_ONCE: usize = 5;
 /// How long after a split it is named for shares without a date, which can have the new number already.
 const UNDATED_DAYS: u64 = 90;
 /// New shares can arrive some days after the first session that trades them. A file from these days can have
@@ -167,45 +171,57 @@ fn wanted(
     wanted
 }
 
-/// What is known, with newer answers where there can be any, and why some are missing.
+/// One of the shares to ask for, no longer than [`ONE_TIMEOUT`] and not after `until`. The inner error is what the
+/// price source said, and the outer one that there was no time.
+async fn ask_in_time(
+    feed: &dyn MarketFeed,
+    share: Option<&(InstrumentId, NaiveDate)>,
+    until: Instant,
+    now_ns: i64,
+) -> Option<Result<Result<Answer, VenueError>, Elapsed>> {
+    let (id, from) = share?;
+    let own = until.min(Instant::now() + ONE_TIMEOUT);
+    Some(tokio::time::timeout_at(own, ask(feed, id, *from, now_ns)).await)
+}
+
+/// Add the answers about `shares` to what is `known`, a few at a time. Returns whether there are any, and why some
+/// are missing.
 async fn look(
     feed: &dyn MarketFeed,
-    mut known: Known,
-    wanted: &BTreeMap<InstrumentId, NaiveDate>,
+    known: &mut Known,
+    shares: &[(InstrumentId, NaiveDate)],
     now_ns: i64,
-) -> (Known, bool, Option<String>) {
-    let until = tokio::time::Instant::now() + TIMEOUT;
+) -> (bool, Option<String>) {
+    let until = Instant::now() + TIMEOUT;
     let (mut changed, mut failure) = (false, None);
-    for (id, from) in wanted {
-        if known.fresh(id, *from, now_ns).is_some() {
-            continue;
+    for some in shares.chunks(AT_ONCE) {
+        let one = |n: usize| ask_in_time(feed, some.get(n), until, now_ns);
+        let (a, b, c, d, e) = tokio::join!(one(0), one(1), one(2), one(3), one(4));
+        let mut down = false;
+        for ((id, _), asked) in some.iter().zip([a, b, c, d, e].into_iter().flatten()) {
+            match asked {
+                Ok(Ok(answer)) => {
+                    known.0.insert(key(id), answer);
+                    changed = true;
+                }
+                Ok(Err(why)) => {
+                    failure.get_or_insert_with(|| why.to_string());
+                    // Without a connection the others fail too.
+                    down |= matches!(
+                        why,
+                        VenueError::Http(_) | VenueError::Disconnected(_) | VenueError::Timeout(_)
+                    );
+                }
+                Err(_) => {
+                    failure.get_or_insert_with(|| "the price source is slow".to_string());
+                }
+            }
         }
-        let own = until.min(tokio::time::Instant::now() + ONE_TIMEOUT);
-        let asked = tokio::time::timeout_at(own, ask(feed, id, *from, now_ns)).await;
-        match asked {
-            Ok(Ok(answer)) => {
-                known.0.insert(key(id), answer);
-                changed = true;
-            }
-            Ok(Err(why)) => {
-                failure.get_or_insert_with(|| why.to_string());
-                // Without a connection the others fail too.
-                if matches!(
-                    why,
-                    VenueError::Http(_) | VenueError::Disconnected(_) | VenueError::Timeout(_)
-                ) {
-                    break;
-                }
-            }
-            Err(_) => {
-                failure.get_or_insert_with(|| "the price source is slow".to_string());
-                if tokio::time::Instant::now() >= until {
-                    break;
-                }
-            }
+        if down || Instant::now() >= until {
+            break;
         }
     }
-    (known, changed, failure)
+    (changed, failure)
 }
 
 /// A split for the user: `2 for 1 on 2026-12-10`.
@@ -422,18 +438,24 @@ pub(super) fn shown(
     Ok(out)
 }
 
-/// [`shown`] with answers of today from `feed`, which are kept in the file `cache`.
+/// [`shown`] with answers of today from `feed`, which are kept in the file `cache`. `tell` is called before the
+/// feed is asked for anything.
 async fn asked(
     feed: &dyn MarketFeed,
     folder: &Path,
     cache: Option<&Path>,
     cfg: &WorkspaceConfig,
     now_ns: i64,
+    tell: impl FnOnce(),
 ) -> Result<Imported> {
     let imports = saved(folder)?;
-    let known = cache.map(Known::saved).unwrap_or_default();
-    let wanted = wanted(cfg, &imports, now_ns);
-    let (known, changed, failure) = look(feed, known, &wanted, now_ns).await;
+    let mut known = cache.map(Known::saved).unwrap_or_default();
+    let mut shares: Vec<_> = wanted(cfg, &imports, now_ns).into_iter().collect();
+    shares.retain(|(id, from)| known.fresh(id, *from, now_ns).is_none());
+    if !shares.is_empty() {
+        tell();
+    }
+    let (changed, failure) = look(feed, &mut known, &shares, now_ns).await;
     if let Some(cache) = cache.filter(|_| changed) {
         known.save(cache);
     }
@@ -443,10 +465,17 @@ async fn asked(
 }
 
 /// The settings with every imported share added to the typed `[[lots]]`, in the shares of today, and what the
-/// user has to know of them. Asks the price source once a day for each share.
-pub(in crate::cli) async fn imported(cfg: &WorkspaceConfig) -> Result<Imported> {
+/// user has to know of them. Asks the price source once a day for each share, which can take some seconds, and
+/// says so in a terminal unless it is `quiet`.
+pub(in crate::cli) async fn imported(cfg: &WorkspaceConfig, quiet: bool) -> Result<Imported> {
     let feed = KeylessRouter::new().context("failed to initialize the price feed")?;
-    asked(&feed, &folder()?, Known::path().as_deref(), cfg, now_ns()).await
+    let tell = || {
+        if !quiet && std::io::stderr().is_terminal() {
+            eprintln!("looking for splits of your shares");
+        }
+    };
+    let cache = Known::path();
+    asked(&feed, &folder()?, cache.as_deref(), cfg, now_ns(), tell).await
 }
 
 /// The same with the answers that are saved already, for a view that must not wait.
