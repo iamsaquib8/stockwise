@@ -20,8 +20,19 @@ skills: `stockwise`, `stockwise-research`, `stockwise-testing` and `stockwise-pa
 `connect` also registers the settings file in use, `./stockwise.toml` or the one in your config
 directory, so that the server keeps to its risk limits. Connect again if you move that file.
 
+An AI app does not see the variables of your terminal. So if you use
+[one folder for everything](commands.md#one-folder-for-everything), run `connect` with the same setting. It then
+registers the folder too:
+
+```bash
+stockwise connect cursor --data-dir /home/you/stockwise-test
+```
+
+The app uses that folder until you connect again. Without the setting, `connect` goes back to the usual one. The
+Claude Desktop extension (`.mcpb`) always uses the usual folder.
+
 To add it by hand, run the command `stockwise` with the arguments `mcp --config` and the full path of
-your settings file, or with `mcp` alone if you have none.
+your settings file, or with `mcp` alone if you have none. For your own folder add `--data-dir` and its full path.
 
 ## HTTP
 
@@ -80,10 +91,10 @@ app reads the resource again. An app that cannot subscribe reads them as before.
 - Prices are only fetched all the time while an app is subscribed. A subscription ends when the app
   unsubscribes or goes away. Updates also pause when the app has read none of many for 10 minutes;
   reading the resource again brings them back.
-- Over HTTP, a session ends after 5 minutes without traffic, and its subscriptions with it. While an
-  older app is subscribed, the server therefore sends it a `ping` every 100 seconds or so. An app that
-  leaves three of them unanswered counts as gone. If it comes back later, it has to connect and
-  subscribe again.
+- Over HTTP, a session ends after 5 minutes without traffic, unless the app keeps a stream open. Its
+  subscriptions end with it. While an older app is subscribed, the server also sends it a `ping` every
+  100 seconds or so. An app that leaves three of them unanswered, asks for nothing for 5 minutes and
+  waits for no answer counts as gone, and its session ends. If it comes back later, it has to connect and subscribe again.
 - `late` is true when a price is more than two minutes old in an open market, when an order book is more
   than 6 seconds old, or when the feed does not answer. `late_note` (`note` in an order book) says why.
   You get an update when this changes, also if the prices are the same. Free NSE and BSE prices are

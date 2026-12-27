@@ -2,6 +2,7 @@
 
 pub mod dividend;
 pub mod error;
+pub mod folders;
 pub mod fx;
 pub mod instrument;
 pub mod listing;

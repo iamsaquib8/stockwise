@@ -7,17 +7,17 @@
 //! targets.
 
 use crate::orders::{self, Notes, Order};
+use crate::sessions::{self, Calls, HttpSessions};
 use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
 use anyhow::{Context, Result};
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
     JsonObject, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, PingRequest, ReadResourceRequestParams, ReadResourceResponse,
-    ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, ServerRequest,
-    SubscribeRequestParams, SubscriptionFilter, Tool, ToolAnnotations, UnsubscribeRequestParams,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+    ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, SubscribeRequestParams,
+    SubscriptionFilter, Tool, ToolAnnotations, UnsubscribeRequestParams,
 };
-use rmcp::service::{Peer, PeerRequestOptions, RequestContext, RoleServer, SubscriptionContext};
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler};
 use rust_decimal::Decimal;
@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
     Candidate, CostModel, DividendSet, FillModel, FillTiming, MonteCarloSummary, PriceList,
@@ -75,9 +75,6 @@ pub const TOOL_NAMES: &[&str] = &[
 ];
 
 static ORDER_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// This many unanswered pings in a row, and an app over HTTP counts as gone.
-const MISSED_PINGS: u32 = 3;
 
 /// Gives the risk limits as they are now, or why they cannot be read.
 pub type RiskSource = Arc<dyn Fn() -> Result<RiskLimits, String> + Send + Sync>;
@@ -127,8 +124,9 @@ struct Session {
     reads: Reads,
     /// Subscriptions that a newer app was promised, until [`ServerHandler::listen`] takes them.
     promised: Mutex<Vec<(String, Subscription)>>,
-    /// Over HTTP, the time without traffic after which this session ends.
-    idle: Option<Duration>,
+    /// Over HTTP, all sessions of the server, to end this one.
+    http: Option<Arc<HttpSessions>>,
+    calls: Arc<Calls>,
     /// Asks the app for a sign of life while it follows something.
     asking: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -143,23 +141,6 @@ impl Drop for Session {
         if let Some(task) = asking.unwrap_or_else(PoisonError::into_inner) {
             task.abort();
         }
-    }
-}
-
-/// Ping the app so that its quiet session does not end, until it leaves [`MISSED_PINGS`] unanswered.
-/// Then nobody may be there any more, and the session is left to end.
-async fn ask_for_life(peer: Peer<RoleServer>, idle: Duration) {
-    let pause = idle / 3;
-    let mut missed = 0;
-    while missed < MISSED_PINGS {
-        tokio::time::sleep(pause).await;
-        let ping = ServerRequest::PingRequest(PingRequest::default());
-        let options = PeerRequestOptions::with_timeout(pause);
-        let answered = match peer.send_request_with_option(ping, options).await {
-            Ok(asked) => asked.await_response().await.is_ok(),
-            Err(_) => false,
-        };
-        missed = if answered { 0 } else { missed + 1 };
     }
 }
 
@@ -189,9 +170,9 @@ impl StockWiseMcpServer {
     }
 
     /// The same server for another HTTP connection: shared feeds, its own subscriptions.
-    fn for_new_connection(&self) -> Self {
+    fn for_new_connection(&self, http: Arc<HttpSessions>) -> Self {
         let mut session = Session::default();
-        session.idle = Some(self.hub.settings.idle);
+        session.http = Some(http);
         Self {
             session: Arc::new(session),
             ..self.clone()
@@ -199,18 +180,18 @@ impl StockWiseMcpServer {
     }
 
     /// Send this connection an update whenever `uri` changes.
-    fn follow(&self, uri: String, peer: Peer<RoleServer>) -> Result<(), ErrorData> {
+    fn follow(&self, uri: String, context: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
         let topic = self.topic(&uri)?;
         let following = &self.session.following;
         let mut following = following.lock().unwrap_or_else(PoisonError::into_inner);
         if following.get(&uri).is_some_and(|task| !task.is_finished()) {
-            self.keep_open(&peer);
+            self.keep_open(context);
             return Ok(());
         }
         let subscription = self.hub.subscribe(topic);
         let subscription = subscription.map_err(|e| ErrorData::invalid_params(e, None))?;
-        self.keep_open(&peer);
-        let name = uri.clone();
+        self.keep_open(context);
+        let (name, peer) = (uri.clone(), context.peer.clone());
         let send = move || {
             let update = ResourceUpdatedNotificationParam::new(name.clone());
             let peer = peer.clone();
@@ -231,15 +212,20 @@ impl StockWiseMcpServer {
         promised.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Keep the HTTP session of this connection open while the app answers.
-    fn keep_open(&self, peer: &Peer<RoleServer>) {
-        let Some(idle) = self.session.idle else {
+    /// Keep the HTTP session of this connection open while the app is there.
+    fn keep_open(&self, context: &RequestContext<RoleServer>) {
+        let Some(http) = &self.session.http else {
+            return;
+        };
+        let Some(id) = sessions::session_id(context.extensions.get()) else {
             return;
         };
         let asking = &self.session.asking;
         let mut asking = asking.lock().unwrap_or_else(PoisonError::into_inner);
         if asking.as_ref().is_none_or(|task| task.is_finished()) {
-            *asking = Some(tokio::spawn(ask_for_life(peer.clone(), idle)));
+            let calls = Arc::clone(&self.session.calls);
+            let watch = Arc::clone(http).watch(id, context.peer.clone(), calls);
+            *asking = Some(tokio::spawn(watch));
         }
     }
 
@@ -383,7 +369,7 @@ impl ServerHandler for StockWiseMcpServer {
         // The app is back after its unread updates had stopped, and expects the next ones. When
         // there is no room any more it still gets what it asked for.
         if followed {
-            let _ = self.follow(request.uri.clone(), context.peer);
+            let _ = self.follow(request.uri.clone(), &context);
         }
         let answer = match crate::streams::parse(&request.uri, &self.hub.settings.watch) {
             Some(topic) => {
@@ -420,7 +406,7 @@ impl ServerHandler for StockWiseMcpServer {
         request: SubscribeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        self.follow(request.uri, context.peer)
+        self.follow(request.uri, &context)
     }
 
     async fn unsubscribe(
@@ -502,6 +488,7 @@ impl ServerHandler for StockWiseMcpServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let empty = Map::new();
         let args = request.arguments.as_ref().unwrap_or(&empty);
+        let _running = self.session.calls.begin();
         match self.dispatch_tool(request.name.as_ref(), args).await {
             Ok(value) => Ok(CallToolResult::structured(value).into()),
             Err(DispatchError::UnknownTool) => {
@@ -538,14 +525,17 @@ pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
         format!("127.0.0.1:{port}"),
         format!("[::1]:{port}"),
     ]);
-    let mut sessions = LocalSessionManager::default();
-    sessions.session_config.keep_alive = Some(server.hub.settings.idle);
+    let http = HttpSessions::new(server.hub.settings.idle);
+    let (all, listener) = (Arc::clone(&http.all), Arc::clone(&http));
     let mcp_service = StreamableHttpService::new(
-        move || Ok(server.for_new_connection()),
-        Arc::new(sessions),
+        move || Ok(server.for_new_connection(Arc::clone(&http))),
+        all,
         config,
     );
-    let app = axum::Router::new().nest_service("/mcp", mcp_service);
+    let listen = axum::middleware::from_fn_with_state(listener, HttpSessions::listen);
+    let app = axum::Router::new()
+        .nest_service("/mcp", mcp_service)
+        .layer(listen);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await

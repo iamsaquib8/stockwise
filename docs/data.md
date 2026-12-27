@@ -32,7 +32,8 @@ Orders, `run` and the risk checks never use such a price. Without a current pric
 refused and a waiting order goes on waiting.
 
 The last good prices are kept in `stockwise/` in your OS cache directory (`~/.cache` on Linux,
-`~/Library/Caches` on macOS). You can delete them at any time.
+`~/Library/Caches` on macOS), or in `cache/` in
+[your own folder](commands.md#one-folder-for-everything). You can delete them at any time.
 
 ## The vault
 
