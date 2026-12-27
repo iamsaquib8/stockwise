@@ -235,7 +235,7 @@ pub fn bar_kind(resolution: &str) -> Result<SegmentKind, String> {
         "1m" => Ok(SegmentKind::Bars1m),
         "1d" | "d" => Ok(SegmentKind::Bars1d),
         other => Err(format!(
-            "unsupported vault bar resolution `{other}`: expected `1m` or `1d`"
+            "unsupported vault bar resolution `{other}`: expected `1m` or `1d`. Other sizes are not saved; `backtest` and `run` build them from these"
         )),
     }
 }
@@ -492,6 +492,16 @@ fn far_apart(saved: &[Bar], fetched: &[Bar]) -> bool {
     })
 }
 
+/// The open of the last of the `saved` daily bars before those `fetched`, when months lie between them. Either
+/// the share was halted, or the symbol is another one now.
+fn months_before(saved: &[Bar], fetched: &[Bar]) -> Option<i64> {
+    const MONTHS_NS: i64 = 60 * DAY_NS;
+    let first = fetched.first()?.open_ts_ns;
+    let before = saved.partition_point(|b| b.open_ts_ns < first);
+    let last = saved[..before].last()?.open_ts_ns;
+    (first - last > MONTHS_NS).then_some(last)
+}
+
 /// Whether saved minute bars are in the units of the venue's `daily` bars. Minutes too old to
 /// download again can only be checked this way. A close must be within its day's range, with
 /// some room for the auction; one odd day is a venue correction. Minutes without a daily bar
@@ -707,6 +717,7 @@ pub async fn sync(
     for (mut start, end) in stretches {
         let repairs = damaged.iter().any(|d| d.touches((start, end)));
         let mut waiting = Vec::new();
+        let (asked_from, mut answered) = (start, false);
         while start <= end {
             let stop = page_end(feed, id, kind, start).min(end);
             let range = (start, stop);
@@ -717,6 +728,44 @@ pub async fn sync(
                 waiting.push((range, Page::Dividends(paid)));
             } else {
                 let mut page = fetch_page(feed, id, kind, range.0, range.1, report).await?;
+                if kind == SegmentKind::Bars1d
+                    && !answered
+                    && !id.is_crypto_pair()
+                    && let Some(last) = months_before(&saved_bars, &page.bars)
+                {
+                    // Ask once more, and for the last saved day too. A share that was only halted still has
+                    // it. One short answer proves nothing, and years of saved prices depend on it.
+                    let since = asked_from.min(last);
+                    let again = fetch_page(feed, id, kind, since, range.1, report).await?;
+                    let first = |bars: &[Bar]| bars.first().map(|b| series_key(kind, b.open_ts_ns));
+                    let same = first(&again.bars) == first(&page.bars);
+                    // The first question was not about the last saved day, and the second has it.
+                    let halted = last < asked_from
+                        && first(&again.bars).is_some_and(|day| day <= series_key(kind, last));
+                    anyhow::ensure!(
+                        same || halted,
+                        "the price feed answered twice about {id}, and the answers do not fit together: its prices \
+                         began on {} at first. The saved ones were kept; try again later",
+                        session_date(id, page.bars[0].open_ts_ns)
+                    );
+                    if same {
+                        if let Some(aside) = vault.set_aside_listing(id, last)? {
+                            report.warn(&format!(
+                                "the price feed has nothing of {id} from before {}, although older prices are saved. So \
+                                 the symbol is most likely another share now, and what was saved of it is not used any \
+                                 more; it is in {}",
+                                session_date(id, page.bars[0].open_ts_ns),
+                                aside.display()
+                            ));
+                        }
+                        let anew = Box::pin(sync(feed, vault, id, kind, from, to, report)).await?;
+                        return Ok(Synced {
+                            redownloaded: true,
+                            ..anew
+                        });
+                    }
+                }
+                answered |= !page.bars.is_empty();
                 // Two stretches can reach into the same days.
                 page.odd.retain(|o| !odd.contains(o));
                 odd.extend(&page.odd);
@@ -946,6 +995,15 @@ pub async fn load_with_lead(
     Ok(all)
 }
 
+/// Whether a saved bar counts at `now_ns`. An older version can have saved an Indian day before its closing
+/// auction was over.
+pub(crate) fn has_ended(kind: SegmentKind, bar: &Bar, now_ns: i64) -> bool {
+    match kind {
+        SegmentKind::Bars1d => hours::is_final_day(bar, now_ns),
+        _ => bar.close_ts_ns <= now_ns,
+    }
+}
+
 /// Bars for a backtest: the saved ones, topped up first. A failed download is only a
 /// warning while the vault still has something to work with.
 pub async fn load_bars(
@@ -973,11 +1031,7 @@ pub async fn load_bars(
         synced = Err(err);
     }
     let mut bars = vault.read_bars(id, kind, start, end)?;
-    // An older version can have saved an Indian day before its closing auction was over.
-    bars.retain(|b| match kind {
-        SegmentKind::Bars1d => hours::is_final_day(b, now_ns()),
-        _ => b.close_ts_ns <= now_ns(),
-    });
+    bars.retain(|b| has_ended(kind, b, now_ns()));
     // Older versions saved them. The day before the first one can be a week back.
     let before = vault.read_bars(id, kind, start.saturating_sub(10 * DAY_NS), start - 1);
     leave_out_idle(id, kind, &before.unwrap_or_default(), &[], &mut bars);

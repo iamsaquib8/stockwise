@@ -110,8 +110,13 @@ fn saved_data_of_a_newer_version_is_refused_with_the_same_code() {
     let place = Place::new("data");
     let data = place.file("data");
     std::fs::create_dir_all(data.join("vault")).unwrap();
+    write(
+        &place.file("stockwise.toml"),
+        "[[alerts]]\nwhen = \"AAPL > 350\"\n",
+    );
     for (file, args) in [
         ("signals.db", &["--json", "signal", "list"][..]),
+        ("alerts.db", &["--json", "alert", "check"]),
         ("paper.db", &["--json", "order", "positions"]),
         ("vault/catalog.db", &["--json", "vault", "ls"]),
     ] {

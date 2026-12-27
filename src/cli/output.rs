@@ -229,7 +229,9 @@ mod tests {
         ("order cancel", "json, csv"),
         ("order status", "json, csv"),
         ("order positions", "json, csv"),
+        ("order trades", "json, csv (one row per trade)"),
         ("order check", "json, csv"),
+        ("alert check", "json, csv"),
         (
             "alert set",
             "none: reads the address from stdin, prints text",
@@ -237,6 +239,7 @@ mod tests {
         ("alert forget", "none: prints text"),
         ("alert test", "none: prints text"),
         ("order currency", "json, csv"),
+        ("order rename", "json, csv"),
         ("order confirm", "refused: it is for a person at a terminal"),
         ("venue ls", "json, csv"),
         (

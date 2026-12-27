@@ -1,5 +1,6 @@
 //! Deterministic historical `ReplayBackplane` running the exact [`Strategy`] contract.
 
+use crate::calendar::bars_per_year;
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
 use crate::error::EngineError;
@@ -17,6 +18,7 @@ use std::collections::BTreeMap;
 use stockwise_bus::{BusEvent, ReplayQueue, SimulatedClock};
 use stockwise_types::{Bar, Currency, Fill, InstrumentId, MarketEvent, Money, RiskLimits};
 
+/// Daily bars of a year. [`bars_per_year`] has the other sizes.
 pub(crate) const TRADING_DAYS_PER_YEAR: f64 = 252.0;
 
 /// Configuration for a deterministic historical replay simulation.
@@ -291,8 +293,8 @@ pub fn run_replay_on(
     };
 
     let max_drawdown_pct = compute_max_drawdown(cfg.initial_cash.amount, &equity_curve);
-    let (sharpe, sortino, psr, dsr) =
-        compute_return_ratios(&period_returns(cfg.initial_cash.amount, &equity_curve));
+    let returns = period_returns(cfg.initial_cash.amount, &equity_curve);
+    let (sharpe, sortino, psr, dsr) = compute_return_ratios(&returns, bars_per_year(events).sqrt());
 
     let win_rate = (trades > 0).then(|| (winning_trades as f64 / trades as f64).clamp(0.0, 1.0));
     let profit_factor = if gross_loss > Decimal::ZERO {
@@ -416,7 +418,11 @@ pub(crate) fn return_moments(returns: &[f64]) -> Option<ReturnMoments> {
     })
 }
 
-fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+/// Sharpe and Sortino ratio, times `yearly`, then PSR and DSR.
+fn compute_return_ratios(
+    returns: &[f64],
+    yearly: f64,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
     let Some(ReturnMoments {
         mean,
         sharpe: per_period_sr,
@@ -428,7 +434,7 @@ fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f
     };
     let n = returns.len();
     let nf = n as f64;
-    let sharpe = Some(per_period_sr * TRADING_DAYS_PER_YEAR.sqrt());
+    let sharpe = Some(per_period_sr * yearly);
 
     let downside_var = returns
         .iter()
@@ -439,7 +445,7 @@ fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f
         .sum::<f64>()
         / nf;
     let sortino = (downside_var.is_finite() && downside_var > 0.0)
-        .then(|| (mean / downside_var.sqrt()) * TRADING_DAYS_PER_YEAR.sqrt());
+        .then(|| (mean / downside_var.sqrt()) * yearly);
 
     let psr = probabilistic_sharpe(per_period_sr, 0.0, n, skew, kurt);
     let dsr = deflated_sharpe(per_period_sr, 0.0, 1, n, skew, kurt);

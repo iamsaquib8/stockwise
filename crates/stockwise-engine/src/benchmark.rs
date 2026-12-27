@@ -1,6 +1,7 @@
 //! What a backtest result means: how it compares with holding, how much of the cash it used,
 //! and why orders were refused or never placed.
 
+use crate::calendar::{LONGEST_INTRADAY_BAR_NS, is_long, trading_day, week_start};
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
@@ -220,6 +221,9 @@ fn hold(
             total_fees += fee.amount;
             held.insert(id, (qty, last));
         }
+        let within = cash_from(&book.take_within(event), held[id].0.as_decimal())?;
+        left = dividends::add(left, within)?;
+        dividends_received = dividends::add(dividends_received, within)?;
         let value = held.values().try_fold(left, |sum, (qty, price)| {
             sum.checked_add(qty.as_decimal().checked_mul(price.as_decimal())?)
         });
@@ -253,14 +257,31 @@ fn same_window(index: Vec<Bar>, events: &[MarketEvent]) -> Result<Vec<MarketEven
             _ => None,
         })
     };
-    let (Some(first), Some(last)) = (
-        bars().map(|b| b.open_ts_ns).min(),
-        bars().map(|b| b.open_ts_ns).max(),
+    let (Some(first_bar), Some(last_bar)) = (
+        bars().min_by_key(|b| b.open_ts_ns),
+        bars().max_by_key(|b| b.open_ts_ns),
     ) else {
         return Err("there are no bars to compare with".into());
     };
+    let (first, last) = (first_bar.open_ts_ns, last_bar.open_ts_ns);
+    let too_short = || Err("the saved index bars do not cover all of these dates".into());
+    if bars().any(is_long) {
+        // A week of a share can begin on another day than that of the index.
+        let week = |b: &Bar| week_start(&b.instrument, trading_day(&b.instrument, b.open_ts_ns));
+        let weeks = week(first_bar)..=week(last_bar);
+        let mut kept = index;
+        kept.retain(|b| weeks.contains(&week(b)));
+        let ends = (kept.first().map(week), kept.last().map(week));
+        return match ends {
+            (None, _) | (_, None) => Err("no saved index bars for these dates".into()),
+            (Some(from), Some(to)) if from == *weeks.start() && to == *weeks.end() => {
+                Ok(kept.into_iter().map(MarketEvent::Bar).collect())
+            }
+            _ => too_short(),
+        };
+    }
     // Exchanges stamp the same session differently, so daily bars are lined up by day.
-    let minutes = bars().all(|b| b.close_ts_ns - b.open_ts_ns < 2 * MINUTE_NS);
+    let minutes = bars().all(|b| b.close_ts_ns - b.open_ts_ns < LONGEST_INTRADAY_BAR_NS);
     let (unit, slack) = if minutes {
         (MINUTE_NS, DAY_NS)
     } else {
@@ -275,7 +296,7 @@ fn same_window(index: Vec<Bar>, events: &[MarketEvent]) -> Result<Vec<MarketEven
         return Err("no saved index bars for these dates".into());
     };
     if from.open_ts_ns - first > slack || last - to.open_ts_ns > slack {
-        return Err("the saved index bars do not cover all of these dates".into());
+        return too_short();
     }
     Ok(kept.into_iter().map(MarketEvent::Bar).collect())
 }

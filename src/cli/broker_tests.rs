@@ -310,6 +310,9 @@ async fn holdings_of_the_broker_are_named_and_apart() {
     assert_eq!(json["error"], Value::Null);
     assert_eq!(json["holdings"][1]["quantity"], "8");
     assert_eq!(json["holdings"][1]["source"], "openalgo");
+    // 2 and 8 shares at one price, of what the broker holds alone.
+    assert_eq!(json["holdings"][0]["pct_of_total"], "20");
+    assert!(text.contains("   80.0% "), "{text}");
 
     let refused = Held {
         shares: Err("no".into()),

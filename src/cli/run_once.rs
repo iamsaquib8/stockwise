@@ -5,7 +5,7 @@
 //! knew, as after a restart of `run`; [`Strategy::save`] has the rest.
 
 use super::*;
-use crate::cli::run_days::{Days, Kept, Saved, dir_beside, key, keys};
+use crate::cli::run_days::{self, Days, Kept, Saved, dir_beside, key, keys};
 use stockwise_bus::notice::{self, Kind, Notice};
 
 /// How long a start waits for a closing price or a connection before it fails.
@@ -56,8 +56,8 @@ pub(in crate::cli) fn without_home(text: &str) -> String {
 }
 
 /// Refuse what one start a day cannot trade.
-pub(super) fn ensure_possible(ids: &[InstrumentId], kind: SegmentKind) -> Result<()> {
-    if kind != SegmentKind::Bars1d {
+pub(super) fn ensure_possible(ids: &[InstrumentId], frame: TimeFrame) -> Result<()> {
+    if frame != TimeFrame::D1 {
         bail_invalid!("`--once` decides on finished days, so it needs `--resolution 1d`");
     }
     if let Some(coin) = ids.iter().find(|id| id.is_crypto_pair()) {
@@ -73,9 +73,9 @@ pub(super) async fn claim(
     once: bool,
     strategy: &str,
     ids: &[InstrumentId],
-    kind: SegmentKind,
+    frame: TimeFrame,
 ) -> Result<Claim> {
-    if kind != SegmentKind::Bars1d {
+    if frame != TimeFrame::D1 {
         return Ok(Claim::Days(None));
     }
     let dir = dir_beside(&paper::db_path());
@@ -102,6 +102,24 @@ pub(super) async fn claim(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Keep a rename away from the shares of a `run` on other than daily bars, for which [`claim`] takes nothing.
+pub(super) fn hold_shares(
+    dir: &std::path::Path,
+    strategy: &str,
+    ids: &[InstrumentId],
+    frame: TimeFrame,
+) -> Vec<std::fs::File> {
+    if frame == TimeFrame::D1 {
+        return Vec::new();
+    }
+    run_days::be_on(dir, strategy, ids).unwrap_or_else(|e| {
+        eprintln!(
+            "warning: do not use `order rename` while this `run` is on, it would not notice: {e:#}"
+        );
+        Vec::new()
+    })
 }
 
 /// Wait until the price source answers: a computer that has just woken up has no network yet.
@@ -568,7 +586,7 @@ impl Runner<'_> {
                 continue;
             };
             let slack = 2 * HOUR_NS;
-            let expected = session.newest_bar(self.settings.kind, now_ns);
+            let expected = session.newest_bar(SegmentKind::Bars1d, now_ns);
             let expected = expected.filter(|(open, _)| *open > track.last_open_ns + slack);
             let answer = fetched
                 .iter()

@@ -182,6 +182,35 @@ impl TomlStrategySpec {
         self
     }
 
+    /// The strategy with the symbol `new` wherever it names `old`: in its weights and in its rules.
+    #[must_use]
+    pub fn renamed(mut self, old: &InstrumentId, new: &InstrumentId) -> Self {
+        let is_old = |name: &str| name.parse().is_ok_and(|id: InstrumentId| id == *old);
+        if let Some(Weights::Table(table)) = &mut self.weights {
+            let named = std::mem::take(table).into_iter().map(|(name, weight)| {
+                let name = if is_old(&name) { new.to_string() } else { name };
+                (name, weight)
+            });
+            *table = named.collect();
+        }
+        let lists = [
+            &mut self.entry,
+            &mut self.exit,
+            &mut self.filter,
+            &mut self.hold_if,
+        ];
+        for condition in lists.into_iter().flatten().flatten() {
+            condition.each(|text| *text = rules::renamed(text, old, new));
+        }
+        if let Some(text) = &mut self.rank_by {
+            *text = rules::renamed(text, old, new);
+        }
+        for symbol in self.symbols.iter_mut().filter(|s| *s == old) {
+            *symbol = new.clone();
+        }
+        self
+    }
+
     /// The symbols that the rules look at with `of`, which need not be traded.
     pub fn reference_symbols(&self) -> Result<Vec<InstrumentId>, EngineError> {
         Ok(rules::references(&self.rule_text())?.0)
