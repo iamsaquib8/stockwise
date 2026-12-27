@@ -91,7 +91,7 @@ pub(super) fn last_day(signal: &ShareSignal) -> NaiveDate {
     day(signal, signal.last_bar.open_ts_ns)
 }
 
-fn percent(value: f64) -> String {
+pub(super) fn percent(value: f64) -> String {
     // Adding zero turns -0.0 into 0.0.
     format!("{:.1}%", (value * 10.0).round() / 10.0 + 0.0)
 }

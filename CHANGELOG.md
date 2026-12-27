@@ -20,30 +20,38 @@ StockWise is now a different program: it watches, backtests and paper-trades sha
 
 **What you can do with it**
 
-- See live prices of US and Indian shares: `stockwise watch AAPL RELIANCE.NS`, or `stockwise` for the live desk.
-- Test an idea against doing nothing: `stockwise backtest sma-cross --symbols AAPL --size 25% --report aapl.html`
-  compares it with buy and hold and the S&P 500, counts dividends and costs, and saves one page to share.
-  It says whether the timing beat simply holding, and a buy never spends cash the account does not have.
-- Write your own rules or a basket in a small file, and check the result for luck with `--cpcv`.
-- Run the same strategy on paper with `stockwise run`. Risk limits check every paper order.
-- See your day on one private page: `stockwise dashboard`.
-- Let your AI app use all of this with `stockwise connect`. It can only trade on paper.
+- **See live prices** of US and Indian shares: `stockwise watch AAPL RELIANCE.NS`, or `stockwise` for the live desk.
+- **Test an idea against doing nothing:** `stockwise backtest sma-cross --symbols AAPL --size 25% --report aapl.html`
+  compares it with buy and hold and the S&P 500, counts dividends, charges and what a large order costs, and saves one
+  page to share. Several strategies fit in one test, and `--cpcv` says how much of the result can be luck.
+- **Write your own rules or a basket** in a small file. Rules can look at the market index.
+- **Trade it on paper:** `stockwise run`, or `run --once` once a day, sees the same finished bars as the backtest.
+  Risk limits check every order, and `compare` shows how far the run has drifted from its backtest.
+- **Bring your real shares:** `holdings trades` and `holdings import` read the files that Groww and Zerodha let you download,
+  and `holdings returns` shows what the shares earned after charges, next to the same money in a Nifty 50 fund.
+- **Look at one page:** `dashboard` for today, `report` for the month. Only your computer can open them.
+- **Follow your own rule:** `signal check` says what it says about each share today, and `signal score` how earlier
+  answers turned out.
+- **Let your AI app use it** with `stockwise connect`: it can test and trade on paper. It can never send a real order.
 
 No account, no API key, no telemetry. StockWise places no real orders.
 
 **If you built 0.9 from source before this release**
 
-- Your paper account (`paper.db`) is converted the first time you use it. Earlier builds cannot open it after that, so copy the
-  file first if you want to go back.
-- **Many backtest results change.** Orders fill at the next open, a buy cannot borrow cash, averages are ready on the first day,
-  and dividends count.
+- Stop `run`, close the desk and quit your AI apps, then update. Your paper account (`paper.db`) is converted by the first
+  command that changes it. Before that, StockWise saves a copy beside it and names it, because older builds cannot open the new
+  format. [How to go back](https://github.com/iamsaquib8/stockwise/blob/main/docs/paper.md#going-back-to-an-older-version).
+- **Many backtest results change.** Orders fill at the next open, a buy cannot borrow cash, averages are ready on the first
+  day, dividends count, and large orders cost more and may not fill whole.
+- Prices of London shares are in pounds, no longer in pence. Type limits, alerts and costs in pounds too.
 
 **Good to know**
 
-- `order check` has not been tried with the real Kite CLI yet, only with example previews.
-- The broker connectors have not been tried with real accounts.
 - Prices come from free, unofficial feeds. They can be late, wrong or unavailable.
-- StockWise is educational software, not financial advice.
+- Never tried with a real account: the broker connectors, orders in an Alpaca practice account (off by default) and quotes from
+  an OpenAlgo server. `order check` was tried with example previews only, not with the real Kite CLI.
+- The daily files of NSE and BSE are off in this version while we check the exchanges' terms.
+- StockWise is educational software, not financial advice. A good backtest does not predict what comes next.
 
 ## [0.8.2] - 2026-11-22
 

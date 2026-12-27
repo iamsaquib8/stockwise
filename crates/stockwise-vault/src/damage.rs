@@ -56,7 +56,8 @@ impl Damaged {
 }
 
 /// What is wrong with the file at `path`. An error when it cannot be told, for example because the
-/// disk does not answer or the file belongs to someone else: such a file may be fine.
+/// disk does not answer, or the file belongs to someone else or to a newer StockWise: such a file may
+/// be fine.
 ///
 /// The checksum does not cover the header, so that has to fit the catalog. A file with another
 /// checksum is newer than its row in the catalog, which is no damage.
@@ -81,7 +82,7 @@ fn check(
     };
     match read() {
         Ok(()) => Ok(None),
-        Err(err @ VaultError::Io { .. }) => Err(err),
+        Err(err @ (VaultError::Io { .. } | VaultError::NewerSegment(_))) => Err(err),
         Err(err) => Ok(Some(err)),
     }
 }
@@ -466,6 +467,20 @@ mod tests {
             vault.damaged(&ko(), D1),
             Err(VaultError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn a_file_of_a_newer_version_is_not_taken_for_damaged() {
+        let dir = TempDir::new("newer");
+        let vault = filled(&dir);
+        let mut bytes = std::fs::read(file(&dir, "1970-02")).unwrap();
+        bytes[..4].copy_from_slice(b"SWV2");
+        std::fs::write(file(&dir, "1970-02"), &bytes).unwrap();
+        let all = (i64::MIN, i64::MAX);
+        let newer = VaultError::NewerSegment('2');
+        assert_eq!(vault.damaged(&ko(), D1), Err(newer.clone()));
+        assert_eq!(vault.set_aside_damaged(&ko(), D1, all), Err(newer));
+        assert!(file(&dir, "1970-02").exists());
     }
 
     #[test]

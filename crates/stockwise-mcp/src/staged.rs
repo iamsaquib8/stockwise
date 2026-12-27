@@ -8,7 +8,9 @@
 //! A program that runs as the same user can change these files. Whoever sends an order must
 //! therefore show the one it read, send exactly that one from memory, and [`Store::claim`] it first.
 
+use crate::ToolError;
 use crate::server::{DISCLAIMER, McpContext, parse_order};
+use crate::tool_error::saying;
 use rmcp::model::{Tool, ToolAnnotations};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -577,7 +579,7 @@ pub(crate) async fn call(
     store: &Store,
     name: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<Value, ToolError> {
     let mut value = match name {
         "stage_practice_order" => stage(ctx, store, args).await?,
         "list_practice_orders" => {
@@ -596,7 +598,7 @@ pub(crate) async fn call(
         }
         _ => {
             let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
-            store.cancel(id.trim())?;
+            store.cancel(id.trim()).map_err(ToolError::rejected)?;
             json!({ "cancelled": id.trim() })
         }
     };
@@ -608,14 +610,18 @@ async fn stage(
     ctx: &McpContext,
     store: &Store,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<Value, ToolError> {
     let asked = parse_order(ctx.charges, args, String::new())?;
     let Some(limit) = asked.limit else {
-        return Err("an order for the Alpaca practice account needs a `limit` price".into());
+        return Err(ToolError::invalid(
+            "an order for the Alpaca practice account needs a `limit` price",
+        ));
     };
-    let limits = ctx
-        .limits()
-        .map_err(|why| format!("the risk limits are not known, so nothing was staged: {why}"))?;
+    let limits = ctx.limits().map_err(|why| {
+        ToolError::rejected(format!(
+            "the risk limits are not known, so nothing was staged: {why}"
+        ))
+    })?;
     let order = StagedOrder {
         id: String::new(),
         side: asked.side,
@@ -625,25 +631,29 @@ async fn stage(
         staged_ns: 0,
         limits,
     };
-    order.validate()?;
-    let costs = order.costs()?;
+    order.validate().map_err(ToolError::invalid)?;
+    let costs = order.costs().map_err(ToolError::invalid)?;
     let broken = order.broken_limits(&limits);
     // A sell may only close a holding, which the limits allow. That is known at the broker.
     if order.side == Side::Buy && !broken.is_empty() {
-        return Err(format!("nothing was staged: {}", broken.join("; ")));
+        return Err(ToolError::rejected(format!(
+            "nothing was staged: {}",
+            broken.join("; ")
+        )));
     }
-    let router = ctx
-        .router
-        .as_ref()
-        .ok_or("live quotes are not enabled (offline mode), so nothing was staged")?;
+    let router = ctx.router.as_ref().ok_or_else(|| {
+        ToolError::offline("live quotes are not enabled (offline mode), so nothing was staged")
+    })?;
     let tick = router
         .fetch_quote(&order.instrument)
         .await
-        .map_err(|e| format!("no current price, so nothing was staged: {e}"))?;
-    order.check_price(&tick, now_ns())?;
+        .map_err(saying("no current price, so nothing was staged"))?;
+    order
+        .check_price(&tick, now_ns())
+        .map_err(ToolError::rejected)?;
     let gap = order.gap_pct(&tick).unwrap_or_default().round_dp(2);
 
-    let order = store.put(order)?;
+    let order = store.put(order).map_err(ToolError::rejected)?;
     let mut value = facts(&order);
     let more = json!({
         "sent": false,

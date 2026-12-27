@@ -52,7 +52,8 @@ currency is not known, the price feed did not name one or orders are not support
 ## Some days of a share are missing
 
 A `left out` note names them. Yahoo gave a price for those days that nobody can have traded at. See
-[Days with impossible prices](data.md#days-with-impossible-prices).
+[Days with impossible prices](data.md#days-with-impossible-prices). `stockwise vault check` with the symbol
+finds missing days in what is saved.
 
 ## A London price looks 100 times too small
 

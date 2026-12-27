@@ -12,7 +12,9 @@ use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbol_file::SymbolFile;
 use crate::cli::symbols;
-use crate::cli::{OutputFormat, VaultCommand, broker, csv_escape, output, own, paper, statusbar};
+use crate::cli::{
+    OutputFormat, VaultCommand, broker, csv_escape, output, own, paper, statusbar, vault_check,
+};
 use anyhow::{Context, Result, bail};
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
@@ -184,8 +186,12 @@ fn export_text(vault: &Vault, id: &InstrumentId, picked: bool, format: &str) -> 
     })
 }
 
-/// Execute `stockwise vault <pull|record|ls|verify|export>`.
+/// Execute `stockwise vault <pull|record|ls|verify|check|export>`.
 pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()> {
+    // Before the vault is opened, which can change it.
+    if let VaultCommand::Check(args) = action {
+        return vault_check::run(args, format);
+    }
     let vault_dir = paper::vault_dir();
     let vault = Vault::open(&vault_dir)
         .with_context(|| format!("failed to open vault at {}", vault_dir.display()))?;
@@ -290,7 +296,28 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                 .map(|(id, _)| id);
             let results = vault.verify_all(filter.as_ref())?;
             emit_verify(format, &results)?;
-            let failed = results.iter().filter(|r| !r.ok).count();
+            let series = |r: &VerifyResult| (r.segment.instrument.clone(), r.segment.kind);
+            let kept: Vec<_> = results.iter().filter(|r| r.newer).map(series).collect();
+            let newer = kept.len();
+            let damaged = results.iter().filter(|r| !r.ok && !r.newer);
+            // Loading or downloading a series again would replace its newer files too.
+            let (later, now): (Vec<_>, Vec<_>) = damaged.partition(|r| kept.contains(&series(r)));
+            let failed = now.len();
+            if newer > 0 {
+                let mut keep = format!(
+                    "{newer} price file(s) are from a newer StockWise; keep them, and update stockwise to read them"
+                );
+                if !later.is_empty() {
+                    keep.push_str(&format!(
+                        ". After that you can repair {} damaged file(s) of the same prices",
+                        later.len()
+                    ));
+                }
+                if failed == 0 {
+                    bail_invalid!("{keep}");
+                }
+                eprintln!("note: {keep}");
+            }
             if *own && failed > 0 {
                 bail!(
                     "{failed} file(s) with your own prices are damaged; load them again with `stockwise vault import` and `--replace`"
@@ -304,6 +331,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             }
             Ok(())
         }
+        VaultCommand::Check(_) => unreachable!("answered above"),
         VaultCommand::Export {
             symbol,
             format: export_fmt,
@@ -939,7 +967,7 @@ pub async fn run_mcp(
         let settings = now.unwrap_or_else(|_| settings.clone());
         Box::pin(async move {
             let compared = super::run_compare::for_ai(&settings, asked).await;
-            compared.map_err(|e| format!("{e:#}"))
+            compared.map_err(|e| super::error::for_ai(&e))
         })
     };
     let mut server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))
