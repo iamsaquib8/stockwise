@@ -5,7 +5,7 @@
 //! knew, as after a restart of `run`; [`Strategy::save`] has the rest.
 
 use super::*;
-use crate::cli::run_days::{Days, Kept, Saved, dir_beside, key, keys};
+use crate::cli::run_days::{self, Days, Kept, Saved, dir_beside, key, keys};
 use stockwise_bus::notice::{self, Kind, Notice};
 
 /// How long a start waits for a closing price or a connection before it fails.
@@ -37,22 +37,27 @@ fn day_of(id: &InstrumentId, open_ns: i64) -> String {
     local_date(id, open_ns).to_string()
 }
 
-/// Tell the targets of `notify` that a start failed: nobody may be looking.
-pub(in crate::cli) fn tell_failure(strategy: &str, error: &anyhow::Error) {
+/// Tell the targets of `notify` that a start of `command` failed: nobody may be looking.
+pub(in crate::cli) fn tell_failure(command: &str, strategy: &str, error: &anyhow::Error) {
     // Not the folders of the user, which messages to others need not show.
     let name = std::path::Path::new(strategy).file_stem();
     let name = name.map_or(strategy.into(), |name| name.to_string_lossy());
-    let mut text = format!("`run --once` of {name} failed: {error:#}");
-    if let Some(home) = stockwise_types::folders::user_home().filter(|home| home.parent().is_some())
-    {
-        text = text.replace(&*home.to_string_lossy(), "~");
-    }
+    let text = without_home(&format!("`{command}` of {name} failed: {error:#}"));
     notice::send(Notice::new(Kind::RunFailed, name, text));
 }
 
+/// `text` without the folder of the user, whose name a message to others need not show.
+pub(in crate::cli) fn without_home(text: &str) -> String {
+    let home = stockwise_types::folders::user_home().filter(|home| home.parent().is_some());
+    home.map_or_else(
+        || text.to_string(),
+        |home| text.replace(&*home.to_string_lossy(), "~"),
+    )
+}
+
 /// Refuse what one start a day cannot trade.
-pub(super) fn ensure_possible(ids: &[InstrumentId], kind: SegmentKind) -> Result<()> {
-    if kind != SegmentKind::Bars1d {
+pub(super) fn ensure_possible(ids: &[InstrumentId], frame: TimeFrame) -> Result<()> {
+    if frame != TimeFrame::D1 {
         bail_invalid!("`--once` decides on finished days, so it needs `--resolution 1d`");
     }
     if let Some(coin) = ids.iter().find(|id| id.is_crypto_pair()) {
@@ -68,9 +73,9 @@ pub(super) async fn claim(
     once: bool,
     strategy: &str,
     ids: &[InstrumentId],
-    kind: SegmentKind,
+    frame: TimeFrame,
 ) -> Result<Claim> {
-    if kind != SegmentKind::Bars1d {
+    if frame != TimeFrame::D1 {
         return Ok(Claim::Days(None));
     }
     let dir = dir_beside(&paper::db_path());
@@ -97,6 +102,24 @@ pub(super) async fn claim(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Keep a rename away from the shares of a `run` on other than daily bars, for which [`claim`] takes nothing.
+pub(super) fn hold_shares(
+    dir: &std::path::Path,
+    strategy: &str,
+    ids: &[InstrumentId],
+    frame: TimeFrame,
+) -> Vec<std::fs::File> {
+    if frame == TimeFrame::D1 {
+        return Vec::new();
+    }
+    run_days::be_on(dir, strategy, ids).unwrap_or_else(|e| {
+        eprintln!(
+            "warning: do not use `order rename` while this `run` is on, it would not notice: {e:#}"
+        );
+        Vec::new()
+    })
 }
 
 /// Wait until the price source answers: a computer that has just woken up has no network yet.
@@ -428,7 +451,10 @@ impl Runner<'_> {
                     let Some(own) = waiting::strategy_order_id(id) else {
                         continue;
                     };
-                    for event in self.broker.paper.outcome(id)? {
+                    // An order that takes several days gets a fill on each. The saved state has the earlier ones.
+                    let heard = kept.told_fills.get(id).copied().unwrap_or(0);
+                    self.broker.told_fills.insert(id.clone(), heard);
+                    for event in self.broker.paper.outcome(id)?.into_iter().skip(heard) {
                         let filled = matches!(event, ExecutionEvent::Filled(_));
                         if !filled {
                             notes.push(format!(
@@ -439,9 +465,9 @@ impl Runner<'_> {
                         }
                         // Those of other strategies are known from the bars and the account.
                         if !filled || self.settings.basket {
-                            let told = with_id(&event, own);
                             let untold = &mut self.broker.untold;
-                            untold.entry(instrument.clone()).or_default().push(told);
+                            let of_share = untold.entry(instrument.clone()).or_default();
+                            of_share.push(Untold::new(&event, own));
                         }
                     }
                 }
@@ -472,7 +498,7 @@ impl Runner<'_> {
         loop {
             for track in &mut self.tracks {
                 // The pauses of a `run` that stays on are too long here.
-                track.next_try_ns = track.next_try_ns.min(track.wanted_ns + MINUTE_NS);
+                track.next_try_ns = track.next_try_ns.min(track.first_try_ns);
                 if !self.broker.sessions.contains_key(&track.id) {
                     self.session_due_ns.remove(&track.id);
                 }
@@ -560,7 +586,7 @@ impl Runner<'_> {
                 continue;
             };
             let slack = 2 * HOUR_NS;
-            let expected = session.newest_bar(self.settings.kind, now_ns);
+            let expected = session.newest_bar(SegmentKind::Bars1d, now_ns);
             let expected = expected.filter(|(open, _)| *open > track.last_open_ns + slack);
             let answer = fetched
                 .iter()
@@ -578,7 +604,15 @@ impl Runner<'_> {
                 let failed = answer.and_then(|bars| bars.as_ref().err());
                 // Without any price of that day its market did not open.
                 if failed.is_some() || priced_ns.is_none_or(|ns| ns >= open_ns - slack) {
-                    let why = failed.map_or(String::new(), |why| format!(" ({why})"));
+                    let why = match failed {
+                        Some(why) => format!(" ({why})"),
+                        None if now_ns < track.first_try_ns => format!(
+                            ", because it can change until the closing auction is over and free prices show it, \
+                             {} UTC",
+                            DateTime::from_timestamp_nanos(track.first_try_ns).format("%H:%M")
+                        ),
+                        None => String::new(),
+                    };
                     let day = day_of(&track.id, open_ns);
                     lacks(format!("no closing price of {} for {day}{why}", track.id));
                 }
@@ -706,6 +740,9 @@ impl Runner<'_> {
                 orders.insert(id, order.instrument);
             }
         }
+        let told_fills = self.broker.told_fills.iter();
+        let told_fills = told_fills.filter(|(id, _)| orders.contains_key(*id));
+        let told_fills = told_fills.map(|(id, n)| (id.clone(), *n)).collect();
         let newest_ns = opens.values().max().copied().unwrap_or(0);
         let last = last_order(&self.broker.paper, self.strategy.name(), newest_ns)?;
         let last_fill = self.broker.paper.ledger().fills.last();
@@ -716,6 +753,7 @@ impl Runner<'_> {
             opens: opens.clone(),
             state: self.strategy.save(),
             orders,
+            told_fills,
         };
         let missed = late.iter().map(|(i, open_ns)| {
             let id = &self.tracks[*i].id;

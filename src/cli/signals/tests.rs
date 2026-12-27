@@ -2,7 +2,8 @@ use super::prices::{ForSignal, Loaded, Prices, load, plain_error, progress};
 use super::{Request, Row, SignalCommand, check as check_rule, opened_since, output, request};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, json_error};
-use crate::cli::history::{DAY_NS, day_of, warmup_lead_ns};
+use crate::cli::history::{DAY_NS, day_of};
+use crate::cli::second_source_tests::with_massive;
 use crate::cli::{Cli, Command};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Weekday};
@@ -18,10 +19,12 @@ use stockwise_types::{
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::Note;
+use stockwise_venues::history::warmup_lead_ns;
 use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 mod saved;
 mod scored;
+mod told;
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const WARMUP: usize = 10;
@@ -478,7 +481,7 @@ async fn an_index_keeps_the_days_of_its_own_market() {
 }
 
 #[tokio::test]
-async fn a_day_is_finished_twenty_minutes_after_the_close() {
+async fn a_day_is_finished_some_minutes_after_the_close() {
     let bars = [
         days("INFY.NS", "2026-03-05"),
         days("^NSEI", "2026-03-05"),
@@ -487,10 +490,11 @@ async fn a_day_is_finished_twenty_minutes_after_the_close() {
         days("^SP500TR", "2026-03-05"),
         days("BTC-USD", "2026-03-05"),
     ];
-    // India closes at 10:00 UTC and New York at 21:00.
+    // India closes at 10:00 UTC, with an auction until 10:15, and New York at 21:00.
     for (n, (symbol, index, now, last)) in [
         ("INFY.NS", "^NSEI", "2026-03-05T10:05:00Z", "2026-03-04"),
-        ("INFY.NS", "^NSEI", "2026-03-05T10:25:00Z", "2026-03-05"),
+        ("INFY.NS", "^NSEI", "2026-03-05T10:29:00Z", "2026-03-04"),
+        ("INFY.NS", "^NSEI", "2026-03-05T10:31:00Z", "2026-03-05"),
         ("AAPL", "^GSPC", "2026-03-05T21:05:00Z", "2026-03-04"),
         ("AAPL", "^GSPC", "2026-03-05T21:25:00Z", "2026-03-05"),
     ]
@@ -859,6 +863,7 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
             id: base.id.clone(),
             signal: Ok(signal),
             unofficial: false,
+            instead: None,
             opened_since: None,
             saved: None,
         }
@@ -1287,6 +1292,8 @@ async fn json_has_the_documented_keys() {
         "saved",
         "saved_signal",
         "not_saved",
+        "source",
+        "source_note",
     ];
     let (held, failed) = (&json["shares"][0], &json["shares"][1]);
     assert_eq!(keys(held), share_keys);
@@ -1299,6 +1306,7 @@ async fn json_has_the_documented_keys() {
         ("close", "113"),
         ("currency", "INR"),
         ("index", "AUTO:^NSEI"),
+        ("source", "yahoo"),
     ] {
         assert_eq!(held[key], want, "{key}");
     }
@@ -1326,7 +1334,7 @@ async fn json_has_the_documented_keys() {
             .starts_with("AUTO:INFY.NS,hold,,2026-03-03,2026-03-05,113,INR,true,false,true,true,"),
         "{csv}"
     );
-    let (before, after) = (",".repeat(8), ",".repeat(12));
+    let (before, after) = (",".repeat(8), ",".repeat(14));
     assert_eq!(
         lines[2],
         format!("AUTO:SBIN.NS,no_answer,no price for 5 Mar 2026{before}false{after}")
@@ -1465,6 +1473,7 @@ async fn orders_that_the_volume_cut_are_told_everywhere() {
         signal: Ok(sales),
         id,
         unofficial: false,
+        instead: None,
         opened_since: None,
         saved: None,
     };
@@ -1673,4 +1682,55 @@ async fn the_open_can_go_by_while_the_prices_load() {
     )
     .await;
     assert_eq!(rows[0].opened_since, Some(true));
+}
+
+/// What `load` says about AAPL since `from` when Yahoo cannot be reached and Massive has another price
+/// for every weekday.
+async fn from_massive(tag: &str, from_ns: i64) -> (Result<Loaded, String>, i64) {
+    let now_ns = crate::cli::history::now_ns();
+    let dir = TempVault::new(tag);
+    let router = with_massive(&dir.0).await;
+    let ids = ["AAPL".parse().unwrap()];
+    let mut prices = load(&router, &dir.1, &ids, WARMUP, from_ns, now_ns).await;
+    (prices.shares.remove(0).1, now_ns)
+}
+
+#[tokio::test]
+async fn a_signal_uses_the_second_source_and_names_it() {
+    let year = crate::cli::history::now_ns() - 365 * DAY_NS;
+    let (loaded, _) = from_massive("massive", year).await;
+    let loaded = loaded.unwrap();
+    let instead = loaded.instead.unwrap();
+    assert_eq!(instead.source, "massive");
+    assert_eq!(instead.reason, "Yahoo Finance could not be reached");
+    assert_eq!(instead.last_day, last_day(&loaded.bars));
+    assert!(loaded.dividends.is_total_return());
+
+    // How a row with it is shown.
+    let vault = TempVault::new("massive-row");
+    let bars = [
+        ending("INFY.NS", "2026-03-05", &rising(1)),
+        ending("^NSEI", "2026-03-05", &[]),
+    ];
+    let mut rows = rows(&Feed::new(NOW, &bars), &vault, RULE, &["INFY.NS"]).await;
+    let json = output::json(&rows, &rule(RULE), 0);
+    assert_eq!(json["shares"][0]["source"], "yahoo");
+    assert!(json["shares"][0]["source_note"].is_null());
+    rows[0].instead = Some(instead.clone());
+    let card = output::human(&rows, &rule(RULE), midnight(FROM));
+    let words = card.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains(&instead.text()), "{card}");
+    let json = output::json(&rows, &rule(RULE), 0);
+    assert_eq!(json["shares"][0]["source"], "massive");
+    assert_eq!(json["shares"][0]["source_note"], instead.text());
+}
+
+#[tokio::test]
+async fn a_signal_over_more_than_two_years_says_what_to_ask_for() {
+    let long = crate::cli::history::now_ns() - 1_826 * DAY_NS;
+    let (loaded, now_ns) = from_massive("massive-long", long).await;
+    let Err(why) = loaded else { panic!("answered") };
+    let oldest = day_of(stockwise_venues::feeds::massive::oldest_ns(now_ns));
+    assert!(why.starts_with("prices could not be loaded: Yahoo Finance could not be reached; no"));
+    assert!(why.contains(&format!("`--from {oldest}`")), "{why}");
 }

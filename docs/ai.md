@@ -136,7 +136,7 @@ of a [strategy file](backtesting.md#strategy-files):
 3. Both answers have the text as `strategy_text`. To use the rule with `stockwise run`, save that as a `.toml` file yourself.
 
 A text can have 16,384 bytes. It is read as settings only: no program runs, it cannot name a file, and StockWise does not
-save the text.
+save the text. A rule can also [sell short](backtesting.md#selling-short), in a backtest only.
 
 ### Orders for your Alpaca practice account
 

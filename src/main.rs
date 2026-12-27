@@ -20,8 +20,32 @@ pub const LINKED_CRATES: [&str; 7] = [
     stockwise_mcp::CRATE_NAME,
 ];
 
+/// Stack of the thread that runs the program. The main thread of Windows has 1 MB, and reading the command
+/// line alone took more in a build without optimisation. It grows with every command and option. Memory is
+/// only used for what is needed of it.
+const STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> ExitCode {
+    with_stack(STACK_BYTES, run)
+}
+
+/// Run `program` in a thread of its own with `bytes` of stack, the same on every system.
+fn with_stack(bytes: usize, program: fn() -> ExitCode) -> ExitCode {
+    // A panic names the thread, so it reads as before.
+    let thread = std::thread::Builder::new().name("main".into());
+    let ended = match thread.stack_size(bytes).spawn(program) {
+        Ok(running) => running.join(),
+        Err(err) => {
+            eprintln!("Error: the program could not start: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // The panic has been printed. This is the exit code that Rust gives it.
+    ended.unwrap_or(ExitCode::from(101))
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run() -> ExitCode {
     cli::complete::answer_shell();
     let _ = LINKED_CRATES;
     let args = match cli::Cli::try_parse() {
@@ -53,6 +77,19 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_ends_with_the_exit_code_of_rust() {
+        let code = |program| format!("{:?}", with_stack(STACK_BYTES, program));
+        assert_eq!(
+            code(|| panic!("on purpose")),
+            format!("{:?}", ExitCode::from(101))
+        );
+        assert_eq!(
+            code(|| ExitCode::from(2)),
+            format!("{:?}", ExitCode::from(2))
+        );
+    }
 
     #[test]
     fn root_binary_links_all_seven_workspace_crates() {

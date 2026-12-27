@@ -146,7 +146,7 @@ fn read(text: &str) -> Result<Source, ToolError> {
 
 /// All that is known of a strategy without symbols and prices.
 fn check(spec: &TomlStrategySpec) -> Result<(), EngineError> {
-    let mut spec = spec.clone().with_references(Vec::new());
+    let mut spec = spec.clone().with_references(Vec::new()).for_backtest();
     if spec.kind == StrategyKind::Rebalance && !matches!(spec.weights, Some(Weights::Table(_))) {
         // An equal-weight basket needs some, and which ones is said with the test.
         let some = (0..spec.top.unwrap_or(1).clamp(1, 1000)).map(|n| format!("S{n}").parse());
@@ -193,6 +193,12 @@ pub(crate) fn check_strategy(args: &Map<String, Value>) -> Result<Value, ToolErr
     };
     let failed = |why: EngineError| ToolError::invalid(why.to_string());
     let looks_at = spec.reference_symbols().map_err(failed)?;
+    let short = if spec.is_short() {
+        " It sells short, which works in backtests only: not on paper with `stockwise run`, not for signals or alerts, \
+         and not for Indian shares."
+    } else {
+        ""
+    };
     Ok(json!({
         "valid": true,
         "name": spec.name.trim(),
@@ -200,9 +206,11 @@ pub(crate) fn check_strategy(args: &Map<String, Value>) -> Result<Value, ToolErr
         "looks_at": looks_at.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bars_before_first_signal": spec.warmup_bars(),
         "strategy_text": text,
-        "note": "Only the text was checked. Nothing was downloaded, tested or saved. Every decision is made \
-                 when a bar has finished, and the order fills at the next bar's open. Ask the user whether \
-                 `understood` is what they meant, then give the same text to run_backtest.",
+        "note": format!(
+            "Only the text was checked. Nothing was downloaded, tested or saved. Every decision is made \
+             when a bar has finished, and the order fills at the next bar's open.{short} Ask the user whether \
+             `understood` is what they meant, then give the same text to run_backtest."
+        ),
         "disclaimer": DISCLAIMER,
     }))
 }

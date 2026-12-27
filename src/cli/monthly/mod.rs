@@ -20,6 +20,7 @@ use stockwise_types::{Currency, private_fs};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
 
 pub(super) use paper_side::PaperFacts;
+pub(super) use stockwise_venues::waiting::strategy_of;
 
 const NOT_KNOWN: &str = "not known";
 /// Titles of the two sides.

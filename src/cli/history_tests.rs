@@ -28,6 +28,12 @@ struct Venue {
     session_price: Option<i64>,
     /// Days on which nothing traded, listed with the price of the day before and no volume.
     idle: Vec<i64>,
+    /// The venue has no day of this range, both ends included.
+    without: Option<(i64, i64)>,
+    /// So many answers lack those days, and later ones have them. `None` for all.
+    short_answers: Option<usize>,
+    /// What later answers lack instead.
+    then_without: Option<(i64, i64)>,
     /// Days with an open that is twice the high.
     odd: Vec<i64>,
     /// No day has a volume, as for a fund.
@@ -94,8 +100,13 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
         return ("200 OK", format!("[{}]", rows.join(",")));
     }
     let (p1, p2) = (param("period1"), param("period2"));
+    if venue.short_answers == Some(0) {
+        venue.without = venue.then_without;
+    }
+    venue.short_answers = venue.short_answers.map(|n| n.saturating_sub(1));
     let days: Vec<i64> = ((p1 / DAY)..=today())
         .filter(|d| (p1..p2).contains(&(d * DAY)))
+        .filter(|d| venue.without.is_none_or(|(a, b)| !(a..=b).contains(d)))
         .collect();
     let list = |f: &dyn Fn(i64) -> i64| {
         let v: Vec<String> = days.iter().map(|&d| f(d).to_string()).collect();
@@ -311,6 +322,137 @@ async fn a_running_session_is_not_saved_and_a_split_replaces_the_series() {
         );
         assert_eq!(old.volume * dec!(4), new.volume, "and so is its volume");
     }
+}
+
+#[tokio::test]
+async fn a_symbol_that_is_another_share_now_does_not_continue_the_saved_prices() {
+    let (halted, reused) = ((today() - 299, today() - 51), (0, today() - 51));
+    for (tag, without, first_ago) in [("halted", halted, 400), ("reused", reused, 50)] {
+        let (venue, router) = stub().await;
+        let v = TempVault::new(tag);
+        let id: InstrumentId = "ACME.NS".parse().unwrap();
+        let day = SegmentKind::Bars1d;
+        sync(&router, &v.1, &id, day, days_ago(400), days_ago(300))
+            .await
+            .unwrap();
+        venue.lock().unwrap().without = Some(without);
+        let synced = run(&router, &v.1, &id, 400).await.unwrap();
+        assert_eq!(synced.redownloaded, tag == "reused");
+        let (from, to) = (Some(days_ago(400)), Some(now_ns()));
+        let bars = load_bars(&router, &v.1, &id, day, from, to).await.unwrap();
+        assert_eq!(bars[0].open_ts_ns / DAY_NS, today() - first_ago, "{tag}");
+        assert_eq!(bars.len(), if tag == "reused" { 50 } else { 151 }, "{tag}");
+        // Moved, not deleted, and only once.
+        run(&router, &v.1, &id, 400).await.unwrap();
+        let aside = std::fs::read_dir(v.0.join("set-aside")).map_or(0, Iterator::count);
+        assert_eq!(aside, usize::from(tag == "reused"));
+    }
+}
+
+/// The months without a price were asked for already, so they count as loaded, and the last saved day lies far
+/// before what is asked for now.
+#[tokio::test]
+async fn another_share_is_noticed_after_empty_months_that_were_loaded() {
+    let day = SegmentKind::Bars1d;
+    for (tag, before, bars) in [("halted-long", today() - 299, 151), ("reused-long", 0, 50)] {
+        let (venue, router) = stub().await;
+        let v = TempVault::new(tag);
+        let id: InstrumentId = "ACME.NS".parse().unwrap();
+        sync(&router, &v.1, &id, day, days_ago(400), days_ago(300))
+            .await
+            .unwrap();
+        venue.lock().unwrap().without = Some((today() - 299, today() - 51));
+        sync(&router, &v.1, &id, day, days_ago(400), days_ago(100))
+            .await
+            .unwrap();
+        venue.lock().unwrap().without = Some((before, today() - 51));
+        run(&router, &v.1, &id, 400).await.unwrap();
+        let saved = v.1.read_bars(&id, day, i64::MIN, i64::MAX).unwrap();
+        assert_eq!(saved.len(), bars, "{tag}");
+        let aside = v.0.join("set-aside");
+        assert_eq!(aside.exists(), tag == "reused-long");
+
+        // Another program came to the same answer a moment later. It must not move what is new.
+        assert_eq!(
+            v.1.set_aside_listing(&id, days_ago(300)).unwrap().is_some(),
+            bars == 151
+        );
+    }
+}
+
+/// The second answer has nothing at all, or begins in the middle. That proves neither a halt nor another share.
+#[tokio::test]
+async fn a_second_answer_that_proves_nothing_keeps_the_saved_prices() {
+    let day = SegmentKind::Bars1d;
+    for (tag, lacks) in [("empty", (0, today())), ("middle", (0, today() - 200))] {
+        let (venue, router) = stub().await;
+        let v = TempVault::new(&format!("second-{tag}"));
+        let id: InstrumentId = "ACME.NS".parse().unwrap();
+        sync(&router, &v.1, &id, day, days_ago(400), days_ago(300))
+            .await
+            .unwrap();
+        venue.lock().unwrap().without = Some((today() - 299, today() - 51));
+        sync(&router, &v.1, &id, day, days_ago(400), days_ago(100))
+            .await
+            .unwrap();
+        let saved = || v.1.read_bars(&id, day, i64::MIN, i64::MAX).unwrap();
+        let before = saved();
+        assert_eq!(before.len(), 101);
+        {
+            let mut venue = venue.lock().unwrap();
+            venue.short_answers = Some(1);
+            venue.then_without = Some(lacks);
+        }
+        let error = run(&router, &v.1, &id, 400).await.unwrap_err();
+        assert!(
+            error.to_string().contains("do not fit together"),
+            "{tag}: {error:#}"
+        );
+        assert_eq!(saved(), before, "{tag}");
+        assert!(!v.0.join("set-aside").exists(), "{tag}");
+    }
+}
+
+#[tokio::test]
+async fn one_short_answer_does_not_cost_the_saved_prices() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("short");
+    let id: InstrumentId = "ACME.NS".parse().unwrap();
+    let day = SegmentKind::Bars1d;
+    sync(&router, &v.1, &id, day, days_ago(400), days_ago(300))
+        .await
+        .unwrap();
+    let saved = || v.1.read_bars(&id, day, i64::MIN, i64::MAX).unwrap();
+    let before = saved();
+    {
+        let mut venue = venue.lock().unwrap();
+        venue.without = Some((0, today() - 51));
+        venue.short_answers = Some(1);
+    }
+    let error = run(&router, &v.1, &id, 400).await.unwrap_err();
+    assert!(
+        error.to_string().contains("do not fit together"),
+        "{error:#}"
+    );
+    assert_eq!(saved(), before);
+    assert!(!v.0.join("set-aside").exists());
+    // Nothing counts as loaded that is not there, so the next try fills it.
+    run(&router, &v.1, &id, 400).await.unwrap();
+    assert_days(&v.1, &id, 400);
+
+    // While the feed is in doubt, a test still runs on what is saved.
+    let v = TempVault::new("short-test");
+    sync(&router, &v.1, &id, day, days_ago(400), days_ago(300))
+        .await
+        .unwrap();
+    {
+        let mut venue = venue.lock().unwrap();
+        venue.without = Some((0, today() - 51));
+        venue.short_answers = Some(1);
+    }
+    let (from, to) = (Some(days_ago(400)), Some(now_ns()));
+    let bars = load_bars(&router, &v.1, &id, day, from, to).await.unwrap();
+    assert_eq!(bars, before);
 }
 
 #[tokio::test]
@@ -1431,4 +1573,86 @@ async fn a_day_without_trading_is_known_by_a_rounded_price_too() {
         .await
         .unwrap();
     assert_eq!(ago(&loaded), [first + 1, first - 1, first - 2]);
+}
+
+/// An older version saved an Indian day as soon as normal trading had ended.
+#[tokio::test]
+async fn an_indian_day_saved_before_its_closing_auction_is_not_used_until_it_is_over() {
+    let v = TempVault::new("early-close");
+    let infy: InstrumentId = "INFY.NS".parse().unwrap();
+    let day = |ended_ns: i64| {
+        let price = Price::try_new(dec!(100)).unwrap();
+        Bar {
+            instrument: infy.clone(),
+            open_ts_ns: ended_ns - 25 * DAY_NS / 96,
+            close_ts_ns: ended_ns - 1,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: dec!(5),
+        }
+    };
+    let minute = DAY_NS / 1_440;
+    let kind = SegmentKind::Bars1d;
+    let (before, early) = (day(now_ns() - DAY_NS), day(now_ns() - 10 * minute));
+    v.1.write_bars(&infy, kind, &[before.clone(), early])
+        .unwrap();
+    let nowhere = router_to_nowhere();
+    let start = Some(before.open_ts_ns);
+    let used = load_bars(&nowhere, &v.1, &infy, kind, start, None).await;
+    assert_eq!(used.unwrap(), [before]);
+
+    // Later the price of the auction is there, and it takes the place of the early one for good.
+    let v = TempVault::new("early-close-replaced");
+    let ended = now_ns() - 40 * minute;
+    let (before, early) = (day(ended - DAY_NS), day(ended));
+    let mut official = early.clone();
+    official.close = Price::try_new(dec!(101)).unwrap();
+    official.high = official.close;
+    v.1.write_bars(&infy, kind, &[before.clone(), early.clone()])
+        .unwrap();
+    v.1.add_coverage(&infy, kind, before.open_ts_ns, early.open_ts_ns)
+        .unwrap();
+    let start = Some(before.open_ts_ns);
+    let want = [before, official];
+    let feed = Given(want.to_vec());
+    let used = load_bars(&feed, &v.1, &infy, kind, start, None).await;
+    assert_eq!(used.unwrap(), want);
+    let used = load_bars(&nowhere, &v.1, &infy, kind, start, None).await;
+    assert_eq!(used.unwrap(), want, "saved");
+}
+
+/// Answers with these bars.
+struct Given(Vec<Bar>);
+
+#[async_trait::async_trait]
+impl MarketFeed for Given {
+    fn id(&self) -> &'static str {
+        "given"
+    }
+
+    async fn fetch_quote(&self, _: &InstrumentId) -> Result<stockwise_types::Tick, VenueError> {
+        Err(VenueError::Disconnected("test".into()))
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        Ok(self.0.clone())
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let asked = |b: &&Bar| (from_ns..=to_ns).contains(&b.open_ts_ns);
+        Ok(self.0.iter().filter(asked).cloned().collect())
+    }
 }

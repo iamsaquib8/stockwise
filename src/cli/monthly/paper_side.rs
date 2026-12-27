@@ -17,7 +17,8 @@ use stockwise_engine::returns::{
 };
 use stockwise_engine::verdict::{Judged, Verdict};
 use stockwise_types::{Currency, Fill, InstrumentId, Side};
-use stockwise_venues::{MarketFeed, waiting};
+use stockwise_venues::MarketFeed;
+use stockwise_venues::waiting::strategy_of;
 
 /// How often the account is read again when another program writes it meanwhile.
 const TRIES: usize = 3;
@@ -65,21 +66,6 @@ fn fills(account: &Path) -> Result<Vec<Fill>> {
         }
     }
     anyhow::bail!("another program is changing the paper account right now; try again")
-}
-
-/// The strategy that asked for the order `id`: `run-<time>-<name>-<number>`, or `-stop-<number>` for its stop.
-/// A name in `known` can end in `-stop` itself.
-pub(super) fn strategy_of<'a>(id: &'a str, known: &BTreeSet<String>) -> Option<&'a str> {
-    let (name, number) = waiting::strategy_order_id(id)?.rsplit_once('-')?;
-    let numbered = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
-    let shorter = || name.strip_suffix("-stop").unwrap_or(name);
-    numbered.then(|| {
-        if known.contains(name) {
-            name
-        } else {
-            shorter()
-        }
-    })
 }
 
 /// A verdict on a strategy needs it to be on. `days` are the market days it was on and off since it began, or

@@ -397,11 +397,10 @@ impl SharePrices {
             .checked_mul(Decimal::ONE_HUNDRED)?
             .max(dec!(100_000));
         let qty = Qty::new(account.checked_div(price.as_decimal())?);
+        let costs = self.cost_model.at(open_ns);
         let trade = |side| -> Option<(Price, Decimal)> {
-            let price = self.cost_model.try_fill_price(side, price)?;
-            let fees = self
-                .cost_model
-                .checked_fees(side, price, qty, Decimal::ONE, currency)?;
+            let price = costs.try_fill_price(side, price)?;
+            let fees = costs.checked_fees(side, price, qty, Decimal::ONE, currency)?;
             Some((price, fees.amount))
         };
         let ((buy, buy_fees), (sell, sell_fees)) = (trade(Side::Buy)?, trade(Side::Sell)?);

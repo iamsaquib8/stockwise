@@ -34,13 +34,15 @@ impl TomlStrategySpec {
     /// Say what a valid strategy does. Check it with [`Self::build`] first.
     #[must_use]
     pub fn explain(&self) -> Explained {
-        let (buys, sells) = match self.kind {
+        let short = self.is_short();
+        // What a rising and a falling price does, or for `rules` what `entry` and `exit` say.
+        let (up, down) = match self.kind {
             StrategyKind::SmaCross => {
                 let (fast, slow) = (self.fast(), self.slow());
-                let average = format!("the average close of {fast} bars");
+                let average = format!("when the average close of {fast} bars");
                 (
-                    format!("when {average} rises above that of {slow} bars"),
-                    format!("when {average} falls back to or below that of {slow} bars"),
+                    format!("{average} rises above that of {slow} bars"),
+                    format!("{average} falls back to or below that of {slow} bars"),
                 )
             }
             StrategyKind::RsiReversion => (
@@ -64,19 +66,42 @@ impl TomlStrategySpec {
             }
             StrategyKind::Rules => {
                 let entry = [list(&self.entry), list(&self.filter)].concat();
-                (
+                let (opens, closes) = (
                     format!("when {}, and `exit` does not hold", entry.join(" AND ")),
                     format!("when {}", list(&self.exit).join(" AND ")),
-                )
+                );
+                if short {
+                    (closes, opens)
+                } else {
+                    (opens, closes)
+                }
             }
             StrategyKind::Rebalance => self.explain_basket(),
         };
+        let (buys, sells) = if short {
+            (format!("back, {up}"), format!("short, {down}"))
+        } else {
+            (up, down)
+        };
+        let mut size = self.explain_size();
+        if let (true, Some(rate)) = (short, &self.borrow_rate) {
+            size.push_str(&format!(
+                ". Borrowing the shares costs {} a year",
+                rate.trim()
+            ));
+        }
         Explained {
             buys,
             sells,
-            size: self.explain_size(),
+            size,
             stops: self.explain_stops(),
         }
+    }
+
+    /// Whether it sells borrowed shares and buys them back later.
+    #[must_use]
+    pub fn is_short(&self) -> bool {
+        self.side.as_deref() == Some("short")
     }
 
     fn explain_basket(&self) -> (String, String) {
@@ -130,11 +155,13 @@ impl TomlStrategySpec {
                 "target weights: {weights}. Orders below {least} of the account are left out"
             );
         }
+        let each = if self.is_short() { "short sale" } else { "buy" };
         match (&self.order_qty, &self.size, &self.risk_per_trade) {
-            (Some(qty), ..) => format!("a fixed quantity of {} for each buy", qty.trim()),
-            (_, Some(share), _) => format!("{} of the account for each buy", share.trim()),
+            (Some(qty), ..) => format!("a fixed quantity of {} for each {each}", qty.trim()),
+            (_, Some(share), _) => format!("{} of the account for each {each}", share.trim()),
             (.., Some(risk)) => format!(
-                "so much that a fall to the first stop loses {} of the account",
+                "so much that a {} to the first stop loses {} of the account",
+                if self.is_short() { "rise" } else { "fall" },
                 risk.trim()
             ),
             _ => String::new(),
@@ -143,22 +170,30 @@ impl TomlStrategySpec {
 
     fn explain_stops(&self) -> Vec<String> {
         let mut stops = Vec::new();
-        let highest = "below the highest close since the buy";
+        let (sells, highest, bought) = if self.is_short() {
+            (
+                "buys back",
+                "above the lowest close since the short sale",
+                "sold",
+            )
+        } else {
+            ("sells", "below the highest close since the buy", "bought")
+        };
         if let Some(pct) = &self.trailing_stop_pct {
             stops.push(format!(
-                "sells when a bar closes more than {}% {highest}",
+                "{sells} when a bar closes more than {}% {highest}",
                 pct.trim()
             ));
         }
         if let Some(mult) = self.atr_stop_mult {
             let period = self.atr_period();
             stops.push(format!(
-                "sells when a bar closes more than {mult} times atr({period}) {highest}"
+                "{sells} when a bar closes more than {mult} times atr({period}) {highest}"
             ));
         }
         if let Some(bars) = self.exit_after_bars {
             stops.push(format!(
-                "sells after {bars} bars, counting the one it was bought on"
+                "{sells} after {bars} bars, counting the one it was {bought} on"
             ));
         }
         stops

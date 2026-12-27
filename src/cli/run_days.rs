@@ -6,7 +6,7 @@ use crate::cli::error::bail_rejected;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,8 @@ pub(super) struct Kept {
     pub(super) state: Option<Value>,
     /// Orders that waited then, by their id in the account, with their share.
     pub(super) orders: BTreeMap<String, InstrumentId>,
+    /// How many fills of each of these the strategy had heard of. `state` has them already.
+    pub(super) told_fills: BTreeMap<String, usize>,
     /// The order of the account's last fill then. Another account does not have it.
     pub(super) last_fill: Option<String>,
 }
@@ -88,7 +90,34 @@ fn file_name(text: &str) -> String {
     out
 }
 
-fn open_lock(path: &Path) -> std::io::Result<File> {
+/// The gate between starts of `run`, which hold it shared until they have their locks, and a rename, which holds
+/// it alone until all is renamed.
+fn open_gate(dir: &Path, lock: fn(&File) -> std::io::Result<()>) -> Result<File> {
+    let path = dir.join("rename.lock");
+    open_lock(&path)
+        .and_then(|file| lock(&file).map(|()| file))
+        .with_context(|| format!("cannot lock {}", path.display()))
+}
+
+/// Say that a `run` which notes no days is on for `ids`, until the answer is dropped. It keeps nobody away but a
+/// rename.
+pub(super) fn be_on(dir: &Path, strategy: &str, ids: &[InstrumentId]) -> Result<Vec<File>> {
+    private_fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let _starting = open_gate(dir, File::lock_shared)?;
+    let name = file_name(strategy.trim());
+    let locks = ids.iter().map(|id| {
+        // No name of a strategy has a dot of its own, see [`file_name`].
+        let share = file_name(&key(id).to_lowercase());
+        let path = dir.join(format!("{name}.on.{share}.lock"));
+        open_lock(&path)
+            .and_then(|file| file.lock_shared().map(|()| file))
+            .with_context(|| format!("cannot lock {}", path.display()))
+    });
+    locks.collect()
+}
+
+/// Open the lock file at `path`, and create it if there is none.
+pub(super) fn open_lock(path: &Path) -> std::io::Result<File> {
     match private_fs::create_new(path) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => OpenOptions::new().write(true).open(path),
         created => created,
@@ -154,6 +183,8 @@ impl Days {
     ) -> Result<(Option<Self>, Vec<String>)> {
         private_fs::create_dir_all(dir)
             .with_context(|| format!("cannot create {}", dir.display()))?;
+        // Not while a share gets a new symbol: this start could be missed there.
+        let _starting = open_gate(dir, File::lock_shared)?;
         let name = file_name(strategy.trim());
         // One start at a time, so that two of them do not take a part each.
         let gate = dir.join(format!("{name}.start.lock"));
@@ -220,6 +251,101 @@ impl Days {
             let share = saved.shares.entry(key(id)).or_default();
             share.decided(open_ns, last_order);
         })
+    }
+}
+
+/// Give a share the new symbol in the files of all strategies, so that no day is decided on twice or left
+/// out. It keeps every program away from the two shares until it is dropped.
+pub(super) struct Renaming {
+    files: Vec<PathBuf>,
+    held: Vec<File>,
+}
+
+impl Renaming {
+    /// `Err` with the name of a share that a program works on. Without `alone` it only looks, and writes
+    /// nothing.
+    pub(super) fn hold(
+        dir: &Path,
+        [old, new]: [&InstrumentId; 2],
+        alone: bool,
+    ) -> Result<std::result::Result<Self, String>> {
+        let cannot = || format!("cannot read {}", dir.display());
+        let mut all = Self {
+            files: Vec::new(),
+            held: Vec::new(),
+        };
+        if alone {
+            // One rename at a time, so that the second sees what the first has done. And no `run` starts
+            // meanwhile: one with a strategy that is new here has no file yet that could be locked.
+            private_fs::create_dir_all(dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+            all.held.push(open_gate(dir, File::lock)?);
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Ok(all)),
+            Err(e) => return Err(e).with_context(cannot),
+        };
+        let shares = [old, new].map(|id| (id, file_name(&key(id).to_lowercase())));
+        let mut strategies = BTreeSet::new();
+        for entry in entries {
+            let name = entry.with_context(cannot)?.file_name();
+            let name = name.to_string_lossy();
+            if let Some(strategy) = name.strip_suffix(".json") {
+                strategies.insert(strategy.to_string());
+                all.files.push(dir.join(&*name));
+            }
+            for (_, share) in &shares {
+                strategies.extend(name.strip_suffix(&format!(".{share}.lock")).map(Into::into));
+            }
+        }
+        for strategy in strategies {
+            for (id, share) in &shares {
+                let path = dir.join(format!("{strategy}.{share}.lock"));
+                let cannot = || format!("cannot lock {}", path.display());
+                let file = match OpenOptions::new().write(true).open(&path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    opened => opened.with_context(cannot)?,
+                };
+                match file.try_lock() {
+                    Ok(()) => all.held.push(file),
+                    Err(TryLockError::WouldBlock) => return Ok(Err(id.to_string())),
+                    Err(TryLockError::Error(e)) => return Err(e).with_context(cannot),
+                }
+            }
+        }
+        Ok(Ok(all))
+    }
+
+    /// What was decided on for `old` counts for `new`. What a strategy kept for its next start names its
+    /// shares in many places, so that goes: it begins anew from the prices and the account, as after a split.
+    pub(super) fn rename(&self, [old, new]: [&InstrumentId; 2]) -> Result<()> {
+        let [old, new] = [old, new].map(key);
+        for file in &self.files {
+            let kept_for = |shares: &str| shares.split(',').any(|s| s == old || s == new);
+            let saved = read_file(file)?;
+            if !saved.shares.contains_key(&old) && !saved.strategies.keys().any(|s| kept_for(s)) {
+                continue;
+            }
+            let days = Days {
+                file: file.clone(),
+                _held: Vec::new(),
+            };
+            days.change(|saved| {
+                saved.strategies.retain(|shares, _| !kept_for(shares));
+                if let Some(before) = saved.shares.remove(&old) {
+                    let share = saved.shares.entry(new.clone()).or_default();
+                    if before.decided_ns > share.decided_ns {
+                        (share.decided_ns, share.last_order) =
+                            (before.decided_ns, before.last_order);
+                    }
+                    share.missed.extend(before.missed);
+                    share.missed.sort();
+                    share.missed.dedup();
+                }
+            })?;
+        }
+        Ok(())
     }
 }
 

@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use stockwise_types::{Bar, InstrumentId};
 use stockwise_vault::{SegmentKind, Vault, VaultError};
 use stockwise_venues::history::{self, missing, odd_texts, session_date, warmup_lead_ns};
-use stockwise_venues::{KeylessRouter, MarketFeed};
+use stockwise_venues::{KeylessRouter, MarketFeed, TimeFrame};
 
 /// The most rows an app can ask for in one answer. Some apps cut an answer of 50,000 characters, which
 /// is about 200 rows, so the tools send fewer when nothing is asked.
@@ -60,6 +60,19 @@ pub(crate) fn newest_only(limit: usize) -> String {
     format!(
         "These are the newest {limit} bars. For older ones, or for certain days, give `from` and `to`."
     )
+}
+
+/// Refuse the sizes that only a test builds, and say which ones there are.
+pub(crate) fn ensure_offered(resolution: &str) -> Result<(), ToolError> {
+    let instead = match TimeFrame::parse(resolution) {
+        Ok(TimeFrame::W1) => "1d",
+        Ok(TimeFrame::M30) => "15m",
+        _ => return Ok(()),
+    };
+    Err(ToolError::invalid(format!(
+        "get_bars has no {resolution} bars, only 1m, 5m, 15m, 1h and 1d: ask for {instead}. run_backtest builds {resolution} \
+         bars itself"
+    )))
 }
 
 /// The bars of a period, and where they are from.

@@ -74,13 +74,43 @@ quotes once instead.
 | `[` `]` | Previous or next tab |
 | `Tab` / `Shift+Tab` | Next or previous watch group |
 | `j` `k`, arrows | Move |
+| `/` | [Find a share](#find-a-share) by typing |
 | `Enter` | Chart for the selected symbol |
 | `s` | Change sort order |
 | `o` | Paper order ticket (`Esc` closes it). Needs a live price |
+| `m` | On the chart: [mark your buys and sells](#buys-and-sells-on-the-chart), or not |
 | `a` | Switch between your holdings (typed `[[lots]]` and [imported](#holdings) ones) and the paper account; they are never added together |
 | `!` | Halt or allow new trades (the kill switch) |
 | `r` | Refresh now |
 | `q`, `Ctrl+C` | Quit |
+
+### Buys and sells on the chart
+
+The chart marks each trade of its share on its day, at its price: `▲` bought, `▼` sold, `◆` both on one day. A number
+beside a mark says how many trades it stands for, `+` when there are ten or more. In a narrow window, days that share a
+column share a mark.
+
+- **Whose trades:** first those of the paper account. `a` switches the chart to the trades you
+  [imported](#holdings), and back. The two are never mixed. On the other tabs `a` switches the lists instead.
+- **The line below the chart** names the newest trade in view: quantity, price, day, and the strategy that made it, or you. It
+  also counts the trades that have no mark: older or newer than the chart, or on a day without a candle.
+- **After a split** older trades are shown in today's shares, at today's price. For imported trades the desk asks the price
+  source for splits. Until it has an answer it draws none of them and says so.
+- **`m`** switches the marks off and on.
+
+It only reads: neither the paper account nor your files change.
+
+### Find a share
+
+Press `/` and type a part of a symbol, such as `bank`. The desk goes to the first share that contains it: in the group on
+screen first, then in the others.
+
+- **`Enter`** stays there, **`Esc`** goes back to where you were. `/` and `Enter` without a letter goes to the next match.
+- **While the line is open, every letter goes into it.** `q`, `o`, `!`, `s` and the digits do nothing else then. Only
+  `Ctrl+C` still quits.
+- **A share that is in no list:** type its exact symbol, such as `INFY.NS`, and press `Enter`. If a price source knows it, it
+  gets a price and a chart in the group "Looked up" until you close the desk. Your settings file is not changed. An
+  unknown symbol is told and not added.
 
 ## watch
 
@@ -108,6 +138,17 @@ Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For other n
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
 without a price or a current exchange rate is named and left out of the total. It takes no symbols.
 
+`OF TOTAL` is how much of your money is in each holding: its part of the total in your configured `currency`
+(`pct_of_total` in `--json` and `--csv`).
+
+- A holding that is left out of the total has no percent. The others are then percents of the rest, and the text says so.
+- A share counts once with all that you hold of it, also when you typed one part and imported another. NSE and
+  BSE are two listings with their own prices, so `INFY.NS` and `INFY.BO` are two lines.
+- A short position has no percent and does not change those of the others: they are parts of what you own. The
+  total itself does count what you owe.
+- With `--paper` they are parts of the open positions, without the cash. What your broker's server reports has
+  percents of its own total.
+
 Prices of NSE and BSE shares can come from [your own broker](brokers.md#quotes-from-your-broker), and `--portfolio` and
 `dashboard` can also show [what your broker holds](brokers.md#holdings-at-your-broker), apart from your own holdings.
 Both need a setting.
@@ -115,7 +156,8 @@ Both need a setting.
 ## Alerts
 
 StockWise can tell you about prices, paper orders, risk limits and lost price feeds. It does so only while
-a command runs.
+a command runs. To get price alerts without leaving a window open, let the computer start
+[`alert check`](#check-your-alerts-once) now and then.
 
 ### Triggers you write
 
@@ -137,6 +179,61 @@ stockwise watch COINBASE:BTC-USD --stream --alert "COINBASE:BTC-USD imbalance > 
 An alert fires once, and again only after the condition was clearly false. When a feed has no bid
 and ask, or no order book, StockWise says so.
 
+### Check your alerts once
+
+```bash
+stockwise alert check --dry-run     # shows what it would tell
+stockwise alert check
+```
+
+This checks every `[[alerts]]` of your settings once, sends what is new to the targets under its `notify`, and ends.
+StockWise installs nothing: your own cron, launchd or systemd starts it, such as every 5 minutes.
+
+```toml
+[[alerts]]
+when = "INFY.NS > 1700"
+notify = ["slack"]
+```
+
+- **Told once.** What was told is kept in `alerts.db` beside `paper.db`. While the condition stays true, the next checks
+  say nothing. It is told again after a check at which it was clearly false (0.1% back past the level), and a percent
+  change also in the next session.
+- **It sees only the prices at the time of a check.** A price that is past the level for a minute between two checks is
+  missed. `watch --stream` sees it.
+- **`crosses` compares with the check before.** The first check only takes note of the price, and says so.
+- **Old prices.** The last price of a day that came after the check before is judged once, also when the market is closed,
+  and the message says when it was made. The same price is never told twice. For Indian shares such a price
+  need not be the day's close, which can come from the auction that ends at 15:40.
+- **A percent change** counts for prices of regular trading only. The last one of them counts also when the check comes
+  after the close. A price from before the open or after hours does not.
+- **Daily indicators** are judged on finished days only, and on every day since the check before.
+- **`spread` and `imbalance`** need a stream, so they are named and left out.
+- **A message that does not go out** is sent by the next check, with the time when it happened. If a target took a
+  message but its reply got lost, it gets it twice, with the same `id` for a webhook.
+- **Two checks at the same time** send one message.
+- **`watch --stream` keeps no notes**, so it can tell the same thing a second time.
+
+| Exit code | What it means |
+|---|---|
+| 0 | Every alert was checked, and every message went out. Whether something was told is in the output (`result` and `sent` with `--json`) |
+| 1 | A price source did not answer, an alert cannot be judged, or a message did not go out. The output names it. The other alerts were checked and told |
+| 2 | The command was typed wrong |
+
+With cron, on a computer that is set to Indian time. The first two lines are for Indian shares, from 9:15 to a last check
+at 16:00. The other two are for US shares, whose hours move by one hour with summer time there, so the lines cover both:
+
+```text
+*/5 9-15 * * 1-5      /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+0 16 * * 1-5          /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+*/5 19-23 * * 1-5     /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+*/5 0-2 * * 2-6       /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+```
+
+Each start checks all your alerts, whichever market is open. cron starts in no particular folder and may not reach your
+keyring: put the settings into `config.toml` in your [config directory](#configuration) or name them with
+`--config`, and see [what else holds for a start by the computer](paper.md#signal-check-once-a-day). Send yourself a test
+first, with `stockwise alert test slack`.
+
 ### What StockWise tells you by itself
 
 Set `notify` in `stockwise.toml` to hear about these:
@@ -150,6 +247,8 @@ notify = ["desktop", "slack"]
 - the kill switch turned on, while `run` or the desk is open
 - a start of `run --once` that failed, or that came too late for a day (a missed day is not told to
   PagerDuty)
+- with `signal check --tell-changes`, a [rule that changed](#a-message-when-a-signal-changes) to ENTER or EXIT, or a
+  check that failed. Signals are not told to PagerDuty
 - a price feed lost, and back, while prices stream (`watch --stream`, `vault record`, `run`, the
   desk). A feed is lost when it answers for none of the symbols you follow. One symbol that keeps
   failing while others have prices is told by its name, and not to PagerDuty
@@ -225,6 +324,8 @@ attention. It refreshes every 5 seconds while its tab is visible. `--json` print
   sentence.
 - **Something needs attention when** a price, symbol or exchange rate is missing, one holding is 40%
   or more of the total, a holding moved 3% or more, or it is 20% or more below what you paid.
+- **The percent beside a holding** is its part of the total, by [the same rules as in `watch --portfolio`](#watch).
+  The 40% above is this number.
 - **Paper limits come from the risk checks themselves.** The page only looks at the paper account: it
   changes nothing in it, fills no order, and never adds paper money to your holdings.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
@@ -379,7 +480,7 @@ Local market data. See [Data and vault](data.md).
 
 | Command | Options |
 |---|---|
-| `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m`, `--from`, `--to` (`YYYY-MM-DD`), `--source nse` or `bse` |
+| `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m` ([other sizes](backtesting.md#bar-sizes) are built from these), `--from`, `--to` (`YYYY-MM-DD`), `--source nse` or `bse` |
 | `stockwise vault pull --file <LIST>` | The [symbols in a file](#symbols-from-a-file), with `--resolution`, `--from`, `--to`. A symbol that fails does not stop the others |
 | `stockwise vault pull --market nse` | `--from`, `--to`: the whole market's daily files |
 | `stockwise vault record [SYMBOLS]...` | `--duration-secs <N>` (default 10) |
@@ -403,7 +504,7 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--symbols` | Symbols to test. Else `-w`, then the config groups, then `AAPL,NVDA` |
 | `--file <LIST>` | The [symbols in a file](#symbols-from-a-file), instead of `--symbols` |
 | `--from`, `--to` | First and last day (`YYYY-MM-DD`) |
-| `--resolution` | `1d` (default) or `1m` |
+| `--resolution` | [Bar size](backtesting.md#bar-sizes): `1m`, `5m`, `15m`, `30m`, `1h`, `1d` (default) or `1w` |
 | `--size` | `25%` of the account, or a quantity |
 | `--fill` | `next-open` (default) or `close` |
 | `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
@@ -438,6 +539,7 @@ Name the shares in one of three ways, at most 100 in one check:
 | `--file <LIST>` | The [symbols in a file](#symbols-from-a-file) |
 | `--from` | First day to test (`YYYY-MM-DD`). Default: 5 years ago. Such a check is not saved |
 | `--no-log` | Do not save the answers |
+| `--tell-changes` | [Send one message](#a-message-when-a-signal-changes) about what changed |
 
 | Answer | Meaning |
 |---|---|
@@ -459,6 +561,7 @@ Name the shares in one of three ways, at most 100 in one check:
   "trades too little" and is not counted.
 - **A day counts as finished 20 minutes after the close**, because free prices can be late and the closing auction can
   still move them. Until then the answer is that of the day before. Coins do not wait: their day ends at midnight UTC.
+  A day in India counts from [16:00 there](paper.md#the-closing-price-in-india).
 - **Old prices give no answer.** A share that lacks the last trading day of its market gets NO ANSWER, and so does
   every share whose prices could not be updated or whose market has no price from the last 5 days.
 - **Markets without an index here**, which are all but the US and India, need a price from the last weekday before today,
@@ -514,7 +617,7 @@ newest first. It downloads nothing.
 - **What is saved:** the time, the trading day, the share, the answer and the day it dates from, the close, its currency,
   its source and whether it was official, the rule's name and settings with their fingerprint, and the version of
   StockWise.
-- **What is not saved:** NO ANSWER, because it is no signal, and a check with `--from`, because another period can change the answer. Days on which you made no check are not filled in later.
+- **What is not saved:** NO ANSWER, because it is no signal, and a check with `--from`, because another period can change the answer. Also not a signal from prices of the [second source](data.md#a-second-source-for-daily-us-prices). Days on which you made no check are not filled in later.
 - When the log cannot be written, the answers are still shown, with a warning on stderr. That day is then missing in your
   record, unless you check again before the next trading day ends. In JSON, `saved` is `null` and `not_saved` says why.
 
@@ -534,6 +637,38 @@ it. On Windows it has the permissions of its folder.
 `signal`, `since`, `close`, `currency`, `official_close`, `source`, `made_at` (UTC), `strategy`, `settings`,
 `settings_hash` and `version`. An ENTER or EXIT whose `since` is before `day` was still waiting, because too little was traded.
 `--csv` has the same names as columns.
+
+### A message when a signal changes
+
+```bash
+stockwise signal check ./my-sma.toml --group india --tell-changes
+```
+
+With `--tell-changes`, one message goes to the [targets](#targets) in `notify` when your rule changed to ENTER or EXIT since
+the signal saved before. Without the option `signal check` sends nothing.
+
+```text
+Signals of your rule my-sma. ENTER on 5 Mar 2026: INFY.NS, TCS.NS. EXIT on 5 Mar 2026: LT.NS. NO ANSWER for
+SBIN.NS: no price for 5 Mar 2026. This is the output of a rule you chose, not advice.
+```
+
+- **One message for all shares of a check.** When nothing changed, nothing is sent.
+- **The same day is not told twice**, however often you check. A signal that waits, because too little was traded, is
+  told once. On the first check of a share, an ENTER or EXIT is told too.
+- **NO ANSWER is told as that**, with the reason. While it lasts it is told once, and again only after there was an answer.
+- **A day without a check.** When your rule bought or sold in the meantime, the message says so under "Between two checks",
+  with the day. The price of that day is gone.
+- **When a target does not take the message**, the command says so and ends with exit code 1. The next start with
+  `--tell-changes` sends it again, with its day, and only to that target. If the target took the message but its reply got
+  lost, it comes twice; a `webhook` sees that from the same `id`.
+- **When the check itself fails**, such as for a rule file that cannot be read, or when nothing can be saved, a message
+  about that goes out at each start.
+- When a corrected price gives another answer later on the same day, the log keeps the first one and nothing more is sent.
+- `pagerduty` gets failed checks but no signals, because it wakes people. `desktop` can cut off a long message.
+- The message goes to a service of somebody else, such as Slack, and names your rule and the shares. It has no quantity and
+  no price. `webhook` gets the settings of the rule too, as `settings`, and the lists `changes` and `no_answer`.
+
+[Let the computer start it](paper.md#signal-check-once-a-day) once a day.
 
 ### How saved signals turned out
 
@@ -587,9 +722,12 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 [Paper trading](paper.md#run). `--size` is the size of each buy, as for [`backtest`](#backtest).
 `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
-it [once a day](paper.md#once-a-day). `--paper` is the default. `--live` is
+it [once a day](paper.md#once-a-day). `--status` trades nothing and shows whether each paper strategy is
+[still running](paper.md#is-it-still-running). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` has no
 effect and is [deprecated](stability.md#how-changes-are-announced).
+
+`--resolution` takes the same [bar sizes](backtesting.md#bar-sizes) as `backtest`. `--once` needs `1d`.
 
 ## compare
 
@@ -624,7 +762,9 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
+| `stockwise order trades` | `--strategy <NAME>`, `--symbols <LIST>`, `--from <DAY>`, `--to <DAY>`. Every paper trade and what it earned. See [Paper trades](paper.md#what-each-trade-earned) |
 | `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
+| `stockwise order rename <OLD> <NEW>` | Moves a share to its new symbol, after you agree. `--yes` does not ask. See [New symbols](paper.md#new-symbols) |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
 | `stockwise order confirm [ID]` | Shows an order that an AI app prepared and sends it to your [Alpaca practice account](brokers.md#your-alpaca-practice-account) after you type a code. Without an ID it lists the waiting ones |
 
@@ -662,6 +802,9 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 
 For `openalgo`, `login` and `test` need the server's address in the settings file, and `test` reads
 more than the balances. See [OpenAlgo](brokers.md#openalgo).
+
+`massive` is not a broker but a [second source for daily US
+prices](data.md#a-second-source-for-daily-us-prices). It needs your own account and key there.
 
 ## mcp
 
@@ -730,6 +873,15 @@ stockwise folder
 Shows where the paper account, saved prices, [saved signals](#saved-signals), imported holdings, settings and cache are, and whether a setting chose the place.
 The settings line has the file in use, or `none`.
 
+### Copy your data
+
+```bash
+stockwise folder copy ~/stockwise-copy
+```
+
+Saves [a copy of your data](paper.md#a-copy-of-your-data) in a new folder, also while StockWise runs. `--recorded` adds recorded
+prices and old minute bars. `--json` has `folder`, `copied`, `left_out` and `notes`.
+
 ### One folder for everything
 
 By default these are in the usual folders of your computer. To put everything into one folder instead, name it
@@ -740,7 +892,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `alerts.db` (alerts that were told), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
@@ -772,7 +924,7 @@ default_mode = "paper"        # "live" is refused
 # charges = "zerodha"         # or "groww": your broker's price list for NSE and BSE
 # alert_webhook = "https://..."
 # quotes = "openalgo"         # ask your own OpenAlgo server first for NSE and BSE prices
-# notify = ["desktop"]        # paper orders, risk limits, price feeds and `run --once`
+# notify = ["desktop"]        # paper orders, risk limits, price feeds, `run --once`, `signal check --tell-changes`
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]

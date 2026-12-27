@@ -1,9 +1,11 @@
 //! Multi-venue `MarketFeed` and `ExecutionVenue` traits, OS keyring secrets, and connectors.
 
+pub mod backup;
 pub mod broker_quotes;
 pub mod brokers;
 mod currency;
 pub mod feeds;
+pub mod frames;
 pub mod history;
 pub mod http;
 pub mod instruments;
@@ -16,6 +18,7 @@ pub mod splits;
 pub mod traits;
 pub mod waiting;
 
+pub use backup::{Backup, Instead};
 pub use broker_quotes::{BrokerQuotes, Quoted};
 pub use brokers::{
     AccountOrder, AccountState, AlpacaCredentials, AlpacaVenue, AngelCredentials, AngelVenue,
@@ -28,9 +31,10 @@ pub use brokers::{
 pub use currency::with_currency;
 pub use feeds::{
     BinanceFeed, CoinbaseFeed, IndianListing, KeylessRouter, Listing, LiveConfig, LiveFeed,
-    MIN_POLL_INTERVAL, Source, SymbolState, SymbolStatus, YahooFeed, ensure_bookable,
-    ensure_supported, quote_currency_known, route_venue, venue_label,
+    MIN_POLL_INTERVAL, MassiveCredentials, MassiveFeed, Source, SymbolState, SymbolStatus,
+    YahooFeed, ensure_bookable, ensure_supported, quote_currency_known, route_venue, venue_label,
 };
+pub use frames::TimeFrame;
 pub use http::{USER_AGENT, build_http_client, build_local_http_client, sha256_hex};
 pub use secrets::{
     MemoryKeyring, OsKeyring, PLACEHOLDER_PREFIX, SERVICE, Secret, SecretBackend, SecretError,

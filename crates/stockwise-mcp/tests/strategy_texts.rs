@@ -25,6 +25,12 @@ trailing_stop_pct = "8"
 exit_after_bars = 15"#;
 const BASKET: &str = "name = \"basket\"\nkind = \"rebalance\"\nevery = \"month\"\n";
 
+/// [`DIP`] turned around.
+fn short() -> String {
+    let side = "side = \"short\"\nborrow_rate = \"3%\"";
+    DIP.replace("exit_after_bars = 15", side)
+}
+
 /// 300 days of five shares that go up and down, each in its own rhythm.
 fn with_prices(dir: &TempDir) -> McpContext {
     let ctx = offline(dir);
@@ -71,7 +77,14 @@ fn files(dir: &TempDir) -> Vec<String> {
 async fn a_text_gives_the_result_of_the_same_file() {
     let dir = TempDir::new();
     let server = StockWiseMcpServer::new(with_prices(&dir));
+    let short = short();
     for (text, symbols, extra) in [
+        (
+            short.as_str(),
+            json!({ "symbols": "AAPL,MSFT" }),
+            json!({ "walkforward": true, "compare_with": "breakout" }),
+        ),
+        (&short, json!({ "symbol": "AAPL" }), json!({})),
         (
             DIP,
             json!({ "symbol": "AAPL" }),
@@ -101,13 +114,59 @@ async fn a_text_gives_the_result_of_the_same_file() {
         };
         let by_file = run(&path).await;
         let mut by_text = run(text).await;
-        assert!(by_file["fill_count"].as_u64().unwrap() > 2, "{by_file}");
+        // A comparison has one report for each strategy.
+        let first = |answer: &Value| match answer.get("strategies") {
+            Some(all) => all[0].clone(),
+            None => answer.clone(),
+        };
+        assert!(
+            first(&by_file)["fill_count"].as_u64().unwrap() > 2,
+            "{by_file}"
+        );
+        assert_eq!(first(&by_file)["short"].is_object(), text == short);
         // To save it for `run`.
-        assert_eq!(by_text["strategy_text"], text);
-        by_text.as_object_mut().unwrap().remove("strategy_text");
+        assert_eq!(first(&by_text)["strategy_text"], text);
+        let one = match by_text.get_mut("strategies") {
+            Some(all) => &mut all[0],
+            None => &mut by_text,
+        };
+        one.as_object_mut().unwrap().remove("strategy_text");
         assert_eq!(by_text, by_file);
         assert_eq!(files(&dir), before, "nothing is saved");
     }
+}
+
+/// As the command refuses the same file.
+#[tokio::test]
+async fn a_text_that_sells_short_is_refused_where_a_file_is() {
+    let dir = TempDir::new();
+    let server = StockWiseMcpServer::new(with_prices(&dir));
+    let short = short();
+    let free = short.replace("\nborrow_rate = \"3%\"", "");
+    let basket = format!("{BASKET}side = \"short\"\nborrow_rate = \"3%\"\n");
+    for (text, symbols, says) in [
+        (&short, "RELIANCE.NS", "RELIANCE"),
+        (&short, "AAPL,500325.BO", "500325"),
+        (&free, "AAPL", "borrow_rate"),
+        (&basket, "AAPL,MSFT", "cannot sell short"),
+    ] {
+        let path = file(&dir, "same.toml", text);
+        for strategy in [text, &path] {
+            for args in [
+                json!({ "strategy": strategy, "symbols": symbols }),
+                json!({ "strategy": "breakout", "compare_with": strategy, "symbols": symbols }),
+            ] {
+                let why = call(&server, "run_backtest", args).await.unwrap_err();
+                assert!(why.contains(says), "{strategy} {symbols}: {why}");
+                assert!(why.contains("invalid_input"), "{why}");
+            }
+        }
+    }
+    let said = call(&server, "check_strategy", json!({ "strategy": short })).await;
+    let said = said.unwrap()["note"].to_string();
+    assert!(said.contains("backtests only") && said.contains("Indian"));
+    let said = call(&server, "check_strategy", json!({ "strategy": DIP })).await;
+    assert!(!said.unwrap()["note"].to_string().contains("short"));
 }
 
 #[tokio::test]
@@ -290,6 +349,16 @@ async fn the_check_says_what_was_understood_and_opens_nothing() {
     );
     let other = check(&DIP.replace("close > sma(20)", "close of ^NSEI > sma(200) of ^NSEI")).await;
     assert_eq!(other["looks_at"].as_array().unwrap().len(), 1, "{other}");
+    let short = check(&short()).await;
+    assert_eq!(
+        short["understood"],
+        json!({
+            "buys": "back, when rsi(3) > 60",
+            "sells": "short, when rsi(3) < 40 AND (close > sma(20) OR close > 50), and `exit` does not hold",
+            "size": "20% of the account for each short sale. Borrowing the shares costs 3% a year",
+            "stops": ["buys back when a bar closes more than 8% above the lowest close since the short sale"],
+        })
+    );
     let basket = check(BASKET).await;
     let buys = basket["understood"]["buys"].as_str().unwrap();
     assert!(buys.contains("first trading day of each month"), "{basket}");

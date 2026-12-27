@@ -48,6 +48,8 @@ use stockwise_types::{
     RiskLimits, Side,
 };
 use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::TimeFrame;
+use stockwise_venues::frames::{self, Known};
 use stockwise_venues::history;
 use stockwise_venues::references::{Needed, name, no_prices_text};
 use stockwise_venues::{
@@ -809,7 +811,7 @@ pub fn all_tools() -> Vec<Tool> {
                     "initial_cash": { "type": "string", "description": "Exact decimal starting cash, for each strategy. Default: 100000." },
                     "qty": { "type": "string", "description": "Exact decimal per-trade quantity of a built-in strategy. Default: 1." },
                     "size": { "type": "string", "description": "Size of each buy: a share of the account such as 20%, or a quantity such as 10. Replaces the size in a strategy file. Not with `qty`, and not for a rebalance basket." },
-                    "resolution": { "type": "string", "enum": ["bars_1d", "bars_1m", "1d", "1m"], "description": "Vault bar resolution. Default: bars_1d." },
+                    "resolution": { "type": "string", "enum": ["bars_1d", "bars_1m", "1d", "1m", "5m", "15m", "30m", "1h", "1w"], "description": "Bar size. 5m to 1h reach back about a month only. Default: bars_1d." },
                     "from": { "type": "string", "description": "First day, YYYY-MM-DD. Default: what is already saved, else 5 years (1d) or 7 days (1m)." },
                     "to": { "type": "string", "description": "Last day, YYYY-MM-DD. Default: today." },
                     "walkforward": { "type": "boolean", "description": "Include walk-forward split validation report. Default: false." },
@@ -830,7 +832,7 @@ pub fn all_tools() -> Vec<Tool> {
                 json!({
                     "strategy": { "type": "string", "description": "The strategy as given to `stockwise run`: a built-in name (sma-cross, rsi-reversion, breakout), the path of a .toml strategy file, or the name in that file." },
                     "symbols": { "type": "string", "description": "The symbols that `run` traded, separated by commas. Needed only when it traded the strategy with several lists: without it the last settings count." },
-                    "resolution": { "type": "string", "enum": ["1d", "1m"], "description": "The bar size of `run`. Default: that of its last start." },
+                    "resolution": { "type": "string", "enum": ["1d", "1m", "5m", "15m", "30m", "1h", "1w"], "description": "The bar size of `run`. Default: that of its last start." },
                     "size": { "type": "string", "description": "The --size given to `run`, such as 20%. Default: that of its last start." },
                     "from": { "type": "string", "description": "Leave out starts of `run` before this day, YYYY-MM-DD." }
                 }),
@@ -985,6 +987,13 @@ fn parse_bar_kind(resolution: &str) -> Result<SegmentKind, ToolError> {
     }
 }
 
+/// The bar size of a test, which can also be given as a vault resolution.
+fn parse_time_frame(resolution: &str) -> Result<TimeFrame, ToolError> {
+    parse_bar_kind(resolution)
+        .map(TimeFrame::from)
+        .or_else(|_| TimeFrame::parse(resolution).map_err(ToolError::invalid))
+}
+
 fn parse_export_kind(raw: &str) -> Result<SegmentKind, ToolError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "bars_1d" | "1d" => Ok(SegmentKind::Bars1d),
@@ -1079,6 +1088,7 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
     let symbol = required_str(args, "symbol")?;
     let instrument = parse_instrument(symbol)?;
     let resolution = optional_str(args, "resolution").unwrap_or("1d");
+    ranges::ensure_offered(resolution)?;
     let part = Part::of(args, 100)?;
     let summary = args.get("summary") == Some(&json!(true));
     if summary || part.skip > 0 || ["from", "to"].iter().any(|key| args.contains_key(*key)) {
@@ -1542,6 +1552,8 @@ fn tool_list_strategies() -> Value {
                 "atr_stop_mult": "f64, sell this many ATRs below the highest close since entry",
                 "atr_period": "usize (atr_stop_mult, default 14)",
                 "exit_after_bars": "usize, sell after the shares were held for this many bars (> 0, not for rebalance)",
+                "side": "\"long\" (default), or \"short\" to sell borrowed shares first and buy them back later. In backtests only, not for rebalance, not for Indian shares. Signals and stops are turned around; for rules, entry says when to sell short and exit when to buy back",
+                "borrow_rate": "string, what borrowing the shares costs in a year, such as \"3%\" (required with side = \"short\"; ask the user for the rate of their broker)",
                 "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
                 "of SYMBOL": "in a condition or rank_by, looks at another symbol that is not traded, such as \"close of ^NSEI > sma(200) of ^NSEI\"; its bar counts once it has ended",
                 "every, drift": "when to rebalance: \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
@@ -1565,17 +1577,18 @@ async fn backtest_bars(
     ctx: &McpContext,
     vault: &Vault,
     instrument: &InstrumentId,
-    kind: SegmentKind,
+    frame: TimeFrame,
     (from, to): (Option<i64>, Option<i64>),
     lead_ns: i64,
     notes: &Notes,
 ) -> Result<Vec<Bar>, ToolError> {
     if let Some(router) = &ctx.router {
         let range = (from, to);
-        return history::load_with_lead(router, vault, instrument, kind, range, lead_ns, notes)
+        return frames::load(router, vault, instrument, frame, range, lead_ns, notes)
             .await
             .map_err(whole);
     }
+    let kind = frame.base();
     let mut bars = vault
         .read_bars(
             instrument,
@@ -1592,7 +1605,9 @@ async fn backtest_bars(
         bars.drain(..history::without_hole(&bars, from, kind));
     }
     history::warn_of_hole(instrument, &bars, kind, notes);
-    Ok(bars)
+    // The vault can begin in the middle of a week.
+    let known = Known::of(frame, None, to).at_the_end_of(&bars);
+    frame.build(bars, known).map_err(ToolError::invalid)
 }
 
 /// Give the rules of `spec` the prices of the other `symbols` they look at, for a test over `events`.
@@ -1602,17 +1617,17 @@ async fn with_references(
     vault: &Vault,
     spec: TomlStrategySpec,
     symbols: &[InstrumentId],
-    kind: SegmentKind,
+    frame: TimeFrame,
     events: &[MarketEvent],
     notes: &Notes,
 ) -> Result<(TomlStrategySpec, Vec<String>), ToolError> {
     let (mut all, mut warnings) = (Vec::new(), Vec::new());
-    let Some(needed) = Needed::new(&spec, kind, events).filter(|_| !symbols.is_empty()) else {
+    let Some(needed) = Needed::new(&spec, frame, events).filter(|_| !symbols.is_empty()) else {
         return Ok((spec, warnings));
     };
     let range = (Some(needed.from), Some(needed.end));
     for id in symbols {
-        let bars = backtest_bars(ctx, vault, id, kind, range, needed.lead_ns, notes)
+        let bars = backtest_bars(ctx, vault, id, frame, range, needed.lead_ns, notes)
             .await
             .map_err(|e| e.reworded(|why| format!("{}: {why}", no_prices_text(id))))?;
         warnings.extend(needed.check(id, &bars).map_err(whole)?);
@@ -1674,7 +1689,8 @@ fn load_strategies(
             let refused = saying(format!("cannot use `size` {size} for `{strategy}`"));
             spec = spec.with_size(size).map_err(refused)?;
         }
-        spec = spec.with_symbols(ids);
+        spec = spec.with_symbols(ids).for_backtest();
+        spec.check_symbols().map_err(failed())?;
         if let Some(limits) = limits {
             spec.check_limits(limits).map_err(failed())?;
         }
@@ -1704,7 +1720,8 @@ async fn tool_run_backtest(
     }
     let qty_raw = optional_str(args, "qty").unwrap_or("1");
     let resolution = optional_str(args, "resolution").unwrap_or("bars_1d");
-    let kind = parse_bar_kind(resolution)?;
+    let frame = parse_time_frame(resolution)?;
+    let kind = frame.base();
     let walkforward = args
         .get("walkforward")
         .and_then(Value::as_bool)
@@ -1761,6 +1778,9 @@ async fn tool_run_backtest(
     ctx.charges
         .for_all(&ids, ctx.default_currency)
         .map_err(ToolError::invalid)?;
+    ids.iter()
+        .try_for_each(|id| frame.ensure(id))
+        .map_err(ToolError::invalid)?;
 
     let vault = Vault::open(&ctx.vault_dir).map_err(saying("failed to open vault"))?;
     let asked = date_args(args)?;
@@ -1768,7 +1788,7 @@ async fn tool_run_backtest(
     let starts = ids.iter().map(|id| history::range_of(id, asked).0);
     let first = starts.min().flatten();
     let notes = Notes::default();
-    if kind != SegmentKind::Bars1d {
+    if frame == TimeFrame::M1 {
         notes.push("annualised ratios (Sharpe, Sortino) assume daily bars, not 1m".into());
     }
     let limits = || {
@@ -1801,11 +1821,14 @@ async fn tool_run_backtest(
     // strategies start on the day that suits the slowest of them.
     let warmups = specs.iter().map(TomlStrategySpec::warmup_bars);
     let warmup = warmups.max().unwrap_or(0);
-    let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
+    let lead_ns = frame.lead_ns(lead_bars(warmup));
     let mut all_events: Vec<MarketEvent> = Vec::new();
     for id in &mut ids {
         let range = history::range_of(id, asked);
-        let bars = backtest_bars(ctx, &vault, id, kind, range, lead_ns, &notes).await?;
+        let bars = backtest_bars(ctx, &vault, id, frame, range, lead_ns, &notes).await?;
+        frame
+            .check_history(id, &bars, range.0, warmup)
+            .map_err(ToolError::invalid)?;
         if bars.is_empty() {
             return Err(ToolError::invalid(format!(
                 "no `{}` bars found in vault for {id}; run `vault_pull` first",
@@ -1888,7 +1911,7 @@ async fn tool_run_backtest(
     let mut about_references = Vec::new();
     for (spec, symbols) in specs.iter_mut().zip(&looked_at) {
         let (ready, about) =
-            with_references(ctx, &vault, spec.clone(), symbols, kind, &events, &notes).await?;
+            with_references(ctx, &vault, spec.clone(), symbols, frame, &events, &notes).await?;
         *spec = ready;
         about_references.push(about);
     }
@@ -1912,13 +1935,20 @@ async fn tool_run_backtest(
                 MarketEvent::Bar(bar) => Some(bar.open_ts_ns),
                 _ => None,
             });
-            let range = (opens.min(), events.iter().map(MarketEvent::ts_ns).max());
+            let range = (opens.min(), frame.last_of(&events));
+            // The vault does not say whether its first week is whole. One that has a week before it is. What
+            // is from before the test is left out of the comparison.
+            let lead_ns = if frame == TimeFrame::W1 {
+                frame.lead_ns(1)
+            } else {
+                0
+            };
             let mut total = None;
             if let Some(better) =
                 total_return_index(symbol).filter(|_| cfg.dividends.is_total_return())
             {
                 let id = parse_instrument(better)?;
-                total = backtest_bars(ctx, &vault, &id, kind, range, 0, &notes)
+                total = backtest_bars(ctx, &vault, &id, frame, range, lead_ns, &notes)
                     .await
                     .ok()
                     .filter(|bars| covers_window(bars, &events));
@@ -1926,7 +1956,7 @@ async fn tool_run_backtest(
             let id = parse_instrument(symbol)?;
             let bars = match total {
                 Some(bars) => Ok(bars),
-                None => backtest_bars(ctx, &vault, &id, kind, range, 0, &notes).await,
+                None => backtest_bars(ctx, &vault, &id, frame, range, lead_ns, &notes).await,
             };
             match bars {
                 Ok(bars) if bars.is_empty() => Err(format!(
@@ -2011,7 +2041,7 @@ async fn tool_run_backtest(
     };
     let mut answer = to_object(&json!({
         "symbol": symbols,
-        "resolution": kind.as_str(),
+        "resolution": if frame.is_built() { frame.name() } else { kind.as_str() },
         "bar_count": events.len(),
         "currency": currency.code(),
     }))?;
@@ -2080,6 +2110,9 @@ fn test_strategy(
         events,
         cfg,
     } = *ground;
+    let cfg = &spec
+        .config(cfg)
+        .map_err(saying(format!("failed to resolve strategy `{name}`")))?;
     let mut strategy = spec
         .build_warm(earlier, cfg.initial_cash)
         .map_err(saying(format!("failed to resolve strategy `{name}`")))?;
@@ -2160,6 +2193,7 @@ impl Tested {
             "open_orders": result.open_orders,
             "fill_model": result.fill_model,
             "volume": result.volume,
+            "short": result.short,
             "volume_unfilled_pct": result.volume.unfilled_pct().map(|pct| pct.round_dp(4).to_string()),
             "walkforward": walkforward,
             "monte_carlo": monte_carlo,

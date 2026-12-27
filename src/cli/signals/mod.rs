@@ -7,14 +7,16 @@ mod output;
 mod past;
 mod prices;
 mod scored;
+mod tell;
 
+use crate::cli::alerts::Courier;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::exchange_time::{hours_known, time_zone};
 use crate::cli::history::{DAY_NS, date_range, now_ns};
 use crate::cli::symbol_file::SymbolFile;
-use crate::cli::{OutputFormat, paper, report, symbols};
-use anyhow::{Context, Result, bail};
+use crate::cli::{OutputFormat, paper, report, run, symbols};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::DateTime;
 use clap::{ArgGroup, Args, Subcommand};
 use list::Wanted;
@@ -30,7 +32,7 @@ use stockwise_engine::{
 };
 use stockwise_types::{Bar, InstrumentId, Qty};
 use stockwise_vault::Vault;
-use stockwise_venues::{KeylessRouter, MarketFeed};
+use stockwise_venues::{Backup, Instead, KeylessRouter, MarketFeed, route_venue};
 
 /// How far back a rule is tested: 5 years.
 const TESTED_DAYS: i64 = 1826;
@@ -87,6 +89,10 @@ pub struct CheckArgs {
     /// Do not save the answers in your signal log.
     #[arg(long)]
     no_log: bool,
+    /// Send one message to the targets of `notify` when your rule changed to ENTER or EXIT since the last
+    /// saved check, or has no answer. The same day is not told twice.
+    #[arg(long, conflicts_with_all = ["no_log", "from"])]
+    tell_changes: bool,
 }
 
 /// A check that can start.
@@ -106,6 +112,8 @@ pub(super) struct Row {
     pub signal: Result<ShareSignal, String>,
     /// Whether the last close is Yahoo's last price, because the official one is not out yet.
     pub unofficial: bool,
+    /// Set when the prices are from another source than usual.
+    pub instead: Option<Instead>,
     /// Whether the market has opened since the last finished day. `None` when its hours are not known.
     pub opened_since: Option<bool>,
     /// What became of the answer in the signal log, or why it was not saved. `None` without an answer.
@@ -113,6 +121,12 @@ pub(super) struct Row {
 }
 
 impl Row {
+    /// The source of the prices, for machines.
+    fn source(&self) -> &str {
+        let other = self.instead.as_ref().map(|instead| instead.source.as_str());
+        other.unwrap_or_else(|| route_venue(&self.id))
+    }
+
     /// The test behind an answer, or the reason for NO ANSWER.
     fn tested(&self) -> Result<&ShareSignal, &str> {
         match &self.signal {
@@ -139,13 +153,14 @@ impl Row {
 }
 
 /// Execute `stockwise signal …`.
-pub(crate) async fn run(
+pub(crate) async fn execute(
     cfg: &WorkspaceConfig,
     action: &SignalCommand,
+    webhook: Option<String>,
     format: OutputFormat,
 ) -> Result<()> {
     match action {
-        SignalCommand::Check(args) => run_check(cfg, args, format).await,
+        SignalCommand::Check(args) => run_check(cfg, args, webhook, format).await,
         SignalCommand::List {
             symbols,
             strategy,
@@ -199,7 +214,47 @@ fn wanted(
     })
 }
 
-async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat) -> Result<()> {
+async fn run_check(
+    cfg: &WorkspaceConfig,
+    args: &CheckArgs,
+    webhook: Option<String>,
+    format: OutputFormat,
+) -> Result<()> {
+    if !args.tell_changes {
+        let (rows, spec, from_ns) = checked(cfg, args, format).await?.0;
+        return shown(&rows, &spec, from_ns, format);
+    }
+    let targets = tell::targets(&cfg.notify)?;
+    // The computer may have started this, and then nobody reads what it prints.
+    let told = |e: &anyhow::Error| run::tell_failure("signal check", &args.strategy, e);
+    let ((rows, spec, from_ns), warning) =
+        checked(cfg, args, format).await.inspect_err(|e| told(e))?;
+    // Before the answers are printed: whoever reads those may stop reading.
+    let courier = Courier::new(webhook);
+    let sent = match warning {
+        Some(warning) => Err(anyhow!(warning)),
+        None => tell::tell(&log_path(), &rows, &spec, (&targets, &courier), &now_ns).await,
+    };
+    let printed = shown(&rows, &spec, from_ns, format);
+    let sent = sent.inspect_err(|e| told(e))?;
+    for note in &sent.notes {
+        eprintln!("note: {note}");
+    }
+    if !sent.failed.is_empty() {
+        bail!(tell::not_sent(&sent.failed));
+    }
+    printed
+}
+
+/// The rows of a check, its rule and the first day of the test.
+type Checked = (Vec<Row>, TomlStrategySpec, i64);
+
+/// Load the prices, test the rule and save the answers. Also returns why they could not be saved.
+async fn checked(
+    cfg: &WorkspaceConfig,
+    args: &CheckArgs,
+    format: OutputFormat,
+) -> Result<(Checked, Option<String>)> {
     let began_ns = now_ns();
     let mut args = args.clone();
     // The settings and a list file would bring the same question every time.
@@ -211,7 +266,7 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
         from_ns,
     } = request(cfg, &args, began_ns)?;
     let vault = Vault::open(&paper::vault_dir())?;
-    let router = KeylessRouter::new()?;
+    let router = KeylessRouter::new()?.with_backup(Backup::new(vault.root()));
     let mut rows = check(
         &router,
         &vault,
@@ -225,14 +280,22 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     if let Some(file) = &file {
         name_lines(&mut rows, file);
     }
+    let mut warning = None;
     if args.no_log {
         leave_out(&mut rows, NOT_ASKED);
     } else if args.from.is_some() {
         leave_out(&mut rows, IS_OTHER_PERIOD);
-    } else if let Some(warning) = keep(&mut rows, &spec, &log_path(), now_ns()) {
+    } else {
+        warning = keep(&mut rows, &spec, &log_path(), now_ns());
+    }
+    if let Some(warning) = &warning {
         eprintln!("warning: {warning}");
     }
-    output::emit(&rows, &spec, from_ns, format)?;
+    Ok(((rows, spec, from_ns), warning))
+}
+
+fn shown(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64, format: OutputFormat) -> Result<()> {
+    output::emit(rows, spec, from_ns, format)?;
     if rows.iter().all(|row| row.tested().is_err()) {
         bail!("no share has an answer");
     }
@@ -248,6 +311,7 @@ fn request(cfg: &WorkspaceConfig, args: &CheckArgs, now_ns: i64) -> Result<Reque
         file,
         from,
         no_log: _,
+        tell_changes: _,
     } = args;
     let file = SymbolFile::given(file.as_deref())?;
     let ids = InstrumentId::one_per_listing(shares(cfg, symbols, group.as_deref(), file.as_ref())?);
@@ -344,13 +408,14 @@ pub(super) async fn check(
     let loaded_ns = clock();
     let mut rows = Vec::with_capacity(shares.len());
     for (id, loaded) in shares {
-        let (mut unofficial, mut opened) = (false, None);
+        let (mut unofficial, mut opened, mut instead) = (false, None, None);
         let signal = loaded.and_then(|share| {
             let index = market_index(from_ref(&share.id))
                 .and_then(|symbol| indices.get(&(symbol, share.dividends.is_total_return())))
                 .cloned()
                 .unwrap_or_else(|| Err(report::NO_INDEX.into()));
             unofficial = share.unofficial.is_some();
+            instead = share.instead;
             opened = share
                 .bars
                 .last()
@@ -369,6 +434,7 @@ pub(super) async fn check(
             id,
             signal,
             unofficial,
+            instead,
             opened_since: opened,
             saved: None,
         });

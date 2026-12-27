@@ -7,6 +7,7 @@ mod compare;
 pub mod complete;
 pub mod config;
 mod dashboard;
+mod data_copy;
 pub mod deprecated;
 pub mod error;
 mod exchange_time;
@@ -22,11 +23,13 @@ mod orders;
 mod output;
 mod own;
 mod paper;
+mod paper_trades;
 mod portfolio;
 mod practice_order;
 mod quotes;
 mod record;
 mod references;
+mod rename;
 mod report;
 mod report_html;
 mod returns;
@@ -35,7 +38,10 @@ mod run;
 mod run_compare;
 mod run_days;
 mod run_log;
+mod run_status;
 pub mod runtime;
+#[cfg(test)]
+mod second_source_tests;
 mod signals;
 #[cfg(test)]
 mod stable_tests;
@@ -72,7 +78,7 @@ pub struct VenueDescriptor {
 }
 
 /// Planned open retail venues reported by `stockwise venue ls`.
-/// Includes 10 authenticated exchange/broker venues plus `keyless_quotes`.
+/// The exchanges and brokers, `keyless_quotes`, and a second source of prices.
 pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "binance",
@@ -127,6 +133,11 @@ pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "openalgo",
         market: "in",
+        auth_required: true,
+    },
+    VenueDescriptor {
+        id: "massive",
+        market: "us",
         auth_required: true,
     },
 ];
@@ -435,13 +446,13 @@ pub enum Command {
         #[arg(long, value_name = "LIST", conflicts_with = "symbols")]
         file: Option<PathBuf>,
         /// First day to test (`YYYY-MM-DD`). Default: every saved bar, or on a first
-        /// download the last 5 years (`1d`) or 7 days (`1m`).
+        /// download the last 5 years (`1d` and `1w`), 7 days (`1m`) or 29 days (`5m` to `1h`).
         #[arg(long)]
         from: Option<String>,
         /// Last day to test (`YYYY-MM-DD`).
         #[arg(long)]
         to: Option<String>,
-        /// Bar size: `1d` or `1m`.
+        /// Bar size: `1m`, `5m`, `15m`, `30m`, `1h`, `1d` or `1w`.
         #[arg(long, default_value = "1d")]
         resolution: String,
         /// Also save the result as one self-contained HTML page.
@@ -469,7 +480,13 @@ pub enum Command {
     #[command(after_help = "Example: stockwise run sma-cross --symbols AAPL,MSFT")]
     Run {
         /// A built-in name such as `sma-cross`, or a `.toml` rule file.
-        strategy: String,
+        #[arg(required_unless_present = "status")]
+        strategy: Option<String>,
+        /// Trade nothing. Show whether each paper strategy is still alive, or only the one named.
+        #[arg(long, conflicts_with_all = [
+            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "headless",
+        ])]
+        status: bool,
         /// Trade with paper money (the default).
         #[arg(long, conflicts_with = "live")]
         paper: bool,
@@ -482,7 +499,7 @@ pub enum Command {
         /// Trade the symbols in this text file: one on each line, or several with commas.
         #[arg(long, value_name = "LIST", conflicts_with = "symbols")]
         file: Option<PathBuf>,
-        /// Bar size the strategy decides on: `1d` or `1m`, as for `backtest`.
+        /// Bar size the strategy decides on, as for `backtest`: `1m`, `5m`, `15m`, `30m`, `1h`, `1d` or `1w`.
         #[arg(long, default_value = "1d")]
         resolution: String,
         /// Size of each buy, instead of the strategy's own: a share of the account (`25%`) or a quantity (`10`).
@@ -513,7 +530,7 @@ pub enum Command {
         /// The symbols `run` traded, comma separated.
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
-        /// The bar size of `run`: `1d` or `1m`.
+        /// The bar size of `run`, such as `1d` or `1h`.
         #[arg(long)]
         resolution: Option<String>,
         /// The `--size` given to `run`.
@@ -530,7 +547,7 @@ pub enum Command {
         #[command(subcommand)]
         action: OrderCommand,
     },
-    /// Set up and test where alerts are sent.
+    /// Check your alerts once, and set up and test where they are sent.
     #[command(after_help = "Example: stockwise alert test slack")]
     Alert {
         /// Alert operation.
@@ -562,7 +579,11 @@ pub enum Command {
     },
     /// Show where the paper account, saved prices and settings are.
     #[command(after_help = "Example: stockwise folder")]
-    Folder,
+    Folder {
+        /// What to do with them. Default: show where they are.
+        #[command(subcommand)]
+        action: Option<data_copy::FolderCommand>,
+    },
     /// Add StockWise to an AI assistant on this computer.
     #[command(after_help = "Example: stockwise connect claude-desktop")]
     Connect {
@@ -731,6 +752,24 @@ pub enum OrderCommand {
     /// Show your paper cash and holdings.
     #[command(after_help = "Example: stockwise order positions")]
     Positions,
+    /// List every paper trade with what it earned after charges. Only reads.
+    #[command(
+        after_help = "Example: stockwise order trades --strategy sma-cross --from 2027-01-04"
+    )]
+    Trades {
+        /// Only those of this strategy, by the name that `run` was started with.
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Only these symbols, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        symbols: Vec<String>,
+        /// Only trades that ended on this day or later (`YYYY-MM-DD`). An open one counts by its first day.
+        #[arg(long)]
+        from: Option<String>,
+        /// Only trades that ended on this day or earlier (`YYYY-MM-DD`). An open one counts by its first day.
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Accept that a share you traded before is quoted in another currency now.
     #[command(after_help = "Example: stockwise order currency VOD.L GBp")]
     Currency {
@@ -738,6 +777,20 @@ pub enum OrderCommand {
         symbol: String,
         /// What the price feed quotes it in now, as the refused order said, such as `GBp` for pence.
         code: String,
+    },
+    /// Move a share to its new symbol, in the paper account and your imported holdings.
+    ///
+    /// Shows what is booked under the old symbol and changes it only after you agree. Prices, cash and
+    /// quantities stay as they are.
+    #[command(after_help = "Example: stockwise order rename ZOMATO.NS ETERNAL.NS")]
+    Rename {
+        /// Symbol until now.
+        old: String,
+        /// Symbol the same share has now.
+        new: String,
+        /// Rename without asking.
+        #[arg(long)]
+        yes: bool,
     },
     /// Check an order from Zerodha's Kite CLI before you send it. Sends nothing.
     ///
@@ -937,7 +990,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             )?;
             return emit_connect_reports(format, &reports);
         }
-        Some(Command::Folder) => return folder::show(cli.config.as_deref(), format),
+        Some(Command::Folder { action: None }) => {
+            return folder::show(cli.config.as_deref(), format);
+        }
+        Some(Command::Folder {
+            action: Some(action),
+        }) => return data_copy::run(action, cli.config.as_deref(), format),
         Some(Command::Venue {
             action: VenueCommand::Ls,
         }) => {
@@ -968,9 +1026,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     let used = used.and_then(|path| std::path::absolute(path).ok());
     let own_webhook = cfg.account_webhook(used.as_deref());
     if let Some(Command::Alert { action }) = &cli.command {
-        return alerts::commands::run(action, own_webhook).await;
+        return alerts::commands::run(&cfg, action, own_webhook, format).await;
     }
-    let _notifications = alerts::listen(&cfg.notify, own_webhook);
+    let _notifications = alerts::listen(&cfg.notify, own_webhook.clone());
 
     match &cli.command {
         None | Some(Command::Tui { .. }) => {
@@ -1073,7 +1131,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 // Nobody is asked about a file: it would ask the same every time.
                 (Vec::new(), None)
             } else if *own_prices && !typed.is_empty() {
-                let (root, kind) = (paper::vault_dir(), history::bar_kind(resolution)?);
+                let (root, kind) = (paper::vault_dir(), history::time_frame(resolution)?.base());
                 let has = |id: &stockwise_types::InstrumentId| own::has(&root, id, kind);
                 let settled = symbols::settle_own(typed, &has, choose)?;
                 (parse_symbol_list(&settled)?, None)
@@ -1115,7 +1173,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 }
             }
         }
-        Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
+        Some(Command::Signal { action }) => {
+            signals::execute(&cfg, action, own_webhook, format).await
+        }
+        Some(Command::Run {
+            strategy,
+            status: true,
+            ..
+        }) => run_status::show(strategy.as_deref(), format).await,
         Some(Command::Run {
             strategy,
             symbols,
@@ -1126,6 +1191,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             once,
             ..
         }) => {
+            let strategy = strategy.as_deref().unwrap_or_default();
             cfg.risk
                 .validate()
                 .context("risk configuration is invalid")?;
@@ -1161,7 +1227,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             };
             let ended = running.await;
             if *once && let Err(e) = &ended {
-                run::tell_failure(strategy, e);
+                run::tell_failure("run --once", strategy, e);
             }
             ended
         }
@@ -1227,8 +1293,21 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 paper::status(&cfg, order_id.as_deref(), format).await
             }
             OrderCommand::Positions => paper::positions(&cfg, format).await,
+            OrderCommand::Trades {
+                strategy,
+                symbols,
+                from,
+                to,
+            } => {
+                let chosen = (strategy.as_deref(), symbols.as_slice());
+                let filter = paper_trades::Filter::new(chosen, from.as_deref(), to.as_deref())?;
+                paper_trades::show(&filter, format)
+            }
             OrderCommand::Currency { symbol, code } => {
                 listed::accept(cfg.currency, symbol, code, format).await
+            }
+            OrderCommand::Rename { old, new, yes } => {
+                rename::run(&cfg, old, new, *yes, format).await
             }
             OrderCommand::Check => kite_order::run(&cfg, format).await,
             OrderCommand::Confirm { id } => {
@@ -1275,7 +1354,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let config = cli.config.as_deref();
             runtime::run_mcp(&cfg, config, &watch, &transport_norm, *port, *read_only).await
         }
-        Some(Command::Connect { .. } | Command::Folder) => {
+        Some(Command::Connect { .. } | Command::Folder { .. }) => {
             unreachable!("handled before loading config")
         }
         Some(Command::Alert { .. }) => unreachable!("handled after loading config"),
@@ -1827,6 +1906,7 @@ mod tests {
                 "dhan",
                 "fyers",
                 "openalgo",
+                "massive",
             ]
         );
         let binance = statuses.iter().find(|v| v.id == "binance").unwrap();

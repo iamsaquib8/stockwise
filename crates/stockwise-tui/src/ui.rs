@@ -2,6 +2,8 @@
 
 use crate::app::{DeskState, DeskTab, OrderTicket, WatchRow};
 use crate::fit::{self, Col, truncate};
+use crate::marks::{Mark, Marks};
+use crate::search::SearchLine;
 use crate::totals::Total;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -41,7 +43,9 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         .constraints([
             Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(u16::from(!state.status_line.is_empty())),
+            Constraint::Length(u16::from(
+                !state.status_line.is_empty() || state.search.is_some(),
+            )),
             Constraint::Length(1),
         ])
         .split(area);
@@ -55,8 +59,11 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         DeskTab::Execution => draw_execution_tab(frame, chunks[1], state),
     }
 
-    draw_status(frame, chunks[2], state);
-    draw_footer(frame, chunks[3]);
+    match &state.search {
+        Some(search) => draw_search(frame, chunks[2], search, state),
+        None => draw_status(frame, chunks[2], state),
+    }
+    draw_footer(frame, chunks[3], state);
 
     if let Some(ticket) = &state.order_ticket {
         let size = state.size_line();
@@ -124,11 +131,34 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     frame.render_widget(status, area);
 }
 
-fn draw_footer(frame: &mut Frame<'_>, area: Rect) {
-    let text = if area.width >= 128 {
-        " 1-4 Tabs  Tab Group  a Account  j/k Move  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
+/// The line that a share is searched with, and what it found.
+fn draw_search(frame: &mut Frame<'_>, area: Rect, search: &SearchLine, state: &DeskState) {
+    let found = match state.selected_instrument().filter(|_| search.found) {
+        _ if search.typed.is_empty() => "type a part of a symbol".to_string(),
+        Some(id) => id.symbol().to_string(),
+        None => "not in your list. Enter looks for exactly this symbol".to_string(),
+    };
+    let typed = format!(" Find: {}█", search.typed);
+    let room = usize::from(area.width).saturating_sub(typed.chars().count() + 2);
+    let line = Line::from(vec![
+        Span::styled(typed, Style::default().fg(ACCENT)),
+        Span::styled(
+            format!("  {}", truncate(&found, room)),
+            Style::default().fg(TEXT_MUTED),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+    let text = if state.search.is_some() {
+        " Enter Stay there   Esc Go back   Every letter goes into the line above"
+    } else if state.tab == DeskTab::Chart {
+        " 1-4 Tabs m Marks a Paper/Own j/k Move / Find o Order ! Halt r Refresh q Quit"
+    } else if area.width >= 136 {
+        " 1-4 Tabs  Tab Group  a Account  j/k Move  / Find  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
     } else {
-        " 1-4 Tabs Tab Group a Account j/k Move s Sort o Order ! Halt r Refresh q Quit"
+        " 1-4 Tabs Tab Group a Acct j/k Move / Find s Sort o Order ! Halt r Reload q Quit"
     };
     let footer = Paragraph::new(text).style(Style::default().fg(TEXT_MUTED).bg(BG_BAR));
     frame.render_widget(footer, area);
@@ -477,11 +507,13 @@ fn watch_cell(row: &WatchRow, name: &str, now_ns: i64) -> Value {
 }
 
 fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+    let marks = state.marks();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(4),
             Constraint::Min(6),
+            Constraint::Length(u16::from(marks.is_some())),
             Constraint::Length(4),
         ])
         .split(area);
@@ -591,7 +623,7 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
                     .border_style(Style::default().fg(BORDER_MUTED))
                     .title(" Volume "),
             );
-        frame.render_widget(empty_vol, chunks[2]);
+        frame.render_widget(empty_vol, chunks[3]);
         return;
     }
 
@@ -631,7 +663,11 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
                 .borders(Borders::RIGHT | Borders::TOP | Borders::BOTTOM)
                 .border_style(Style::default().fg(BORDER_MUTED))
                 .title(truncate(
-                    " OHLC Candles  [SMA20: yellow  EMA9: cyan] ",
+                    if matches!(&marks, Some(Ok(marks)) if !marks.days.is_empty()) {
+                        " OHLC Candles  [SMA20: yellow  EMA9: cyan]  ▲ buy ▼ sell ◆ both "
+                    } else {
+                        " OHLC Candles  [SMA20: yellow  EMA9: cyan] "
+                    },
                     usize::from(chart_split[1].width.saturating_sub(1)),
                 ))
                 .title_bottom(truncate(
@@ -674,6 +710,18 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             paint_series(ctx, &indicators.ema_series, ACCENT);
         });
     frame.render_widget(canvas, chart_split[1]);
+    if let Some(marks) = &marks {
+        if let Ok(marks) = marks {
+            let plot = Rect {
+                x: chart_split[1].x,
+                y: chart_split[1].y + 1,
+                width: chart_split[1].width.saturating_sub(1),
+                height: chart_split[1].height.saturating_sub(2),
+            };
+            draw_marks(frame, plot, marks, bars.len(), (y_lo, y_hi));
+        }
+        draw_marks_line(frame, chunks[2], marks, state.own_marks);
+    }
 
     let vol_data: Vec<u64> = bars
         .iter()
@@ -693,9 +741,9 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let plot = Rect {
         x: chart_split[1].x,
         width: chart_split[1].width.saturating_sub(1),
-        ..volume.inner(chunks[2])
+        ..volume.inner(chunks[3])
     };
-    frame.render_widget(volume, chunks[2]);
+    frame.render_widget(volume, chunks[3]);
     let columns = volume_columns(&vol_data, plot.width);
     let sparkline = Sparkline::default()
         .data(&columns)
@@ -703,14 +751,101 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     frame.render_widget(sparkline, plot);
 }
 
+/// The column of a plot of `width` cells where the braille canvas draws the middle of candle `place`.
+fn candle_column(place: usize, candles: usize, width: u16) -> usize {
+    let last_dot = f64::from(width) * 2.0 - 1.0;
+    let dot = (place as f64 + 0.5) / candles as f64 * last_dot;
+    dot.round() as usize / 2
+}
+
+/// Put the marks over the candles. Days that share a column share a mark, so none hides another.
+fn draw_marks(
+    frame: &mut Frame<'_>,
+    plot: Rect,
+    marks: &Marks,
+    candles: usize,
+    (y_lo, y_hi): (f64, f64),
+) {
+    if plot.width == 0 || plot.height == 0 {
+        return;
+    }
+    let mut columns: BTreeMap<usize, Mark> = BTreeMap::new();
+    for (place, mark) in &marks.days {
+        let column = candle_column(*place, candles, plot.width);
+        columns.entry(column).or_default().join(mark);
+    }
+    let style = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    let last_row = plot.height - 1;
+    for (column, mark) in columns {
+        let price = mark.price().and_then(|price| price.to_f64());
+        let (Some(price), Ok(column)) = (price, u16::try_from(column)) else {
+            continue;
+        };
+        // What was paid can be a little outside of the candles.
+        let from_top = ((y_hi - price) / (y_hi - y_lo)).clamp(0.0, 1.0);
+        let row = (from_top * f64::from(last_row)).round() as u16;
+        let x = plot.x + column.min(plot.width - 1);
+        let mut put = |row: u16, c: char| {
+            if let Some(cell) = frame.buffer_mut().cell_mut((x, plot.y + row)) {
+                cell.set_char(c).set_style(style);
+            }
+        };
+        put(row, mark.symbol());
+        if let Some(number) = mark.number() {
+            // Above a sale and below the others, where there is room.
+            let above = (mark.buys == 0 || row == last_row) && row > 0;
+            if above {
+                put(row - 1, number);
+            } else if row < last_row {
+                put(row + 1, number);
+            }
+        }
+    }
+}
+
+/// The newest trade in view, and how many are not.
+fn draw_marks_line(frame: &mut Frame<'_>, area: Rect, marks: &Result<Marks, String>, own: bool) {
+    let whose = if own { " Yours: " } else { " Paper: " };
+    let muted = Style::default().fg(TEXT_MUTED);
+    let mut parts = vec![(5, vec![Span::styled(whose, muted)])];
+    match marks {
+        Err(why) => {
+            let room = usize::from(area.width).saturating_sub(whose.len());
+            parts.push((
+                4,
+                vec![Span::raw(truncate(&format!("not drawn, {why}"), room))],
+            ));
+        }
+        Ok(marks) => {
+            let text = marks.newest.as_ref().map_or_else(
+                || "no trade in view".to_string(),
+                |trade| {
+                    let (done, day) = crate::marks::words(trade);
+                    let (qty, price) = (fmt_qty(trade.qty), fmt_price(trade.price));
+                    format!("{done} {qty} at {price} on {day}")
+                },
+            );
+            parts.push((4, vec![Span::raw(text)]));
+            if let Some(trade) = &marks.newest {
+                parts.push((
+                    2,
+                    vec![Span::raw(format!(" by {}", truncate(&trade.who, 24)))],
+                ));
+            }
+            parts.push((3, vec![Span::styled(marks.not_drawn(), muted)]));
+        }
+    }
+    frame.render_widget(Paragraph::new(fit::line(parts, area.width)), area);
+}
+
 /// One value for each of `width` columns, with every volume in the column where the braille canvas
 /// draws the middle of its candle. Days that share a column show the largest.
 fn volume_columns(volumes: &[u64], width: u16) -> Vec<u64> {
     let mut columns = vec![0; usize::from(width)];
-    let last_dot = f64::from(width) * 2.0 - 1.0;
     for (idx, volume) in volumes.iter().enumerate() {
-        let dot = (idx as f64 + 0.5) / volumes.len() as f64 * last_dot;
-        if let Some(column) = columns.get_mut(dot.round() as usize / 2) {
+        if let Some(column) = columns.get_mut(candle_column(idx, volumes.len(), width)) {
             *column = (*volume).max(*column);
         }
     }

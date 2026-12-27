@@ -83,6 +83,21 @@ async fn only_the_days_asked_for_are_returned() {
     assert_eq!(days(&bars), ["2024-03-05", "2024-03-06"]);
     assert!(bars["cut"].as_str().unwrap().contains("`from`"), "{bars}");
 
+    // These sizes are built for a test only.
+    for (size, instead) in [("1w", "ask for 1d"), ("30m", "ask for 15m")] {
+        for dates in [json!({}), json!({ "from": "2024-03-04" })] {
+            let mut args = json!({ "symbol": "AAPL", "resolution": size });
+            args.as_object_mut()
+                .unwrap()
+                .extend(dates.as_object().unwrap().clone());
+            let why = call(&server, "get_bars", args).await.unwrap_err();
+            assert!(
+                why.contains("invalid_input") && why.contains(instead),
+                "{why}"
+            );
+        }
+    }
+
     for wrong in [
         json!({ "symbol": "AAPL", "from": "March 2024" }),
         json!({ "symbol": "AAPL", "from": "2024-03-06", "to": "2024-03-04" }),

@@ -1,6 +1,7 @@
 //! Walk-forward validation, Combinatorially Purged Cross-Validation (CPCV / PBO),
 //! and deterministic bootstrap Monte Carlo stress testing.
 
+use crate::calendar::bars_per_year;
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::replay::{
@@ -409,7 +410,7 @@ fn sharpe_over(r: &[f64], ranges: &[Range<usize>]) -> f64 {
     let mean = values().sum::<f64>() / n as f64;
     let var = values().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
     if var.is_finite() && var > 0.0 {
-        mean / var.sqrt() * 252.0_f64.sqrt()
+        mean / var.sqrt() * TRADING_DAYS_PER_YEAR.sqrt()
     } else {
         0.0
     }
@@ -573,6 +574,7 @@ pub fn run_cpcv_all(
         .unwrap_or(0)
         .saturating_sub(period_count(earlier));
 
+    let yearly = bars_per_year(events).sqrt();
     let mut trials = Vec::with_capacity(specs.len());
     let mut moments = Vec::with_capacity(specs.len());
     let mut returns = Vec::with_capacity(specs.len());
@@ -585,7 +587,7 @@ pub fn run_cpcv_all(
             variant.build_warm(earlier, cfg.initial_cash)?.as_mut(),
             earlier,
             events,
-            cfg,
+            &variant.config(cfg)?,
         )?;
         let all = result.period_returns();
         let needed = warmup + CPCV_GROUPS * MIN_CPCV_GROUP_PERIODS;
@@ -604,7 +606,7 @@ pub fn run_cpcv_all(
         trials.push(CpcvTrial {
             params,
             total_return_pct: result.total_return_pct,
-            sharpe: m.as_ref().map_or(0.0, |m| m.sharpe) * TRADING_DAYS_PER_YEAR.sqrt(),
+            sharpe: m.as_ref().map_or(0.0, |m| m.sharpe) * yearly,
             fills: result.fills.len(),
         });
         moments.push(m);
@@ -635,12 +637,19 @@ pub fn run_cpcv_all(
     let periods = returns[0].len();
     // 1% of the sample either side of each test group.
     let gap = periods.div_ceil(100);
-    let pbo = cpcv_pbo_purged(&returns, CPCV_GROUPS, gap, gap).ok_or_else(|| {
+    let mut pbo = cpcv_pbo_purged(&returns, CPCV_GROUPS, gap, gap).ok_or_else(|| {
         EngineError::InvalidParameter {
             name: "cpcv",
             detail: "return series could not be cross-validated".into(),
         }
     })?;
+
+    // They are worked out as if each period were a day.
+    let factor = yearly / TRADING_DAYS_PER_YEAR.sqrt();
+    if factor != 1.0 {
+        pbo.oos_sharpes.iter_mut().for_each(|s| *s *= factor);
+        pbo.median_oos_sharpe *= factor;
+    }
 
     let best = best_of_moments(&moments, periods);
     Ok(CpcvReport {

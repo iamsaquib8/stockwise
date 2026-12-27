@@ -1,5 +1,6 @@
 //! The page `backtest --report` saves: one file, no scripts, nothing loaded from the network.
 
+use crate::cli::exchange_time::local_date;
 use crate::cli::report::{self, BacktestOutput, GENERATOR, Line, Run};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate};
@@ -10,7 +11,7 @@ use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands, timing_sentence};
 use stockwise_engine::{FillTiming, closed_results};
 use stockwise_types::{Currency, Side};
-use stockwise_venues::{history::unofficial_text, venue_label};
+use stockwise_venues::{TimeFrame, history::unofficial_text, venue_label};
 
 const HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -277,8 +278,7 @@ fn years_table(lines: &[Line<'_>], start: Decimal, run: &Run) -> String {
     for (i, line) in lines.iter().enumerate() {
         let mut ends: BTreeMap<i32, Decimal> = BTreeMap::new();
         for (ts, value) in line.curve {
-            let year = DateTime::from_timestamp_nanos(run.opened(*ts)).year();
-            ends.insert(year, *value);
+            ends.insert(run.year(*ts), *value);
         }
         let mut before = start;
         for (year, end) in ends {
@@ -312,14 +312,17 @@ fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
         "<p>{}. Fees: {}. {}</p>",
         esc(&report::trades_text(output)),
         esc(&display_money(r.total_fees, currency)),
-        if r.dividend_payments.is_empty() {
+        if r.short.is_some() {
+            "Results are on the purchase and include the fees of both sides, the cost of borrowing and the \
+             dividends paid to the lender."
+        } else if r.dividend_payments.is_empty() {
             "Sold results include the fees of both sides."
         } else {
             "Sold results include the fees of both sides and the dividends of the shares sold."
         }
     );
     out.push_str("<div class=\"scroll\"><table><tr><th class=\"l\">Date (UTC)</th><th class=\"l\">Symbol</th><th class=\"l\">Side</th><th>Quantity</th><th>Price</th><th>Fee</th><th>Result</th></tr>");
-    let results = closed_results(&r.fills, &r.dividend_payments, currency)?;
+    let results = closed_results(&r.fills, &r.payments(), currency)?;
     for (fill, realized) in r.fills.iter().zip(results).take(MAX_ROWS) {
         let result = realized
             .map(|r| display_money(r, currency))
@@ -450,12 +453,11 @@ fn checks_section(output: &BacktestOutput) -> String {
 }
 
 /// Where the prices are from, for a reader.
-pub(super) fn source(run: &Run) -> String {
+pub(super) fn source(output: &BacktestOutput, run: &Run) -> String {
     if let Some(label) = run.args.query.source_label() {
         return label.into();
     }
-    let names = report::source_name(&run.args.query, &run.ids);
-    let labels: Vec<&str> = names.split(',').map(venue_label).collect();
+    let labels: Vec<&str> = output.source.split(',').map(venue_label).collect();
     labels.join(" and ")
 }
 
@@ -487,6 +489,10 @@ fn costs_text(run: &Run) -> String {
         if !pct.is_zero() {
             parts.push(format!("{name} {pct}%"));
         }
+    }
+    if let Some(new) = c.exchange_change {
+        let day = local_date(&run.ids[0], new.from_ns).format("%-d %B %Y");
+        parts.push(format!("exchange charge {}% from {day} on", new.pct));
     }
     if !c.dp_per_sell.is_zero() {
         parts.push(format!("depository charge {} a sale", c.dp_per_sell));
@@ -533,8 +539,8 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
             format!(
                 "{} {} bars from {}, saved in the local vault{}",
                 group_thousands(&output.bars.to_string()),
-                if run.is_daily() { "daily" } else { "1-minute" },
-                source(run),
+                run.frame.adjective(),
+                source(output, run),
                 if output.unofficial_closes.is_empty() {
                     ""
                 } else {
@@ -573,7 +579,8 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
         ),
         (
             "Short selling",
-            if run.config.allow_short { "on" } else { "off" }.into(),
+            report::short_text(output)
+                .map_or("off".into(), |text| format!("on, borrowing cost {text}")),
         ),
         ("Version", format!("StockWise {VERSION}")),
     ];
@@ -602,7 +609,7 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
     } else {
         format!(
             "Prices are free data from {}. They can be wrong, late or incomplete.",
-            source(run)
+            source(output, run)
         )
     }];
     items.extend(
@@ -611,6 +618,7 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
             .iter()
             .map(|m| format!("This test has {}.", m.text())),
     );
+    items.extend(output.instead.iter().map(|one| one.text() + "."));
     items.extend(output.unofficial_closes.iter().map(|bar| {
         let text = unofficial_text(bar);
         text[..1].to_uppercase() + &text[1..] + "."
@@ -764,11 +772,16 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
         legend(&names(|l| -l.drawdown_pct)),
         chart("Percent below the previous high", &falls)
     );
-    if run.is_daily() {
+    if run.by_date() {
         let _ = writeln!(
             out,
-            "<section><h2>Return by year</h2>{}<p class=\"soft\">The first and last year can be partial.</p></section>",
-            years_table(&lines, start, run)
+            "<section><h2>Return by year</h2>{}<p class=\"soft\">The first and last year can be partial.{}</p></section>",
+            years_table(&lines, start, run),
+            if run.frame == TimeFrame::W1 {
+                " A year ends with the last week that closed in it."
+            } else {
+                ""
+            }
         );
     }
     let _ = write!(
