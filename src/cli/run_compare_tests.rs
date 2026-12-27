@@ -491,3 +491,22 @@ fn a_run_with_other_charges_than_the_settings_have_now_says_so() {
         assert!(note.is_none_or(|n| n.contains("`charges`")));
     }
 }
+
+/// Whether the volume limited an order is asked of the start that sent it, also after a split gave it a later time.
+#[test]
+fn an_order_belongs_to_the_start_before_it() {
+    let mut old = settings("sma-cross", MONDAY, None);
+    old.by_volume = false;
+    let new = settings("sma-cross", MONDAY + 5 * DAY, None);
+    let starts = [past(old, Vec::new()), past(new, Vec::new())];
+    let limited = |time: i64| {
+        let start = started_by(&starts, &format!("run-{time}-sma-cross-3"));
+        start.map(|p| p.settings.by_volume)
+    };
+    assert_eq!(limited(MONDAY), Some(false));
+    assert_eq!(limited(MONDAY + 2 * DAY), Some(false));
+    assert_eq!(limited(MONDAY + 5 * DAY), Some(true));
+    assert_eq!(limited(MONDAY + 7 * DAY), Some(true));
+    assert_eq!(limited(MONDAY - 1), None);
+    assert!(started_by(&starts, "tui-5-1").is_none());
+}

@@ -42,8 +42,8 @@ packaging/            installers and package recipes
 2. The vault stores bars and recorded quotes.
 3. The engine passes events to a strategy, which returns order intents.
 4. The risk gate accepts or refuses each intent.
-5. A replay or paper backplane fills it. They share one set of rules for orders; only replay also
-   looks at volume. `order confirm` instead sends an order that a person confirmed to an Alpaca
+5. A replay or paper backplane fills it. They share one set of rules for orders, also for how much of the
+   volume a strategy gets. `order confirm` instead sends an order that a person confirmed to an Alpaca
    practice account, through the live backplane.
 
 ## Rules that hold everywhere

@@ -750,6 +750,8 @@ impl PaperBackplane {
                     Some(new) => {
                         waiting.order = new.clone();
                         waiting.eligible_ns = waiting.eligible_ns.max(split.ex_ns);
+                        let size = waiting.cost_model.size.take();
+                        waiting.cost_model.size = size.and_then(|size| size.after_split(ratio));
                         update_waiting(conn, waiting)?;
                     }
                     None => {

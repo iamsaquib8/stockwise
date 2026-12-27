@@ -1429,20 +1429,21 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
         }
         OutputFormat::Csv => {
             println!(
-                "side,symbol,qty,limit,estimated_notional,status,dry_run,cost_model,currency,fill_price,slippage,fees,exit_fees,breakeven_price"
+                "side,symbol,qty,limit,estimated_notional,status,dry_run,cost_model,currency,fill_price,slippage,fees,exit_fees,breakeven_price,size_cost"
             );
             let costs = preview.costs.as_ref().map_or_else(
-                || ",,,,,,".to_string(),
+                || ",,,,,,,".to_string(),
                 |c| {
                     format!(
-                        "{},{},{},{},{},{},{}",
+                        "{},{},{},{},{},{},{},{}",
                         csv_escape(&c.model),
                         c.currency.code(),
                         c.fill_price,
                         c.slippage,
                         c.fees,
                         c.exit_fees,
-                        c.breakeven_price.map(|p| p.to_string()).unwrap_or_default()
+                        c.breakeven_price.map(|p| p.to_string()).unwrap_or_default(),
+                        c.size_cost.map(|c| c.to_string()).unwrap_or_default()
                     )
                 },
             );
@@ -1489,7 +1490,14 @@ fn format_costs(side: &str, c: &CostEstimate) -> String {
     };
     let mut out = format!("  {fill} : {} {ccy}\n", c.fill_price);
     if !c.slippage.is_zero() {
-        out.push_str(&format!("  Slippage      : {} {ccy}\n", c.slippage));
+        let size = match c.size_cost {
+            Some(size) => format!(
+                "{} of it for the size of the order",
+                size.round_dp(4).normalize()
+            ),
+            None => "the size of the order was not checked".into(),
+        };
+        out.push_str(&format!("  Slippage      : {} {ccy}, {size}\n", c.slippage));
     }
     out.push_str(&format!(
         "  Charges       : {} {ccy} ({})\n",
