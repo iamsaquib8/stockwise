@@ -80,7 +80,8 @@ Effort: S under a day, M a few days, L a week or more.
   your computer can open it
 - ✅ An MCP server with 16 tools for AI apps: paper orders only. An app can test baskets
   ([#512](https://github.com/iamsaquib8/stockwise/issues/512)), compare several strategies in one backtest, with all of them
-  counted in the luck checks, and see how far a paper run has drifted from its backtest
+  counted in the luck checks, and see how far a paper run has drifted from its
+  backtest, trade by trade
 - ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
   ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
 - ✅ `--json` and `--csv` on the commands, with coded errors
