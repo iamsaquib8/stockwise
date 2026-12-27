@@ -1030,7 +1030,7 @@ pub(super) fn desk_state(
     Ok(state)
 }
 
-/// Launch the 16-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
+/// Launch the 17-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
 ///
 /// `config` is the `--config` file, which is read again for each order.
 pub async fn run_mcp(
@@ -1039,6 +1039,7 @@ pub async fn run_mcp(
     watch: &[String],
     transport: &str,
     port: Option<u16>,
+    read_only: bool,
 ) -> Result<()> {
     let (settings, file) = (cfg.clone(), config.map(std::path::Path::to_path_buf));
     let compare = move |asked| -> stockwise_mcp::Compared {
@@ -1058,6 +1059,9 @@ pub async fn run_mcp(
         });
     if cfg.practice_orders.alpaca && transport == "stdio" {
         server = server.staging();
+    }
+    if read_only {
+        server = server.reading_only();
     }
     match transport {
         "stdio" => stockwise_mcp::serve_stdio(server).await,

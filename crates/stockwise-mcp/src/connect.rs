@@ -44,6 +44,9 @@ pub const CLIENT_IDS: &[&str] = &[
     "continue",
 ];
 
+/// The option of `stockwise mcp` and `stockwise connect` for an app that only reads.
+const READ_ONLY: &str = "--read-only";
+
 /// Configuration file format expected by an AI host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -545,6 +548,30 @@ pub fn merge_toml(text: &str, command: &str, args: &[&str], remove: bool) -> Res
     Ok(out)
 }
 
+/// Whether the settings of an AI host start StockWise for reading only. Settings that cannot be read say no.
+fn reads_only(text: &str, format: Format) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let (key, settings) = match format {
+        Format::CodexToml => ("mcp_servers", toml::from_str(text).ok()),
+        _ => (servers_key(format), serde_json::from_str(text).ok()),
+    };
+    let entry = settings
+        .as_ref()
+        .and_then(|settings: &Value| settings.get(key)?.get("stockwise"));
+    // OpenCode has the program and its arguments in one list.
+    ["args", "command"].iter().any(|list| {
+        let words = entry.and_then(|entry| entry.get(list)?.as_array());
+        words.is_some_and(|words| words.iter().any(|word| word == READ_ONLY))
+    })
+}
+
+/// The settings file in which Claude Code keeps what `claude mcp add --scope user` adds.
+fn claude_code_settings(client: &Client) -> Option<PathBuf> {
+    let home = || client.marker.as_deref()?.parent().map(Path::to_path_buf);
+    let folder = abs_env_dir("CLAUDE_CONFIG_DIR").or_else(home)?;
+    Some(folder.join(".claude.json"))
+}
+
 fn write_file_atomic(target: &Path, content: &str) -> Result<()> {
     use std::io::Write;
     let parent = target
@@ -643,17 +670,22 @@ fn add_to_claude_code(command: &str, args: &[&str]) -> Result<()> {
 /// `config` is the settings file the server is to read. An AI host starts the server in a folder of
 /// its own, where it would not find one next to the user's project. `data_dir` is the one folder for
 /// everything, if the user has set one: the host does not pass on the environment of the user's shell.
+/// With `read_only` the server offers no tool that changes the paper account or prepares an order.
 pub fn register_client(
     client: &Client,
     bin_path: &Path,
     config: Option<&Path>,
     data_dir: Option<&Path>,
+    read_only: bool,
 ) -> Result<ConnectReport> {
     let command = bin_path
         .to_str()
         .with_context(|| format!("binary path is not valid UTF-8: {}", bin_path.display()))?
         .to_string();
     let mut args = vec!["mcp"];
+    if read_only {
+        args.push(READ_ONLY);
+    }
     if let Some(config) = config {
         let path = config
             .to_str()
@@ -683,6 +715,18 @@ pub fn register_client(
         " (no settings file found, so it uses the default risk limits)"
     };
 
+    // Somebody who connects again, for example after an update, may have forgotten the option.
+    let all_tools_again = |earlier: &str| {
+        if read_only || !reads_only(earlier, client.format) {
+            return String::new();
+        }
+        format!(
+            ". Until now this app could only read. From now on it can change your paper account. To let it only read \
+             again, run `stockwise connect {} {READ_ONLY}`",
+            client.id
+        )
+    };
+
     if client.format == Format::Manual {
         return Ok(ConnectReport {
             client: client.id.to_string(),
@@ -695,6 +739,9 @@ pub fn register_client(
     }
 
     if client.format == Format::ClaudeCli {
+        let earlier = claude_code_settings(client)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
         add_to_claude_code(&command, &args)?;
         let skill_path = client.skills.as_deref().map(write_skill).transpose()?;
         return Ok(ConnectReport {
@@ -703,7 +750,10 @@ pub fn register_client(
             config_path: None,
             backup_path: None,
             skill_path,
-            detail: format!("registered via `claude mcp add`: {shown}{settings}"),
+            detail: format!(
+                "registered via `claude mcp add`: {shown}{settings}{}",
+                all_tools_again(&earlier)
+            ),
         });
     }
 
@@ -766,7 +816,10 @@ pub fn register_client(
         config_path: Some(cfg_path),
         backup_path,
         skill_path,
-        detail: format!("registered `{shown}`{settings}"),
+        detail: format!(
+            "registered `{shown}`{settings}{}",
+            all_tools_again(&existing)
+        ),
     })
 }
 
@@ -912,7 +965,7 @@ mod tests {
 
         for id in ["claude-desktop", "cursor", "antigravity"] {
             let c = list.iter().find(|c| c.id == id).unwrap();
-            let report = register_client(c, bin, None, None).unwrap();
+            let report = register_client(c, bin, None, None, false).unwrap();
             assert_eq!(report.client, id);
             assert_eq!(report.status, "connected");
             let cfg_path = report.config_path.expect("config path");
@@ -942,7 +995,7 @@ mod tests {
             "model = \"o4\"\n\n[mcp_servers.github]\ncommand = \"gh\"\n",
         )
         .unwrap();
-        let report = register_client(codex, bin, None, None).unwrap();
+        let report = register_client(codex, bin, None, None, false).unwrap();
         assert_eq!(report.status, "connected");
         assert!(report.backup_path.expect("backup path").exists());
         let text = std::fs::read_to_string(codex_path).unwrap();
@@ -954,16 +1007,48 @@ mod tests {
         );
 
         // Idempotent second run produces no duplicate table.
-        let second = register_client(codex, bin, None, None).unwrap();
+        let second = register_client(codex, bin, None, None, false).unwrap();
         assert_eq!(second.backup_path, None);
         let text2 = std::fs::read_to_string(codex_path).unwrap();
         assert_eq!(text2, text);
 
+        // For reading only, and back.
+        for (read_only, wanted) in [(true, vec!["mcp", "--read-only"]), (false, vec!["mcp"])] {
+            register_client(codex, bin, None, None, read_only).unwrap();
+            let text = std::fs::read_to_string(codex_path).unwrap();
+            let parsed: toml::Table = toml::from_str(&text).unwrap();
+            let args = parsed["mcp_servers"]["stockwise"]["args"].as_array();
+            let args: Vec<&str> = args.unwrap().iter().filter_map(|a| a.as_str()).collect();
+            assert_eq!(args, wanted);
+        }
+
         // Manual host prints snippet.
         let goose = list.iter().find(|c| c.id == "goose").unwrap();
-        let goose_report = register_client(goose, bin, None, None).unwrap();
+        let goose_report = register_client(goose, bin, None, None, false).unwrap();
         assert_eq!(goose_report.status, "manual");
         assert!(goose_report.detail.contains("/usr/local/bin/stockwise mcp"));
+    }
+
+    #[test]
+    fn connecting_without_the_option_says_that_the_app_can_do_more_again() {
+        let home = TempHome::new("again");
+        let bin = Path::new("/usr/local/bin/stockwise");
+        let list = clients_with_overrides(&home.0, None, None, None);
+        let by_file = list
+            .iter()
+            .filter(|c| !matches!(c.format, Format::Manual | Format::ClaudeCli));
+        for client in by_file {
+            let connect = |read_only| {
+                let report = register_client(client, bin, None, None, read_only).unwrap();
+                report.detail.contains("Until now this app could only read")
+                    && report
+                        .detail
+                        .contains(&format!("`stockwise connect {} --read-only`", client.id))
+            };
+            // New, for reading only, the same again, everything, and the same again.
+            let said = [false, true, true, false, false].map(connect);
+            assert_eq!(said, [false, false, false, true, false], "{}", client.id);
+        }
     }
 
     #[cfg(unix)]
@@ -980,7 +1065,7 @@ mod tests {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real, link).unwrap();
 
-        let report = register_client(ag, bin, None, None).unwrap();
+        let report = register_client(ag, bin, None, None, false).unwrap();
         assert_eq!(report.status, "connected");
         assert!(
             std::fs::symlink_metadata(link)
