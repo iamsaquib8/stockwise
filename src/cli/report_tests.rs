@@ -78,6 +78,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         missing_days: Vec::new(),
         bars: events.len(),
         unofficial_closes: Vec::new(),
+        instead: Vec::new(),
         cpcv: run_cpcv(&spec, &[], &events, &config).ok(),
         tested_before: None,
         result,
@@ -569,16 +570,30 @@ fn each_source_of_a_basket_is_named_once() {
         .1
         .args
         .query;
-    assert_eq!(source_name(&query, &ids(&["AAPL", "NVDA"])), "yahoo");
+    assert_eq!(source_name(&query, &ids(&["AAPL", "NVDA"]), &[]), "yahoo");
     assert_eq!(
-        source_name(&query, &ids(&["BTC-USD", "BINANCE:ETHUSDT", "ETH-USD"])),
+        source_name(
+            &query,
+            &ids(&["BTC-USD", "BINANCE:ETHUSDT", "ETH-USD"]),
+            &[]
+        ),
         "coinbase,binance"
     );
     query.source = Some(crate::cli::bhavcopy::Source::Nse);
-    assert_eq!(source_name(&query, &ids(&["INFY.NS"])), "nse");
+    assert_eq!(source_name(&query, &ids(&["INFY.NS"]), &[]), "nse");
     query.source = None;
+    let instead = [Instead {
+        symbol: "AUTO:NVDA".into(),
+        source: "massive".into(),
+        instead_of: "yahoo".into(),
+        reason: String::new(),
+        last_day: String::new(),
+        starts: None,
+    }];
+    let both = ids(&["AAPL", "NVDA"]);
+    assert_eq!(source_name(&query, &both, &instead), "yahoo,massive");
     query.own = true;
-    assert_eq!(source_name(&query, &ids(&["AAPL"])), "own");
+    assert_eq!(source_name(&query, &ids(&["AAPL"]), &[]), "own");
 }
 
 #[test]
@@ -702,6 +717,23 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
         assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
     assert_eq!(kept.note, None);
+
+    // One with prices of Massive neither replaces it nor makes a file.
+    let mut other = output.clone();
+    other.instead = vec![Instead {
+        symbol: "AUTO:AAPL".into(),
+        source: "massive".into(),
+        instead_of: "yahoo".into(),
+        reason: String::new(),
+        last_day: String::new(),
+        starts: None,
+    }];
+    save(&path, &other, &run, 6);
+    assert_eq!(read(&path).unwrap().tested_at, 5);
+    let fresh = folder.join("fresh.json");
+    save(&fresh, &other, &run, 6);
+    assert!(!fresh.exists());
+
     let missing = |symbol: &str| MissingDays {
         symbol: symbol.into(),
         days: vec!["2026-12-14".into()],
@@ -731,6 +763,24 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     std::fs::create_dir(&path).unwrap();
     save(&path, &output, &run, 6);
     assert_eq!(read(&path), None);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_test_with_prices_of_massive_is_listed_without_results() {
+    let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let folder = std::env::temp_dir().join(format!("sw-listed-{}", std::process::id()));
+    let log = stockwise_engine::TestLog::beside(&folder.join("paper.db"));
+    let (specs, outputs) = ([run.spec.clone()], [output]);
+    for (now, kept) in [(1, true), (2, false)] {
+        let before =
+            crate::cli::tested::note(&log, &specs, &outputs, &[kept], &run, (0, 16.0), now);
+        assert!(before.is_some());
+    }
+    let saved = log.read().unwrap().entries;
+    let has: Vec<_> = saved.iter().map(|e| e.results.is_some()).collect();
+    assert_eq!(has, [true, false]);
+    assert_eq!(saved[0].settings_hash, saved[1].settings_hash);
     let _ = std::fs::remove_dir_all(&folder);
 }
 

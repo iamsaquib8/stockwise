@@ -1425,6 +1425,8 @@ fn tool_list_strategies() -> Value {
                 "atr_stop_mult": "f64, sell this many ATRs below the highest close since entry",
                 "atr_period": "usize (atr_stop_mult, default 14)",
                 "exit_after_bars": "usize, sell after the shares were held for this many bars (> 0, not for rebalance)",
+                "side": "\"long\" (default), or \"short\" to sell borrowed shares first and buy them back later. In backtests only, not for rebalance, not for Indian shares. Signals and stops are turned around; for rules, entry says when to sell short and exit when to buy back",
+                "borrow_rate": "string, what borrowing the shares costs in a year, such as \"3%\" (required with side = \"short\"; ask the user for the rate of their broker)",
                 "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
                 "of SYMBOL": "in a condition or rank_by, looks at another symbol that is not traded, such as \"close of ^NSEI > sma(200) of ^NSEI\"; its bar counts once it has ended",
                 "every, drift": "when to rebalance: \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
@@ -1560,7 +1562,8 @@ fn load_strategies(
             let refused = saying(format!("cannot use `size` {size} for `{strategy}`"));
             spec = spec.with_size(size).map_err(refused)?;
         }
-        spec = spec.with_symbols(ids);
+        spec = spec.with_symbols(ids).for_backtest();
+        spec.check_symbols().map_err(failed())?;
         if let Some(limits) = limits {
             spec.check_limits(limits).map_err(failed())?;
         }
@@ -2005,6 +2008,9 @@ fn test_strategy(
         events,
         cfg,
     } = *ground;
+    let cfg = &spec
+        .config(cfg)
+        .map_err(saying(format!("failed to resolve strategy `{name}`")))?;
     let mut strategy = spec
         .build_warm(earlier, cfg.initial_cash)
         .map_err(saying(format!("failed to resolve strategy `{name}`")))?;
@@ -2085,6 +2091,7 @@ impl Tested {
             "open_orders": result.open_orders,
             "fill_model": result.fill_model,
             "volume": result.volume,
+            "short": result.short,
             "volume_unfilled_pct": result.volume.unfilled_pct().map(|pct| pct.round_dp(4).to_string()),
             "walkforward": walkforward,
             "monte_carlo": monte_carlo,

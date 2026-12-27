@@ -11,6 +11,7 @@ use stockwise_engine::{
     FillModel, FillTiming, ONLY_THIS_LOG, SavedTests, TestEntry, TestLog, TestResults, TestedAs,
     TestedBefore, TomlStrategySpec, different, share, tested_before,
 };
+use stockwise_venues::backup::NOT_KEPT;
 
 /// How many tests the text shows without `--all`.
 const SHOWN: usize = 20;
@@ -35,12 +36,13 @@ pub(super) fn log() -> TestLog {
 }
 
 /// Note the finished tests `outputs` of `specs` in `log`, and count the earlier ones. The first `cold`
-/// periods are left out of the Sharpe ratios. A backtest must not fail because of this, so a problem is
-/// a warning.
+/// periods are left out of the Sharpe ratios. Where `kept` is false, the line has no results. A backtest
+/// must not fail because of this, so a problem is a warning.
 pub(super) fn note(
     log: &TestLog,
     specs: &[TomlStrategySpec],
     outputs: &[BacktestOutput],
+    kept: &[bool],
     run: &Run,
     (cold, yearly): (usize, f64),
     now: i64,
@@ -49,7 +51,8 @@ pub(super) fn note(
         .iter()
         .zip(outputs)
         .zip(run.args.strategies())
-        .map(|((spec, output), typed)| {
+        .zip(kept)
+        .map(|(((spec, output), typed), kept)| {
             let tested = TestedAs {
                 at: now,
                 by: "cli",
@@ -59,13 +62,13 @@ pub(super) fn note(
                 source: &output.source,
                 command: run.command_for(typed.trim().into()),
             };
-            TestEntry::new(
-                spec,
-                &output.result,
-                &output.assessment,
-                &run.config,
-                tested,
-            )
+            let (result, assessment) = (&output.result, &output.assessment);
+            let entry = TestEntry::new(spec, result, assessment, &run.config, tested);
+            if *kept {
+                entry
+            } else {
+                entry.without_results()
+            }
         })
         .collect();
     let returns: Vec<Vec<f64>> = outputs
@@ -82,6 +85,9 @@ pub(super) fn note(
         .read()
         .map(|saved| tested_before(&saved.entries, &tests, &returns, yearly));
     let added = counted.and_then(|before| log.add(&tests).map(|()| before));
+    if added.is_ok() && kept.contains(&false) {
+        eprintln!("note: `stockwise tested` lists this backtest without its results, {NOT_KEPT}");
+    }
     added
         .map_err(|err| {
             let path = log.path().display();
@@ -196,7 +202,7 @@ fn block(test: &TestEntry) -> String {
 
 fn result_text(results: Option<TestResults>) -> String {
     let Some(results) = results else {
-        return "not saved, because of where its prices are from. It counts as a try".into();
+        return format!("not saved, {NOT_KEPT}. It counts as a try");
     };
     let hold = results.hold_pct;
     let hold = hold.map_or(String::new(), |pct| format!(", buy and hold {pct:.2}%"));

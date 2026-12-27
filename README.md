@@ -93,7 +93,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 
 - It does not trade with real money. The only orders it can send to a broker go to an Alpaca practice account, and you confirm each one in a terminal.
 - The broker connectors are unverified. That includes the one for the Alpaca practice account.
-- Backtests do not sell short.
+- Backtests can [sell short](docs/backtesting.md#selling-short). `run` cannot.
 - The free price feeds can be late, wrong or unavailable. When one fails, `watch` shows the last price it saw with its age, and orders are refused.
 - The full list is under [current limits](docs/backtesting.md#current-limits). Plans are in the [roadmap](ROADMAP.md).
 

@@ -117,6 +117,11 @@ than the plain backtest alone. Use an earlier `from` for more history.
   has the default limit of 10% and the cost that grows with the size of the order.
   A paper order placed by hand has that cost too when it is a market order and the
   volume is known, and the volume does not limit it.
+- `side = "short"` in a strategy file sells short, in backtests only, and needs
+  `borrow_rate`, the cost of borrowing for a year. Do not make a rate up: ask the
+  user for the one of their broker. Indian shares are refused. `short` in the JSON
+  has the cost and the forced purchases; name both when you report a result. Say
+  that a short sale can lose more than the account has.
 - Dividends are paid as cash on the ex-date to the shares held over the close
   before, in full and not reinvested; buy and hold gets the same. `dividends` in
   the JSON says how much they added or that none were available: say which when

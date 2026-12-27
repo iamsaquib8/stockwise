@@ -3,6 +3,7 @@
 
 use crate::error::EngineError;
 use crate::indicators::AtrState;
+use crate::short::Direction;
 use crate::strategies::event_high_low_close;
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext};
 use rust_decimal::Decimal;
@@ -11,16 +12,17 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
-    Bar, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, OrderType, Qty, Side, TimeInForce,
+    Bar, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, OrderType, Qty, TimeInForce,
 };
 
 /// ATR stop distance as `(multiple, period)`.
 pub type AtrStop = (f64, usize);
 
-/// Highest close since entry, and the stop price it has earned so far.
+/// The best close since entry, and the stop price it has earned so far.
 #[derive(Debug, Clone, Copy)]
 struct Trail {
-    highest: Decimal,
+    /// The highest close of a long position, the lowest of a short one.
+    best: Decimal,
     stop: Option<Decimal>,
 }
 
@@ -44,12 +46,15 @@ struct ExitState {
 /// - When the stop fires, the inner strategy's new orders for that instrument in that event are
 ///   dropped, so there is one exit and no instant re-buy. From the next event on it may buy again;
 ///   there is no cool-down, and the new position gets a fresh stop.
-/// - Short positions are left untouched.
+/// - Short positions are left untouched, unless [`Self::with_direction`] says that the strategy sells short.
+///   Then all of this is turned around: the stop is above the lowest close, only ever moves down, and buys
+///   back when a close is above it. Long positions are then left untouched.
 pub struct TrailingStopStrategy {
     inner: Box<dyn Strategy>,
     trailing_pct: Option<Decimal>,
     atr: Option<AtrStop>,
     exit_after: Option<usize>,
+    direction: Direction,
     seq: u64,
     states: BTreeMap<InstrumentId, ExitState>,
 }
@@ -68,6 +73,7 @@ impl TrailingStopStrategy {
             trailing_pct,
             atr,
             exit_after: None,
+            direction: Direction::Long,
             seq: 0,
             states: BTreeMap::new(),
         }
@@ -82,28 +88,43 @@ impl TrailingStopStrategy {
         self
     }
 
-    /// Move `inst`'s trail up for `close`, starting it if needed, and return the current stop.
+    /// Watch the positions of a strategy that trades this way, and no others.
+    #[must_use]
+    pub const fn with_direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// Move `inst`'s trail along for `close`, starting it if needed, and return the current stop.
     fn advance(&mut self, inst: &InstrumentId, close: Decimal) -> Option<Decimal> {
+        let direction = self.direction;
+        // Of two prices the one that is better for the position, which is also the tighter stop.
+        let better = |a: Decimal, b: Decimal| match direction {
+            Direction::Long => a.max(b),
+            Direction::Short => a.min(b),
+        };
         let state = self.states.entry(inst.clone()).or_default();
-        let highest = state.trail.map_or(close, |t| t.highest.max(close));
+        let best = state.trail.map_or(close, |t| better(t.best, close));
+        let away = |distance: Decimal| match direction {
+            Direction::Long => best.checked_sub(distance),
+            Direction::Short => best.checked_add(distance),
+        };
         let pct_stop = self
             .trailing_pct
-            .map(|pct| highest * (Decimal::ONE - pct / Decimal::ONE_HUNDRED));
-        let atr_stop = self.atr.and_then(|(mult, _)| {
-            let distance = Decimal::from_f64(mult * state.atr.as_ref()?.value()?)?;
-            highest.checked_sub(distance)
-        });
-        let stop = state.trail.and_then(|t| t.stop).max(pct_stop).max(atr_stop);
-        state.trail = Some(Trail { highest, stop });
+            .and_then(|pct| away(best * (pct / Decimal::ONE_HUNDRED)));
+        let atr_stop = self
+            .atr
+            .and_then(|(mult, _)| away(Decimal::from_f64(mult * state.atr.as_ref()?.value()?)?));
+        let earned = state.trail.and_then(|t| t.stop);
+        let stops = [earned, pct_stop, atr_stop].into_iter().flatten();
+        let stop = stops.reduce(better);
+        state.trail = Some(Trail { best, stop });
         stop
     }
-}
 
-fn long_qty(ctx: &StrategyContext<'_>, inst: &InstrumentId) -> Option<Decimal> {
-    ctx.ledger
-        .position(inst)
-        .map(|p| p.net_qty())
-        .filter(|q| *q > Decimal::ZERO)
+    fn held(&self, ctx: &StrategyContext<'_>, inst: &InstrumentId) -> Option<Decimal> {
+        Some(self.direction.held(ctx, inst)).filter(|held| *held > Decimal::ZERO)
+    }
 }
 
 impl Strategy for TrailingStopStrategy {
@@ -121,6 +142,7 @@ impl Strategy for TrailingStopStrategy {
             return intents;
         };
         let inst = env.payload.instrument();
+        let held = self.held(ctx, inst);
         let state = self.states.entry(inst.clone()).or_default();
         if let Some((_, period)) = self.atr
             && let (Some(h), Some(l), Some(c)) = (high.to_f64(), low.to_f64(), close.to_f64())
@@ -131,13 +153,18 @@ impl Strategy for TrailingStopStrategy {
                 .update(h, l, c);
         }
 
-        let Some(qty) = long_qty(ctx, inst) else {
+        let Some(qty) = held else {
             (state.trail, state.held_bars) = (None, 0);
             return intents;
         };
         state.held_bars = state.held_bars.saturating_add(1);
         let too_long = self.exit_after.is_some_and(|bars| state.held_bars >= bars);
-        let stopped = self.advance(inst, close).is_some_and(|stop| close < stop);
+        let stopped = self
+            .advance(inst, close)
+            .is_some_and(|stop| match self.direction {
+                Direction::Long => close < stop,
+                Direction::Short => close > stop,
+            });
         if !stopped && !too_long {
             return intents;
         }
@@ -151,7 +178,7 @@ impl Strategy for TrailingStopStrategy {
         intents.push(OrderIntent::Submit {
             client_order_id: format!("{}-stop-{}", self.inner.name(), self.seq),
             instrument: inst.clone(),
-            side: Side::Sell,
+            side: self.direction.exit(),
             qty: Qty::new(qty),
             order_type: OrderType::Market,
             tif: TimeInForce::Ioc,
@@ -162,7 +189,7 @@ impl Strategy for TrailingStopStrategy {
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
         // Start the trail on the entry event itself, so its close counts towards the highest.
         if let ExecutionEvent::Filled(fill) = &env.payload
-            && long_qty(ctx, &fill.instrument).is_some()
+            && self.held(ctx, &fill.instrument).is_some()
             && let Some(close) = ctx.last_price(&fill.instrument)
         {
             self.advance(&fill.instrument, close.as_decimal());
@@ -210,7 +237,7 @@ mod tests {
     use crate::toml_strategy::parse_toml_strategy;
     use rust_decimal_macros::dec;
     use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
-    use stockwise_types::{Currency, Fill, Money, Price, RiskLimits};
+    use stockwise_types::{Currency, Fill, Money, Price, RiskLimits, Side};
 
     fn px(v: Decimal) -> Price {
         Price::try_new(v).unwrap()
@@ -271,9 +298,9 @@ mod tests {
             ctx: &StrategyContext<'_>,
         ) -> Vec<OrderIntent> {
             let inst = env.payload.instrument();
-            match long_qty(ctx, inst) {
-                Some(_) => Vec::new(),
-                None => vec![order(inst, Side::Buy, dec!(1))],
+            match Direction::Long.held(ctx, inst) > Decimal::ZERO {
+                true => Vec::new(),
+                false => vec![order(inst, Side::Buy, dec!(1))],
             }
         }
     }

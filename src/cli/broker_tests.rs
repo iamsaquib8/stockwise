@@ -350,6 +350,8 @@ fn files_with(folder: &std::path::Path, text: &str) -> Vec<std::path::PathBuf> {
 async fn holdings_of_the_broker_are_not_saved_or_added_to_the_users_own() {
     let held = held().await;
     assert!(held.table(&Utc).contains("ZZTEST"));
+    // The folder that every command of this test program saves in. Only there could they turn up, so this
+    // test cannot have one of its own.
     let folder = crate::cli::paper::db_path();
     assert_eq!(
         files_with(folder.parent().unwrap(), "ZZTEST"),

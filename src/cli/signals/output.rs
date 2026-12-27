@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use stockwise_engine::benchmark::{Benchmark, index_name, timing_sentence};
 use stockwise_engine::{Answer, MIN_TRADES, Saved, ShareSignal, StrategyKind, TomlStrategySpec};
 use stockwise_types::{Bar, Side};
+use stockwise_venues::Instead;
 
 /// Widest line. The fixed sentences are up to this long.
 const WIDTH: usize = 90;
@@ -184,6 +185,9 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     let mut out = wrapped(&start(signal.answer.word()), &headline(signal));
     let rule = format!("{}, on daily prices up to {last}", rule(spec));
     out.push_str(&line("Rule", &rule));
+    if let Some(instead) = &row.instead {
+        out.push_str(&line("Prices", &instead.text()));
+    }
     if row.unofficial {
         out.push_str(&line("Close", UNOFFICIAL));
     }
@@ -510,6 +514,9 @@ fn notes(answered: &[(&Row, &ShareSignal)]) -> String {
     };
     let mut out = named(&|row, _| row.unofficial, &format!("close {UNOFFICIAL}"));
     out.push_str(&named(&open_is_gone, OPENED));
+    for instead in answered.iter().filter_map(|(row, _)| row.instead.as_ref()) {
+        out.push_str(&wrapped("  ", &instead.text()));
+    }
     for (row, signal) in answered {
         let warnings = warnings(signal);
         if !warnings.is_empty() {
@@ -538,7 +545,7 @@ pub(super) fn json(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Value
 
 /// The keys of a share in JSON, which are the columns in CSV. Without an answer only the first three
 /// have a value, the share is not counted, and there are no warnings.
-fn fields(row: &Row) -> [(&'static str, Value); 23] {
+fn fields(row: &Row) -> [(&'static str, Value); 25] {
     let tested = row.tested();
     let signal = tested.ok();
     let of = |value: &dyn Fn(&ShareSignal) -> Value| signal.map_or(Value::Null, value);
@@ -608,6 +615,11 @@ fn fields(row: &Row) -> [(&'static str, Value); 23] {
         ),
         ("saved_signal", json!(in_log)),
         ("not_saved", json!(not_saved)),
+        ("source", of(&|_| json!(row.source()))),
+        (
+            "source_note",
+            of(&|_| json!(row.instead.as_ref().map(Instead::text))),
+        ),
     ]
 }
 

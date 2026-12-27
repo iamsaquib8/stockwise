@@ -40,6 +40,8 @@ mod run_days;
 mod run_log;
 mod run_status;
 pub mod runtime;
+#[cfg(test)]
+mod second_source_tests;
 mod signals;
 #[cfg(test)]
 mod stable_tests;
@@ -77,7 +79,7 @@ pub struct VenueDescriptor {
 }
 
 /// Planned open retail venues reported by `stockwise venue ls`.
-/// Includes 10 authenticated exchange/broker venues plus `keyless_quotes`.
+/// The exchanges and brokers, `keyless_quotes`, and a second source of prices.
 pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "binance",
@@ -132,6 +134,11 @@ pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "openalgo",
         market: "in",
+        auth_required: true,
+    },
+    VenueDescriptor {
+        id: "massive",
+        market: "us",
         auth_required: true,
     },
 ];
@@ -1888,6 +1895,7 @@ mod tests {
                 "dhan",
                 "fyers",
                 "openalgo",
+                "massive",
             ]
         );
         let binance = statuses.iter().find(|v| v.id == "binance").unwrap();

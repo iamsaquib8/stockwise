@@ -305,3 +305,41 @@ fn the_log_can_be_turned_off_forgotten_and_missing() {
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["result"], new["result"]);
 }
+
+/// Selling short is another choice than buying, and so is another borrowing rate.
+#[test]
+fn a_strategy_that_sells_short_is_another_setting_and_can_be_repeated() {
+    let home = Home::new("short");
+    let rules = |more: &str| {
+        let text =
+            format!("name = 'own'\nkind = 'sma_cross'\nsize = '20%'\nfast = 5\nslow = 40\n{more}");
+        std::fs::write(home.0.join("own.toml"), text).unwrap();
+        home.backtest(YEAR, "AAPL", &["own.toml"])
+    };
+    let before = |made: &Value| made["tested_before"]["settings"].as_u64().unwrap();
+    assert_eq!(before(&rules("")), 0);
+    let short = rules("side = 'short'\nborrow_rate = '3%'\n");
+    assert_eq!(before(&short), 1);
+    assert_eq!(short["result"]["fills"][0]["side"], "Sell");
+    // The same again, and the first one, are no new settings.
+    assert_eq!(before(&rules("side = 'short'\nborrow_rate = '3%'\n")), 1);
+    assert_eq!(before(&rules("side = 'short'\nborrow_rate = '9%'\n")), 2);
+    assert_eq!(before(&rules("side = 'long'\n")), 2);
+
+    let list = home.tested(&[]);
+    assert_eq!(list["different_settings"], 3, "{list:#}");
+    let settings = |n: usize| list["tests"][n]["settings"].as_str().unwrap();
+    assert_eq!(settings(0), "sma_cross fast=5 slow=40");
+    assert!(
+        settings(1).contains("short") && settings(1).contains('9'),
+        "{}",
+        settings(1)
+    );
+    // Its file has the last settings, so it is put back for the command.
+    let again = rules("side = 'short'\nborrow_rate = '3%'\n");
+    let command = list["tests"][3]["command"].as_str().unwrap();
+    let words: Vec<&str> = command.split(' ').skip(1).collect();
+    let words = [&["--json"], &words[..]].concat();
+    let repeated: Value = serde_json::from_str(&home.run(&words)).unwrap();
+    assert_eq!(repeated["result"], again["result"], "{command}");
+}
