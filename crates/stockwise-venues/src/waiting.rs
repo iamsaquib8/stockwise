@@ -649,6 +649,22 @@ pub fn strategy_order_id(stored: &str) -> Option<&str> {
     time.bytes().all(|b| b.is_ascii_digit()).then_some(id)
 }
 
+/// The strategy that asked for the order `id`: `run-<time>-<name>-<number>`, or `-stop-<number>` for its stop.
+/// A name in `known` can end in `-stop` itself.
+#[must_use]
+pub fn strategy_of<'a>(id: &'a str, known: &BTreeSet<String>) -> Option<&'a str> {
+    let (name, number) = strategy_order_id(id)?.rsplit_once('-')?;
+    let numbered = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    let shorter = || name.strip_suffix("-stop").unwrap_or(name);
+    numbered.then(|| {
+        if known.contains(name) {
+            name
+        } else {
+            shorter()
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

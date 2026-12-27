@@ -81,6 +81,24 @@ impl Trade {
     }
 }
 
+/// `trade` as the desk marks it. Quantity and price stay those of the day.
+pub(super) fn for_chart(trade: &Trade) -> Result<stockwise_tui::ChartTrade> {
+    let at = trade
+        .date
+        .and_time(trade.time.unwrap_or_default())
+        .and_utc();
+    Ok(stockwise_tui::ChartTrade {
+        instrument: trade.symbol.parse()?,
+        day: i64::from(trade.date.to_epoch_days()),
+        // Only for the order within a day.
+        at_ns: at.timestamp_nanos_opt().unwrap_or(0),
+        side: trade.side,
+        qty: trade.quantity,
+        price: trade.price,
+        who: "you".into(),
+    })
+}
+
 fn stem(symbol: &str) -> &str {
     symbol
         .strip_suffix(".NS")

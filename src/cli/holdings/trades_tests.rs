@@ -498,3 +498,19 @@ fn trades_on_bse_belong_to_the_share_that_the_holdings_name_later() {
     // The same letters at another company are another share.
     assert_eq!(symbols(), ["X.NS", "X.NS", "X.BO"]);
 }
+
+#[test]
+fn the_chart_gets_the_trades_of_the_file_as_they_were_made() {
+    let mut early = trade("2026-03-02", Side::Buy, dec!(5), "INFY.NS");
+    early.time = NaiveTime::from_hms_opt(9, 20, 0);
+    let chart = super::for_chart(&early).unwrap();
+    assert_eq!(chart.instrument, "NSE:INFY".parse().unwrap());
+    assert_eq!((chart.qty, chart.price), (dec!(5), dec!(10)));
+    let opened: chrono::DateTime<chrono::Utc> = "2026-03-02T03:45:00Z".parse().unwrap();
+    let opened = opened.timestamp_nanos_opt().unwrap();
+    let day = stockwise_bus::hours::session_day(&chart.instrument, opened);
+    assert_eq!(chart.day, day, "the day of its candle");
+    let mut late = early.clone();
+    late.time = NaiveTime::from_hms_opt(15, 1, 0);
+    assert!(super::for_chart(&late).unwrap().at_ns > chart.at_ns);
+}

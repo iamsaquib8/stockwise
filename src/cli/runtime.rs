@@ -918,12 +918,25 @@ pub async fn run_tui(
     if let Some(note) = held_note {
         state.status_line = note;
     }
+    add_trades(&mut state);
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let paper_path = paper::db_path();
     // Ensure default paper cash is seeded before opening the desk.
     let _ = paper::open_account(cfg)?;
     let risk = super::risk::live(cfg, config);
     stockwise_tui::run_desk(state, router, risk, paper_path, cfg.starting_cash.clone()).await
+}
+
+/// Give the chart the imported trades and the names of the strategies. A damaged file must not keep the desk
+/// from opening: it is told instead.
+fn add_trades(state: &mut stockwise_tui::DeskState) {
+    match super::holdings::folder().and_then(|folder| super::holdings::chart_trades(&folder)) {
+        Ok(trades) => state.own_trades = trades,
+        Err(e) => state.status_line = format!("Your imported trades are not on the chart: {e:#}"),
+    }
+    let runs = super::run_log::read_all(&super::run_log::dir_beside(&paper::db_path()));
+    let names = runs.into_iter().flatten().map(|run| run.settings.name);
+    state.strategies = names.collect();
 }
 
 /// The desk as it opens, before any quote. `symbols` holds the configured symbols unless
