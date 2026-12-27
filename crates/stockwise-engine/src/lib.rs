@@ -57,7 +57,7 @@ pub use rules::{RuleCondition, RulesStrategy, Watched};
 pub use session::{Broker, step, warm_up};
 pub use signal::{Answer, LastDay, MIN_TRADES, ShareSignal, account_for, read_answer, test_share};
 pub use signal_log::{LogEntry, Saved, SignalLog};
-pub use sim::{FillTiming, NewPrice, OpenOrder, OrderTerms, SimBroker};
+pub use sim::{ByVolume, FillTiming, NewPrice, OpenOrder, OrderTerms, SimBroker};
 pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
 pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, event_price_f64};
@@ -73,7 +73,9 @@ pub use validation::{
     cpcv_pbo, cpcv_pbo_purged, lead_bars, monte_carlo_bootstrap, period_count, run_cpcv,
     run_cpcv_all, run_walk_forward, split_warmup, walk_forward_choice, walk_forward_splits,
 };
-pub use volume::{CutOrder, DEFAULT_MAX_VOLUME_PCT, FillModel, VolumeEffects};
+pub use volume::{
+    CutOrder, DEFAULT_MAX_VOLUME_PCT, FillModel, LimitedBy, OrderSize, VolumeEffects,
+};
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

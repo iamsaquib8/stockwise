@@ -6,7 +6,7 @@ use crate::ledger::PortfolioLedger;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use stockwise_bus::{Clock, SimulatedClock, TzRule};
+use stockwise_bus::{Clock, SimulatedClock, TzRule, hours};
 use stockwise_types::{Bar, Fill, InstrumentId, MarketEvent, Position, Price, SessionState, Tick};
 
 pub(crate) use stockwise_bus::hours::session_day;
@@ -33,6 +33,11 @@ pub(crate) const CLOCK_SKEW_NS: i64 = 2 * 60 * 1_000_000_000;
 /// Compute the UTC calendar day bucket for a nanosecond epoch timestamp.
 pub(crate) const fn utc_day_index(ts_ns: i64) -> i64 {
     ts_ns.div_euclid(NS_PER_UTC_DAY)
+}
+
+/// The first moment after `ts_ns` that counts for a later [`session_day`].
+pub(crate) fn next_session_day(instrument: &InstrumentId, ts_ns: i64) -> i64 {
+    hours::day_start_ns(instrument, session_day(instrument, ts_ns).saturating_add(1))
 }
 
 pub(crate) const fn day_start_ns(day: i64) -> i64 {

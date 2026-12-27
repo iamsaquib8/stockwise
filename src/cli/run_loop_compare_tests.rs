@@ -56,6 +56,7 @@ fn settings(
         once: session.once,
         last_fill: None,
         charges: session.charges,
+        by_volume: true,
     };
     let spec = spec.with_references(Vec::new());
     (kept, move || spec.clone().build().unwrap())

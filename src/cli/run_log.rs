@@ -46,6 +46,9 @@ pub(super) struct Settings {
     /// Whose charges its orders paid. A file without it is from before there was a choice.
     #[serde(default)]
     pub(super) charges: PriceList,
+    /// The volume limited its orders, as in a backtest. A file without it is from before that.
+    #[serde(default)]
+    pub(super) by_volume: bool,
 }
 
 fn read_spec(strategy: &str, file: Option<&str>) -> Result<TomlStrategySpec> {
@@ -79,6 +82,7 @@ impl Settings {
             once: false,
             last_fill: None,
             charges: PriceList::default(),
+            by_volume: true,
         }
     }
 
