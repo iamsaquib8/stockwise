@@ -72,6 +72,8 @@ stockwise order status
 - When the price feed names another currency for a share than it was booked in,
   orders in it are refused. Only the user may accept the change, with
   `stockwise order currency`.
+- A share with a new symbol has no price under the old one. Only the user can move a
+  holding to the new symbol, with `stockwise order rename`.
 
 ## Risk Limits and Kill Switch
 

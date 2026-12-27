@@ -761,6 +761,33 @@ fn a_weekly_report_can_be_repeated_and_counts_a_week_in_the_year_it_closed() {
     drop(output);
 }
 
+/// Without `--from`, the first bars get the averages ready, and the test can begin at any hour.
+#[test]
+fn the_command_names_a_first_day_only_when_the_test_began_with_it() {
+    let (_, mut run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let mut command = |frame, first: &str, from: Option<&str>| {
+        let open = DateTime::parse_from_rfc3339(first).unwrap();
+        let open = open.timestamp_nanos_opt().unwrap();
+        run.opens = [(open + 59 * 60_000_000_000, open)].into();
+        (run.frame, run.args.query.from) = (frame, from.map(Into::into));
+        run.command()
+    };
+    let (noon, open) = ("2026-06-02T16:30:00Z", "2026-06-02T13:30:00Z");
+    for frame in [TimeFrame::M1, TimeFrame::H1] {
+        let said = command(frame, noon, None);
+        assert!(said.contains("--symbols AAPL --to 2026-06-02 "), "{said}");
+        for (first, from) in [(open, None), (noon, Some("2026-06-02"))] {
+            let said = command(frame, first, from);
+            assert!(
+                said.contains("--from 2026-06-02 --to 2026-06-02 "),
+                "{said}"
+            );
+        }
+    }
+    let said = command(TimeFrame::D1, noon, None);
+    assert!(said.contains("--from 2026-06-02 "), "{said}");
+}
+
 /// Has the days of every symbol that are given to it.
 struct Days(Vec<i64>);
 

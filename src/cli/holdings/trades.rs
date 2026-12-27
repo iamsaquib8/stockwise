@@ -329,7 +329,12 @@ pub(super) fn compare(
         .holdings
         .iter()
         .map(|h| (h.symbol.as_str(), h.quantity));
-    let listed: BTreeMap<&str, Decimal> = listed.chain(left_out).collect();
+    // Two rows can be of one symbol, as after a rename.
+    let mut sums: BTreeMap<&str, Decimal> = BTreeMap::new();
+    for (symbol, quantity) in listed.chain(left_out) {
+        *sums.entry(symbol).or_default() += quantity;
+    }
+    let listed = sums;
     let traded = trades.iter().map(|t| t.symbol.as_str());
     let shares: BTreeSet<&str> = traded.chain(listed.keys().copied()).collect();
     shares
@@ -525,6 +530,8 @@ fn save_agreed(folder: &Path, broker: Broker, found: &Found) -> Result<()> {
                 broker.name()
             );
         }
+        let trades = found.merged.all.iter();
+        super::check_symbols(folder, trades.map(|t| (&t.isin, &t.symbol)))?;
         save(folder, broker, &found.merged.all)
     })
 }
