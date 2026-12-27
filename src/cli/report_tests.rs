@@ -3,9 +3,10 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_engine::benchmark::assess;
 use stockwise_engine::{
-    CostModel, DividendSet, FillTiming, resolve_strategy_spec, run_cpcv, run_replay, split_warmup,
+    CostModel, CutOrder, DividendSet, FillModel, FillTiming, resolve_strategy_spec, run_cpcv,
+    run_replay, run_replay_after, split_warmup,
 };
-use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits};
+use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits, Side};
 use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed};
 
 const DAY: i64 = 86_400_000_000_000;
@@ -50,6 +51,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         },
         allow_short: false,
         fill_timing: FillTiming::SameClose,
+        fill_model: FillModel::Fixed,
         // One a month, on a day the price does not know about.
         dividends: DividendSet {
             counted: true,
@@ -68,7 +70,9 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     let assessment = assess(&result, &events, &config, Ok(index), 20, 0, Vec::new()).unwrap();
     let output = BacktestOutput {
         symbol: symbol.into(),
-        source: None,
+        symbols_file: None,
+        source: "yahoo".into(),
+        last_bar: last_bar(SegmentKind::Bars1d, &events),
         missing_days: Vec::new(),
         bars: events.len(),
         unofficial_closes: Vec::new(),
@@ -80,18 +84,22 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     };
     let args = BacktestArgs {
         strategy: "breakout".into(),
+        others: Vec::new(),
         walkforward: false,
         cpcv: true,
         monte_carlo: None,
         fill_timing: FillTiming::SameClose,
+        fill_model: FillModel::Fixed,
         dividends: true,
         size: None,
         query: BarQuery {
             symbols: Vec::new(),
+            file: None,
             from: None,
             to: None,
             resolution: "1d".into(),
             source: None,
+            own: false,
         },
         report: None,
         force: false,
@@ -194,7 +202,7 @@ fn timing_is_shown_in_every_format_and_psr_only_in_json() {
             .lines()
             .next()
             .unwrap()
-            .ends_with(",timing_confidence")
+            .contains(",timing_confidence,")
     );
 
     output.assessment.timing_confidence = None;
@@ -262,6 +270,82 @@ fn refused_orders_are_shown_in_every_format() {
 
     let html = report_html::render(&output, &run).unwrap();
     assert!(html.contains(why) && html.contains("There were no trades"));
+}
+
+#[test]
+fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
+    let (mut output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let joined = |o: &BacktestOutput, r: &Run| {
+        let text = human(o, r);
+        assert!(text.lines().take(20).all(|l| l.chars().count() <= WIDTH));
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let text = joined(&output, &run);
+    assert!(
+        text.contains("Slippage : fixed: 0.05% for any size; every order fills whole"),
+        "{text}"
+    );
+    assert!(!text.contains("Volume :"), "{text}");
+
+    let order = |id: &str, qty: i64, filled: i64| CutOrder {
+        client_order_id: id.into(),
+        venue_order_id: id.into(),
+        instrument: "AAPL".parse().unwrap(),
+        side: Side::Buy,
+        qty: Qty::new(qty.into()),
+        filled: Qty::new(filled.into()),
+        price: Price::try_new(dec!(100)).unwrap(),
+    };
+    run.args.fill_timing = FillTiming::NextOpen;
+    run.args.fill_model = FillModel::SquareRoot {
+        max_volume_pct: dec!(2.5),
+    };
+    output.result.fill_model = run.args.fill_model;
+    let volume = &mut output.result.volume;
+    volume.cut = vec![order("a", 300, 100), order("b", 100, 100)];
+    volume.held_up = 1;
+    volume.unknown = ["^NSEI".parse().unwrap()].into();
+    volume.estimated = 3;
+    let model =
+        "square-root: 0.05% and more for larger orders, which get at most 2.5% of a bar's volume";
+    let notes = [
+        "2 order(s) wanted more than 2.5% of a bar's volume. 50% of their value was cancelled or is still open.",
+        "1 order(s) had to wait because nothing traded on a bar.",
+        "3 fill(s) were on bars without a volume, so the usual volume was taken.",
+        "The volume of ^NSEI is not known, so orders filled whole at the fixed slippage.",
+    ];
+    let text = joined(&output, &run);
+    let html = report_html::render(&output, &run).unwrap();
+    let html = html.replace("&#39;", "'");
+    let results = html.split("Settings to repeat this").next().unwrap();
+    assert!(
+        results.contains(&format!("Slippage: {model}.")),
+        "beside the results"
+    );
+    for words in notes.iter().chain([&model]) {
+        assert!(text.contains(words), "{text}");
+        assert!(html.contains(words), "{words}");
+    }
+    assert!(run.command().contains(" --max-volume 2.5%"));
+
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(json["result"]["fill_model"]["name"], "square-root");
+    assert_eq!(json["result"]["fill_model"]["max_volume_pct"], "2.5");
+    assert_eq!(json["result"]["volume"]["cut"][0]["filled"], "100");
+    let table = csv(&output);
+    let row = table.lines().nth(1).unwrap();
+    // One strategy, so there is no highest of several.
+    assert!(row.contains(",square-root,2.5,2,50.0000,1,,"), "{row}");
+
+    output.result.volume.cut[0].filled = Qty::new(dec!(300));
+    assert!(joined(&output, &run).contains("All of it filled on later bars."));
+    output.result.volume.cut[0].filled = Qty::new(dec!(0));
+    run.spec.kind = StrategyKind::Rebalance;
+    assert!(joined(&output, &run).contains("so shares can count more than once."));
+    run.args.fill_model = FillModel::Fixed;
+    assert!(run.command().contains(" --slippage fixed"));
+    run.args.fill_model = FillModel::default();
+    assert!(!run.command().contains("slippage") && !run.command().contains("volume"));
 }
 
 #[test]
@@ -333,7 +417,7 @@ fn html_is_one_file_and_escapes_outside_text() {
 
 #[test]
 fn settings_describe_a_strategy_that_parses_back() {
-    let trailing = "name = \"t \\\"x\\\"\"\nkind = \"sma_cross\"\norder_qty = \"1.5\"\nfast = 3\nslow = 9\ntrailing_stop_pct = \"5\"\natr_stop_mult = 2.5\natr_period = 7\n";
+    let trailing = "name = \"t \\\"x\\\"\"\nkind = \"sma_cross\"\norder_qty = \"1.5\"\nfast = 3\nslow = 9\ntrailing_stop_pct = \"5\"\natr_stop_mult = 2.5\natr_period = 7\nexit_after_bars = 20\n";
     let spec: TomlStrategySpec = toml::from_str(trailing).unwrap();
     assert_eq!(
         toml::from_str::<TomlStrategySpec>(&spec_toml(&spec)).unwrap(),
@@ -411,30 +495,96 @@ async fn no_index_is_loaded_for_crypto_or_foreign_shares() {
 fn exchange_files_are_named_and_repeated() {
     let (mut output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
     let json = serde_json::to_value(&output).unwrap();
-    assert!(json.get("source").is_none());
+    assert_eq!(json["source"], "yahoo");
     assert!(json.get("missing_days").is_none());
     assert!(!run.command().contains("--source"));
 
     let source = crate::cli::bhavcopy::Source::Nse;
-    output.source = Some(source.name());
+    output.source = source.name().into();
     output.missing_days = vec![MissingDays {
         symbol: "ACME.NS".into(),
         days: vec!["2026-12-14".into()],
     }];
     run.args.query.source = Some(source);
     run.config.dividends = DividendSet::new(false);
-    explain_no_dividends(&mut output.assessment, source);
+    let why = run.args.query.no_dividends().unwrap();
+    explain_no_dividends(&mut output.assessment, &why);
     assert!(human(&output, &run).contains("Not counted: the NSE daily files have none"));
     let json = serde_json::to_value(&output).unwrap();
     assert_eq!(json["source"], "nse");
     assert_eq!(json["missing_days"][0]["days"][0], "2026-12-14");
     assert!(human(&output, &run).contains("Missing      : no ACME.NS prices for 2026-12-14"));
-    assert!(human(&output, &run).contains("Prices       : NSE daily files"));
+    assert!(human(&output, &run).contains("Prices       : NSE daily files, last bar 2024-10-26\n"));
     assert!(run.command().contains("--source nse"));
     let page = report_html::render(&output, &run).unwrap();
     assert!(page.contains("bars from NSE daily files"));
     assert!(page.contains("no ACME.NS prices for 2026-12-14"));
     assert!(!page.contains("free data from Yahoo Finance"));
+}
+
+#[test]
+fn every_format_says_the_source_and_the_last_bar() {
+    let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let text = human(&output, &run);
+    assert!(
+        text.contains("Prices       : Yahoo Finance, last bar 2024-10-26\n"),
+        "{text}"
+    );
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(json["source"], "yahoo");
+    assert_eq!(json["last_bar"], "2024-10-26");
+    let csv = csv(&output);
+    let mut rows = csv.lines();
+    assert!(rows.next().unwrap().ends_with(",source,last_bar"));
+    assert!(rows.next().unwrap().ends_with(",yahoo,2024-10-26"), "{csv}");
+}
+
+#[test]
+fn a_minute_bar_is_named_with_its_time() {
+    // The last bar opened at 14:30 UTC, whichever symbol it is of.
+    let mut events: Vec<MarketEvent> = bars("AAPL", 2, wave)
+        .into_iter()
+        .map(MarketEvent::Bar)
+        .collect();
+    events.reverse();
+    assert_eq!(
+        last_bar(SegmentKind::Bars1m, &events),
+        "2024-01-02T14:30:00Z"
+    );
+    assert_eq!(last_bar(SegmentKind::Bars1d, &events), "2024-01-02");
+}
+
+#[test]
+fn each_source_of_a_basket_is_named_once() {
+    let ids =
+        |list: &[&str]| -> Vec<InstrumentId> { list.iter().map(|s| s.parse().unwrap()).collect() };
+    let mut query = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000))
+        .1
+        .args
+        .query;
+    assert_eq!(source_name(&query, &ids(&["AAPL", "NVDA"])), "yahoo");
+    assert_eq!(
+        source_name(&query, &ids(&["BTC-USD", "BINANCE:ETHUSDT", "ETH-USD"])),
+        "coinbase,binance"
+    );
+    query.source = Some(crate::cli::bhavcopy::Source::Nse);
+    assert_eq!(source_name(&query, &ids(&["INFY.NS"])), "nse");
+    query.source = None;
+    query.own = true;
+    assert_eq!(source_name(&query, &ids(&["AAPL"])), "own");
+}
+
+#[test]
+fn own_prices_are_named_and_repeated() {
+    let (output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    assert!(!run.command().contains("--own-prices"));
+    run.args.query.own = true;
+    assert!(run.command().contains("--own-prices"));
+    assert!(human(&output, &run).contains("Prices       : your own file, last bar 2024-10-26\n"));
+    let page = report_html::render(&output, &run).unwrap();
+    assert!(page.contains("bars from your own file"));
+    assert!(page.contains("Prices are from your own file."));
+    assert!(!page.contains("free data from"));
 }
 
 #[tokio::test]
@@ -464,6 +614,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         vault_dir: dir.join("vault"),
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
+        charges: stockwise_engine::PriceList::default(),
         risk_limits: limits,
         risk_source: None,
         allow_short: false,
@@ -501,11 +652,12 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         risk_limits: limits,
         allow_short: false,
         fill_timing: FillTiming::default(),
+        fill_model: FillModel::default(),
         dividends: DividendSet::new(false),
     };
     let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
     let mut strategy = spec.build_warm(&earlier, config.initial_cash).unwrap();
-    let result = run_replay(strategy.as_mut(), &events, &config).unwrap();
+    let result = run_replay_after(strategy.as_mut(), &earlier, &events, &config).unwrap();
     let cli = assess(&result, &events, &config, index, 20, 20, Vec::new()).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 

@@ -1,28 +1,30 @@
 name: Broker test report
-description: Paste the output of `stockwise trade selftest` to help verify a broker integration
+description: Say what `stockwise venue test` printed, to help verify a broker connector
 title: "[broker test] <broker> — <pass / problems>"
 labels: ["broker-test"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing! `stockwise trade selftest` only **reads** from your account — it never
-        places, modifies or cancels an order. See
+        Thanks for testing! `stockwise venue test <venue>` only **reads** from your account; it never
+        places, changes or cancels an order. See
         [Help verify a broker](https://github.com/iamsaquib8/stockwise/blob/main/docs/brokers.md#help-verify-a-broker).
 
-        **Never paste credentials, API keys, access tokens, TOTP secrets, your full client id, PAN,
-        phone number or e-mail.** The self-test report is already redacted — read it once before
-        posting anyway.
+        **Never paste credentials, API keys, access tokens, TOTP secrets, client ids, account numbers,
+        balances, your server's address, PAN, phone number or e-mail.**
   - type: dropdown
     id: broker
     attributes:
       label: Broker
       options:
+        - Alpaca
+        - Interactive Brokers
         - Zerodha Kite
         - Upstox
         - Dhan
         - Fyers
         - Angel One
+        - OpenAlgo
     validations:
       required: true
   - type: input
@@ -59,11 +61,10 @@ body:
   - type: textarea
     id: report
     attributes:
-      label: Self-test report
+      label: What it printed
       description: |
-        Paste everything `stockwise trade selftest --broker <name>` printed below the
-        `<!-- Paste ... -->` line. Add `--redact-amounts` if you'd rather hide prices.
-      placeholder: "### StockWise broker self-test — Zerodha Kite (experimental)\n..."
+        The output of `stockwise venue test <venue>`, with anything private removed. For OpenAlgo,
+        also name the broker behind your server.
     validations:
       required: true
   - type: checkboxes
@@ -71,26 +72,11 @@ body:
     attributes:
       label: Checklist
       options:
-        - label: I ran the self-test against my own account, on today's session.
+        - label: I ran it against my own account.
           required: true
-        - label: I read the report and it contains no credentials, tokens, full client id, PAN, phone number or e-mail.
+        - label: I read what I pasted and it has no credentials, balances, ids or addresses.
           required: true
-        - label: The holdings, positions and order counts match what the broker's app shows.
-        - label: "`stockwise trade holdings --broker <name>` lists the same quantities and average prices as the app."
-        - label: "`stockwise trade gtt list --broker <name>` matches the GTTs in the app (skip for Upstox)."
-        - label: "`stockwise trade sync --broker <name>` (preview, without `--apply`) lists today's delivery trades correctly."
-  - type: textarea
-    id: live-order
-    attributes:
-      label: Optional — a small live order you placed yourself
-      description: |
-        Only if you chose to (never needed for a report): after adding `"enable_orders": true`,
-        did a 1-share order through `stockwise trade buy|sell` (or `trade gtt`) match its preview
-        in the broker's app, and show up in `trade orders` and `trade sync`? Say which order type
-        (MARKET, LIMIT, SL, SL-M, GTT). Do not paste order ids.
-      placeholder: "LIMIT buy of 1 ITC below the market: preview matched the Kite app; cancelled it in the app; `trade orders` showed CANCELLED."
-    validations:
-      required: false
+        - label: The balances or counts it printed match what the broker's app shows.
   - type: textarea
     id: notes
     attributes:

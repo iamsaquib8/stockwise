@@ -1,0 +1,1 @@
+- The desk accepts the first order in a new currency: it starts with 100,000 of paper cash, as `order` does ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

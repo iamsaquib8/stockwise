@@ -2,8 +2,9 @@
 
 ## Where is my data?
 
-In `stockwise/` inside your OS data directory: `~/.local/share` on Linux,
-`~/Library/Application Support` on macOS. It holds `paper.db` and `vault/`. The config file is
+Run `stockwise folder`. Unless you [chose a folder](commands.md#one-folder-for-everything), it is in
+`stockwise/` inside your OS data directory: `~/.local/share` on Linux,
+`~/Library/Application Support` on macOS. It holds `paper.db`, `signals.db` and `vault/`. The config file is
 described under [Configuration](commands.md#configuration).
 
 ## The config file is refused
@@ -15,12 +16,13 @@ pass `--config <file>`. Unknown keys are errors.
 
 - Check the spelling. Use `.NS` or `.BO` for India.
 - `unknown exchange prefix`: use a supported prefix, or the Yahoo ticker such as `VOD.L`.
-- Network errors and rate limits come from the free feeds. Wait and try again.
+- Network errors and rate limits come from the free feeds. Wait and try again. Until then `watch` and
+  `statusbar` show the last good price and its age. Orders are refused.
 
 ## A price looks old
 
 Look at the row's state on the desk: live, polled, stale, failing or closed. A closed market shows
-its last price.
+its last price. `stockwise watch` shows the time of each price, or its date if it is not from today.
 
 ## The stream is unavailable
 
@@ -45,7 +47,16 @@ setting to change under [risk limits](paper.md#risk-limits).
 ## An order is refused
 
 The message names the limit. See [Risk limits](paper.md#risk-limits). If it says the quote
-currency is not known, orders are not supported for that exchange.
+currency is not known, the price feed did not name one or orders are not supported for that exchange.
+
+## Some days of a share are missing
+
+A `left out` note names them. Yahoo gave a price for those days that nobody can have traded at. See
+[Days with impossible prices](data.md#days-with-impossible-prices).
+
+## A London price looks 100 times too small
+
+Prices are in pounds, not in pence. See [Currencies](paper.md#currencies).
 
 ## `keyring-unavailable`
 

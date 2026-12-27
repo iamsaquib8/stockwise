@@ -1,8 +1,8 @@
 # MCP and AI hosts
 
 `stockwise mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server. It lets an
-AI assistant read market data, run backtests and place **paper** orders. It has no tool that
-places a live order.
+AI assistant read market data, run backtests and place **paper** orders. It has no tool that sends an
+order to a broker.
 
 ## Connect
 
@@ -20,8 +20,19 @@ skills: `stockwise`, `stockwise-research`, `stockwise-testing` and `stockwise-pa
 `connect` also registers the settings file in use, `./stockwise.toml` or the one in your config
 directory, so that the server keeps to its risk limits. Connect again if you move that file.
 
+An AI app does not see the variables of your terminal. So if you use
+[one folder for everything](commands.md#one-folder-for-everything), run `connect` with the same setting. It then
+registers the folder too:
+
+```bash
+stockwise connect cursor --data-dir /home/you/stockwise-test
+```
+
+The app uses that folder until you connect again. Without the setting, `connect` goes back to the usual one. The
+Claude Desktop extension (`.mcpb`) always uses the usual folder.
+
 To add it by hand, run the command `stockwise` with the arguments `mcp --config` and the full path of
-your settings file, or with `mcp` alone if you have none.
+your settings file, or with `mcp` alone if you have none. For your own folder add `--data-dir` and its full path.
 
 ## HTTP
 
@@ -34,21 +45,89 @@ any program on your machine can call it.
 
 ## Tools
 
-There are 15 tools, grouped here by what they change.
+There are 16 tools, grouped here by what they change.
 
 | What it does | Tools |
 |---|---|
 | Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `get_paper_fills`, `preview_order` |
-| Changes saved price history | `vault_pull`, `run_backtest` |
-| Changes the paper account | `get_paper_positions` (fills waiting orders first), `cancel_paper_order` |
+| Changes saved price history | `vault_pull`, `run_backtest`, `compare_paper_run` |
+| Changes the paper account | `get_paper_positions` (corrects splits and fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
 
-There is no live order tool. `run_backtest` takes one symbol at a time.
+No tool sends an order to a broker.
+
+`run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
+`AAPL,MSFT,JNJ,JPM`. Several symbols share one account and must trade in one currency. This is also how
+to test a `rebalance` file ([baskets](backtesting.md#baskets)). `size` sets the size of each buy, such as
+`20%`, as `--size` does.
+
+`compare_with` tests more strategies on the same bars, such as `breakout,rsi-reversion`. The answer has a
+report for each, without its fills, and says how far luck explains the best one. The checks for luck count
+all strategies together.
+
+The numbers are those of `stockwise backtest` for the same strategies, symbols, dates and settings. These
+differences are left:
+
+- With too few days for `walkforward`, the answer says so and has the rest of the test.
+- One `strategy` on one `symbol` uses other `walkforward` windows than `--walkforward`. Windows start at 10
+  days of prices, where the command needs 40.
+- One `strategy` on one `symbol` without `size`: orders above your risk limits are refused instead of the
+  whole test, and a test of fewer than 5 days is not refused.
+
+`compare_paper_run` shows how far a strategy that `stockwise run` traded on paper has drifted from its
+backtest, with the numbers of `stockwise compare`
+([paper trading](paper.md#compare-run-with-its-backtest)). It lists the newest 50 trades that only one of
+them made, and counts all. It only reads the paper account.
+
+### Orders for your Alpaca practice account
+
+These three tools are there only when you add `alpaca = true` under `[practice_orders]` to your settings file,
+and never over HTTP. The account has no real money. See
+[how to set it up](brokers.md#your-alpaca-practice-account).
+
+| Tool | What it does |
+|---|---|
+| `stage_practice_order` | Prepares an order and sends nothing. It answers with the amount, the charges, the last price and what your risk limits say |
+| `list_practice_orders` | Orders that wait for you, and what became of earlier ones |
+| `cancel_practice_order` | Withdraws an order that you have not confirmed |
+
+Only you can send one, by typing a code that `stockwise order confirm` shows in your terminal. The assistant never
+gets that code. An assistant that can also run programs on your computer can start that command itself and read
+the code: nothing in StockWise can prevent that.
 
 ## Resources
 
-- `stockwise://risk/state`: risk limits and kill switch.
-- `stockwise://paper/positions`: paper cash and open positions.
+| Resource | Shows | Updates |
+|---|---|---|
+| `stockwise://streams/quotes` | Last prices of the first 25 symbols of your watch list, or of up to 25 others with `?symbols=AAPL,INFY.NS` | Yes |
+| `stockwise://streams/orderbook/{symbol}` | The 10 best bids and asks of a coin on Binance or Coinbase | Yes |
+| `stockwise://engine/runs` | Strategies that `stockwise run` trades on paper now, with their last decision, order and warning | Yes |
+| `stockwise://risk/state` | Risk limits and kill switch | Yes |
+| `stockwise://paper/positions` | Paper cash and open positions | No |
+
+An app can subscribe to those with updates. The server then tells it that something changed, and the
+app reads the resource again. An app that cannot subscribe reads them as before.
+
+- One resource sends at most one update a second. The server follows at most 50 symbols, 5 order books
+  and 32 subscriptions at a time, for all apps together.
+- Prices are only fetched all the time while an app is subscribed. A subscription ends when the app
+  unsubscribes or goes away. Updates also pause when the app has read none of many for 10 minutes;
+  reading the resource again brings them back.
+- Over HTTP, a session ends after 5 minutes without traffic, unless the app keeps a stream open. Its
+  subscriptions end with it. While an older app is subscribed, the server also sends it a `ping` every
+  100 seconds or so. An app that leaves three of them unanswered, asks for nothing for 5 minutes and
+  waits for no answer counts as gone, and its session ends. If it comes back later, it has to connect and subscribe again.
+- `late` is true when a price is more than two minutes old in an open market, when an order book is more
+  than 6 seconds old, or when the feed does not answer. `late_note` (`note` in an order book) says why.
+  You get an update when this changes, also if the prices are the same. Free NSE and BSE prices are
+  about 15 minutes late.
+- `last_order` of a running strategy is only ever an order of that run, not a manual one or one of
+  another run.
+- A strategy leaves the list when it stops. If its program was killed or crashed, it is shown as
+  `not answering` after 45 seconds and leaves the list after a day.
+- An app that asks for more than fits is told which resources the server follows. Those places are then
+  its own; no other app can take them.
+- Shares have no order book here, because the free price feed has none. The answer says so.
 
 A running server reads `[risk]` in the settings file again for each order and preview, so arming the
 kill switch there works at once. A looser limit works once the file has not been written to for a
@@ -58,5 +137,5 @@ position are accepted.
 ## Care
 
 An assistant can be wrong. Check its numbers with the CLI. StockWise gives no advice, and neither
-should an answer built on it. Your paper account and risk limits are sent to the assistant you
-connect.
+should an answer built on it. The assistant you connect can see your paper account, your risk limits,
+your watch list, and the strategies that `run` trades now, with their last decision, order and warning.

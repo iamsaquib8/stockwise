@@ -8,6 +8,59 @@ is the output of a strategy you chose. See the [disclaimer](../DISCLAIMER.md).
 The three [built-in strategies](backtesting.md#built-in-strategies) are fixed rules on prices.
 The same input gives the same orders.
 
+## What your rule says today
+
+`stockwise signal check` makes each answer in three steps:
+
+1. It updates the daily prices of the share and takes finished days only: those whose session ended at least 20
+   minutes ago, and for coins every day that is over. When the official close is not out yet, it uses Yahoo's last
+   price of that day and says so.
+2. It runs your rule on that one share with the engine of `backtest`: orders fill at the next open, with charges,
+   dividends and the volume limit.
+3. It reads the end of that test. A waiting order to buy is ENTER, and a waiting order to sell is EXIT. Otherwise a
+   holding is HOLD, and no holding is OUT. When the engine refused an order of the last day, there is NO ANSWER, with
+   the reason.
+
+The record beside the answer comes from the same test.
+
+- **Period.** The last 5 years (1,826 days) for every share, or from the day in `--from`. Earlier prices get the
+  averages ready. A share with a shorter history starts later and shows its own first day. This differs from
+  `backtest`, which without `--from` uses whatever is saved.
+- **Account.** The whole account goes into the share, so that the result can be compared with holding it. The account
+  is 100,000 in the share's currency, or 100 times the share's highest price in the period if that is more. 5% of the
+  cash is kept back, as for every size in percent.
+- **Not used.** Nothing in `[risk]` applies, the kill switch included, and neither does the size in the strategy file.
+  A signal places no order. `backtest`, `run` and `order` keep all their limits.
+- **Volume limit.** Orders fill as in a [backtest](backtesting.md#large-orders): at most 10% of what is traded on a day.
+  An order that wanted more is cut. The rest of a buy is dropped, and the rest of a sale goes on. Holding is bought whole,
+  without this limit. So when a falling share trades little, a rule that could hardly buy it looks better than it was.
+  The answer says so. A list does not count a share when more than 10% of the value your rule wanted to buy did not fill:
+  the missing part of the cut buys at the open that cut them, divided by that and all buys that filled.
+- **Too expensive to test.** A share that fell so far that the account would be over 1,000,000,000,000 has no answer.
+- **Compared with** holding the same share over the same days after costs. US shares are also compared with the
+  S&P 500, and Indian shares with the Nifty 50. The Nifty 50 is without dividends, so it did better than it looks.
+- **Too few to judge** means fewer than 20 closed trades. 20 or more are no proof either: that is what the timing
+  score is for.
+- **Timing** is the score described under [Statistics](#statistics).
+
+A rule is known by its kind, numbers, conditions and stops, which `settings` in the JSON output shows. Its name and
+its size do not matter: change them and it is still the same rule. Change a number and it is another rule with
+another record.
+
+### What a signal means, and what it does not
+
+- **It means** that the rule you chose, with the settings it had then and the prices known then, would have ordered at
+  the next open (ENTER, EXIT), would have held the share (HOLD), or would have held nothing (OUT). It uses no later
+  price: the signal of a day is what a full backtest does on the next one.
+- **It does not mean** that the price will rise or fall. It is not advice, not a price target and not a rating, and a good record does
+  not promise a good result.
+- **HOLD is not a reason to buy now.** The rule bought at an earlier price.
+- **It can differ from what you would get.** The rule buys at the next open. That price is not known when the signal
+  is made.
+- **NO ANSWER is not a signal.** It means that StockWise cannot tell, for example because the newest price is too old.
+
+Each answer is [saved when it is made](commands.md#saved-signals) and is never changed afterwards, not even when a price is corrected later.
+
 ## Money
 
 Prices, quantities, cash and fees use exact decimals. Indicators, chart positions and ratios use
@@ -20,18 +73,123 @@ The model follows the instrument. Percentages are of the order value.
 | Model | Used for | Charges | Slippage |
 |---|---|---|---|
 | `us-zero` | US stocks, ETFs and indices | none | 5 basis points |
+| `uk-shares` | London (`VOD.L`, `LON:VOD`) | 0.25% each way (an assumption, not a broker's tariff) and 0.5% UK stamp duty on buys | 10 basis points |
 | `generic-bps` | Other exchanges (an assumption, not a broker's tariff) | 0.25% each way, no local taxes | 10 basis points |
 | `crypto-bps` | Crypto | 10 basis points | 10 basis points |
 | `in-delivery` | NSE/BSE | Brokerage (lower of 20 or 0.1%), STT 0.1% each side, exchange, SEBI, stamp duty, GST 18%, DP charge 15.93 per sell | 5 basis points |
 | `in-intraday` | NSE/BSE with `--intraday` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, exchange, SEBI, stamp duty, GST | 5 basis points |
-| `zerodha-delivery` | `order check`, CNC | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
-| `zerodha-intraday` | `order check`, MIS | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
+| `zerodha-delivery` | NSE/BSE with `charges = "zerodha"`, and `order check` | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
+| `zerodha-intraday` | The same with `--intraday`, or MIS in `order check` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
+| `groww-delivery` | NSE/BSE with `charges = "groww"` | Brokerage (lower of 20 or 0.1%, at least 5, or 2.5% of an order under 200), STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 23.60 on every sell, or 4.13 under 100 | 5 basis points |
+| `groww-intraday` | The same with `--intraday` | The same brokerage, STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
 
 The Zerodha rates are from [its price list](https://zerodha.com/charges), read on 23 December 2026.
-BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST; `order check` cannot see the group and
-says so. Only `order check` uses these rates; backtests and paper orders keep the `in-` models.
+The Groww rates are from [its price page](https://groww.in/pricing) and a
+[help page](https://groww.in/help/brokerage-and-taxes/charges-for-delivery/what-are-the-different-charges-mentioned-in-the-report),
+read on 26 December 2026. See [what is assumed](#what-is-assumed-for-groww).
+BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST. The symbol does not tell the group, so
+the price lists of brokers always use 0.00375%; `order check` says so. The `in-` models use 0.00297% for
+both exchanges.
+
+### Your broker's charges
+
+One line in the [settings file](commands.md#configuration) picks the price list of your broker:
+
+```toml
+charges = "zerodha"     # or "groww"
+```
+
+- It counts for `order`, `run`, `compare`, the desk, the AI server, `backtest` and `signal check`, so the same
+  delivery trade costs the same in all of them. Only an `order` can pay the intraday charges, with
+  `--intraday`. There are lists for Zerodha and Groww. `order check` always uses Zerodha's.
+- Without the line, NSE and BSE keep the `in-` models. Other markets are not affected by it.
+- An order that already waits keeps the charges it was placed with, also when you change it.
+- `run`, the desk and the AI server read the line when they start. Restart them after a change.
+- NSE and BSE have different rates, so one backtest with a price list cannot mix shares of both.
+- An older StockWise refuses a settings file with this line.
+
+### What is assumed for Groww
+
+- **Brokerage is the same for delivery and intraday.** The price page says only "equity"; the help page
+  gives the same rule for both.
+- **The smallest brokerage** is 5 rupees on the price page. The help page adds that it is 2.5% of the order
+  when that is less, and StockWise counts it that way. It matters only for orders under 200 rupees.
+- **A delivery sell costs 23.60 rupees**: 3.50 for the depository, 16.50 for Groww, and 18% GST. Under 100
+  rupees only the depository's part counts, 4.13 with GST. Groww's pages say "per sell transaction", so
+  each sell order pays it, once a day. An order that needs several days to fill pays it on each of them, and
+  the smallest brokerage too. Several fills on one day count as one order.
+- **Women who are the first holder of the account pay 0.25 rupees less** for each sell, before GST.
+  StockWise does not ask, so it counts the higher charge.
+- **NSE takes 0.00307%**, with its investor protection fund. The help page gives 0.00297% and 0.0001%, which
+  is the same together. The price page lists the fund next to 0.00307%; it is not added twice.
+- **Paying from a UPI mandate balance costs more.** Groww then takes 1% of the order as brokerage, without a
+  largest amount. StockWise does not know how you pay, so it does not count this: an order of 100,000 rupees
+  pays 1,000 rupees and not 20.
+- **Not counted either**: the prices for people who live abroad, and the fee when Groww closes an intraday
+  position.
+
+### UK stamp duty
+
+[Buying shares in London costs 0.5% tax](https://www.gov.uk/tax-buy-shares/buy-shares-electronically) (Stamp
+Duty Reserve Tax), and selling costs none. StockWise counts it for every buy in London, because the symbol
+does not tell what kind of share it is. These pay none, so their cost is shown too high:
+
+- [ETFs](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm101060) that are UCITS funds,
+  which most ETFs in London are;
+- [shares that trade only on a growth market](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm041270)
+  such as AIM;
+- [companies first listed since 27 November 2025](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm042600),
+  for three years;
+- [foreign companies](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm041080) without a
+  share register in the UK.
+
+Orders, dry runs, `run`, the desk, the AI server and backtests say so when they count it. A backtest uses
+today's rules for all years. The 1.5% rate for moving shares into depositary receipts is not counted.
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
+
+## Large orders
+
+A large order moves the price against itself, and it cannot get more than the market trades. A backtest
+counts both, unless you choose `--slippage fixed`, and so does `run`. For a market
+order that you place yourself on paper only the price counts: [the volume does not limit
+it](paper.md#the-size-of-an-order).
+
+**Price.** A market or stop order pays the slippage in the table above and, on top of it:
+
+```text
+usual move of a bar x square root of (order size / usual volume of a bar)
+```
+
+- An order for 1% of the usual volume pays a tenth of the usual move. Four times the size pays twice as
+  much per share.
+- Example: a share trades 1,000,000 a day and moves 2% a day. Buying 10,000 costs 0.2% more, and buying
+  100 costs 0.02% more.
+- This is the square-root law of market impact. It was measured on real trades by Tóth and others:
+  [Anomalous price impact and the critical nature of liquidity in financial
+  markets](https://arxiv.org/abs/1105.1694), Physical Review X 1, 021006 (2011). The law has a
+  constant in front; setting it to 1 is our assumption, not a figure from the paper.
+- The usual volume is the average, and the usual move the root mean square of the change from close to
+  close, of the last 20 bars with trading. At the start of the data there can be fewer. Daily and minute
+  bars use the same formula.
+- The size never costs more than half of the price. A limit order pays its limit or better, as before.
+
+**Quantity.** All orders on a bar together get at most 10% of its volume, in whole shares.
+`--max-volume 5%` changes the share. [What happens to the rest](backtesting.md#large-orders) depends on
+the order.
+
+**Nothing from the future.** The price uses only bars that ended before the fill, never the volume, high,
+low or close of the bar that fills the order. The quantity does use that bar's volume: nobody can trade
+more than the market did, whatever they knew. The strategy hears of its fill only when that bar is over.
+
+**No volume.** What a volume of zero means depends on the bars:
+
+- Earlier bars had volume and the price stood still: nothing traded. No order fills, and it waits for the
+  next bar.
+- Earlier bars had volume and the price moved: the volume is missing, which happens with indices. The usual
+  volume takes its place, and the report counts these fills.
+- No bar so far had any, as for currencies: the volume is not known. Orders fill whole at the fixed
+  slippage, and the report names the symbols.
 
 ## Today's loss
 
@@ -64,12 +222,17 @@ the order's currency. Fees count. Deposits do not.
   then take the worse of today's result and the older rule: the losses realised today plus the whole
   loss since purchase, gains left out. This lasts until a day after the latest day that the clock or a
   share quote has shown. If that day is far away, only a [new paper account](paper.md) ends it sooner.
-  `order`, `run`, the desk and the AI server warn. Live orders may only reduce a position while the clock is
-  behind an earlier order. An order that only reduces a position always passes.
+  `order`, `run`, the desk and the AI server warn. An order that only reduces a position always passes.
 
 - In a backtest a dividend counts on its ex-date, together with the price drop it explains.
 
-Three gaps remain. In each nothing tells the program that something is missing, so it judges the order
+- **Alpaca practice account.** `order confirm` takes the worst of three results: what the account gained or
+  lost since 16:00 in New York on the trading day before, the same without the money that Alpaca says was
+  moved in or out since then, and what the holdings lost since they were bought. If Alpaca does not say how
+  much was moved, the screen says so. Orders that are still open there count for the order size, the position
+  size and the cash.
+
+Two gaps remain. In each nothing tells the program that something is missing, so it judges the order
 as on any other day:
 
 - **Clock ahead.** An order sent while the computer's clock shows a later day is judged for that day, so
@@ -78,10 +241,6 @@ as on any other day:
 - **Clock behind, and nothing shows it.** A sale made while the clock shows yesterday is booked on
   yesterday. If no share quote is dated later than the clock, for example while the market is closed or
   with crypto only, nobody can know the real day, and the loss is missing from today.
-- **Live restart.** Live orders only count what was realised since the program started. After a restart,
-  losses already taken that day are forgotten; those on open positions still count. This has to be
-  solved, by storing the day's result, before live orders are enabled. Today they cannot be sent.
-
 ## Statistics
 
 - **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every
@@ -92,7 +251,8 @@ as on any other day:
 - **Timing**: the same probability for what is left after taking away holding. A strategy that moved
   with the shares as if 30% of the account was invested is compared with 30% held all the time. On random
   prices about 4 in 100 reach 0.95, with or without that rise. It counts one try; trying many settings still finds lucky ones.
-  There is no score when nothing traded after the first buy: buying once and holding is no timing.
+  There is no score when nothing traded after the first buy: buying once and holding is no timing,
+  also when the [volume](#large-orders) spreads that buy over several days.
 - **PBO**: from `--cpcv`. The history is cut into 8 groups, giving 70 train and test splits, with
   purge and embargo gaps. PBO is the share of splits where the best in-sample settings ranked at or
   below the median out of sample. On random prices it is below 50% almost half of the time.

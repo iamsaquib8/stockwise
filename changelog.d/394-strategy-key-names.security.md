@@ -1,0 +1,1 @@
+- `run_backtest` of the AI server no longer shows the name of an unknown setting in a file that is no strategy ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

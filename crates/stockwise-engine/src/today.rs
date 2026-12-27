@@ -6,16 +6,26 @@ use crate::ledger::PortfolioLedger;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use stockwise_bus::{Clock, SimulatedClock, TzRule};
-use stockwise_types::{
-    Bar, Fill, InstrumentId, MarketEvent, Position, Price, SessionState, Tick, exchange_suffix,
-};
+use stockwise_bus::{Clock, SimulatedClock, TzRule, hours};
+use stockwise_types::{Bar, Fill, InstrumentId, MarketEvent, Position, Price, SessionState, Tick};
+
+pub(crate) use stockwise_bus::hours::session_day;
 
 const NS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
 pub(crate) const NS_PER_UTC_DAY: i64 = 24 * NS_PER_HOUR;
 
 /// Some feeds end a bar one millisecond before the next one starts, others one nanosecond.
 pub(crate) const BAR_END_SLACK_NS: i64 = 1_000_000;
+
+/// A share that did not trade for this long counts as closed, or as not traded at all. Some free feeds
+/// are 15 to 20 minutes late.
+const QUIET_NS: i64 = NS_PER_HOUR / 2;
+
+/// After the usual end of a session only a price as new as this shows that there is trading.
+const FRESH_NS: i64 = 60 * 1_000_000_000;
+
+/// Nothing trades in the regular session this soon after it ended.
+const CLOSE_SETTLED_NS: i64 = 2 * NS_PER_HOUR;
 
 /// How far a quote may be dated after the computer's clock before the clock counts as wrong.
 pub(crate) const CLOCK_SKEW_NS: i64 = 2 * 60 * 1_000_000_000;
@@ -25,19 +35,9 @@ pub(crate) const fn utc_day_index(ts_ns: i64) -> i64 {
     ts_ns.div_euclid(NS_PER_UTC_DAY)
 }
 
-/// The day of the session that `ts_ns` falls in: the UTC day, except in Australia and New Zealand,
-/// whose sessions run through midnight UTC.
-pub(crate) fn session_day(instrument: &InstrumentId, ts_ns: i64) -> i64 {
-    let after_dot = || Some(instrument.symbol().rsplit_once('.')?.1);
-    let zone = match exchange_suffix(instrument.venue()).or_else(after_dot) {
-        Some("AX") => TzRule::AuEastern,
-        // Summer time does not matter: an hour more or less, the session stays within one day.
-        Some("NZ") => TzRule::FixedMinutes(12 * 60),
-        _ => return utc_day_index(ts_ns),
-    };
-    let utc = SimulatedClock::new(ts_ns).now_utc();
-    let offset_secs = i64::from(zone.offset_at(utc).local_minus_utc());
-    utc_day_index(ts_ns.saturating_add(offset_secs * 1_000_000_000))
+/// The first moment after `ts_ns` that counts for a later [`session_day`].
+pub(crate) fn next_session_day(instrument: &InstrumentId, ts_ns: i64) -> i64 {
+    hours::day_start_ns(instrument, session_day(instrument, ts_ns).saturating_add(1))
 }
 
 pub(crate) const fn day_start_ns(day: i64) -> i64 {
@@ -102,7 +102,13 @@ fn last_close(instrument: &InstrumentId, today: i64) -> Option<i64> {
         // It never closes, so only a bar that ends at midnight will do.
         return Some(day_start_ns(today));
     }
-    let day = day_start_ns(previous_session(instrument, today));
+    session_end(instrument, previous_session(instrument, today))
+}
+
+/// When regular trading in `instrument` ends on UTC day `day`, holidays and early closes not
+/// considered. `None` where the hours are not known here.
+fn session_end(instrument: &InstrumentId, day: i64) -> Option<i64> {
+    let day = day_start_ns(day);
     let after = |ns: i64| Some(day.saturating_add(ns));
     if instrument.is_indian_market() {
         after(10 * NS_PER_HOUR)
@@ -115,12 +121,26 @@ fn last_close(instrument: &InstrumentId, today: i64) -> Option<i64> {
     }
 }
 
+/// The earliest price that may fill an order sent at `now_ns` while its market is closed. The official
+/// close is published some minutes after the session and still counts for it.
+pub(crate) fn after_close(instrument: &InstrumentId, now_ns: i64) -> i64 {
+    let settled = session_end(instrument, utc_day_index(now_ns))
+        .filter(|_| !instrument.is_crypto_pair())
+        .map(|end| (end, end.saturating_add(CLOSE_SETTLED_NS)));
+    match settled {
+        Some((end, settled)) if (end..settled).contains(&now_ns) => settled,
+        _ => now_ns,
+    }
+}
+
 /// What one unit was worth when UTC day `day` began, as told by a venue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartPrice {
     pub price: Price,
     /// Days since 1970, UTC.
     pub day: i64,
+    /// When the quote was made that told it. After a split since then it is the price of an old share.
+    pub made_ns: i64,
 }
 
 impl StartPrice {
@@ -148,7 +168,11 @@ impl StartPrice {
         } else {
             return None;
         };
-        Some(Self { price, day })
+        Some(Self {
+            price,
+            day,
+            made_ns: tick.ts_ns,
+        })
     }
 }
 
@@ -168,6 +192,20 @@ impl QuoteDate {
             ts_ns: (tick.session == SessionState::Regular).then_some(tick.ts_ns),
             start: StartPrice::from_quote(tick, prev_close, now_ns),
         }
+    }
+
+    /// Whether an order for `instrument` sent at `now_ns` can trade at the price of this date. Not when
+    /// the market is closed: the price is then left over from the last session. Coins trade always.
+    #[must_use]
+    pub fn is_tradable(&self, instrument: &InstrumentId, now_ns: i64) -> bool {
+        if instrument.is_crypto_pair() {
+            return true;
+        }
+        let ended = session_end(instrument, utc_day_index(now_ns)).is_some_and(|end| now_ns >= end);
+        // India also trades for an hour on the evening of Diwali.
+        let oldest = if ended { FRESH_NS } else { QUIET_NS };
+        self.ts_ns
+            .is_some_and(|ts| now_ns.saturating_sub(ts) <= oldest)
     }
 }
 

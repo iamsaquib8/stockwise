@@ -5,7 +5,7 @@ exclude = ["examples/wasm-strategy-rsi"]
 [workspace.package]
 version = "0.9.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.89"
 authors = ["iamsaquib8 <saquibulhassan6@gmail.com>"]
 documentation = "https://iamsaquib8.github.io/stockwise/"
 homepage = "https://github.com/iamsaquib8/stockwise"
@@ -37,9 +37,9 @@ keyring = "4"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 rayon = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies"] }
-rmcp = { version = "3.7", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 rpassword = "7"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["backup", "bundled"] }
 rust_decimal = { version = "1.36", features = ["serde-with-str"] }
 rust_decimal_macros = "1.36"
 serde = { version = "1", features = ["derive"] }
@@ -123,8 +123,9 @@ axum = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true, features = ["unstable-dynamic"] }
-dirs = { workspace = true }
+flate2 = { workspace = true }
 getrandom = { workspace = true }
+reqwest = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 serde = { workspace = true }

@@ -182,15 +182,20 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
+          # Otherwise v1.0.0-rc.1 would become the latest release, which install.sh installs.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: dist/*
           body_path: release-notes.md
           generate_release_notes: true
 
-  # Off unless the repository variable CRATES_PUBLISH is "true"; needs the
-  # CARGO_REGISTRY_TOKEN secret. See packaging/README.md.
+  # Off unless the repository variable CRATES_PUBLISH is "true". The first publication
+  # needs the CARGO_REGISTRY_TOKEN secret; later ones do not. See packaging/README.md.
   publish-crate:
     name: publish to crates.io
-    needs: build
+    permissions:
+      contents: read
+      id-token: write # crates.io trusted publishing
+    needs: [build, check-crates]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     if: startsWith(github.ref, 'refs/tags/v') && vars.CRATES_PUBLISH == 'true'
@@ -201,24 +206,43 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
         with:
           toolchain: stable
-      - name: Publish workspace crates in topological order
+      # The first publication of a crate name needs an API token. Later ones can
+      # use trusted publishing: see packaging/README.md.
+      - name: Check for CARGO_REGISTRY_TOKEN
+        id: token
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          for pkg in \
-            stockwise-types \
-            stockwise-bus \
-            stockwise-vault \
-            stockwise-venues \
-            stockwise-engine \
-            stockwise-tui \
-            stockwise-mcp \
-            stockwise; do
-            cargo publish -p "$pkg" --locked
-            if [ "$pkg" != "stockwise" ]; then
-              sleep 30
-            fi
-          done
+          if [ -n "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "stored=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::CARGO_REGISTRY_TOKEN is not set; using crates.io trusted publishing."
+            echo "stored=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: trusted
+        if: steps.token.outputs.stored == 'false'
+      - name: Publish the crates that are not there yet
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.trusted.outputs.token }}
+        run: packaging/crates/publish.sh "${GITHUB_REF_NAME#v}"
+
+  # Compiles every crate as it will be published. A job of its own, because build
+  # scripts run here and must not be able to ask for a crates.io token.
+  check-crates:
+    name: package the crates
+    needs: check-version
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: stable
+      - run: cargo package --workspace --locked
 
   # Builds the npm packages from the release archives and publishes them with
   # trusted publishing (no token). Off unless the repository variable
@@ -336,7 +360,8 @@ jobs:
     needs: packaging
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Not for release candidates: the tap has one version.
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     env:
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
@@ -380,6 +405,49 @@ jobs:
           fi
           git commit -m "stockwise ${GITHUB_REF_NAME#v}"
           git push
+
+  # Pushes the recipe to the AUR as stockwise-bin. Needs an AUR_SSH_KEY secret
+  # (a private key whose public half is in the AUR account); without it the job
+  # succeeds and only logs a notice.
+  aur:
+    name: update the AUR package
+    needs: packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    steps:
+      - name: Check for AUR_SSH_KEY
+        id: key
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          if [ -n "$AUR_SSH_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::AUR_SSH_KEY is not set; skipping the AUR update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.key.outputs.enabled == 'true'
+        with:
+          sparse-checkout: packaging/aur
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.key.outputs.enabled == 'true'
+        with:
+          name: packaging-manifests
+          path: dist
+
+      - name: Commit and push the recipe
+        if: steps.key.outputs.enabled == 'true'
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          (umask 077 && printf '%s\n' "$AUR_SSH_KEY" > "$RUNNER_TEMP/aur")
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$PWD/packaging/aur/known_hosts"
+          packaging/aur/push.sh dist "${GITHUB_REF_NAME#v}"
 
   # Container image, built natively per platform. Tags push each platform by
   # digest, then docker-manifest joins them; manual runs only build.
@@ -626,6 +694,30 @@ jobs:
       - name: Attach the bundles to the release
         if: startsWith(github.ref, 'refs/tags/v')
         run: gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" dist/*.mcpb --clobber
+
+  # Downloads the finished release and checks every file as a user would.
+  check-release:
+    name: check the published files
+    needs: [build, packaging, mcpb]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      attestations: read # gh attestation verify
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the release
+        run: gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --dir release
+      - name: Checksums, build records and licences
+        run: |
+          packaging/check-release.sh release -R "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$GITHUB_REF"
 
   # Publishes server.json to the official MCP registry. Off unless the
   # repository variables MCP_REGISTRY_PUBLISH and CRATES_PUBLISH are "true". It checks

@@ -16,6 +16,7 @@ fn command(home: &std::path::Path, args: &[&str]) -> Command {
         .args(args)
         .current_dir(home)
         .env("HOME", home)
+        .env_remove("STOCKWISE_DATA_DIR")
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CONFIG_HOME");
     command
@@ -114,5 +115,34 @@ fn a_dry_run_sell_of_nothing_held_says_it_would_short() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{out:?}");
     assert!(err.contains("would open a short position"), "{err}");
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn signal_check_needs_shares() {
+    let home = home("signal-shares");
+    let out = command(&home, &["signal", "check", "sma-cross"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("--symbols") && err.contains("--group") && err.contains("--file"));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_basket_has_no_signal() {
+    let home = home("signal-basket");
+    let basket = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/strategies/momentum_basket.toml"
+    );
+    let args = ["signal", "check", basket, "--symbols", "AAPL,MSFT"];
+    let out = command(&home, &args).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let why = "a basket compares shares with each other, so it has no signal for one share; \
+               use `stockwise backtest`";
+    assert!(err.contains(why), "{err}");
     std::fs::remove_dir_all(&home).unwrap();
 }

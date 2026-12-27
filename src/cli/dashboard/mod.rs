@@ -5,31 +5,39 @@ mod limits;
 mod page;
 mod server;
 
+pub(super) use server::open_file;
+
+use super::broker::{self, Held};
 use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
 use super::statusbar::{self, Row};
-use super::{OutputFormat, last_test, load_config, paper};
-use anyhow::{Context, Result};
+use super::{OutputFormat, holdings, last_test, load_config, paper};
+use anyhow::Result;
 use facts::{Sources, View, view, wanted};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use stockwise_types::InstrumentId;
-use stockwise_venues::KeylessRouter;
 use tokio::sync::Mutex;
 
 pub(super) const DEFAULT_PORT: u16 = 8788;
 /// Prices younger than this are not asked for again, whoever asks.
 const FRESH_SECS: i64 = 5;
+/// The broker is asked for the holdings at most this often.
+const HELD_SECS: i64 = 60;
 
 type Fetched = Pin<Box<dyn Future<Output = Result<Vec<Row>>> + Send>>;
-type Fetch = Arc<dyn Fn(Vec<InstrumentId>, i64) -> Fetched + Send + Sync>;
+type Fetch = Arc<dyn Fn(WorkspaceConfig, Vec<InstrumentId>, i64) -> Fetched + Send + Sync>;
+type Reading = Pin<Box<dyn Future<Output = Option<Held>> + Send>>;
+type Read = Arc<dyn Fn(WorkspaceConfig, i64) -> Reading + Send + Sync>;
 type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
 
 /// Everything behind the page. It holds the last settings that could be read.
 struct App {
     config: Option<PathBuf>,
     fetch: Fetch,
+    /// Reads what the broker holds, if the settings say so.
+    read: Read,
     saved: Saved,
     /// Where `backtest` keeps its latest result.
     last_test: PathBuf,
@@ -47,16 +55,19 @@ struct Last {
     ids: Vec<InstrumentId>,
     rows: Vec<Row>,
     asked_at: Option<i64>,
+    /// What the broker holds, only here and never on disk, and when it was asked.
+    held: Option<Held>,
+    held_at: Option<i64>,
 }
 
 impl App {
     fn new(config: Option<PathBuf>, cfg: WorkspaceConfig) -> Self {
         Self {
             config,
-            fetch: Arc::new(|ids, now| {
+            read: Arc::new(|cfg, now| Box::pin(async move { broker::holdings(&cfg, now).await })),
+            fetch: Arc::new(|cfg, ids, now| {
                 Box::pin(async move {
-                    let router =
-                        || KeylessRouter::new().context("failed to initialize keyless feed router");
+                    let router = || broker::router(&cfg);
                     let path = statusbar::cache_path(&ids);
                     Ok(statusbar::load_quietly(router, &ids, &path, now).await?.0)
                 })
@@ -71,6 +82,8 @@ impl App {
                 ids: Vec::new(),
                 rows: Vec::new(),
                 asked_at: None,
+                held: None,
+                held_at: None,
             }),
             asking: Mutex::new(()),
         }
@@ -98,17 +111,29 @@ impl App {
     async fn refresh(&self) {
         let _asking = self.asking.lock().await;
         let now = (self.now)();
-        let ids = {
+        let (ids, cfg, read) = {
             let mut last = self.last.lock().await;
             self.reload(&mut last);
             let fresh = |t| (0..FRESH_SECS).contains(&(now - t));
             if last.asked_at.is_some_and(fresh) {
                 return;
             }
-            last.ids.clone()
+            let known = |t| (0..HELD_SECS).contains(&(now - t));
+            let read = last.cfg.broker_holdings && !last.held_at.is_some_and(known);
+            (last.ids.clone(), last.cfg.clone(), read)
         };
-        let answer = (self.fetch)(ids.clone(), now).await;
+        let held = async {
+            match read {
+                true => Some((self.read)(cfg.clone(), now).await),
+                false => None,
+            }
+        };
+        let (answer, held) = tokio::join!((self.fetch)(cfg.clone(), ids.clone(), now), held);
         let mut last = self.last.lock().await;
+        if let Some(held) = held.filter(|_| last.cfg.broker_holdings) {
+            last.held = held;
+            last.held_at = Some(now);
+        }
         // The settings changed meanwhile: these prices are for the old holdings.
         if last.ids != ids {
             return;
@@ -123,12 +148,15 @@ impl App {
 
     /// Read the settings again. Holdings start from the newest price known for them.
     fn reload(&self, last: &mut Last) {
-        match load_config(self.config.as_deref()) {
+        match load_config(self.config.as_deref()).and_then(|cfg| holdings::with_imported(&cfg)) {
             Ok(cfg) => {
                 last.cfg = cfg;
                 last.config_error = None;
             }
             Err(err) => last.config_error = Some(format!("{err:#}")),
+        }
+        if !last.cfg.broker_holdings {
+            (last.held, last.held_at) = (None, None);
         }
         let ids = wanted(&last.cfg, limits::wanted(&self.paper));
         if ids != last.ids {
@@ -152,6 +180,7 @@ impl App {
             cfg: &last.cfg,
             config_error: last.config_error.clone(),
             rows: &last.rows,
+            held: last.held.as_ref(),
             test: last_test::read(&self.last_test),
             paper: limits::account(&self.paper, &last.cfg, &last.rows, (self.now)()),
             loading,

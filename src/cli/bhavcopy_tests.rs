@@ -6,14 +6,14 @@ const HOLIDAY: &str = "2024-07-17";
 const SATURDAY_SESSION: &str = "2024-07-20";
 const EX_DATE: &str = "2024-07-15";
 
-fn day(raw: &str) -> NaiveDate {
+pub(super) fn day(raw: &str) -> NaiveDate {
     raw.parse().unwrap()
 }
 
 /// An invented exchange with one bonus of 1:1, a holiday and a Saturday session.
 #[derive(Default)]
-struct Exchange {
-    requests: Vec<String>,
+pub(super) struct Exchange {
+    pub(super) requests: Vec<String>,
     /// Answer this status to every request after so many.
     fail_after: Option<(usize, &'static str)>,
     /// The bundle whose corporate-action list is empty.
@@ -46,7 +46,7 @@ fn session_before(d: NaiveDate) -> NaiveDate {
 }
 
 /// A zip archive holding `text` uncompressed.
-fn zip(name: &str, text: &str) -> Vec<u8> {
+pub(super) fn zip(name: &str, text: &str) -> Vec<u8> {
     let u32s = |n: usize| u32::try_from(n).unwrap().to_le_bytes();
     let mut shared = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     shared.extend(stockwise_vault::crc32(text.as_bytes()).to_le_bytes());
@@ -115,7 +115,7 @@ fn answer(path: &str) -> Option<Vec<u8>> {
     Some(zip("prices.csv", &text))
 }
 
-async fn serve(exchange: Exchange) -> (BhavcopyClient, Arc<Mutex<Exchange>>) {
+pub(super) async fn serve(exchange: Exchange) -> (BhavcopyClient, Arc<Mutex<Exchange>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let shared = Arc::new(Mutex::new(exchange));
@@ -162,10 +162,10 @@ async fn serve(exchange: Exchange) -> (BhavcopyClient, Arc<Mutex<Exchange>>) {
     (BhavcopyClient::with_base(&base).unwrap(), shared)
 }
 
-struct TempVault(PathBuf, Vault);
+pub(super) struct TempVault(PathBuf, pub(super) Vault);
 
 impl TempVault {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "stockwise-bhavcopy-{name}-{}-{}",
             std::process::id(),
@@ -184,6 +184,16 @@ impl Drop for TempVault {
 
 fn acme() -> InstrumentId {
     "ACME.NS".parse().unwrap()
+}
+
+fn acme_actions(store: &Store, bars: &[Bar]) -> Result<Listed> {
+    let part = Part {
+        symbol: "ACME".into(),
+        raw: "NSE-RAW:ACME.NS".parse().unwrap(),
+        first: day("2010-01-01"),
+        last: day("2100-01-01"),
+    };
+    stored_actions(store, DayFile::NseShares, &ListedAs::Parts(&[part]), bars)
 }
 
 async fn sync_acme(client: &BhavcopyClient, vault: &Vault, from: &str, to: &str) -> Result<Synced> {
@@ -283,7 +293,7 @@ async fn an_empty_action_list_is_replaced_by_the_one_before() {
     let store = Store::new(&vault.1);
     let raw: InstrumentId = "NSE-RAW:ACME.NS".parse().unwrap();
     let bars = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap();
-    let found = stored_actions(&store, "ACME", &bars).unwrap();
+    let found = acme_actions(&store, &bars).unwrap();
     assert_eq!((found.actions.len(), found.unlisted.len()), (1, 0));
     assert_eq!(found.actions[0].ex_date, day(EX_DATE));
     assert!(found.doubts.is_empty(), "the price halved");
@@ -291,7 +301,7 @@ async fn an_empty_action_list_is_replaced_by_the_one_before() {
     for d in store.days(DayFile::NseActions).unwrap() {
         std::fs::remove_file(store.path(DayFile::NseActions, d)).unwrap();
     }
-    let found = stored_actions(&store, "ACME", &bars).unwrap();
+    let found = acme_actions(&store, &bars).unwrap();
     assert!(found.actions.is_empty());
     assert!(found.unlisted.contains(&day(EX_DATE)));
 }
@@ -304,7 +314,7 @@ fn both_lists_around_an_ex_date_count_and_each_action_once() {
         let vault = listed("lists", &days);
         let raw = "NSE-RAW:ACME.NS".parse().unwrap();
         let bars = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap();
-        let found = stored_actions(&Store::new(&vault.1), "ACME", &bars).unwrap();
+        let found = acme_actions(&Store::new(&vault.1), &bars).unwrap();
         assert!(found.unlisted.is_empty());
         (found.actions.len(), found.doubts.len())
     };
@@ -612,6 +622,7 @@ fn flat_bar(id: &InstrumentId, d: NaiveDate, price: Decimal) -> Bar {
     let row = DayRow {
         symbol: "ACME".into(),
         code: String::new(),
+        isin: String::new(),
         open: price,
         high: price,
         low: price,
@@ -656,7 +667,7 @@ async fn a_postponed_split_is_applied_once() {
 fn a_split_that_was_called_off_is_warned_about() {
     let vault = postponed("called-off");
     let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
-    let got = read_adjusted(&vault.1, &wanted, &acme(), 0, i64::MAX).unwrap();
+    let got = read_adjusted(&vault.1, Source::Nse, &wanted, &acme(), 0, i64::MAX).unwrap();
     assert_eq!(got.actions.len(), 2, "both on the 8th");
     assert_eq!(got.warnings.len(), 1, "{:?}", got.warnings);
     assert!(got.warnings[0].contains("2023-03-03"), "{:?}", got.warnings);
@@ -697,6 +708,76 @@ fn a_ratio_that_the_price_did_not_follow_is_reported() {
         ..split
     };
     assert_eq!(jumps(&bars, &[bonus]), ["2024-01-02 (100 to 110)"]);
+}
+
+#[test]
+fn a_split_changes_neither_the_volume_limit_nor_the_price_of_size() {
+    use stockwise_engine::{
+        CostModel, DividendSet, FillModel, FillTiming, ReplayConfig, TomlStrategySpec,
+        run_replay_after,
+    };
+    use stockwise_types::{Currency, MarketEvent, Money, RiskLimits};
+    // As traded: 1,000 shares a day at 200, and after a split of 2 to 1 2,000 a day at 100.
+    let first = day("2024-01-01");
+    let raw: Vec<Bar> = (0..10)
+        .map(|n| {
+            let (price, volume) = if n < 5 { (200, 1_000) } else { (100, 2_000) };
+            let mut bar = flat_bar(&acme(), first + Days::new(n), Decimal::from(price));
+            bar.volume = Decimal::from(volume);
+            bar
+        })
+        .collect();
+    let split = CorporateAction {
+        symbol: "ACME".into(),
+        ex_date: first + Days::new(5),
+        kind: "split",
+        effect: ActionEffect::Factor {
+            num: dec!(1),
+            den: dec!(2),
+        },
+    };
+    let mut adjusted = raw.clone();
+    adjust(&mut adjusted, &[split]).unwrap();
+
+    // Asks for 1,000 shares on the first day after `before`, and gets them on the next.
+    let bought = |bars: &[Bar], before: usize| {
+        let spec: TomlStrategySpec = toml::from_str(
+            "name = 'b'\nkind = 'rules'\norder_qty = '1000'\nentry = ['close > 1']\nexit = ['close < 1']",
+        )
+        .unwrap();
+        let events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+        let config = ReplayConfig {
+            initial_cash: Money::new(dec!(1_000_000), Currency::INR),
+            cost_model: CostModel::none(),
+            risk_limits: RiskLimits {
+                max_order_notional: dec!(1_000_000),
+                max_position_weight_pct: dec!(100),
+                max_daily_loss: dec!(1_000_000),
+                kill_switch_armed: false,
+            },
+            allow_short: false,
+            fill_timing: FillTiming::NextOpen,
+            fill_model: FillModel::default(),
+            dividends: DividendSet::default(),
+        };
+        let (earlier, tested) = events.split_at(before);
+        let mut strategy = spec.build().unwrap();
+        let result = run_replay_after(strategy.as_mut(), earlier, tested, &config).unwrap();
+        let fill = &result.fills[0];
+        (fill.fill_qty.as_decimal(), fill.fill_price.as_decimal())
+    };
+    // Both sides of the split: a tenth of 2,000 of today's shares, and no move to pay for.
+    for before in [2, 6] {
+        assert_eq!(
+            bought(&adjusted, before),
+            (dec!(200), dec!(100)),
+            "{before}"
+        );
+    }
+    // Prices as traded show a fall that never was, so size costs more.
+    let (qty, price) = bought(&raw, 6);
+    assert_eq!(qty, dec!(200));
+    assert!(price > dec!(101), "{price}");
 }
 
 #[tokio::test]
@@ -774,7 +855,7 @@ fn an_undated_split_warns_the_owner_of_that_share_once() {
         &[(1, price, &odd), (2, price, &odd), (3, price, &[])],
     );
     let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
-    let got = read_adjusted(&vault.1, &wanted, &acme(), 0, i64::MAX).unwrap();
+    let got = read_adjusted(&vault.1, Source::Nse, &wanted, &acme(), 0, i64::MAX).unwrap();
     assert!(got.actions.is_empty());
     assert_eq!(got.warnings.len(), 1, "{:?}", got.warnings);
     assert!(got.warnings[0].contains("CNSLDATNRE1 TO RS10"));
@@ -801,4 +882,298 @@ async fn days_without_prices_are_named() {
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(json[0]["missing_days"][0], "2024-07-24");
     assert_eq!(json[0]["period"], "2024-07", "the other keys stay");
+}
+
+#[tokio::test]
+async fn a_damaged_month_of_exchange_prices_is_built_again_from_the_saved_files() {
+    for whole_market in [false, true] {
+        let (client, exchange) = serve(Exchange::default()).await;
+        let vault = TempVault::new("damaged");
+        let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
+        let only = (!whole_market).then_some(&wanted);
+        let (from, to) = (day("2024-07-08"), day("2024-08-09"));
+        sync(&client, &vault.1, Source::Nse, only, from, to)
+            .await
+            .unwrap();
+        let before = load(&vault.1, "2024-07-08", "2024-08-09").await;
+        let segments = vault.1.list_segments(Some(&wanted.raw)).unwrap();
+        std::fs::write(vault.0.join(&segments[0].rel_path), b"half a file").unwrap();
+
+        let asked = exchange.lock().unwrap().requests.len();
+        let after = load(&vault.1, "2024-07-08", "2024-08-09").await;
+        assert_eq!(after, before);
+        assert_eq!(exchange.lock().unwrap().requests.len(), asked);
+        let mut aside = std::fs::read_dir(vault.0.join("set-aside")).unwrap();
+        let kept = aside.next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(kept).unwrap(), b"half a file");
+
+        // The command that loads the files repairs them as well.
+        std::fs::remove_file(vault.0.join(&segments[1].rel_path)).unwrap();
+        let symbol = (!whole_market).then_some("ACME.NS");
+        let (first, last) = (Some("2024-07-08"), Some("2024-08-09"));
+        let format = OutputFormat::Csv;
+        pull_with(&client, &vault.1, Source::Nse, symbol, first, last, format)
+            .await
+            .unwrap();
+        assert!(vault.1.verify_all(None).unwrap().iter().all(|r| r.ok));
+        assert_eq!(load(&vault.1, "2024-07-08", "2024-08-09").await, before);
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_month_stays_until_its_daily_files_are_there() {
+    let vault = TempVault::new("damaged-offline");
+    let (client, _) = serve(Exchange::default()).await;
+    let raw = Wanted::new(Source::Nse, &acme()).unwrap().raw;
+    let index: InstrumentId = "NSE-RAW:^NSEI".parse().unwrap();
+    let (from, to) = (day("2024-07-08"), day("2024-09-06"));
+    sync(&client, &vault.1, Source::Nse, None, from, to)
+        .await
+        .unwrap();
+    // An index is in another file, which a load of all shares does not read.
+    let mut level = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap()[0].clone();
+    level.instrument = index.clone();
+    vault.1.write_bars(&index, KIND, &[level]).unwrap();
+    let path = |id: &InstrumentId, n: usize| {
+        vault
+            .0
+            .join(&vault.1.list_segments(Some(id)).unwrap()[n].rel_path)
+    };
+    let (july, august, index) = (path(&raw, 0), path(&raw, 1), path(&index, 0));
+    for file in [&july, &august, &index] {
+        std::fs::write(file, b"half a file").unwrap();
+    }
+    std::fs::remove_file(Store::new(&vault.1).path(DayFile::NseShares, day("2024-08-14"))).unwrap();
+
+    let pull = async |client: &BhavcopyClient, symbol, from| {
+        let to = Some("2024-09-06");
+        let format = OutputFormat::Csv;
+        pull_with(client, &vault.1, Source::Nse, symbol, from, to, format).await
+    };
+    let (offline, _) = serve(Exchange {
+        fail_after: Some((0, "503 Service Unavailable")),
+        ..Exchange::default()
+    })
+    .await;
+    let share = Some("ACME.NS");
+    assert!(pull(&offline, share, Some("2024-08-01")).await.is_err());
+    assert!(august.exists() && july.exists());
+
+    // Only the month that was asked for, and all of it.
+    pull(&client, share, Some("2024-08-20")).await.unwrap();
+    assert_eq!(std::fs::read(&july).unwrap(), b"half a file");
+    let first = day_ns(day("2024-08-01"));
+    let bars = vault.1.read_bars(&raw, KIND, first, i64::MAX).unwrap();
+    assert_eq!(date_of(bars[0].open_ts_ns), day("2024-08-01"));
+
+    pull(&client, None, Some("2024-07-08")).await.unwrap();
+    assert_eq!(std::fs::read(&index).unwrap(), b"half a file");
+    assert_eq!(load(&vault.1, "2024-07-08", "2024-09-06").await.len(), 45);
+}
+
+#[tokio::test]
+async fn a_damaged_month_before_the_test_does_not_stop_it() {
+    let vault = TempVault::new("damaged-lead");
+    let (client, exchange) = serve(Exchange::default()).await;
+    sync_acme(&client, &vault.1, "2024-07-08", "2024-09-06")
+        .await
+        .unwrap();
+    let raw = Wanted::new(Source::Nse, &acme()).unwrap().raw;
+    let segments = vault.1.list_segments(Some(&raw)).unwrap();
+    std::fs::write(vault.0.join(&segments[0].rel_path), b"half a file").unwrap();
+    let asked = exchange.lock().unwrap().requests.len();
+    let (from, to) = date_range(Some("2024-08-05"), Some("2024-09-06")).unwrap();
+    // The bars that get the averages ready reach back into July.
+    let lead = 20 * DAY_NS;
+    let bars = load_bars(Source::Nse, &vault.1, &acme(), KIND, from, to, lead).await;
+    assert_eq!(
+        date_of(bars.unwrap()[0].open_ts_ns),
+        day("2024-07-16"),
+        "after 16 July, the 17th is a holiday"
+    );
+    assert_eq!(exchange.lock().unwrap().requests.len(), asked);
+}
+
+#[tokio::test]
+async fn a_damaged_month_stays_when_a_file_it_needs_is_unreadable_or_gone() {
+    for (tag, file, body) in [
+        ("prices", DayFile::NseShares, Some(b"junk".as_slice())),
+        ("actions", DayFile::NseActions, None),
+    ] {
+        let vault = TempVault::new(&format!("damaged-{tag}"));
+        let (client, _) = serve(Exchange::default()).await;
+        sync_acme(&client, &vault.1, "2024-08-01", "2024-08-30")
+            .await
+            .unwrap();
+        let raw = Wanted::new(Source::Nse, &acme()).unwrap().raw;
+        let month = vault
+            .0
+            .join(&vault.1.list_segments(Some(&raw)).unwrap()[0].rel_path);
+        std::fs::write(&month, b"half a file").unwrap();
+        let needed = Store::new(&vault.1).path(file, day("2024-08-14"));
+        match body {
+            Some(body) => std::fs::write(&needed, body).unwrap(),
+            None => std::fs::remove_file(&needed).unwrap(),
+        }
+        let (offline, _) = serve(Exchange {
+            fail_after: Some((0, "503 Service Unavailable")),
+            ..Exchange::default()
+        })
+        .await;
+        for (client, works) in [(&offline, false), (&client, true)] {
+            let (symbol, from) = (Some("ACME.NS"), Some("2024-08-01"));
+            let (to, format) = (Some("2024-08-30"), OutputFormat::Csv);
+            let pulled = pull_with(client, &vault.1, Source::Nse, symbol, from, to, format).await;
+            assert_eq!(pulled.is_ok(), works, "{tag}");
+            let untouched = std::fs::read(&month).unwrap() == b"half a file";
+            assert_eq!(untouched, !works, "{tag}");
+        }
+        assert_eq!(load(&vault.1, "2024-08-01", "2024-08-30").await.len(), 22);
+    }
+}
+
+/// The exchange no longer has the file of a day on which shares traded, or does not answer for a
+/// session on a Saturday. Without that file the month would come back with a hole.
+#[tokio::test]
+async fn a_damaged_month_stays_when_the_exchange_has_no_file_for_one_of_its_sessions() {
+    for whole_market in [false, true] {
+        for lost in ["2024-07-01", "2024-07-24", "2024-07-31", SATURDAY_SESSION] {
+            let vault = TempVault::new(&format!("damaged-404-{lost}"));
+            let (client, _) = serve(Exchange::default()).await;
+            let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
+            let only = (!whole_market).then_some(&wanted);
+            let (from, to) = (day("2024-06-24"), day("2024-08-09"));
+            sync(&client, &vault.1, Source::Nse, only, from, to)
+                .await
+                .unwrap();
+            let before = vault.1.read_bars(&wanted.raw, KIND, 0, i64::MAX).unwrap();
+            let july = vault
+                .0
+                .join(&vault.1.list_segments(Some(&wanted.raw)).unwrap()[1].rel_path);
+            std::fs::write(&july, b"half a file").unwrap();
+            let saved = Store::new(&vault.1).path(DayFile::NseShares, day(lost));
+            std::fs::remove_file(&saved).unwrap();
+
+            let name = if day(lost) <= day("2024-07-05") {
+                day(lost)
+                    .format("cm%d%b%Y")
+                    .to_string()
+                    .to_uppercase()
+                    .replace("CM", "cm")
+            } else {
+                format!("0_0_0_{}", lost.replace('-', ""))
+            };
+            let name: &'static str = name.leak();
+            let (without, asked) = serve(Exchange {
+                gone: Some(name),
+                ..Exchange::default()
+            })
+            .await;
+            let pull = async |client: &BhavcopyClient| {
+                let symbol = (!whole_market).then_some("ACME.NS");
+                let (first, last) = (Some("2024-07-10"), Some("2024-08-09"));
+                let format = OutputFormat::Csv;
+                pull_with(client, &vault.1, Source::Nse, symbol, first, last, format).await
+            };
+            for _ in 0..2 {
+                let err = format!("{:#}", pull(&without).await.unwrap_err());
+                assert!(
+                    err.contains("2024-07") && err.contains(lost),
+                    "{lost}: {err}"
+                );
+                assert_eq!(std::fs::read(&july).unwrap(), b"half a file", "{lost}");
+            }
+            let requests = asked.lock().unwrap().requests.clone();
+            assert!(requests.iter().any(|r| r.contains(name)), "{requests:?}");
+
+            pull(&client).await.unwrap();
+            let after = vault.1.read_bars(&wanted.raw, KIND, 0, i64::MAX).unwrap();
+            assert_eq!(after, before, "{lost}");
+        }
+    }
+}
+
+/// Which days were holidays is lost together with the daily files.
+#[tokio::test]
+async fn a_damaged_month_with_a_holiday_comes_back_without_any_saved_file() {
+    let vault = TempVault::new("damaged-holiday");
+    let (client, _) = serve(Exchange::default()).await;
+    sync_acme(&client, &vault.1, "2024-07-01", "2024-08-09")
+        .await
+        .unwrap();
+    let raw = Wanted::new(Source::Nse, &acme()).unwrap().raw;
+    let before = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap();
+    let july = vault.1.list_segments(Some(&raw)).unwrap()[0].clone();
+    std::fs::write(vault.0.join(&july.rel_path), b"half a file").unwrap();
+    std::fs::remove_dir_all(vault.0.join("bhavcopy")).unwrap();
+    let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
+    let range = (day("2024-07-10"), day("2024-07-12"));
+    repair_and_sync(&client, &vault.1, Source::Nse, &wanted, range)
+        .await
+        .unwrap();
+    assert_eq!(vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap(), before);
+}
+
+/// As when the program is killed after it moved the file and before it saved the month again.
+#[tokio::test]
+async fn a_repair_of_exchange_prices_that_stops_while_saving_is_done_again() {
+    let vault = TempVault::new("damaged-stopped");
+    let (client, _) = serve(Exchange::default()).await;
+    sync_acme(&client, &vault.1, "2024-07-08", "2024-09-06")
+        .await
+        .unwrap();
+    let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
+    let before = load(&vault.1, "2024-07-08", "2024-09-06").await;
+    let august = vault.1.list_segments(Some(&wanted.raw)).unwrap()[1].clone();
+    std::fs::write(vault.0.join(&august.rel_path), b"half a file").unwrap();
+    let range = (day("2024-08-01"), day("2024-08-30"));
+    let source = Source::Nse;
+    repair(&client, &vault.1, source, Some(&wanted), range.0, range.1)
+        .await
+        .unwrap();
+    assert!(!vault.0.join(&august.rel_path).exists());
+
+    // A daily file is lost as well, and the exchange does not answer.
+    let saved = Store::new(&vault.1).path(DayFile::NseShares, day("2024-08-14"));
+    let body = std::fs::read(&saved).unwrap();
+    std::fs::remove_file(&saved).unwrap();
+    let (offline, _) = serve(Exchange {
+        fail_after: Some((0, "503 Service Unavailable")),
+        ..Exchange::default()
+    })
+    .await;
+    let again = repair_and_sync(&offline, &vault.1, source, &wanted, range).await;
+    assert!(again.is_err());
+    std::fs::write(&saved, body).unwrap();
+    assert_eq!(load(&vault.1, "2024-07-08", "2024-09-06").await, before);
+}
+
+/// Nothing after it in the month shows that there was a session on that Saturday.
+#[tokio::test]
+async fn a_damaged_month_that_ends_with_a_saturday_session_comes_back_whole() {
+    let vault = TempVault::new("damaged-saturday");
+    let (client, _) = serve(Exchange::default()).await;
+    // The last saved day of the month is the Saturday.
+    sync_acme(&client, &vault.1, "2024-07-15", "2024-07-22")
+        .await
+        .unwrap();
+    let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
+    let raw = &wanted.raw;
+    let mut bars = vault.1.read_bars(raw, KIND, 0, i64::MAX).unwrap();
+    assert_eq!(
+        bars.pop().map(|b| date_of(b.open_ts_ns)),
+        Some(day("2024-07-22"))
+    );
+    vault.1.remove_series(raw, KIND).unwrap();
+    vault.1.write_bars(raw, KIND, &bars).unwrap();
+    let file = vault.1.list_segments(Some(raw)).unwrap()[0]
+        .rel_path
+        .clone();
+    std::fs::write(vault.0.join(file), b"half a file").unwrap();
+    std::fs::remove_dir_all(vault.0.join("bhavcopy")).unwrap();
+    let range = (day("2024-07-16"), day("2024-07-16"));
+    repair_and_sync(&client, &vault.1, Source::Nse, &wanted, range)
+        .await
+        .unwrap();
+    assert_eq!(vault.1.read_bars(raw, KIND, 0, i64::MAX).unwrap(), bars);
 }

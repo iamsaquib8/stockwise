@@ -3,6 +3,7 @@
 use crate::cli::bhavcopy::MissingDays;
 use crate::cli::error::bail_invalid;
 use crate::cli::history::{self, BarQuery};
+use crate::cli::quotes::utc_time;
 use crate::cli::{OutputFormat, csv_escape, report_html};
 use anyhow::{Context, Result};
 use chrono::DateTime;
@@ -15,15 +16,19 @@ use stockwise_engine::benchmark::{
     total_return_index,
 };
 use stockwise_engine::{
-    CpcvReport, CpcvTrial, FillTiming, MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind,
-    TomlStrategySpec, WalkForwardReport,
+    CpcvReport, CpcvTrial, DEFAULT_MAX_VOLUME_PCT, FillModel, FillTiming, MonteCarloSummary,
+    ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
 use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::{MarketFeed, history::unofficial_text, quote_currency_known};
+use stockwise_venues::history::{day_of, session_date, unofficial_text};
+use stockwise_venues::{MarketFeed, quote_currency_known, route_venue};
 
 /// Widest line of the text output, for a default terminal window.
 const WIDTH: usize = 80;
+
+/// Why some symbols are compared with no index.
+pub(super) const NO_INDEX: &str = "there is no index to compare these symbols with";
 
 /// Every report StockWise writes starts with this, so that it may replace it later.
 pub(super) const GENERATOR: &str = "<meta name=\"generator\" content=\"StockWise";
@@ -33,6 +38,8 @@ pub(super) const GENERATOR: &str = "<meta name=\"generator\" content=\"StockWise
 pub struct BacktestArgs {
     /// Built-in name or strategy file.
     pub strategy: String,
+    /// More of them, to test side by side with the first.
+    pub others: Vec<String>,
     /// Run walk-forward validation.
     pub walkforward: bool,
     /// Cross-validate nearby settings.
@@ -41,6 +48,8 @@ pub struct BacktestArgs {
     pub monte_carlo: Option<u32>,
     /// The price at which orders fill.
     pub fill_timing: FillTiming,
+    /// What the size of an order costs.
+    pub fill_model: FillModel,
     /// Pay dividends to the shares held.
     pub dividends: bool,
     /// Size of each buy, instead of the strategy's own.
@@ -53,13 +62,26 @@ pub struct BacktestArgs {
     pub force: bool,
 }
 
+impl BacktestArgs {
+    /// All strategies, as typed.
+    pub(super) fn strategies(&self) -> impl Iterator<Item = &str> {
+        let others = self.others.iter().map(String::as_str);
+        std::iter::once(self.strategy.as_str()).chain(others)
+    }
+}
+
 /// Combined backtest report returned by `stockwise backtest`.
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestOutput {
     pub symbol: String,
-    /// Exchange whose daily files the prices are from, when one was asked for.
+    /// Name of the file that named the symbols.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<&'static str>,
+    pub symbols_file: Option<String>,
+    /// Where the prices are from: the feeds, the exchange whose daily files were asked for, or
+    /// `own` for the user's own file. From [`source_name`].
+    pub source: String,
+    /// The newest bar tested, from [`last_bar`].
+    pub last_bar: String,
     /// Days left out because the exchange's files are not there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_days: Vec<MissingDays>,
@@ -76,6 +98,45 @@ pub struct BacktestOutput {
     pub cpcv: Option<CpcvReport>,
     #[serde(flatten)]
     pub assessment: Assessment,
+}
+
+/// Name for machines of where the prices of `ids` are from.
+pub fn source_name(query: &BarQuery, ids: &[InstrumentId]) -> String {
+    if let Some(name) = query.source_name() {
+        return name.into();
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for venue in ids.iter().map(route_venue) {
+        if !names.contains(&venue) {
+            names.push(venue);
+        }
+    }
+    names.join(",")
+}
+
+/// Where the tested prices are from and how far they go, for a reader.
+pub(super) fn prices_text(report: &BacktestOutput, run: &Run) -> String {
+    format!(
+        "{}, last bar {}",
+        report_html::source(run),
+        report.last_bar.replace('T', " ").replace('Z', " UTC")
+    )
+}
+
+/// The day of the newest bar in `events`, or when it began (UTC) for minute bars.
+pub fn last_bar(kind: SegmentKind, events: &[MarketEvent]) -> String {
+    let bars = events.iter().filter_map(|e| match e {
+        MarketEvent::Bar(bar) => Some(bar),
+        _ => None,
+    });
+    let Some(last) = bars.max_by_key(|bar| bar.open_ts_ns) else {
+        return String::new();
+    };
+    if kind == SegmentKind::Bars1d {
+        session_date(&last.instrument, last.open_ts_ns)
+    } else {
+        utc_time(last.open_ts_ns)
+    }
 }
 
 /// The settings behind a [`BacktestOutput`], for the reader and for repeating it.
@@ -129,23 +190,26 @@ impl Run {
 
     /// Day of a fill or equity point, with the time for minute bars.
     pub(super) fn when(&self, ts_ns: i64) -> String {
-        let format = if self.is_daily() {
-            "%Y-%m-%d"
-        } else {
-            "%Y-%m-%d %H:%M"
-        };
-        DateTime::from_timestamp_nanos(self.opened(ts_ns))
-            .format(format)
+        let opened = self.opened(ts_ns);
+        if self.is_daily() {
+            return self.day(opened);
+        }
+        DateTime::from_timestamp_nanos(opened)
+            .format("%Y-%m-%d %H:%M")
             .to_string()
+    }
+
+    /// The day of the session that `ts_ns` falls in. All symbols of a test are of one market.
+    fn day(&self, ts_ns: i64) -> String {
+        match self.ids.first() {
+            Some(id) => session_date(id, ts_ns),
+            None => day_of(ts_ns),
+        }
     }
 
     /// First and last day tested.
     pub(super) fn period(&self) -> (String, String) {
-        let day = |ts: Option<&i64>| {
-            DateTime::from_timestamp_nanos(ts.copied().unwrap_or(0))
-                .date_naive()
-                .to_string()
-        };
+        let day = |ts: Option<&i64>| self.day(ts.copied().unwrap_or(0));
         (
             day(self.opens.values().min()),
             day(self.opens.values().max()),
@@ -179,7 +243,10 @@ impl Run {
             Some(size) => spec.with_size(size).ok(),
             None => Some(spec),
         }
-        .map(|spec| spec.with_symbols(&self.ids))
+        .map(|spec| TomlStrategySpec {
+            references: self.spec.references.clone(),
+            ..spec.with_symbols(&self.ids)
+        })
     }
 
     /// The command that repeats this run.
@@ -196,8 +263,21 @@ impl Run {
         if let Some(source) = self.args.query.source {
             words.extend(["--source".into(), source.name().into()]);
         }
+        if self.args.query.own {
+            words.push("--own-prices".into());
+        }
         if self.args.fill_timing == FillTiming::SameClose {
             words.extend(["--fill".into(), "close".into()]);
+        } else {
+            match self.args.fill_model {
+                FillModel::Fixed => words.extend(["--slippage".into(), "fixed".into()]),
+                FillModel::SquareRoot { max_volume_pct }
+                    if max_volume_pct != DEFAULT_MAX_VOLUME_PCT =>
+                {
+                    words.extend(["--max-volume".into(), format!("{max_volume_pct}%")]);
+                }
+                FillModel::SquareRoot { .. } => {}
+            }
         }
         if !self.args.dividends {
             words.extend(["--dividends".into(), "off".into()]);
@@ -281,13 +361,10 @@ fn currency_label(ids: &[InstrumentId], currency: Currency) -> String {
     }
 }
 
-/// Say that dividends are left out because the files of `source` have none.
-pub fn explain_no_dividends(assessment: &mut Assessment, source: super::bhavcopy::Source) {
+/// Say that dividends are left out and `why`.
+pub fn explain_no_dividends(assessment: &mut Assessment, why: &str) {
     if let Some(dividends) = &mut assessment.dividends {
-        dividends.note = format!(
-            "Not counted: the {} have none, so holding shares is understated.",
-            source.label()
-        );
+        dividends.note = format!("Not counted: {why}, so holding shares is understated.");
     }
 }
 
@@ -304,7 +381,7 @@ pub async fn index_bars(
 ) -> Result<Vec<Bar>, String> {
     let known = ids.iter().all(quote_currency_known);
     let Some(symbol) = market_index(ids).filter(|_| known) else {
-        return Err("there is no index to compare these symbols with".into());
+        return Err(NO_INDEX.into());
     };
     let opens = || {
         events.iter().filter_map(|e| match e {
@@ -363,6 +440,13 @@ pub fn check_target(path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Name the `--file` with the symbols where the output has no place for it.
+pub(super) fn note_file(run: &Run, format: OutputFormat) {
+    if let (Some(file), OutputFormat::Csv) = (&run.args.query.file, format) {
+        eprintln!("note: symbols: {}", file.label());
+    }
+}
+
 /// Print `output`, and save it when `--report` was given.
 pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<()> {
     // Saved first, so that closing a pager early does not lose the page.
@@ -371,6 +455,7 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
         std::fs::write(path, report_html::render(output, run)?)
             .with_context(|| format!("cannot write `{}`", path.display()))?;
     }
+    note_file(run, format);
     if format != OutputFormat::Human {
         for missing in &output.missing_days {
             eprintln!("warning: {}", missing.text());
@@ -392,17 +477,37 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence";
+pub(super) const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct,strategies_compared,highest_sharpe_dsr,source,last_bar";
 
-/// One summary row, then one row per cross-validated parameter set. New columns go at the end.
+/// One summary row, then one row per cross-validated parameter set.
 fn csv(report: &BacktestOutput) -> String {
+    let cv = report.cpcv.as_ref();
+    let mut out = format!("{CSV_HEADER}\n{}\n", csv_row(report, cv, 1, None));
+    for trial in cv.iter().flat_map(|c| &c.trials) {
+        out.push_str(&trial_csv_row(
+            &report.symbol,
+            &report.result.strategy,
+            trial,
+        ));
+        out.push('\n');
+    }
+    out
+}
+
+/// The summary row of one of `compared` strategies. `deflated` is for the one with the highest Sharpe
+/// ratio of several. New columns go at the end.
+pub(super) fn csv_row(
+    report: &BacktestOutput,
+    cv: Option<&CpcvReport>,
+    compared: usize,
+    deflated: Option<f64>,
+) -> String {
     let ratio = |v: Option<f64>| v.map(|v| format!("{v:.4}")).unwrap_or_default();
     let r = &report.result;
     let a = &report.assessment;
     let dividends = a.dividends.as_ref();
     let wf = report.walk_forward.as_ref();
     let mc = report.monte_carlo.as_ref();
-    let cv = report.cpcv.as_ref();
     let bought = a.buy_and_hold.symbol.split(',').count() > a.buy_and_hold.not_bought.len();
     let held = bought.then_some(&a.buy_and_hold);
     let cells = [
@@ -460,20 +565,29 @@ fn csv(report: &BacktestOutput) -> String {
             .unwrap_or_default(),
         csv_escape(&a.warnings.join("; ")),
         ratio(a.timing_confidence),
+        r.fill_model.name().to_string(),
+        match r.fill_model {
+            FillModel::Fixed => String::new(),
+            FillModel::SquareRoot { max_volume_pct } => max_volume_pct.to_string(),
+        },
+        r.volume.cut.len().to_string(),
+        r.volume
+            .unfilled_pct()
+            .map(|pct| format!("{pct:.4}"))
+            .unwrap_or_default(),
+        compared.to_string(),
+        ratio(deflated),
+        csv_escape(&report.source),
+        report.last_bar.clone(),
     ];
-    let mut out = format!("{CSV_HEADER}\n{}\n", cells.join(","));
-    for trial in cv.iter().flat_map(|c| &c.trials) {
-        out.push_str(&trial_csv_row(report, trial));
-        out.push('\n');
-    }
-    out
+    cells.join(",")
 }
 
-fn trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
+pub(super) fn trial_csv_row(symbol: &str, strategy: &str, trial: &CpcvTrial) -> String {
     format!(
         "{},{}{}{},{:.4},{:.4},{}{}",
-        csv_escape(&report.symbol),
-        csv_escape(&report.result.strategy),
+        csv_escape(symbol),
+        csv_escape(strategy),
         // From `bars` to `cpcv_best_dsr`.
         ",".repeat(19),
         csv_escape(&trial.params),
@@ -481,12 +595,12 @@ fn trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(17),
+        ",".repeat(25),
     )
 }
 
 /// `text` after `label`, wrapped to the terminal width and indented under its first word.
-fn row(label: &str, text: &str) -> String {
+pub(super) fn row(label: &str, text: &str) -> String {
     let mut out = if label.is_empty() {
         " ".repeat(16)
     } else {
@@ -570,6 +684,68 @@ pub(super) fn setting_hint(setting: &str) -> String {
     }
 }
 
+/// The slippage model and what it does.
+pub(super) fn slippage_text(output: &BacktestOutput, run: &Run) -> String {
+    let least = run.config.cost_model.slippage_bps / rust_decimal::Decimal::ONE_HUNDRED;
+    match output.result.fill_model {
+        FillModel::Fixed => format!("fixed: {least}% for any size; every order fills whole"),
+        FillModel::SquareRoot { max_volume_pct } => format!(
+            "square-root: {least}% and more for larger orders, which get at most {}% of a bar's volume",
+            max_volume_pct.normalize()
+        ),
+    }
+}
+
+/// What the volume did to the orders, one sentence each.
+pub(super) fn volume_notes(output: &BacktestOutput, run: &Run) -> Vec<String> {
+    let r = &output.result;
+    let mut out = Vec::new();
+    if let (FillModel::SquareRoot { max_volume_pct }, Some(unfilled)) =
+        (r.fill_model, r.volume.unfilled_pct())
+    {
+        let rest = match unfilled {
+            pct if pct.is_zero() => "All of it filled on later bars".to_string(),
+            pct if pct < rust_decimal::Decimal::new(1, 1) => {
+                "Less than 0.1% of their value was cancelled or is still open".into()
+            }
+            pct => format!(
+                "{}% of their value was cancelled or is still open",
+                pct.round_dp(1).normalize()
+            ),
+        };
+        let again = if run.spec.kind == StrategyKind::Rebalance && !unfilled.is_zero() {
+            " A basket orders the rest again the next day, so shares can count more than once."
+        } else {
+            ""
+        };
+        out.push(format!(
+            "{} order(s) wanted more than {}% of a bar's volume. {rest}.{again}",
+            r.volume.cut.len(),
+            max_volume_pct.normalize()
+        ));
+    }
+    if r.volume.held_up > 0 {
+        out.push(format!(
+            "{} order(s) had to wait because nothing traded on a bar.",
+            r.volume.held_up
+        ));
+    }
+    if r.volume.estimated > 0 {
+        out.push(format!(
+            "{} fill(s) were on bars without a volume, so the usual volume was taken.",
+            r.volume.estimated
+        ));
+    }
+    if !r.volume.unknown.is_empty() {
+        let names = r.volume.unknown.iter().map(|id| short(&id.to_string()));
+        out.push(format!(
+            "The volume of {} is not known, so orders filled whole at the fixed slippage.",
+            names.collect::<Vec<_>>().join(", ")
+        ));
+    }
+    out
+}
+
 /// Closed trades and what is still held.
 pub(super) fn trades_text(output: &BacktestOutput) -> String {
     let r = &output.result;
@@ -582,7 +758,7 @@ pub(super) fn trades_text(output: &BacktestOutput) -> String {
 }
 
 /// Each curve as one row of bars on a shared scale.
-fn sparklines(lines: &[Line<'_>]) -> String {
+pub(super) fn sparklines(lines: &[Line<'_>]) -> String {
     use rust_decimal::prelude::ToPrimitive;
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     const COLUMNS: usize = 60;
@@ -616,6 +792,9 @@ fn sparklines(lines: &[Line<'_>]) -> String {
     out
 }
 
+pub(super) const PAST_RESULTS: &str = "Rule-based educational simulation. Past results do not predict \
+     future ones. See DISCLAIMER.md.";
+
 fn human(report: &BacktestOutput, run: &Run) -> String {
     let r = &report.result;
     let a = &report.assessment;
@@ -629,9 +808,10 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
         report.bars
     );
     out.push_str(&row("Period", &format!("{from} to {to}")));
-    if let Some(source) = run.args.query.source {
-        out.push_str(&row("Prices", source.label()));
+    if let Some(file) = &run.args.query.file {
+        out.push_str(&row("Symbols", &file.label()));
     }
+    out.push_str(&row("Prices", &prices_text(report, run)));
     for missing in &report.missing_days {
         out.push_str(&row("Missing", &missing.text()));
     }
@@ -653,6 +833,10 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
             "Trades",
             &format!("{}; fees {}", trades_text(report), money(r.total_fees)),
         )),
+    }
+    out.push_str(&row("Slippage", &slippage_text(report, run)));
+    for (n, note) in volume_notes(report, run).iter().enumerate() {
+        out.push_str(&row(if n == 0 { "Volume" } else { "" }, note));
     }
     if let Some(dividends) = &a.dividends {
         out.push_str(&row("Dividends", &dividends.note));
@@ -714,10 +898,7 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     }
     out.push_str(&sparklines(&lines));
     out.push_str(&validation(report));
-    out.push_str(&row(
-        "Note",
-        "Rule-based educational simulation. Past results do not predict future ones. See DISCLAIMER.md.",
-    ));
+    out.push_str(&row("Note", PAST_RESULTS));
     out
 }
 
@@ -739,26 +920,33 @@ fn validation(report: &BacktestOutput) -> String {
         ));
     }
     if let Some(c) = &report.cpcv {
-        out.push_str(&format!(
-            "  CPCV         : {} parameter sets | {} splits over {} periods (purge {}, embargo {})\n",
-            c.trials.len(),
-            c.pbo.n_splits,
-            c.periods,
-            c.purge,
-            c.embargo
-        ));
-        out.push_str(&format!(
+        out.push_str(&cpcv_text(c));
+    }
+    out
+}
+
+pub(super) fn cpcv_text(c: &CpcvReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "  CPCV         : {} parameter sets | {} splits over {} periods (purge {}, embargo {})\n",
+        c.trials.len(),
+        c.pbo.n_splits,
+        c.periods,
+        c.purge,
+        c.embargo
+    ));
+    out.push_str(&format!(
             "    Overfitting (PBO)   : in {:.0}% of splits the best in-sample settings ranked at or below the median out of sample\n",
             c.pbo.pbo * 100.0
         ));
-        out.push_str(
+    out.push_str(
             "                          (random prices score below 50% almost half of the time, so a low figure alone proves nothing)\n",
         );
-        out.push_str(&format!(
-            "    Out-of-sample Sharpe: {:.2} (median across splits)\n",
-            c.pbo.median_oos_sharpe
-        ));
-        out.push_str(&format!(
+    out.push_str(&format!(
+        "    Out-of-sample Sharpe: {:.2} (median across splits)\n",
+        c.pbo.median_oos_sharpe
+    ));
+    out.push_str(&format!(
             "    Best settings       : {}{}\n",
             c.best_params,
             c.best_dsr
@@ -770,20 +958,19 @@ fn validation(report: &BacktestOutput) -> String {
                 })
                 .unwrap_or_default()
         ));
+    out.push_str(&format!(
+        "    {:<38} {:>9} {:>8} {:>6}\n",
+        "SETTINGS", "RETURN", "SHARPE*", "FILLS"
+    ));
+    for t in &c.trials {
         out.push_str(&format!(
-            "    {:<38} {:>9} {:>8} {:>6}\n",
-            "SETTINGS", "RETURN", "SHARPE*", "FILLS"
+            "    {:<38} {:>8.2}% {:>8.2} {:>6}\n",
+            t.params, t.total_return_pct, t.sharpe, t.fills
         ));
-        for t in &c.trials {
-            out.push_str(&format!(
-                "    {:<38} {:>8.2}% {:>8.2} {:>6}\n",
-                t.params, t.total_return_pct, t.sharpe, t.fills
-            ));
-        }
-        out.push_str(
+    }
+    out.push_str(
             "    * Leaves out days on which some settings were still getting ready, so it can differ from the Sharpe above\n",
         );
-    }
     out
 }
 

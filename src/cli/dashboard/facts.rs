@@ -1,11 +1,12 @@
 //! From the settings and the saved prices to what the dashboard says.
 
 use super::limits::Account;
+use crate::cli::broker::Held;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::exchange_time::local_date;
 use crate::cli::portfolio::{self, MAX_SILENCE_SECS};
 use crate::cli::report::{shell_quote, short};
-use crate::cli::statusbar::{Row, change_pct};
+use crate::cli::statusbar::{Row, change_pct, source_notes};
 use chrono::{DateTime, Local, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -15,7 +16,7 @@ use stockwise_engine::insights::{
     self, Changes, Day, HoldingFact, IndexMove, Insight, PriceFact, Rate, RateGap, TestFact,
     Trouble, Unpriced, Verdict, movement,
 };
-use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Position, fmt_age};
+use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Position, Price, fmt_age};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 /// A market whose index moved more recently than this is shown as moving. Free quotes can be
@@ -67,6 +68,12 @@ pub(super) struct View {
     pub paper: Account,
     pub test: Option<Tested>,
     pub next: Vec<Next>,
+    /// What the broker holds, apart from everything else here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker: Option<Held>,
+    /// Why prices are not from the source that the user chose.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source_notes: Vec<String>,
 }
 
 /// The last backtest and what to think of it.
@@ -84,6 +91,7 @@ pub(super) struct Sources<'a> {
     /// Why the settings file could not be read; `cfg` is then the last good one.
     pub config_error: Option<String>,
     pub rows: &'a [Row],
+    pub held: Option<&'a Held>,
     pub test: Option<TestFact>,
     pub paper: Account,
     /// No prices have been asked for yet; `rows` are the ones saved last time.
@@ -98,7 +106,7 @@ pub(super) fn wanted(cfg: &WorkspaceConfig, paper: Vec<InstrumentId>) -> Vec<Ins
         .into_iter()
         .map(|p| p.instrument)
         .collect();
-    let held = ids.iter().filter_map(|id| id.quote_currency().ok());
+    let held = ids.iter().flat_map(InstrumentId::possible_currencies);
     let rates = FxRates::needed(held, cfg.currency);
     ids.extend(rates);
     ids.extend(
@@ -171,7 +179,12 @@ pub(super) fn view(from: &Sources<'_>) -> View {
                 symbol: short(&held.id),
                 currency: held.currency,
                 qty: held.qty,
-                cost: average_cost(position),
+                // A cost typed in pence would read as a loss of 99%.
+                cost: average_cost(position).filter(|_| {
+                    let id = row(&position.instrument).and_then(Row::instrument);
+                    let last = held.last.and_then(|p| Price::try_new(p).ok());
+                    !id.is_some_and(|id| portfolio::cost_looks_small(position, &id, last))
+                }),
                 coin: position.instrument.is_crypto_pair(),
                 price,
                 index: index_of(&position.instrument, &moves),
@@ -246,6 +259,8 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         attention,
         paper: from.paper.clone(),
         test,
+        broker: from.held.cloned(),
+        source_notes: source_notes(rows).into_iter().map(String::from).collect(),
     }
 }
 

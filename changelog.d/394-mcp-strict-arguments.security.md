@@ -1,0 +1,1 @@
+- The AI server refuses a tool call with an argument it does not know or a value of the wrong type, and names the ones it takes, so a limit order is never placed without its limit. Prices and quantities are strings, such as `"50.25"` ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

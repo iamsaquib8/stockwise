@@ -406,8 +406,7 @@ fn broker_payload_response_parsing_and_secret_redaction() {
         api_key: Secret::new(secret_marker),
         api_secret: Secret::new(secret_marker),
     };
-    let alpaca_venue = AlpacaVenue::new(alpaca_creds.clone(), true).unwrap();
-    assert!(alpaca_venue.is_paper());
+    let alpaca_venue = AlpacaVenue::new(alpaca_creds.clone()).unwrap();
     assert_eq!(alpaca_venue.base_url(), alpaca::PAPER_BASE_URL);
     assert!(!format!("{alpaca_creds:?}").contains(secret_marker));
     assert!(!format!("{alpaca_venue:?}").contains(secret_marker));
@@ -564,7 +563,7 @@ fn broker_payload_response_parsing_and_secret_redaction() {
 }
 
 #[test]
-fn venue_catalog_has_all_10_and_open_execution_venue_requires_keyring_auth() {
+fn venue_catalog_has_all_11_and_open_execution_venue_requires_keyring_auth() {
     let catalog = build_venue_catalog();
     let ids: Vec<&str> = catalog.iter().map(|v| v.id).collect();
     assert_eq!(
@@ -580,6 +579,7 @@ fn venue_catalog_has_all_10_and_open_execution_venue_requires_keyring_auth() {
             "upstox",
             "dhan",
             "fyers",
+            "openalgo",
         ]
     );
 
@@ -593,7 +593,7 @@ fn venue_catalog_has_all_10_and_open_execution_venue_requires_keyring_auth() {
             "expected AuthMissing({id}), got {err:?}"
         );
     }
-    for id in ["zerodha", "angel", "upstox", "dhan", "fyers"] {
+    for id in ["zerodha", "angel", "upstox", "dhan", "fyers", "openalgo"] {
         let err = open_execution_venue(id, &kr, false)
             .err()
             .unwrap_or_else(|| panic!("expected AuthMissing({id}), got Ok"));
@@ -630,14 +630,18 @@ fn venue_catalog_has_all_10_and_open_execution_venue_requires_keyring_auth() {
         "zerodha"
     );
 
-    // Store valid Alpaca JSON and confirm live/paper routing works.
+    // Alpaca opens as a practice account only.
     kr.set(
         &venue_account_key("alpaca"),
-        r#"{"api_key":"AKIA_TEST_KEY","api_secret":"SECRET_TEST_VAL"}"#,
+        r#"{"api_key":"PK_TEST_KEY","api_secret":"SECRET_TEST_VAL"}"#,
     )
     .unwrap();
     let venue = open_execution_venue("alpaca", &kr, true).unwrap();
     assert_eq!(venue.id(), "alpaca");
+    assert!(matches!(
+        open_execution_venue("alpaca", &kr, false),
+        Err(VenueError::Unsupported(why)) if why.contains("real money")
+    ));
 }
 
 fn sample_intent_with_tif(

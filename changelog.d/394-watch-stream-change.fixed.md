@@ -1,0 +1,1 @@
+- `watch --stream` no longer shows the change from the wrong day's close just after the market opens.

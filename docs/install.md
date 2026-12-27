@@ -23,7 +23,7 @@ signed in, it also checks build provenance.
 | Docker | `docker run --rm -it -v stockwise-data:/data ghcr.io/iamsaquib8/stockwise watch AAPL` |
 | Nix | `nix profile install github:iamsaquib8/stockwise` builds the development version |
 
-From source, with Rust 1.97 or newer:
+From source, with Rust 1.89 or newer:
 
 ```bash
 git clone https://github.com/iamsaquib8/stockwise

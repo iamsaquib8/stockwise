@@ -1,0 +1,1 @@
+- A backtest whose buy signals were all too small for one share no longer says there was no buy signal. The table, JSON, CSV, HTML and the AI server now carry the strategy's warnings.

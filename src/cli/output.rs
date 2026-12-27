@@ -206,19 +206,36 @@ mod tests {
         ("tui", "desk has no machine format: prints one-shot quotes"),
         ("watch", "json, csv"),
         ("statusbar", "json, csv"),
+        ("holdings import", "json, csv"),
+        ("holdings trades", "json, csv"),
         ("vault pull", "json, csv"),
         ("vault record", "json, csv"),
+        ("vault import", "json, csv"),
         ("vault ls", "json, csv"),
         ("vault verify", "json, csv"),
         ("vault export", "json, csv (selects the file format)"),
         ("backtest", "json, csv"),
+        ("signal check", "json, csv"),
+        ("signal list", "json, csv"),
         ("run", "json, csv (one record per execution event)"),
+        (
+            "compare",
+            "json, csv (one row per trade that only one of them made)",
+        ),
         ("order buy", "json, csv"),
         ("order sell", "json, csv"),
         ("order cancel", "json, csv"),
         ("order status", "json, csv"),
         ("order positions", "json, csv"),
         ("order check", "json, csv"),
+        (
+            "alert set",
+            "none: reads the address from stdin, prints text",
+        ),
+        ("alert forget", "none: prints text"),
+        ("alert test", "none: prints text"),
+        ("order currency", "json, csv"),
+        ("order confirm", "refused: it is for a person at a terminal"),
         ("venue ls", "json, csv"),
         (
             "venue login",
@@ -227,8 +244,11 @@ mod tests {
         ("venue status", "json, csv"),
         ("venue test", "json, csv"),
         ("dashboard", "json (once, then it exits); csv is refused"),
+        ("holdings returns", "json; csv is refused"),
+        ("report", "json (saves and opens no page); csv is refused"),
         ("mcp", "none: stdout carries the MCP protocol"),
         ("connect", "json, csv"),
+        ("folder", "json, csv"),
     ];
 
     fn leaves(cmd: &clap::Command, path: &str, out: &mut BTreeSet<String>) {
@@ -328,6 +348,7 @@ mod tests {
             risk_limits: crate::cli::config::WorkspaceConfig::default().risk,
             allow_short: false,
             fill_timing: stockwise_engine::FillTiming::default(),
+            fill_model: stockwise_engine::FillModel::Fixed,
             dividends: Default::default(),
         };
         let qty = Qty::new(dec!(1));
@@ -336,7 +357,9 @@ mod tests {
         let spec = resolve_strategy_spec("sma-cross", qty).unwrap();
         BacktestOutput {
             symbol: "NASDAQ:AAPL".into(),
-            source: None,
+            symbols_file: None,
+            source: "yahoo".into(),
+            last_bar: "2026-12-23".into(),
             missing_days: Vec::new(),
             bars: events.len(),
             unofficial_closes: Vec::new(),
@@ -398,6 +421,16 @@ mod tests {
                 prev_close: Some("1".into()),
                 change_pct: Some("0.00".into()),
                 error: Some("x".into()),
+                source: "yahoo".into(),
+                time: Some("2026-12-23T21:00:00Z".into()),
+                last_good: Some(crate::cli::quotes::LastGood {
+                    price: "1".into(),
+                    currency: Some("USD".into()),
+                    time: Some("2026-12-23T21:00:00Z".into()),
+                    age_seconds: 60,
+                    aged_at: 0,
+                }),
+                source_note: None,
             }]),
             json(&backtest),
             json(&segments),
@@ -414,6 +447,7 @@ mod tests {
                 backend: "memory",
                 login: None,
                 login_expires_at: None,
+                quotes: None,
             }),
             json(&ConnectReport {
                 client: "cursor".into(),

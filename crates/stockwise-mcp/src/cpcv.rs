@@ -1,8 +1,8 @@
 //! The `cpcv` option of `run_backtest`: the same report as `backtest --cpcv`.
 
 use serde_json::{Map, Value};
-use stockwise_engine::{CpcvReport, ReplayConfig, resolve_strategy_spec, run_cpcv};
-use stockwise_types::{MarketEvent, Qty};
+use stockwise_engine::{CpcvReport, ReplayConfig, TomlStrategySpec, run_cpcv};
+use stockwise_types::MarketEvent;
 
 /// Read the optional `cpcv` argument. A non-boolean is an error rather than `false`, so a
 /// caller who asked for the overfitting check never gets a result without it.
@@ -15,15 +15,14 @@ pub(crate) fn requested(args: &Map<String, Value>) -> Result<bool, String> {
     }
 }
 
-/// Cross-validate the parameter neighbourhood of `strategy` over `events`.
+/// Cross-validate the parameter neighbourhood of `spec`, read from `strategy`, over `events`.
 pub(crate) fn report(
     strategy: &str,
-    qty: Qty,
+    spec: &TomlStrategySpec,
     earlier: &[MarketEvent],
     events: &[MarketEvent],
     cfg: &ReplayConfig,
 ) -> Result<CpcvReport, String> {
-    resolve_strategy_spec(strategy, qty)
-        .and_then(|spec| run_cpcv(&spec, earlier, events, cfg))
+    run_cpcv(spec, earlier, events, cfg)
         .map_err(|e| format!("cross-validation failed for `{strategy}`: {e}"))
 }

@@ -1,9 +1,12 @@
 //! Automatic keyless feed router across Binance, Coinbase, and Yahoo Finance.
 
+use crate::broker_quotes::{BrokerQuotes, Quoted};
+use crate::brokers::openalgo;
 use crate::feeds::listing::{self, Listing};
 use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed};
-use crate::traits::{History, MarketFeed, VenueError};
+use crate::traits::{History, MarketFeed, OddBar, VenueError};
 use async_trait::async_trait;
+use std::sync::Arc;
 use stockwise_types::{
     Bar, Dividend, InstrumentId, OrderBookL2, Position, Price, Qty, Side, Tick, exchange_suffix,
 };
@@ -31,6 +34,18 @@ pub fn route_venue(instrument: &InstrumentId) -> &'static str {
         return "coinbase";
     }
     "yahoo"
+}
+
+/// The name of a venue from [`route_venue`] for a reader.
+#[must_use]
+pub fn venue_label(venue: &str) -> &str {
+    match venue {
+        "binance" => "Binance",
+        "coinbase" => "Coinbase",
+        "yahoo" => "Yahoo Finance",
+        openalgo::ID => openalgo::NAME,
+        other => other,
+    }
 }
 
 /// Prefixes that leave the symbol as typed: US exchanges and broker venue names.
@@ -111,6 +126,7 @@ pub struct KeylessRouter {
     binance: BinanceFeed,
     coinbase: CoinbaseFeed,
     yahoo: YahooFeed,
+    broker: Option<Arc<BrokerQuotes>>,
 }
 
 impl KeylessRouter {
@@ -120,7 +136,15 @@ impl KeylessRouter {
             binance: BinanceFeed::new()?,
             coinbase: CoinbaseFeed::new()?,
             yahoo: YahooFeed::new()?,
+            broker: None,
         })
+    }
+
+    /// Ask `broker` first in [`MarketFeed::fetch_quote_and_source`]. Nothing else asks it.
+    #[must_use]
+    pub fn with_broker(mut self, broker: Arc<BrokerQuotes>) -> Self {
+        self.broker = Some(broker);
+        self
     }
 
     /// Construct a router from explicitly configured feeds (useful for offline tests).
@@ -134,10 +158,11 @@ impl KeylessRouter {
             binance,
             coinbase,
             yahoo,
+            broker: None,
         }
     }
 
-    /// Currency and trading hours of a share, fund or index, from Yahoo.
+    /// Trading hours of a share, fund or index, from Yahoo.
     pub async fn fetch_listing(&self, instrument: &InstrumentId) -> Result<Listing, VenueError> {
         ensure_supported(instrument)?;
         listing::fetch(self.yahoo.base_url(), instrument).await
@@ -172,6 +197,39 @@ impl MarketFeed for KeylessRouter {
             .await
     }
 
+    async fn fetch_quote_and_source(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<Quoted, VenueError> {
+        let broker = self.broker.as_ref().filter(|b| b.serves(instrument));
+        let why = match broker {
+            Some(broker) => match broker.quote(instrument).await {
+                Ok((tick, prev)) => {
+                    return Ok(Quoted {
+                        tick,
+                        prev,
+                        source: openalgo::ID.into(),
+                        note: None,
+                    });
+                }
+                Err(why) => why,
+            },
+            None => None,
+        };
+        let (tick, prev) = self.fetch_quote_with_prev_close(instrument).await?;
+        let source = route_venue(instrument);
+        Ok(Quoted {
+            tick,
+            prev,
+            source: source.into(),
+            note: why.map(|why| format!("{why}. This price is from {}", venue_label(source))),
+        })
+    }
+
+    fn broker(&self) -> Option<&BrokerQuotes> {
+        self.broker.as_deref()
+    }
+
     async fn fetch_bars(
         &self,
         instrument: &InstrumentId,
@@ -180,6 +238,17 @@ impl MarketFeed for KeylessRouter {
     ) -> Result<Vec<Bar>, VenueError> {
         self.select(instrument)?
             .fetch_bars(instrument, resolution, limit)
+            .await
+    }
+
+    async fn fetch_bars_and_odd(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        limit: usize,
+    ) -> Result<(Vec<Bar>, Vec<OddBar>), VenueError> {
+        self.select(instrument)?
+            .fetch_bars_and_odd(instrument, resolution, limit)
             .await
     }
 

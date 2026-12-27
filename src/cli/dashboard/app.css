@@ -68,6 +68,12 @@ td .up,td .down{color:var(--soft)}
 .paper .small{margin-top:12px}
 code{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 
+.broker{padding-block:6px 34px}
+.broker h2{font-size:21px;line-height:1.25;font-weight:650;margin-bottom:12px}
+.broker table{max-width:720px}
+.broker p{margin-top:8px}
+.note{margin-bottom:14px;color:var(--soft)}
+
 .strategy{padding-block:6px 34px}
 .strategy h2{font-size:21px;line-height:1.25;font-weight:650;margin-bottom:12px}
 .strategy>div{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:20px 56px;align-items:start}

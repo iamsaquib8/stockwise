@@ -33,7 +33,10 @@ fn attach(command: Command) -> Command {
                     .map(|v| CompletionCandidate::new(v.id))
                     .collect()
             })),
-            "config" | "report" | "out" => arg.add(ArgValueCompleter::new(path_candidates)),
+            "group" => arg.add(ArgValueCandidates::new(group_candidates)),
+            "config" | "data_dir" | "report" | "out" | "file" => {
+                arg.add(ArgValueCompleter::new(path_candidates))
+            }
             "client" => arg.add(ArgValueCandidates::new(client_candidates)),
             _ => arg,
         })
@@ -67,6 +70,16 @@ fn symbol_candidates() -> Vec<CompletionCandidate> {
         .collect()
 }
 
+/// The groups of the default config.
+fn group_candidates() -> Vec<CompletionCandidate> {
+    let groups = load_config(None).unwrap_or_default().groups;
+    let names = groups.into_iter().map(|group| group.name);
+    names
+        .filter(|name| is_plain(name))
+        .map(CompletionCandidate::new)
+        .collect()
+}
+
 /// A built-in name, or a `.toml` rule file.
 fn strategy_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     let typed = current.to_string_lossy();
@@ -92,7 +105,7 @@ fn path_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
 }
 
 fn client_candidates() -> Vec<CompletionCandidate> {
-    dirs::home_dir()
+    stockwise_types::folders::user_home()
         .map(|home| stockwise_mcp::clients(&home))
         .unwrap_or_default()
         .iter()
@@ -128,6 +141,11 @@ mod tests {
             (vec!["vault", "verify", "--symbol", "INFY"], "INFY.NS"),
             (vec!["backtest", "sma"], "sma-cross"),
             (vec!["run", "rsi"], "rsi-reversion"),
+            (vec!["signal", "check", "sma"], "sma-cross"),
+            (
+                vec!["signal", "check", "sma-cross", "--symbols", "INFY"],
+                "INFY.NS",
+            ),
             (vec!["venue", "login", "zer"], "zerodha"),
             (vec!["connect", "curs"], "cursor"),
         ] {

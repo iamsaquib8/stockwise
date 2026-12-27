@@ -1,6 +1,6 @@
 # Architecture
 
-One binary, `stockwise`, over seven crates. Rust 1.97, edition 2024.
+One binary, `stockwise`, over seven crates. Rust 1.89 or newer, edition 2024.
 
 ```text
 src/                  the CLI
@@ -11,12 +11,14 @@ src/                  the CLI
   cli/config.rs       stockwise.toml
   cli/error.rs        --json error codes
   cli/history.rs      downloading price history
+  cli/holdings/       holdings imported from a broker's file
   cli/orders.rs       order commands
   cli/quotes.rs       quotes
   cli/record.rs       vault record
+  cli/signals/        signal: loading prices, testing the rule, card and table, the saved signals
   cli/portfolio.rs    watch and statusbar --portfolio
   cli/report*.rs      backtest report, text and HTML
-  cli/alerts*         price alerts
+  cli/alerts*         alerts and their targets
   cli/output.rs       CSV and JSON shapes
   cli/statusbar.rs    status bar formats
   cli/symbols.rs      company-name hints
@@ -40,14 +42,16 @@ packaging/            installers and package recipes
 2. The vault stores bars and recorded quotes.
 3. The engine passes events to a strategy, which returns order intents.
 4. The risk gate accepts or refuses each intent.
-5. A replay, paper or live backplane fills it. Replay and paper share one fill model. Only they
-   trade today.
+5. A replay or paper backplane fills it. They share one set of rules for orders, also for how much of the
+   volume a strategy gets. `order confirm` instead sends an order that a person confirmed to an Alpaca
+   practice account, through the live backplane.
 
 ## Rules that hold everywhere
 
 - Money is `rust_decimal::Decimal`. `f64` is for indicators and ratios.
-- Paper is the default. Config cannot switch on live trading.
-- MCP has no live order tool.
+- Paper is the default. No command trades with real money.
+- MCP has no tool that sends an order to a broker. Only `src/cli/practice_order.rs` does, after a person
+  typed a code.
 - Secrets live in the OS keyring and are redacted in output.
 - Tests run offline.
 

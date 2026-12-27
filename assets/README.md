@@ -39,7 +39,7 @@ node assets/dashboard.mjs "http://127.0.0.1:8788/k/.../"
 ```bash
 stockwise backtest sma-cross --symbols AAPL --size 25% --report aapl.html
 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new \
-  --hide-scrollbars --window-size=1000,930 --force-device-scale-factor=1.6 \
+  --hide-scrollbars --window-size=1000,1000 --force-device-scale-factor=1.6 \
   --screenshot=assets/report.png "file://$PWD/aapl.html"
 ```
 

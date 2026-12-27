@@ -1,7 +1,7 @@
 //! SQLite WAL catalog indexing instruments and `.swv` segment metadata.
 
 use crate::{SegmentKind, VaultError};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -66,6 +66,13 @@ CREATE TABLE IF NOT EXISTS dividends (
     ex_ns INTEGER NOT NULL,
     amount TEXT NOT NULL,
     PRIMARY KEY (venue, symbol, kind, ex_ns)
+);
+
+CREATE TABLE IF NOT EXISTS listings (
+    venue TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    PRIMARY KEY (venue, symbol)
 );
 ";
 
@@ -136,7 +143,8 @@ impl Catalog {
     }
 
     fn init(mut conn: Connection, vault_root: Option<&Path>) -> Result<Self, VaultError> {
-        conn.execute_batch(SCHEMA_SQL)
+        let busy = |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+        private_fs::set_up_sqlite(busy, || conn.execute_batch(SCHEMA_SQL))
             .map_err(|err| sqlite_err("initialize catalog schema".to_string(), err))?;
         Self::migrate_segment_scales(&mut conn, vault_root)?;
         Ok(Self {
@@ -263,7 +271,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, VaultError> {
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, VaultError> {
         self.conn.lock().map_err(|_| VaultError::Sqlite {
             context: "lock catalog connection".to_string(),
             message: "mutex poisoned".to_string(),
@@ -300,6 +308,45 @@ impl Catalog {
         let fail = |err| sqlite_err("write coverage".to_string(), err);
         let tx = conn.transaction().map_err(fail)?;
         extend_coverage(&tx, instrument, kind.as_str(), (from_ns, to_ns)).map_err(fail)?;
+        tx.commit().map_err(fail)
+    }
+
+    /// Take `[from_ns, to_ns]` out of what counts as downloaded.
+    pub(crate) fn cut_coverage(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        range: (i64, i64),
+    ) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("cut coverage".to_string(), err);
+        let tx = conn.transaction().map_err(fail)?;
+        cut_coverage(&tx, instrument, kind.as_str(), range).map_err(fail)?;
+        tx.commit().map_err(fail)
+    }
+
+    /// Forget one month of a series and that it was downloaded.
+    pub(crate) fn forget_month(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        period: &str,
+        range: (i64, i64),
+    ) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("forget a month".to_string(), err);
+        let tx = conn.transaction().map_err(fail)?;
+        tx.execute(
+            "DELETE FROM segments WHERE venue = ?1 AND symbol = ?2 AND kind = ?3 AND period = ?4",
+            params![
+                instrument.venue(),
+                instrument.symbol(),
+                kind.as_str(),
+                period
+            ],
+        )
+        .map_err(fail)?;
+        cut_coverage(&tx, instrument, kind.as_str(), range).map_err(fail)?;
         tx.commit().map_err(fail)
     }
 
@@ -404,20 +451,44 @@ impl Catalog {
         kind: SegmentKind,
     ) -> Result<(), VaultError> {
         let conn = self.lock_conn()?;
-        let dividend_coverage = dividend_kind(kind);
-        for (table, kind) in [
-            ("coverage", kind.as_str()),
-            ("coverage", dividend_coverage.as_str()),
-            ("dividends", kind.as_str()),
-            ("segments", kind.as_str()),
-        ] {
-            conn.execute(
-                &format!("DELETE FROM {table} WHERE venue = ?1 AND symbol = ?2 AND kind = ?3"),
-                params![instrument.venue(), instrument.symbol(), kind],
-            )
-            .map_err(|err| sqlite_err("delete series".to_string(), err))?;
+        delete_series(&conn, instrument, kind)
+    }
+
+    /// Put `metas` in the place of everything known about a series, with the changes of `also`, all or
+    /// nothing.
+    pub(crate) fn replace_series(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        metas: &[SegmentMeta],
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|err| sqlite_err("begin replacing a series".to_string(), err))?;
+        delete_series(&tx, instrument, kind)?;
+        for meta in metas {
+            Self::upsert_in(&tx, meta)?;
         }
-        Ok(())
+        also(&tx)?;
+        tx.commit()
+            .map_err(|err| sqlite_err("commit replacing a series".to_string(), err))
+    }
+
+    /// Forget everything about a listing, also what it is quoted in, all or nothing.
+    pub(crate) fn forget_listing(&self, instrument: &InstrumentId) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("forget a listing".to_string(), err);
+        let tx = conn.transaction().map_err(fail)?;
+        for table in ["coverage", "dividends", "segments", "listings"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE venue = ?1 AND symbol = ?2"),
+                params![instrument.venue(), instrument.symbol()],
+            )
+            .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)
     }
 
     /// Series saved under a name that is not the listing's canonical one, longest first, which
@@ -760,6 +831,27 @@ struct RawSegmentRow {
     updated_at_ns: i64,
 }
 
+fn delete_series(
+    conn: &Connection,
+    instrument: &InstrumentId,
+    kind: SegmentKind,
+) -> Result<(), VaultError> {
+    let dividend_coverage = dividend_kind(kind);
+    for (table, kind) in [
+        ("coverage", kind.as_str()),
+        ("coverage", dividend_coverage.as_str()),
+        ("dividends", kind.as_str()),
+        ("segments", kind.as_str()),
+    ] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE venue = ?1 AND symbol = ?2 AND kind = ?3"),
+            params![instrument.venue(), instrument.symbol(), kind],
+        )
+        .map_err(|err| sqlite_err("delete series".to_string(), err))?;
+    }
+    Ok(())
+}
+
 /// Name of a series' dividends in the `coverage` table.
 fn dividend_kind(kind: SegmentKind) -> String {
     format!("{}:dividends", kind.as_str())
@@ -784,11 +876,38 @@ fn extend_coverage(
             _ => merged.push((from, to)),
         }
     }
+    store_coverage(conn, instrument, kind, &merged)
+}
+
+fn cut_coverage(
+    conn: &Connection,
+    instrument: &InstrumentId,
+    kind: &str,
+    (cut_from, cut_to): (i64, i64),
+) -> rusqlite::Result<()> {
+    let mut left = Vec::new();
+    for (from, to) in query_coverage(conn, instrument, kind)? {
+        if from < cut_from {
+            left.push((from, to.min(cut_from - 1)));
+        }
+        if to > cut_to {
+            left.push((from.max(cut_to + 1), to));
+        }
+    }
+    store_coverage(conn, instrument, kind, &left)
+}
+
+fn store_coverage(
+    conn: &Connection,
+    instrument: &InstrumentId,
+    kind: &str,
+    ranges: &[(i64, i64)],
+) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM coverage WHERE venue = ?1 AND symbol = ?2 AND kind = ?3",
         params![instrument.venue(), instrument.symbol(), kind],
     )?;
-    for (from, to) in merged {
+    for (from, to) in ranges {
         conn.execute(
             "INSERT INTO coverage (venue, symbol, kind, from_ns, to_ns) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![instrument.venue(), instrument.symbol(), kind, from, to],
@@ -888,7 +1007,7 @@ fn read_segment_header_scales(
     Some((header.price_scale, header.qty_scale))
 }
 
-fn sqlite_err(context: String, err: rusqlite::Error) -> VaultError {
+pub(crate) fn sqlite_err(context: String, err: rusqlite::Error) -> VaultError {
     VaultError::Sqlite {
         context,
         message: err.to_string(),
@@ -1201,6 +1320,27 @@ mod tests {
         assert_eq!((rows[2].price_scale, rows[2].qty_scale), (5, 6));
         assert_eq!((rows[3].price_scale, rows[3].qty_scale), (5, 6));
         drop(cat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn programs_that_create_the_same_catalog_wait_for_each_other() {
+        let name = format!("stockwise-vault-first-open-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        for round in 0..5 {
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("catalog.db");
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        start.wait();
+                        let opened = Catalog::open(&path);
+                        assert!(opened.is_ok(), "round {round}: {opened:?}");
+                    });
+                }
+            });
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

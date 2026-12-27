@@ -6,29 +6,33 @@
 //! rebalance is due on the first finished day of a new period.
 //!
 //! Sells go out first and fill at the next open. Buys follow on the next finished day, sized from
-//! the cash that is there by then.
+//! the cash that is there by then. When the volume lets a sell fill only in part, it goes on at the
+//! next opens, and buys go out each day with the cash it brought. A new period starts afresh: a sell
+//! that still waits is cancelled, and what is too much by then is sold instead.
 
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::rules::{self, RuleText, Screen};
 use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
 use crate::strategies::{market_submit, next_order_id};
-use crate::strategy::{Strategy, StrategyContext};
-use crate::today::utc_day_index;
+use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
+use crate::today::session_day;
 use crate::toml_strategy::TomlStrategySpec;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price, Qty, Side,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price, Qty, Side,
 };
 
 /// Orders below this percent of the account are left out unless the file says otherwise.
 const DEFAULT_MIN_TRADE_PCT: Decimal = dec!(0.5);
 
-/// A symbol without a bar for more than this many days is not waited for and gets no order.
+/// A symbol without a bar for more than this many days is not waited for and gets no order, except in
+/// place of a sell that still waits.
 const LIVE_DAYS: i64 = 7;
 
 /// How often a basket is rebalanced.
@@ -86,7 +90,7 @@ fn year_month(day: i64) -> (i64, i64) {
 }
 
 /// The date a bar or quote trades on. Some feeds stamp Indian daily bars at midnight in India,
-/// which is still the day before in UTC.
+/// which is still the day before in UTC, and in summer Sydney opens before midnight UTC.
 fn trading_day(event: &MarketEvent) -> i64 {
     const INDIA_OFFSET_NS: i64 = 19_800 * 1_000_000_000;
     let offset = if event.instrument().is_indian_market() {
@@ -94,7 +98,8 @@ fn trading_day(event: &MarketEvent) -> i64 {
     } else {
         0
     };
-    utc_day_index(first_price_ts_ns(event).saturating_add(offset))
+    let opened = first_price_ts_ns(event).saturating_add(offset);
+    session_day(event.instrument(), opened)
 }
 
 /// `weights` of a strategy file.
@@ -182,6 +187,7 @@ impl TomlStrategySpec {
             ("trailing_stop_pct", self.trailing_stop_pct.is_some()),
             ("atr_stop_mult", self.atr_stop_mult.is_some()),
             ("atr_period", self.atr_period.is_some()),
+            ("exit_after_bars", self.exit_after_bars.is_some()),
         ];
         match unused.iter().find(|(_, set)| *set) {
             Some((name, _)) => invalid(format!(
@@ -286,7 +292,8 @@ impl TomlStrategySpec {
         }
         let currencies: BTreeSet<Currency> = weights
             .keys()
-            .map(|i| i.infer_currency(Currency::USD))
+            // One that is not known yet is compared by the command, once the price feed has named it.
+            .filter_map(|i| i.quote_currency().ok())
             .collect();
         if currencies.len() > 1 {
             return invalid("all symbols of a basket must trade in the same currency".into());
@@ -346,10 +353,38 @@ pub(crate) fn neighbours(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
 }
 
 /// An order that has not been answered yet.
+#[derive(Clone, Serialize, Deserialize)]
 struct Pending {
     client_order_id: String,
-    /// What a buy is expected to cost; zero for a sell.
+    /// Quantity not filled yet.
+    left: Decimal,
+    /// What a buy of `left` is expected to cost; zero for a sell.
     cost: Decimal,
+    /// Whether some of it filled.
+    begun: bool,
+    /// Whether it is a sell that was still open when the buys went out.
+    late: bool,
+}
+
+/// What [`RebalanceStrategy`] cannot work out again from past bars: they are shown to it without an
+/// account.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Memory {
+    /// Number of the last order.
+    seq: u64,
+    period: Option<i64>,
+    /// Weights from the last rebalance, for every symbol. Empty before the first one.
+    targets: BTreeMap<InstrumentId, Decimal>,
+    /// Sells went out, and the buys that they pay for did not.
+    owes_buys: bool,
+    /// A late sell brought cash that no buy has used yet.
+    late_cash: bool,
+    /// Symbols whose last buy was refused or cancelled, whole or in part. They alone are tried again
+    /// on the next finished day: the others keep to the schedule.
+    refused: BTreeSet<InstrumentId>,
+    pending: BTreeMap<InstrumentId, Pending>,
+    /// The first day of a period on which there was no account to rebalance.
+    due: Option<i64>,
 }
 
 /// Holds a basket at its target weights.
@@ -360,7 +395,7 @@ pub struct RebalanceStrategy {
     name: String,
     plan: Plan,
     screen: Screen,
-    seq: u64,
+    memory: Memory,
     /// The day of the latest event.
     day: Option<i64>,
     /// Symbols this day has to wait for. Only they can be traded on it.
@@ -369,15 +404,8 @@ pub struct RebalanceStrategy {
     awaited: BTreeSet<InstrumentId>,
     last_day: BTreeMap<InstrumentId, i64>,
     closes: BTreeMap<InstrumentId, Price>,
-    period: Option<i64>,
-    /// Weights from the last rebalance, for every symbol. Empty before the first one.
-    targets: BTreeMap<InstrumentId, Decimal>,
-    /// Sells went out, and the buys that they pay for did not.
-    owes_buys: bool,
-    /// Symbols whose last buy was refused or cancelled. They alone are tried again on the next
-    /// finished day: the others keep to the schedule.
-    refused: BTreeSet<InstrumentId>,
-    pending: BTreeMap<InstrumentId, Pending>,
+    /// The day of a rebalance that was made later.
+    made_up: Option<i64>,
     warnings: BTreeMap<InstrumentId, String>,
 }
 
@@ -386,22 +414,19 @@ impl RebalanceStrategy {
         name: impl Into<String>,
         plan: Plan,
         text: &RuleText,
+        references: &[Bar],
     ) -> Result<Self, EngineError> {
         Ok(Self {
             name: name.into(),
             plan,
-            screen: Screen::new(text)?,
-            seq: 0,
+            screen: Screen::new(text, references)?,
+            memory: Memory::default(),
             day: None,
             live: BTreeSet::new(),
             awaited: BTreeSet::new(),
             last_day: BTreeMap::new(),
             closes: BTreeMap::new(),
-            period: None,
-            targets: BTreeMap::new(),
-            owes_buys: false,
-            refused: BTreeSet::new(),
-            pending: BTreeMap::new(),
+            made_up: None,
             warnings: BTreeMap::new(),
         })
     }
@@ -459,28 +484,60 @@ impl RebalanceStrategy {
                 marks.entry(instrument.clone()).or_insert(price);
             }
         }
+        let period = self.plan.every.map(|every| every.period(day));
         // An unknown equity leaves the rebalance due, so the next day tries again.
         let equity = match ctx.ledger.equity(currency, &marks) {
             Ok(equity) if equity > Decimal::ZERO => equity,
-            _ => return Vec::new(),
+            _ => {
+                if !self.memory.targets.is_empty() && period != self.memory.period {
+                    self.memory.due.get_or_insert(day);
+                }
+                return Vec::new();
+            }
         };
 
-        let period = self.plan.every.map(|every| every.period(day));
-        if self.targets.is_empty() || period != self.period {
-            self.targets = self.choose();
-            self.period = period;
-        } else if self.owes_buys {
+        let mut out = Vec::new();
+        let mut unsold = BTreeSet::new();
+        if self.memory.targets.is_empty() || period != self.memory.period {
+            self.memory.targets = self.choose();
+            self.memory.period = period;
+            self.made_up = self.memory.due.take();
+            (out, unsold) = self.cancel_outdated();
+        } else if self.memory.owes_buys {
             return self.buys(ctx, currency, equity, false);
         } else if !self.drifted(ctx, equity) {
-            return self.buys(ctx, currency, equity, true);
+            return self.buys(ctx, currency, equity, !self.memory.late_cash);
         }
 
-        let sells = self.sells(ctx, equity);
+        let sells = self.sells(ctx, equity, &unsold);
         if sells.is_empty() {
-            return self.buys(ctx, currency, equity, false);
+            out.extend(self.buys(ctx, currency, equity, false));
+            return out;
         }
-        self.owes_buys = true;
-        sells
+        self.memory.owes_buys = true;
+        out.extend(sells);
+        out
+    }
+
+    /// Cancel the sells and what is left of partly filled buys, whose quantities are from before this
+    /// rebalance. Also returns the symbols of the sells.
+    fn cancel_outdated(&mut self) -> (Vec<OrderIntent>, BTreeSet<InstrumentId>) {
+        let (mut out, mut unsold) = (Vec::new(), BTreeSet::new());
+        self.memory.pending.retain(|instrument, order| {
+            let sell = order.cost.is_zero();
+            if !sell && !order.begun {
+                return true;
+            }
+            out.push(OrderIntent::Cancel {
+                client_order_id: order.client_order_id.clone(),
+                instrument: instrument.clone(),
+            });
+            if sell {
+                unsold.insert(instrument.clone());
+            }
+            false
+        });
+        (out, unsold)
     }
 
     /// Symbols that can be traded now, with their close, holding and target weight.
@@ -488,16 +545,24 @@ impl RebalanceStrategy {
         &self,
         ctx: &StrategyContext<'_>,
     ) -> Vec<(InstrumentId, Decimal, Decimal, Decimal)> {
-        self.live
-            .iter()
-            .filter(|i| !self.pending.contains_key(i))
+        self.open_to_orders(ctx, self.live.iter())
+    }
+
+    /// Those of `symbols` that have a price and no order, as [`Self::tradable`] lists them.
+    fn open_to_orders<'a>(
+        &self,
+        ctx: &StrategyContext<'_>,
+        symbols: impl Iterator<Item = &'a InstrumentId>,
+    ) -> Vec<(InstrumentId, Decimal, Decimal, Decimal)> {
+        symbols
+            .filter(|i| !self.memory.pending.contains_key(i))
             .filter_map(|i| {
                 let close = self.closes.get(i)?.as_decimal();
                 let held = ctx
                     .ledger
                     .position(i)
                     .map_or(Decimal::ZERO, |p| p.net_qty());
-                let target = self.targets.get(i).copied()?;
+                let target = self.memory.targets.get(i).copied()?;
                 (close > Decimal::ZERO).then(|| (i.clone(), close, held, target))
             })
             .collect()
@@ -512,7 +577,7 @@ impl RebalanceStrategy {
         };
         self.tradable(ctx).iter().any(|(i, close, held, target)| {
             let off = (held - goal(i, *close, *target, equity)).abs();
-            !self.refused.contains(i) && off * close / equity * Decimal::ONE_HUNDRED > limit
+            !self.memory.refused.contains(i) && off * close / equity * Decimal::ONE_HUNDRED > limit
         })
     }
 
@@ -520,9 +585,16 @@ impl RebalanceStrategy {
         qty > Decimal::ZERO && qty * close * Decimal::ONE_HUNDRED >= self.plan.min_trade * equity
     }
 
-    fn sells(&mut self, ctx: &StrategyContext<'_>, equity: Decimal) -> Vec<OrderIntent> {
+    /// Sell what is above the targets, also of the `unsold` symbols that no longer trade.
+    fn sells(
+        &mut self,
+        ctx: &StrategyContext<'_>,
+        equity: Decimal,
+        unsold: &BTreeSet<InstrumentId>,
+    ) -> Vec<OrderIntent> {
         let mut out = Vec::new();
-        for (instrument, close, held, target) in self.tradable(ctx) {
+        let symbols = self.live.union(unsold);
+        for (instrument, close, held, target) in self.open_to_orders(ctx, symbols) {
             let goal = goal(&instrument, close, target, equity);
             let qty = held - goal;
             if self.worth_it(qty, close, equity) {
@@ -541,10 +613,13 @@ impl RebalanceStrategy {
         equity: Decimal,
         only_refused: bool,
     ) -> Vec<OrderIntent> {
-        self.owes_buys = false;
+        (self.memory.owes_buys, self.memory.late_cash) = (false, false);
+        for (instrument, order) in &mut self.memory.pending {
+            order.late = order.cost.is_zero() && self.live.contains(instrument);
+        }
         let mut wanted = Vec::new();
         for (instrument, close, held, target) in self.tradable(ctx) {
-            if !self.refused.remove(&instrument) && only_refused {
+            if !self.memory.refused.remove(&instrument) && only_refused {
                 continue;
             }
             let goal = goal(&instrument, close, target, equity);
@@ -560,7 +635,7 @@ impl RebalanceStrategy {
                 wanted.push((instrument, close, goal - held));
             }
         }
-        let promised: Decimal = self.pending.values().map(|p| p.cost).sum();
+        let promised: Decimal = self.memory.pending.values().map(|p| p.cost).sum();
         let spendable = (ctx.ledger.cash_balance(currency).amount - promised)
             * (Decimal::ONE - CASH_RESERVE_PCT / Decimal::ONE_HUNDRED);
         let cost: Decimal = wanted.iter().map(|(_, close, qty)| close * qty).sum();
@@ -583,12 +658,15 @@ impl RebalanceStrategy {
         qty: Decimal,
         cost: Decimal,
     ) -> OrderIntent {
-        let id = next_order_id(&self.name, &mut self.seq);
+        let id = next_order_id(&self.name, &mut self.memory.seq);
         let pending = Pending {
             client_order_id: id.clone(),
+            left: qty,
             cost,
+            begun: false,
+            late: false,
         };
-        self.pending.insert(instrument.clone(), pending);
+        self.memory.pending.insert(instrument.clone(), pending);
         market_submit(id, instrument, side, Qty::new(qty))
     }
 }
@@ -641,16 +719,48 @@ impl Strategy for RebalanceStrategy {
                 client_order_id, ..
             } => client_order_id,
         };
-        let filled = matches!(env.payload, ExecutionEvent::Filled(_));
-        let refused = &mut self.refused;
-        self.pending.retain(|instrument, order| {
-            let done = order.client_order_id == *answered;
-            // Sells cost nothing.
-            if done && !filled && !order.cost.is_zero() {
+        let refused = &mut self.memory.refused;
+        self.memory.pending.retain(|instrument, order| {
+            if order.client_order_id != *answered {
+                return true;
+            }
+            if let ExecutionEvent::Filled(fill) = &env.payload {
+                self.memory.late_cash |= order.late;
+                let left = order.left - fill.fill_qty.as_decimal();
+                if left > Decimal::ZERO {
+                    order.cost = order.cost * left / order.left;
+                    (order.left, order.begun) = (left, true);
+                    return true;
+                }
+                return false;
+            }
+            // What the cash did not pay for is not tried again once a part was bought. Sells cost
+            // nothing.
+            let no_cash = order.begun && matches!(env.payload, ExecutionEvent::Rejected { .. });
+            if !no_cash && !order.cost.is_zero() {
                 refused.insert(instrument.clone());
             }
-            !done
+            false
         });
+    }
+
+    fn on_reference(&mut self, bar: &Bar) {
+        self.screen.on_reference(bar);
+    }
+
+    fn save(&self) -> Option<Value> {
+        serde_json::to_value(&self.memory).ok()
+    }
+
+    fn restore(&mut self, saved: &Value) -> Result<(), EngineError> {
+        self.memory = saved_state(saved)?;
+        Ok(())
+    }
+
+    fn missed_rebalance(&self) -> Option<MissedRebalance> {
+        let missed = |day, made_up| MissedRebalance { day, made_up };
+        let due = self.memory.due.map(|day| missed(day, false));
+        due.or(self.made_up.map(|day| missed(day, true)))
     }
 
     fn clear_warnings(&mut self) {
@@ -659,7 +769,7 @@ impl Strategy for RebalanceStrategy {
 
     fn warnings(&self) -> Vec<String> {
         let mut all: Vec<String> = self.warnings.values().cloned().collect();
-        if self.targets.is_empty() {
+        if self.memory.targets.is_empty() {
             all.push(
                 "nothing was decided: there was no day on which all symbols of the basket traded"
                     .into(),

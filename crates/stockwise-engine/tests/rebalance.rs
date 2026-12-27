@@ -4,7 +4,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_bus::SimulatedClock;
 use stockwise_engine::{
-    CostModel, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult,
+    CostModel, FillModel, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult,
     TomlStrategySpec, resolve_strategy_spec, run_cpcv, run_replay, step,
 };
 use stockwise_types::{
@@ -75,6 +75,7 @@ fn cfg(cash: Decimal, cost_model: CostModel) -> ReplayConfig {
         risk_limits: limits(dec!(100)),
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
+        fill_model: FillModel::Fixed,
         dividends: Default::default(),
     }
 }
@@ -329,6 +330,47 @@ fn the_strongest_symbols_that_pass_the_filter_are_held() {
     assert!(bought(&[80, 85, 80]).is_empty());
 }
 
+#[test]
+fn a_basket_holds_shares_only_while_another_symbol_allows_it() {
+    let symbols = ["AAA", "BBB"];
+    let days: Vec<(i64, &[i64])> = [JAN_30, JAN_31, FEB_3, FEB_4, FEB_5, FEB_6]
+        .iter()
+        .map(|day| (*day, &[100, 100][..]))
+        .collect();
+    let events = table(&symbols, &days);
+    let index = |closes: [i64; 6]| -> Vec<Bar> {
+        let bars = days.iter().zip(closes).map(|((day, _), close)| {
+            let MarketEvent::Bar(bar) =
+                bar("^GSPC", *day, Decimal::from(close), Decimal::from(close))
+            else {
+                unreachable!()
+            };
+            bar
+        });
+        bars.collect()
+    };
+    let body = "every = 'month'\nhold_if = ['close of ^GSPC > 50']\n\
+                weights = { AAA = '40%', BBB = '40%' }";
+    let traded = |closes| {
+        let spec = spec(&symbols, body).with_references(index(closes));
+        let result = run(&spec, &events, &cfg(dec!(10000), CostModel::none()));
+        let days = result.fills.iter().map(|f| (f.ts_ns / DAY_NS, f.side));
+        days.collect::<Vec<_>>()
+    };
+    // The first finished days of the two months are 30 January and 3 February.
+    let bought = [(JAN_31, Buy), (JAN_31, Buy)];
+    assert_eq!(traded([60, 10, 60, 10, 10, 10]), bought);
+    assert_eq!(
+        traded([60, 60, 10, 60, 60, 60]),
+        [bought[0], bought[1], (FEB_4, Sell), (FEB_4, Sell)]
+    );
+    assert_eq!(traded([10; 6]), []);
+    let alone = "every = 'month'\ntop = 1\nrank_by = 'close of ^GSPC'";
+    let error = spec(&symbols, alone).with_references(index([1; 6])).build();
+    let error = error.err().unwrap().to_string();
+    assert!(error.contains("the same for every symbol"), "{error}");
+}
+
 /// Five symbols on random walks, with holes and one late listing.
 fn market(days: i64) -> Vec<MarketEvent> {
     let mut seed = 7_u64;
@@ -376,30 +418,13 @@ fn baskets_never_overdraw_and_trade_the_same_in_paper_and_in_any_symbol_order() 
         assert!(cash.iter().all(|c| *c >= Decimal::ZERO), "{body}");
         assert_order_does_not_matter(&spec, &events, dec!(100000));
 
-        let mut account = PaperBackplane::open_in_memory().unwrap();
-        account
-            .deposit(Money::new(dec!(100000), Currency::USD))
-            .unwrap();
-        account.set_allow_short(false);
-        let mut broker = PaperBroker::new(&mut account, limits(dec!(100)), Currency::USD);
-        let mut strategy = spec.build().unwrap();
-        let clock = SimulatedClock::new(0);
-        let mut seq = 0;
-        for event in &events {
-            clock.advance_to(event.ts_ns()).unwrap();
-            step(strategy.as_mut(), &mut broker, event, &clock, &mut seq).unwrap();
-        }
-        let mut paper = account.recent_fills(usize::MAX >> 1).unwrap();
-        paper.reverse();
+        let (mut paper, paper_cash) = paper(&spec, &events, dec!(100000));
         let mut expected = replayed.fills;
         for fill in paper.iter_mut().chain(&mut expected) {
             fill.venue_order_id.clear();
         }
         assert_eq!(paper, expected, "{body}");
-        assert_eq!(
-            account.cash_balances().unwrap()[0].amount,
-            cash[cash.len() - 1]
-        );
+        assert_eq!(paper_cash, cash[cash.len() - 1]);
     }
 }
 
@@ -478,6 +503,10 @@ fn files_that_cannot_work_are_refused_before_the_run() {
             "every = 'month'\ntrailing_stop_pct = '10'",
             "`trailing_stop_pct` can't be used",
         ),
+        (
+            "every = 'month'\nexit_after_bars = 10",
+            "`exit_after_bars` can't be used",
+        ),
     ] {
         let message = error(&abc, body);
         assert!(message.contains(needle), "{body}: {message}");
@@ -517,4 +546,260 @@ fn the_example_baskets_load_and_pass_the_default_limits() {
         cfg.risk_limits = limits(dec!(25));
         assert!(!run(&spec, &events, &cfg).fills.is_empty(), "{name}");
     }
+}
+
+/// The fills after `from`, as (symbol, day counted from 30 January, side, quantity).
+fn fills_from(result: &ReplayResult, from: i64) -> Vec<(String, i64, Side, Decimal)> {
+    let rows = fills(result).into_iter();
+    rows.map(|(symbol, day, side, qty)| (symbol.to_string(), day - JAN_30, side, qty.normalize()))
+        .filter(|(_, day, ..)| *day >= from)
+        .collect()
+}
+
+/// AAA, BBB and CCC on consecutive days: price and volume of each, or no bar at price 0.
+fn trio(rows: &[[(i64, i64); 3]]) -> Vec<MarketEvent> {
+    let mut out = Vec::new();
+    for (day, row) in (JAN_30..).zip(rows) {
+        for (symbol, (price, volume)) in ["AAA", "BBB", "CCC"].into_iter().zip(row) {
+            if *price > 0 {
+                let price = Decimal::from(*price);
+                let MarketEvent::Bar(mut bar) = bar(symbol, day, price, price) else {
+                    unreachable!()
+                };
+                bar.volume = Decimal::from(*volume);
+                out.push(MarketEvent::Bar(bar));
+            }
+        }
+    }
+    out
+}
+
+const MUCH: i64 = 100_000_000;
+const DRIFT: &str = "drift = '10%'\nweights = { AAA = '40%', BBB = '30%', CCC = '20%' }";
+
+/// CCC triples on day 2 and gets a sell order. From day 3 on its bars are `ccc`. AAA triples on day 25.
+fn a_sale_that_does_not_end(ccc: impl Fn(i64) -> (i64, i64)) -> Vec<MarketEvent> {
+    let rows: Vec<_> = (0..40)
+        .map(|day| {
+            let aaa = if day < 25 { 100 } else { 300 };
+            let ccc = match day {
+                0 | 1 => (100, MUCH),
+                2 => (300, MUCH),
+                _ => ccc(day),
+            };
+            [(aaa, MUCH), (100, MUCH), ccc]
+        })
+        .collect();
+    trio(&rows)
+}
+
+/// Trades in a paper account, as `run` books them, and the cash at the end.
+fn paper(spec: &TomlStrategySpec, events: &[MarketEvent], cash: Decimal) -> (Vec<Fill>, Decimal) {
+    let mut account = PaperBackplane::open_in_memory().unwrap();
+    account.deposit(Money::new(cash, Currency::USD)).unwrap();
+    account.set_allow_short(false);
+    let mut broker = PaperBroker::new(&mut account, limits(dec!(100)), Currency::USD);
+    let mut strategy = spec.clone().build().unwrap();
+    let clock = SimulatedClock::new(0);
+    let mut seq = 0;
+    for event in events {
+        clock.advance_to(event.ts_ns()).unwrap();
+        step(strategy.as_mut(), &mut broker, event, &clock, &mut seq).unwrap();
+    }
+    let mut fills = account.recent_fills(usize::MAX >> 1).unwrap();
+    fills.reverse();
+    let cash = account.cash_balances().unwrap()[0].amount;
+    (fills, cash)
+}
+
+#[test]
+fn a_sale_that_does_not_end_does_not_stop_the_drift_rule() {
+    let spec = spec(&["AAA", "BBB", "CCC"], DRIFT);
+    let models = [FillModel::Fixed, FillModel::default()];
+    let gone = |_| (0, 0);
+    let suspended = |_| (300, 0);
+    let thin = |_| (300, 10);
+    for (name, events, models) in [
+        ("no more bars", a_sale_that_does_not_end(gone), &models[..]),
+        (
+            "bars without a trade",
+            a_sale_that_does_not_end(suspended),
+            &models[1..],
+        ),
+        (
+            "one share a day",
+            a_sale_that_does_not_end(thin),
+            &models[1..],
+        ),
+    ] {
+        for model in models {
+            let cfg = ReplayConfig {
+                fill_model: *model,
+                ..cfg(dec!(100000), CostModel::none())
+            };
+            let result = run(&spec, &events, &cfg);
+            let late = fills_from(&result, 25);
+            let sold = late
+                .iter()
+                .find(|(s, _, side, _)| s == "AAA" && *side == Sell);
+            assert_eq!(sold.map(|f| f.1), Some(26), "{name}, {model:?}: {late:?}");
+        }
+    }
+}
+
+#[test]
+fn a_share_that_trades_again_is_sold_once_and_only_its_cash_is_spent() {
+    // CCC has no bar from day 3 to day 29. Its order fills when it is back.
+    let events = a_sale_that_does_not_end(|day| (if day < 30 { 0 } else { 300 }, MUCH));
+    let spec = spec(&["AAA", "BBB", "CCC"], DRIFT);
+    let mut fixed_cfg = cfg(dec!(100000), CostModel::us_zero());
+    let fixed = run(&spec, &events, &fixed_cfg);
+    fixed_cfg.fill_model = FillModel::default();
+    let limited = run(&spec, &events, &fixed_cfg);
+    for result in [&fixed, &limited] {
+        let ccc: Vec<_> = fills_from(result, 3)
+            .into_iter()
+            .filter(|(symbol, ..)| symbol == "CCC")
+            .collect();
+        // 200 at 300 are 60,000 of 140,000; a fifth of that is 93 shares.
+        assert_eq!(ccc[0], ("CCC".into(), 30, Sell, dec!(107)), "{ccc:?}");
+        assert!(ccc[1..].iter().all(|f| f.2 == Buy), "sold twice: {ccc:?}");
+        let cash = cash_path(dec!(100000), &result.fills);
+        assert!(cash.iter().all(|c| *c >= Decimal::ZERO), "{cash:?}");
+    }
+    let mut expected = fixed.fills;
+    let (mut paper, _) = paper(&spec, &events, dec!(100000));
+    for fill in paper.iter_mut().chain(&mut expected) {
+        fill.venue_order_id.clear();
+    }
+    assert_eq!(paper, expected);
+}
+
+#[test]
+fn cash_of_a_sale_held_up_by_a_day_without_trading_is_spent_when_it_comes() {
+    let much = (100, MUCH);
+    let mut rows = vec![[much, much, much]; 2];
+    rows.push([much, much, (300, MUCH)]);
+    rows.push([much, much, (300, 0)]);
+    rows.extend(vec![[much, much, (300, MUCH)]; 4]);
+    let body = "drift = '10%'\nweights = { AAA = '50%', BBB = '25%', CCC = '20%' }";
+    let cfg = ReplayConfig {
+        fill_model: FillModel::default(),
+        ..cfg(dec!(100000), CostModel::none())
+    };
+    let result = run(&spec(&["AAA", "BBB", "CCC"], body), &trio(&rows), &cfg);
+    let late = fills_from(&result, 3);
+    let row = |symbol: &str, day, side, qty| (symbol.to_string(), day, side, Decimal::from(qty));
+    assert_eq!(
+        late,
+        [
+            // The order of day 2 finds no trade on day 3.
+            row("CCC", 4, Sell, 107),
+            // 200 AAA and 100 BBB are missing, but 95% of the 5,000 in cash buys only a part.
+            row("AAA", 4, Buy, 31),
+            row("BBB", 4, Buy, 15),
+            // The sale paid for the rest. Its size cost a little, so both goals are one share lower.
+            row("AAA", 5, Buy, 168),
+            row("BBB", 5, Buy, 84),
+        ]
+    );
+}
+
+/// A weekly basket whose CCC triples on day 4, a Monday, and gets a sell order for 107 of its 200
+/// shares. From day 5 on, its price and volume are `ccc`, and the price of AAA is `aaa`.
+fn a_sale_that_waits_for_the_next_week(
+    aaa: impl Fn(i64) -> i64,
+    ccc: impl Fn(i64) -> (i64, i64),
+) -> Vec<MarketEvent> {
+    let rows: Vec<_> = (0..16)
+        .map(|day| match day {
+            0..4 => [(100, MUCH); 3],
+            4 => [(100, MUCH), (100, MUCH), (300, MUCH)],
+            _ => [(aaa(day), MUCH), (100, MUCH), ccc(day)],
+        })
+        .collect();
+    trio(&rows)
+}
+
+const WEEKLY: &str = "every = 'week'\nweights = { AAA = '40%', BBB = '30%', CCC = '20%' }";
+
+fn sales_of_ccc(result: &ReplayResult) -> Vec<(i64, Decimal)> {
+    let all = fills_from(result, 0).into_iter();
+    all.filter(|(symbol, _, side, _)| symbol == "CCC" && *side == Sell)
+        .map(|(_, day, _, qty)| (day, qty))
+        .collect()
+}
+
+#[test]
+fn a_sale_still_waiting_on_a_rebalance_date_gets_the_new_quantity() {
+    let cfg = ReplayConfig {
+        fill_model: FillModel::default(),
+        ..cfg(dec!(100000), CostModel::none())
+    };
+    let spec = spec(&["AAA", "BBB", "CCC"], WEEKLY);
+    // Nothing trades in CCC until day 12, and on day 11 the next week begins.
+    let sold = |price| {
+        let waits = |day| (price, if day < 12 { 0 } else { MUCH });
+        let events = a_sale_that_waits_for_the_next_week(|_| 100, waits);
+        sales_of_ccc(&run(&spec, &events, &cfg))
+    };
+    // 600 in cash, 454 AAA, 340 BBB and 200 CCC at 150 are 110,000. A fifth of that is 146 CCC.
+    assert_eq!(sold(150), [(12, dec!(54))]);
+    // At 100 the account is worth 100,000, and the 200 CCC are right as they are.
+    assert_eq!(sold(100), []);
+}
+
+#[test]
+fn a_waiting_sale_of_a_share_without_bars_gets_the_new_quantity_too() {
+    // CCC has no bar from day 5 to day 13. AAA doubles, so a fifth of the account is more CCC.
+    let ccc = |day| (if day < 14 { 0 } else { 300 }, MUCH);
+    let events = a_sale_that_waits_for_the_next_week(|_| 200, ccc);
+    let spec = spec(&["AAA", "BBB", "CCC"], WEEKLY);
+    let replayed = run(&spec, &events, &cfg(dec!(100000), CostModel::us_zero()));
+    let sold = sales_of_ccc(&replayed);
+    // Day 12 is the first finished day of the week. The account is worth just under 180,000, because
+    // the buys cost a little, and a fifth of that is 119 CCC at the last price of 300.
+    assert_eq!(sold.first(), Some(&(14, dec!(81))), "{sold:?}");
+
+    let (mut paper, _) = paper(&spec, &events, dec!(100000));
+    let mut expected = replayed.fills;
+    // Orders that fill at one open are booked bar by bar on paper.
+    for fills in [&mut paper, &mut expected] {
+        fills.iter_mut().for_each(|f| f.venue_order_id.clear());
+        fills.sort_by(|a, b| a.client_order_id.cmp(&b.client_order_id));
+    }
+    assert_eq!(paper, expected);
+}
+
+#[test]
+fn a_sydney_basket_trades_on_the_first_day_of_the_week() {
+    // Weekdays from Monday, 20 January 2025. In summer Sydney opens at 23:00 UTC of the day before.
+    let days = (20_108..20_160).filter(|day| (day + 3) % 7 < 5);
+    let events: Vec<MarketEvent> = (0..)
+        .zip(days)
+        .flat_map(|(n, day)| {
+            // The weights move apart every day, so that every rebalance trades.
+            [("BHP.AX", 100 + 5 * n), ("CBA.AX", 1_000)].map(|(symbol, price)| {
+                let mut event = bar(symbol, day, price.into(), price.into());
+                if let MarketEvent::Bar(bar) = &mut event {
+                    bar.open_ts_ns = day * DAY_NS - DAY_NS / 24;
+                    bar.close_ts_ns = bar.open_ts_ns + DAY_NS / 4 - 1;
+                }
+                event
+            })
+        })
+        .collect();
+    let spec = spec(&["BHP.AX", "CBA.AX"], "every = 'week'");
+    let mut cfg = cfg(dec!(100_000), CostModel::none());
+    cfg.initial_cash = Money::new(dec!(100_000), "AUD".parse().unwrap());
+    let result = run(&spec, &events, &cfg);
+    let sold = result.fills.iter().filter(|f| f.side == Sell);
+    // Decided at the close of Monday, so filled when Tuesday opens. 1970-01-05 was a Monday.
+    let weekdays: Vec<i64> = sold
+        .map(|f| ((f.ts_ns + DAY_NS / 24) / DAY_NS - 4) % 7)
+        .collect();
+    assert!(
+        weekdays.len() > 4 && weekdays.iter().all(|day| *day == 1),
+        "{weekdays:?}"
+    );
 }

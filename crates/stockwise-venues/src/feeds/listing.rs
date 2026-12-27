@@ -1,4 +1,4 @@
-//! What Yahoo says about a listing next to its price: the currency and today's trading hours.
+//! What Yahoo says about a listing next to its price: today's trading hours.
 
 use crate::feeds::yahoo::normalize_symbol;
 use crate::http::{DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, read_checked_body};
@@ -7,12 +7,12 @@ use reqwest::Url;
 use serde_json::Value;
 use stockwise_types::InstrumentId;
 
-/// The currency and trading hours of a listing, each `None` when the venue does not say.
+/// The trading hours of a listing. Its currency comes with every quote, see
+/// [`InstrumentId::unit`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
-    /// Currency of its prices as the venue writes it: `GBp` is pence and `GBP` pounds.
-    pub currency: Option<String>,
-    /// Start and end of the regular session of the current day, in nanoseconds.
+    /// Start and end of the regular session of the current day, in nanoseconds. `None` when the
+    /// venue does not say.
     pub session_ns: Option<(i64, i64)>,
 }
 
@@ -28,7 +28,6 @@ fn parse(body: &str) -> Result<Listing, VenueError> {
             .checked_mul(1_000_000_000)
     };
     Ok(Listing {
-        currency: meta["currency"].as_str().map(str::to_string),
         session_ns: at("start").zip(at("end")),
     })
 }

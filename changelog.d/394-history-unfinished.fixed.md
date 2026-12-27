@@ -1,0 +1,1 @@
+- `vault pull` and `backtest` no longer save the bar that is still forming as if it were final ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

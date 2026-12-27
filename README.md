@@ -68,26 +68,35 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 |---|---|---|
 | Watch prices | `stockwise watch`, the desk, `stockwise statusbar` | [Commands](docs/commands.md) |
 | See your portfolio's value | `stockwise watch --portfolio` | [Commands](docs/commands.md#watch) |
+| Import your shares and trades from Groww | `stockwise holdings import`, `stockwise holdings trades` | [Commands](docs/commands.md#holdings) |
 | See your day in one page | `stockwise dashboard` | [Commands](docs/commands.md#dashboard) |
-| Get price alerts | `stockwise watch --stream --alert` | [Commands](docs/commands.md#alerts) |
+| See what your shares earned, next to the Nifty 50 | `stockwise holdings returns` | [Returns](docs/returns.md) |
+| Get one page a month: shares, paper strategies, index | `stockwise report` | [Commands](docs/commands.md#report) |
+| Get alerts | `stockwise watch --stream --alert`, `stockwise alert` | [Commands](docs/commands.md#alerts) |
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
+| See what your rule says today, and how good it has been | `stockwise signal check`, `stockwise signal list` | [Commands](docs/commands.md#signal) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
+| Compare several strategies | `stockwise backtest sma-cross breakout` | [Compare](docs/backtesting.md#compare-several-strategies) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
+| Place a paper order | `stockwise order buy`, `stockwise order sell` | [Paper trading](docs/paper.md) |
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
+| Check a paper run against its backtest | `stockwise compare` | [Paper trading](docs/paper.md#compare-run-with-its-backtest) |
+| Test on your own prices | `stockwise vault import` | [Data](docs/data.md#your-own-prices) |
+| Check an order from Zerodha's Kite CLI | `stockwise order check` | [Commands](docs/commands.md#check-a-kite-order-before-you-send-it) |
 | Ask your AI app | `stockwise connect` | [AI apps](docs/ai.md) |
+| Try orders in an Alpaca practice account | `stockwise order confirm` | [Practice orders](docs/brokers.md#your-alpaca-practice-account) |
 
 ## What it does not do yet
 
-- It does not place real orders.
-- The broker connectors are unverified.
+- It does not trade with real money. The only orders it can send to a broker go to an Alpaca practice account, and you confirm each one in a terminal.
+- The broker connectors are unverified. That includes the one for the Alpaca practice account.
 - Backtests do not sell short.
-- Paper orders cannot be placed for London, Paris, Amsterdam, Stockholm, Swiss or Singapore listings.
-- The free price feeds can be late, wrong or unavailable.
+- The free price feeds can be late, wrong or unavailable. When one fails, `watch` shows the last price it saw with its age, and orders are refused.
 - The full list is under [current limits](docs/backtesting.md#current-limits). Plans are in the [roadmap](ROADMAP.md).
 
 ## Safety
 
-Paper trading is the default. Risk limits check every paper order; they reduce mistakes but do not prevent losses. StockWise is educational software, **not financial advice**, and is not a SEBI-registered investment adviser or research analyst. Read the [disclaimer](DISCLAIMER.md).
+Paper trading is the default. Risk limits check every paper order; they reduce mistakes but do not prevent losses. An AI app that you connect can place paper orders, never real ones. StockWise is educational software, **not financial advice**, and is not a SEBI-registered investment adviser or research analyst. Read the [disclaimer](DISCLAIMER.md).
 
 ## Docs
 

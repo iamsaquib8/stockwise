@@ -81,6 +81,21 @@ fn start_unknown(unsure: &[InstrumentId]) -> String {
 }
 
 impl RiskRejectReason {
+    /// Whether `text`, the reason of a refused order, says that a risk limit blocked it.
+    #[must_use]
+    pub fn is_limit(text: &str) -> bool {
+        [
+            "kill switch is armed",
+            "symbol ",
+            "order notional ",
+            "projected position weight ",
+            "today's loss of ",
+            "order throttled ",
+        ]
+        .iter()
+        .any(|start| text.starts_with(start))
+    }
+
     /// The rule that refused the order, without the numbers of the one order, so that equal causes
     /// can be counted together.
     #[must_use]
@@ -171,6 +186,17 @@ pub enum EngineError {
         supported: i64,
     },
 
+    /// The signal log was written by a newer version, which may store what this one would miss.
+    #[error(
+        "the signal log has format {found}, but this version reads up to {supported}; update stockwise"
+    )]
+    NewerSignalLog {
+        /// Format found in the file.
+        found: i64,
+        /// Newest format this version knows.
+        supported: i64,
+    },
+
     /// The paper ledger was written by an older version. Only commands that write it update it.
     #[error(
         "the paper ledger has format {found}, and this version reads {current}; \
@@ -181,6 +207,31 @@ pub enum EngineError {
         found: i64,
         /// Format this version writes.
         current: i64,
+    },
+
+    /// An account of an earlier format is only changed once a copy of it is saved.
+    #[error(
+        "the paper account has format {format} and this version needs {current}, but a copy could \
+         not be saved first at {path}: {why}. The account was not changed"
+    )]
+    PaperCopy {
+        /// Format of the account.
+        format: i64,
+        /// Format this version writes.
+        current: i64,
+        /// Where the copy was to be.
+        path: String,
+        /// What went wrong.
+        why: String,
+    },
+
+    /// SQLite cannot create its files beside the account.
+    #[error("the folder {path} cannot be written: {source}. The paper account was not changed")]
+    PaperFolder {
+        /// The folder of the account.
+        path: String,
+        /// Underlying OS error.
+        source: std::io::Error,
     },
 
     /// JSON serialization/deserialization failure.
@@ -195,6 +246,10 @@ pub enum EngineError {
         /// Actual currency.
         actual: Currency,
     },
+
+    /// The price feed quotes a share in another unit than it was booked in.
+    #[error("{0}")]
+    CurrencyChanged(String),
 
     /// Insufficient cash balance for a fill or withdrawal.
     #[error("insufficient {currency} cash: available {available}, required {required}")]
@@ -229,6 +284,13 @@ pub enum EngineError {
         /// Units held.
         qty: Decimal,
     },
+
+    /// The price of a holding can be one of a new share while the account still has the old ones, or the other way
+    /// round, so it does not say what the holding is worth.
+    #[error(
+        "its price has jumped, and it is not known yet whether it was split. Try again in a moment"
+    )]
+    SplitUnknown,
 
     /// Adverse slippage produced a non-positive or overflowing execution price.
     #[error("invalid fill price after {slippage_bps} bps slippage on {side:?} at {price}")]
@@ -273,6 +335,45 @@ impl EngineError {
             },
             qty: qty.abs().normalize(),
             instrument,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_risk_limit_is_told_apart_from_a_refusal() {
+        use RiskRejectReason as R;
+        let id: InstrumentId = "AAPL".parse().unwrap();
+        let limits = [
+            R::KillSwitchArmed,
+            R::SymbolNotAllowed(id.clone()),
+            R::OrderNotionalExceeded {
+                notional: Decimal::TWO,
+                limit: Decimal::ONE,
+            },
+            R::PositionWeightExceeded {
+                projected_weight_pct: Decimal::TWO,
+                limit_pct: Decimal::ONE,
+            },
+            R::DailyLossExceeded {
+                daily_pnl: -Decimal::TWO,
+                limit: Decimal::ONE,
+                unsure: Vec::new(),
+            },
+            R::Throttled {
+                instrument: id.clone(),
+                min_interval_ns: 2,
+                elapsed_ns: 1,
+            },
+        ];
+        for reason in limits {
+            assert!(R::is_limit(&reason.to_string()), "{reason}");
+        }
+        for other in [R::InvalidOrder("x".into()), R::MissingReferencePrice(id)] {
+            assert!(!R::is_limit(&other.to_string()), "{other}");
         }
     }
 }

@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands, timing_sentence};
 use stockwise_engine::{FillTiming, closed_results};
 use stockwise_types::{Currency, Side};
-use stockwise_venues::{history::unofficial_text, route_venue};
+use stockwise_venues::{history::unofficial_text, venue_label};
 
 const HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -69,7 +69,7 @@ body{font-size:12px}main{max-width:none;padding:0}.scroll{overflow:visible}svg{m
 ";
 
 /// Make `raw` safe in HTML text and in quoted attributes.
-fn esc(raw: &str) -> String {
+pub(super) fn esc(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {
@@ -343,20 +343,24 @@ fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
     if r.fills.len() > MAX_ROWS {
         let _ = write!(
             out,
-            "<p class=\"soft\">The first {MAX_ROWS} of {} orders. `--json` lists them all.</p>",
+            "<p class=\"soft\">The first {MAX_ROWS} of {} fills. `--json` lists them all.</p>",
             r.fills.len()
         );
     }
     Ok(out)
 }
 
-fn refused_section(output: &BacktestOutput) -> String {
+fn refused_section(output: &BacktestOutput, run: &Run) -> String {
     let r = &output.result;
     let a = &output.assessment;
-    if r.rejected_orders == 0 && r.open_orders.is_empty() {
+    let volume = report::volume_notes(output, run);
+    if r.rejected_orders == 0 && r.open_orders.is_empty() && volume.is_empty() {
         return String::new();
     }
-    let mut out = String::from("<section><h2>Refused and waiting orders</h2>");
+    let mut out = String::from("<section><h2>Refused, cut and waiting orders</h2>");
+    for note in volume {
+        let _ = write!(out, "<p>{}</p>", esc(&note));
+    }
     if r.rejected_orders > 0 {
         let _ = write!(
             out,
@@ -381,7 +385,7 @@ fn refused_section(output: &BacktestOutput) -> String {
     if !r.open_orders.is_empty() {
         let _ = write!(
             out,
-            "<p>{} still waited for a price when the data ended.</p>",
+            "<p>{} not finished when the data ended.</p>",
             r.open_orders.len()
         );
     }
@@ -445,23 +449,19 @@ fn checks_section(output: &BacktestOutput) -> String {
     format!("<section><h2>Checking for luck</h2>{out}</section>")
 }
 
-fn source(run: &Run) -> &'static str {
-    if let Some(source) = run.args.query.source {
-        return source.label();
+/// Where the prices are from, for a reader.
+pub(super) fn source(run: &Run) -> String {
+    if let Some(label) = run.args.query.source_label() {
+        return label.into();
     }
-    match run.ids.first().map(route_venue) {
-        Some("binance") => "Binance",
-        Some("coinbase") => "Coinbase",
-        _ => "Yahoo Finance",
-    }
+    let names = report::source_name(&run.args.query, &run.ids);
+    let labels: Vec<&str> = names.split(',').map(venue_label).collect();
+    labels.join(" and ")
 }
 
 fn costs_text(run: &Run) -> String {
     let c = &run.config.cost_model;
-    let mut parts = vec![format!(
-        "slippage {}%",
-        c.slippage_bps / Decimal::ONE_HUNDRED
-    )];
+    let mut parts = Vec::new();
     match (c.brokerage.flat, c.brokerage.pct) {
         (Some(flat), Some(pct)) => {
             parts.push(format!("brokerage {pct}%, at most {flat} an order"));
@@ -469,6 +469,12 @@ fn costs_text(run: &Run) -> String {
         (Some(flat), None) => parts.push(format!("brokerage {flat} an order")),
         (None, Some(pct)) => parts.push(format!("fee {pct}%")),
         (None, None) => parts.push("no commission".into()),
+    }
+    if let Some(least) = c.brokerage.least {
+        parts.push(format!(
+            "at least {} or {}% of a smaller order",
+            least.flat, least.pct
+        ));
     }
     for (name, pct) in [
         ("STT on buys", c.stt_buy_pct),
@@ -484,6 +490,9 @@ fn costs_text(run: &Run) -> String {
     }
     if !c.dp_per_sell.is_zero() {
         parts.push(format!("depository charge {} a sale", c.dp_per_sell));
+        if let Some(small) = c.dp_small_sale {
+            parts.push(format!("or {} under {}", small.dp, small.under));
+        }
     }
     format!("{}: {}", c.name, parts.join(", "))
 }
@@ -499,6 +508,14 @@ fn fill_text(timing: FillTiming) -> &'static str {
     }
 }
 
+fn symbols_text(run: &Run) -> String {
+    let symbols = run.symbols().join(", ");
+    match &run.args.query.file {
+        Some(file) => format!("{symbols} ({})", file.label()),
+        None => symbols,
+    }
+}
+
 fn settings_section(output: &BacktestOutput, run: &Run) -> String {
     let (from, to) = run.period();
     let risk = &run.config.risk_limits;
@@ -509,7 +526,7 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
         ""
     };
     let rows = [
-        ("Symbols", run.symbols().join(", ")),
+        ("Symbols", symbols_text(run)),
         ("Dates", format!("{from} to {to}")),
         (
             "Bars",
@@ -534,6 +551,7 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
             ),
         ),
         ("Costs", costs_text(run)),
+        ("Slippage", report::slippage_text(output, run)),
         ("Fills", fill_text(run.config.fill_timing).into()),
         (
             "Dividends",
@@ -579,10 +597,14 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
 }
 
 fn limits_section(output: &BacktestOutput, run: &Run) -> String {
-    let mut items = vec![format!(
-        "Prices are free data from {}. They can be wrong, late or incomplete.",
-        source(run)
-    )];
+    let mut items = vec![if run.args.query.own {
+        "Prices are from your own file. StockWise did not compare them with another source.".into()
+    } else {
+        format!(
+            "Prices are free data from {}. They can be wrong, late or incomplete.",
+            source(run)
+        )
+    }];
     items.extend(
         output
             .missing_days
@@ -596,7 +618,7 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
     if let Some(dividends) = &output.assessment.dividends {
         items.push(if dividends.counted {
             "Prices are adjusted for splits, and dividends are added as cash on the ex-date, to the strategy and to buy and hold alike. They are not reinvested and no tax is taken off. In reality the cash comes days or weeks later. Dividends from before a demerger can count a few percent too high. The index name says whether it counts dividends; one that does reinvests them.".into()
-        } else if run.args.query.source.is_some() {
+        } else if run.args.query.source_label().is_some() {
             "Dividends are left out of the strategy, of buy and hold and of the index alike, so holding is understated the most.".into()
         } else {
             "Prices are adjusted for splits but not for dividends. Dividends are left out of the strategy, of buy and hold and of the index alike, so holding is understated the most.".to_string()
@@ -695,6 +717,8 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
         );
     }
     out.push_str("</table></div>");
+    let slippage = report::slippage_text(output, run);
+    let _ = write!(out, "<p>Slippage: {}.</p>", esc(&slippage));
     if let Some(dividends) = &a.dividends {
         let _ = write!(out, "<p>Dividends: {}</p>", esc(&dividends.note));
     }
@@ -751,7 +775,7 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
         out,
         "<section><h2>Trades</h2>{}</section>\n{}\n{}\n{}\n{}\n",
         trades_table(output, run)?,
-        refused_section(output),
+        refused_section(output, run),
         checks_section(output),
         limits_section(output, run),
         settings_section(output, run)

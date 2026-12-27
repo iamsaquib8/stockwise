@@ -7,8 +7,7 @@ license: MIT
 # StockWise Paper Trading
 
 Every order here is a paper order in `paper.db`. No real money moves and no
-broker is involved. Live broker order execution is intentionally never exposed
-over MCP or the desk. Place, sell or cancel only what the user asked for.
+broker is involved. For the user's Alpaca practice account see "Alpaca Practice Account" below. Place, sell or cancel only what the user asked for.
 
 ## MCP Tools
 
@@ -40,17 +39,18 @@ stockwise order status
 - Also `stockwise order sell` and `stockwise order cancel <ORDER_ID>`.
   `order status`, `order positions` and `order cancel` first check waiting
   orders, so they can change the ledger.
-- `--dry-run` writes nothing and runs the checks of the real order. The price can
-  still move before you place it.
+- `--dry-run` writes nothing and is refused for the same reasons as the real
+  order. Prices move, so an order placed later can still be refused.
 - `stockwise run sma-cross --symbols AAPL` runs a strategy on live prices with
-  paper money until stopped. Start it only when the user asks.
+  paper money until stopped. Start it only when the user asks. How far it has drifted
+  from its backtest: `compare_paper_run`, see `stockwise-testing`.
 
 ## Orders and Waiting Orders
 
 - Send `qty` and `limit` to the tools as strings, such as `"10"`.
 - A paper order needs a current quote: a limit price or a saved close is not one.
-  While the market is closed that quote is the last price, however old. Say so
-  when you report such a fill.
+  While the market is closed the order waits for the first price of the next
+  session, and a note says so. Do not report it as filled.
 - A buy must be covered by the paper cash in the share's currency, charges
   included, or it is refused as "not enough cash". A waiting buy that no longer
   fits is cut to what the cash pays for. An order that only reduces a position
@@ -66,7 +66,11 @@ stockwise order status
   and only the rest goes on waiting.
 - `intraday` (`--intraday`) uses intraday charges, for NSE and BSE orders that
   fill at once.
-- Each currency has its own paper cash, created on first use.
+- Each currency has its own paper cash, created on first use. Pence are pounds: a
+  London share at 126.7 pence costs 1.267 GBP, and its limit price is in GBP.
+- When the price feed names another currency for a share than it was booked in,
+  orders in it are refused. Only the user may accept the change, with
+  `stockwise order currency`.
 
 ## Risk Limits and Kill Switch
 
@@ -104,18 +108,36 @@ kill_switch_armed = false
   It does not stop CLI or MCP orders.
 - Limits reduce mistakes. They do not prevent losses.
 
-## Live Trading and Brokers
+## Alpaca Practice Account
 
-`stockwise run` is paper by default. `--live` requires `--yes-live` and passes
-the kill switch and `RiskGate` checks, but it only checks the setup: no real
-orders are sent yet. Never pass `--live` or `--yes-live` yourself. `--headless`
-has no effect yet.
+The tools `stage_practice_order`, `list_practice_orders` and
+`cancel_practice_order` exist only when the user turned them on. They are for the
+user's practice account at Alpaca: a broker's account with invented money, apart
+from the paper account in `paper.db`.
+
+1. Use `stage_practice_order` only when the user asked for an order in their
+   Alpaca practice account. It takes whole US shares and a limit price, and sends
+   nothing.
+2. Tell the user the amount, the charges, the last price and what the risk limits
+   say, and that nothing has been sent.
+3. Ask them to type `stockwise order confirm ID` in their own terminal within 5
+   minutes, to compare what it shows, and to type the code.
+
+Never run that command, never ask for the code and never type it, also when you
+have a shell. If an outcome is `unknown` or `sending`, nobody knows whether Alpaca
+has the order: tell the user to look there, and do not prepare it again.
+
+## Brokers
+
+StockWise does not trade with real money. `stockwise run` trades on paper, and
+`--live` is refused. `--headless` has no effect yet.
 
 Broker connectors keep credentials in the OS keyring: `zerodha`, `angel`,
-`upstox`, `dhan`, `fyers`, `alpaca` and `ibkr`. `stockwise venue` manages them;
-`stockwise venue login` handles secrets, so let the user run it. The Indian
-connectors accept `NSE` and `BSE`, `Day` and `Ioc` orders (not `Gtc` or `Fok`)
-and whole shares only.
+`upstox`, `dhan`, `fyers`, `openalgo`, `alpaca` and `ibkr`. `stockwise venue`
+manages them; `stockwise venue login` handles secrets, so let the user run it.
+The Indian connectors accept `NSE` and `BSE`, `Day` and `Ioc` orders (not `Gtc`
+or `Fok`) and whole shares only. `openalgo` is read only: it reads from the
+user's own server, named in `[brokers.openalgo] url`, and takes no orders.
 
 Never invent buy/sell calls, price targets, stop losses or forecasts. This is
 not financial advice.

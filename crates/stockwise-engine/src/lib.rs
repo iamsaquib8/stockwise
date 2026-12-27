@@ -3,6 +3,7 @@
 //! quantitative validation statistics for StockWise.
 
 pub mod benchmark;
+pub mod comparison;
 pub mod costs;
 pub mod dividends;
 pub mod error;
@@ -12,12 +13,19 @@ pub mod indicators;
 pub mod insights;
 pub mod ledger;
 pub mod live;
+pub mod money_weighted;
 pub mod paper;
+mod paper_copy;
+mod paper_splits;
+mod paper_units;
 pub mod rebalance;
 pub mod replay;
+pub mod returns;
 pub mod risk_gate;
 pub mod rules;
 pub mod session;
+pub mod signal;
+pub mod signal_log;
 pub mod sim;
 pub mod sizing;
 pub mod stats;
@@ -26,8 +34,11 @@ pub mod strategy;
 pub mod today;
 pub mod toml_strategy;
 pub mod validation;
+pub mod verdict;
+pub mod volume;
 
-pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
+pub use comparison::{Candidate, Choice, Highest, Together, compare_candidates};
+pub use costs::{Brokerage, Charges, CostEstimate, CostModel, Least, PriceList, SmallSale};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
@@ -38,26 +49,32 @@ pub use indicators::{
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
+pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};
 pub use rebalance::{Every, RebalanceStrategy, Weights};
-pub use replay::{ReplayConfig, ReplayResult, run_replay};
+pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_replay_on};
 pub use risk_gate::RiskGate;
-pub use rules::{RuleCondition, RulesStrategy};
+pub use rules::{RuleCondition, RulesStrategy, Watched};
 pub use session::{Broker, step, warm_up};
-pub use sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
+pub use signal::{Answer, LastDay, MIN_TRADES, ShareSignal, account_for, read_answer, test_share};
+pub use signal_log::{LogEntry, Saved, SignalLog};
+pub use sim::{ByVolume, FillTiming, NewPrice, OpenOrder, OrderTerms, SimBroker};
 pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
 pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, event_price_f64};
-pub use strategy::{Strategy, StrategyContext};
+pub use strategy::{MissedRebalance, Strategy, StrategyContext};
 pub use today::{QuoteDate, StartPrice};
 pub use toml_strategy::{
     StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy, resolve_strategy,
-    resolve_strategy_spec,
+    resolve_strategy_source, resolve_strategy_spec,
 };
 pub use validation::{
-    CpcvReport, CpcvTrial, MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange,
-    WalkForwardFold, WalkForwardReport, cold_symbols, cpcv_pbo, cpcv_pbo_purged, lead_bars,
-    monte_carlo_bootstrap, period_count, run_cpcv, run_walk_forward, split_warmup,
-    walk_forward_splits,
+    BestOf, CpcvReport, CpcvTrial, MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange,
+    WalkForwardChoice, WalkForwardFold, WalkForwardReport, best_of, bootstrap_wins, cold_symbols,
+    cpcv_pbo, cpcv_pbo_purged, lead_bars, monte_carlo_bootstrap, period_count, run_cpcv,
+    run_cpcv_all, run_walk_forward, split_warmup, walk_forward_choice, walk_forward_splits,
+};
+pub use volume::{
+    CutOrder, DEFAULT_MAX_VOLUME_PCT, FillModel, LimitedBy, OrderSize, VolumeEffects,
 };
 
 /// Crate identifier used during workspace initialization checks.
@@ -72,5 +89,23 @@ mod tests {
         assert_eq!(CRATE_NAME, "stockwise-engine");
         assert_eq!(stockwise_types::CRATE_NAME, "stockwise-types");
         assert_eq!(stockwise_bus::CRATE_NAME, "stockwise-bus");
+    }
+}
+
+/// What the code under test told the alert targets, on this thread.
+#[cfg(test)]
+pub(crate) mod heard {
+    use std::cell::RefCell;
+    use stockwise_bus::{Notice, notice};
+
+    thread_local!(static SEEN: RefCell<Vec<Notice>> = const { RefCell::new(Vec::new()) });
+
+    pub(crate) fn start() {
+        notice::listen(Box::new(|one| SEEN.with_borrow_mut(|seen| seen.push(one))));
+        SEEN.take();
+    }
+
+    pub(crate) fn take() -> Vec<Notice> {
+        SEEN.take()
     }
 }

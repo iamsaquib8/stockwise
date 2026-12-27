@@ -1,18 +1,25 @@
 //! Authenticated broker execution connectors, metadata catalog, and keyring loader.
 
 pub mod alpaca;
+mod alpaca_account;
 pub mod angel;
 pub mod dhan;
 pub mod fyers;
 pub mod ibkr;
+pub mod openalgo;
 pub mod upstox;
 pub mod zerodha;
 
 pub use alpaca::{AlpacaCredentials, AlpacaVenue};
+pub use alpaca_account::{AccountOrder, AccountState, Holding};
 pub use angel::{AngelCredentials, AngelVenue};
 pub use dhan::{DhanCredentials, DhanVenue};
 pub use fyers::{FyersCredentials, FyersVenue};
 pub use ibkr::{IbkrConfig, IbkrVenue};
+pub use openalgo::{
+    OpenAlgoCredentials, OpenAlgoHolding, OpenAlgoOrder, OpenAlgoOrderStatus, OpenAlgoPosition,
+    OpenAlgoVenue, server_url as openalgo_server_url,
+};
 pub use upstox::{UpstoxCredentials, UpstoxVenue};
 pub use zerodha::{ZerodhaCredentials, ZerodhaVenue, kite_checksum};
 
@@ -64,7 +71,7 @@ pub struct VenueMetadata {
     pub default_endpoint: &'static str,
 }
 
-/// Return capability metadata for all 10 StockWise venues.
+/// Return capability metadata for all 11 StockWise venues.
 #[must_use]
 pub fn build_venue_catalog() -> Vec<VenueMetadata> {
     vec![
@@ -168,6 +175,16 @@ pub fn build_venue_catalog() -> Vec<VenueMetadata> {
             requires_auth: true,
             default_endpoint: fyers::DEFAULT_BASE_URL,
         },
+        VenueMetadata {
+            id: "openalgo",
+            name: "OpenAlgo (your own server)",
+            market: "india",
+            supports_market_data: false,
+            supports_execution: false,
+            supports_paper: false,
+            requires_auth: true,
+            default_endpoint: "your server ([brokers.openalgo] url)",
+        },
     ]
 }
 
@@ -204,9 +221,13 @@ pub fn open_execution_venue(
     paper: bool,
 ) -> Result<Box<dyn ExecutionVenue>, VenueError> {
     match id.trim().to_ascii_lowercase().as_str() {
+        "alpaca" if !paper => Err(VenueError::Unsupported(
+            "an Alpaca account with real money is not supported; StockWise only uses an Alpaca practice account"
+                .to_string(),
+        )),
         "alpaca" => {
             let creds: AlpacaCredentials = load_credentials("alpaca", backend)?;
-            Ok(Box::new(AlpacaVenue::new(creds, paper)?))
+            Ok(Box::new(AlpacaVenue::new(creds)?))
         }
         "ibkr" => {
             let cfg: IbkrConfig = load_credentials("ibkr", backend)?;
@@ -236,6 +257,11 @@ pub fn open_execution_venue(
             reject_paper("fyers", paper)?;
             let creds: FyersCredentials = load_credentials("fyers", backend)?;
             Ok(Box::new(FyersVenue::new(creds)?))
+        }
+        "openalgo" => {
+            reject_paper("openalgo", paper)?;
+            let creds: OpenAlgoCredentials = load_credentials("openalgo", backend)?;
+            Ok(Box::new(OpenAlgoVenue::new(creds)?))
         }
         other => Err(VenueError::Unsupported(format!(
             "execution venue '{other}' is not supported"

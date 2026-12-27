@@ -1,0 +1,1 @@
+- The AI server downloads price history the same way the commands do: by date range, finished bars only, noticing splits and refreshing stale bars.

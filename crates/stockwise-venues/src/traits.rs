@@ -1,12 +1,16 @@
 //! Venue error types, reconnection policy, and core `MarketFeed` / `ExecutionVenue` traits.
 
+use crate::broker_quotes::{BrokerQuotes, Quoted};
+use crate::feeds::route_venue;
 use crate::http::{map_reqwest_error, now_ts_ns, read_checked_body};
 use crate::secrets::SecretError;
 use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate};
+use rust_decimal::Decimal;
 use std::time::Duration;
 use stockwise_types::{
     Bar, Dividend, ExecutionEvent, InstrumentId, Money, OrderBookL2, OrderIntent, Position, Price,
-    Tick,
+    Split, Tick,
 };
 use thiserror::Error;
 
@@ -174,17 +178,59 @@ pub(crate) fn finished_in_range(mut bars: Vec<Bar>, from_ns: i64, to_ns: i64) ->
     bars
 }
 
+/// [`finished_in_range`] for the odd ones.
+pub(crate) fn finished_odd_in_range(mut odd: Vec<OddBar>, from_ns: i64, to_ns: i64) -> Vec<OddBar> {
+    let now = now_ts_ns();
+    odd.retain(|b| b.open_ts_ns >= from_ns && b.open_ts_ns <= to_ns && b.close_ts_ns <= now);
+    odd.sort_by_key(|b| b.open_ts_ns);
+    odd.dedup_by_key(|b| b.open_ts_ns);
+    odd
+}
+
 /// Answer of [`MarketFeed::fetch_history`].
 #[derive(Debug, Clone, Default)]
 pub struct History {
     pub bars: Vec<Bar>,
     pub dividends: Vec<Dividend>,
+    /// Splits and bonus issues that took effect in the range, with daily bars of venues that name them.
+    pub splits: Vec<Split>,
     /// The newest daily bar, when its session is over but the venue has not published the official
     /// close: it closes at the venue's last price of that session. Not to be saved.
     pub unofficial: Option<Bar>,
     /// Start and end of the regular session that is running, or of the last or next one, for daily
     /// bars of venues that say so. The bars may have other hours: this can be a half day.
     pub hours: Option<(i64, i64)>,
+    /// Bars whose open or close lies outside their own low and high.
+    pub odd: Vec<OddBar>,
+}
+
+/// A bar whose open or close, as the venue gave it, lies outside its own low and high.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OddBar {
+    pub open_ts_ns: i64,
+    pub close_ts_ns: i64,
+    /// The day it is of, where the market is.
+    pub day: NaiveDate,
+    /// Nobody can have traded at that price, so the bar is not among the others. Otherwise it is, and
+    /// its low or high was moved to that price.
+    pub left_out: bool,
+    /// Its close as the venue gave it, when known. The next day can repeat it.
+    pub close: Option<Decimal>,
+}
+
+impl OddBar {
+    /// `offset_secs` is how far the market's clock is ahead of UTC.
+    #[must_use]
+    pub fn new(open_ts_ns: i64, close_ts_ns: i64, offset_secs: i64, left_out: bool) -> Self {
+        let local = open_ts_ns.saturating_add(offset_secs.saturating_mul(1_000_000_000));
+        Self {
+            open_ts_ns,
+            close_ts_ns,
+            day: DateTime::from_timestamp_nanos(local).date_naive(),
+            left_out,
+            close: None,
+        }
+    }
 }
 
 /// Normalized market-data feed producing exact-`Decimal` ticks, bars, and L2 books.
@@ -206,6 +252,26 @@ pub trait MarketFeed: Send + Sync {
         Ok((self.fetch_quote(instrument).await?, None))
     }
 
+    /// [`Self::fetch_quote_with_prev_close`] for a command that shows the price and its source, and never
+    /// books anything. Only here can the user's own broker answer.
+    async fn fetch_quote_and_source(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<Quoted, VenueError> {
+        let (tick, prev) = self.fetch_quote_with_prev_close(instrument).await?;
+        Ok(Quoted {
+            tick,
+            prev,
+            source: route_venue(instrument).to_string(),
+            note: None,
+        })
+    }
+
+    /// Set when the user's own broker is asked first.
+    fn broker(&self) -> Option<&BrokerQuotes> {
+        None
+    }
+
     /// Fetch up to `limit` historical OHLCV bars at `resolution` (`1m`, `5m`, `15m`, `1h`, `1d`).
     async fn fetch_bars(
         &self,
@@ -213,6 +279,17 @@ pub trait MarketFeed: Send + Sync {
         resolution: &str,
         limit: usize,
     ) -> Result<Vec<Bar>, VenueError>;
+
+    /// [`Self::fetch_bars`] plus those of them that are [odd](OddBar), and those left out for it.
+    async fn fetch_bars_and_odd(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        limit: usize,
+    ) -> Result<(Vec<Bar>, Vec<OddBar>), VenueError> {
+        let bars = self.fetch_bars(instrument, resolution, limit).await?;
+        Ok((bars, Vec::new()))
+    }
 
     /// Every finished bar whose opening time is in `[from_ns, to_ns]`, ascending and
     /// without duplicates, paging as far as the venue needs. An empty result means the
@@ -267,8 +344,7 @@ pub trait MarketFeed: Send + Sync {
         Ok(History {
             bars,
             dividends,
-            unofficial: None,
-            hours: None,
+            ..History::default()
         })
     }
 

@@ -1,0 +1,1 @@
+- A running AI server reads the kill switch and the risk limits in the settings file again for each paper order and preview; if the file cannot be read, only orders that reduce a position are accepted ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

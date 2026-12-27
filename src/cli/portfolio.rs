@@ -9,15 +9,17 @@
 //! exchange rate are not part of today's change.
 
 use super::config::WorkspaceConfig;
+use super::quotes::{prices_note, utc_time};
 use super::statusbar::{self, Row};
 use crate::cli::error::bail_invalid;
-use crate::cli::{OutputFormat, csv_escape};
-use anyhow::{Context, Result};
+use crate::cli::{OutputFormat, broker, csv_escape};
+use anyhow::Result;
+use chrono::TimeZone;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Money, Position, Price, fmt_age};
-use stockwise_venues::{KeylessRouter, route_venue};
+use stockwise_venues::route_venue;
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 /// A price the feed stopped answering for longer than this is not added to a total.
@@ -25,6 +27,20 @@ pub(super) const MAX_SILENCE_SECS: i64 = 5 * 60;
 
 /// In `left_out` for a holding whose value is in the total but whose change is not.
 pub(super) const NO_PREV: &str = "no previous close, not in today's change";
+
+/// In `left_out` for a lot that was typed as the exchange quotes the share.
+const COST_IN_PENCE: &str = "its unit_cost looks like pence or cents; write it in the main currency, such as 1.25 for 125 pence";
+
+/// Whether what `position` cost was typed in pence, while its price is in pounds.
+pub(super) fn cost_looks_small(
+    position: &Position,
+    id: &InstrumentId,
+    mark: Option<Price>,
+) -> bool {
+    let cost = position.checked_avg_unit_cost().ok().flatten();
+    let typed = id.unit().zip(cost).zip(mark);
+    typed.is_some_and(|((unit, cost), mark)| unit.looks_small(cost, mark))
+}
 
 /// `Left out: X (why)`, or the line for a holding missing from today's change only.
 pub(super) fn left_out_line(symbol: &str, why: &str) -> String {
@@ -36,7 +52,9 @@ pub(super) fn left_out_line(symbol: &str, why: &str) -> String {
     }
 }
 
-const NO_LOTS: &str = "no holdings to add up. Add one to stockwise.toml:
+const NO_LOTS: &str =
+    "no holdings to add up. Import your broker's file with `stockwise holdings import`,
+or add one to stockwise.toml:
 [[lots]]
 symbol = \"AAPL\"
 qty = \"10\"
@@ -85,6 +103,8 @@ pub(super) struct Holding {
     pub as_of: Option<i64>,
     /// When the market made the price.
     pub price_ts_ns: Option<i64>,
+    /// Seconds since then.
+    pub age_secs: Option<i64>,
 }
 
 /// What some holdings add up to.
@@ -152,9 +172,39 @@ pub(super) struct Report {
     pub stale_since: Option<i64>,
 }
 
+impl Report {
+    /// Venue and time of each price.
+    fn prices(&self) -> impl Iterator<Item = (&str, i64)> {
+        self.holdings
+            .iter()
+            .filter_map(|h| Some((h.venue.as_str(), h.price_ts_ns?)))
+    }
+
+    /// Where the prices are from, each venue once.
+    pub(super) fn sources(&self) -> Vec<&str> {
+        self.prices()
+            .map(|(venue, _)| venue)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// When the market made the oldest price.
+    pub(super) fn oldest_price(&self) -> Option<i64> {
+        self.prices().map(|(_, ts_ns)| ts_ns).min()
+    }
+
+    pub(super) fn prices_note<Tz: TimeZone>(&self, tz: &Tz) -> Option<String>
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        prices_note(self.prices(), tz)
+    }
+}
+
 fn quote_ids(positions: &[Position], base: Currency) -> Vec<InstrumentId> {
     let mut ids: Vec<InstrumentId> = positions.iter().map(|p| p.instrument.clone()).collect();
-    let currencies = ids.iter().filter_map(|id| id.quote_currency().ok());
+    let currencies = ids.iter().flat_map(InstrumentId::possible_currencies);
     let rates = FxRates::needed(currencies, base);
     ids.extend(rates);
     ids
@@ -177,12 +227,18 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
     let mut left_out = Vec::new();
     let mut stale_since: Option<i64> = None;
     for position in positions.iter().filter(|p| !p.lots.is_empty()) {
-        let id = &position.instrument;
-        let row = quotes.get(id.to_string().as_str()).copied();
+        let row = quotes
+            .get(position.instrument.to_string().as_str())
+            .copied();
+        let id = &row
+            .and_then(Row::instrument)
+            .unwrap_or_else(|| position.instrument.clone());
         let mut h = Holding {
             id: id.to_string(),
             symbol: id.symbol().to_string(),
-            venue: route_venue(id).to_string(),
+            venue: row
+                .filter(|r| r.last.is_some() && !r.venue.is_empty())
+                .map_or_else(|| route_venue(id).to_string(), |r| r.venue.clone()),
             // The listing's own currency: guessing the configured one would add up wrong.
             currency: id.quote_currency().ok(),
             qty: position.net_qty(),
@@ -191,6 +247,7 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
             stale: row.is_some_and(|r| r.stale),
             as_of: row.filter(|r| r.last.is_some()).map(|r| r.fetched_at),
             price_ts_ns: row.filter(|r| r.last.is_some()).and_then(|r| r.ts_ns),
+            age_secs: row.and_then(|r| r.age_secs(now)),
             ..Holding::default()
         };
         let mark = h.last.and_then(|p| Price::try_new(p).ok());
@@ -205,6 +262,9 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
         let silent = h.stale && h.as_of.is_some_and(|t| now - t > MAX_SILENCE_SECS);
         match (h.currency, h.value, h.gain) {
             (None, ..) => left_out.push((h.symbol.clone(), "currency unknown")),
+            _ if cost_looks_small(position, id, mark) => {
+                left_out.push((h.symbol.clone(), COST_IN_PENCE));
+            }
             _ if silent => left_out.push((h.symbol.clone(), "price is stale")),
             (Some(currency), Some(value), Some(gain)) => {
                 let (sum, members) = sums
@@ -285,10 +345,24 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
 
 /// The paper account's open positions and cash.
 fn paper_account(cfg: &WorkspaceConfig) -> Result<(Vec<Position>, Vec<Money>)> {
-    let paper = super::paper::open_account(cfg.currency)?;
+    let (paper, cash) = super::paper::look_at_account(cfg.currency)?;
     let mut positions = paper.positions()?;
     positions.retain(|p| !p.lots.is_empty());
-    Ok((positions, paper.cash_balances()?))
+    Ok((positions, cash))
+}
+
+/// Take the prices out of `rows` that are in another unit than the paper account booked the share in.
+fn drop_changed(cfg: &WorkspaceConfig, rows: &mut [Row]) -> Result<()> {
+    let (account, _) = super::paper::look_at_account(cfg.currency)?;
+    for row in rows {
+        if let Some(id) = row.instrument()
+            && let Some(why) = account.currency_conflict(&id)?
+        {
+            eprintln!("warning: {why}");
+            row.last = None;
+        }
+    }
+    Ok(())
 }
 
 /// Holdings (declared, or the paper account's; never both) and their report.
@@ -306,12 +380,20 @@ pub(super) async fn load_report(
     }
     let now = chrono::Utc::now().timestamp();
     let ids = quote_ids(&positions, cfg.currency);
-    let rows = if positions.is_empty() {
+    let mut rows = if positions.is_empty() {
         Vec::new()
     } else {
-        let router = || KeylessRouter::new().context("failed to initialize keyless feed router");
-        statusbar::load(router, &ids, &statusbar::cache_path(&ids), now).await?
+        statusbar::load(
+            || broker::router(cfg),
+            &ids,
+            &statusbar::cache_path(&ids),
+            now,
+        )
+        .await?
     };
+    if paper {
+        drop_changed(cfg, &mut rows)?;
+    }
     let report = report(&positions, &rows, cfg.currency, now);
     Ok((report, cash, now))
 }
@@ -320,7 +402,7 @@ fn round(v: Decimal, places: u32) -> Decimal {
     v.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero)
 }
 
-fn money(v: Option<Decimal>) -> String {
+pub(super) fn money(v: Option<Decimal>) -> String {
     v.map_or_else(|| "n/a".into(), |v| format!("{:.2}", round(v, 2)))
 }
 
@@ -341,7 +423,19 @@ fn change(day: Option<Decimal>, pct: Option<Decimal>) -> String {
     format!("{}{pct}", signed(day, 2))
 }
 
-fn table(report: &Report, base: Currency, cash: &[Money]) -> String {
+/// Marks a price that could not be refreshed, with its age.
+fn stale_text(h: &Holding) -> String {
+    match h.age_secs {
+        Some(age) if h.stale => format!("  (stale, {} old)", fmt_age(age * NS_PER_SEC)),
+        _ if h.stale => "  (stale)".into(),
+        _ => String::new(),
+    }
+}
+
+fn table<Tz: TimeZone>(report: &Report, base: Currency, cash: &[Money], tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
     let mut out = format!(
         "{:<14} {:>12} {:>12} {:>15} {:>13} {:>14}  CCY",
         "SYMBOL", "QTY", "LAST", "VALUE", "TODAY", "TOTAL GAIN"
@@ -358,7 +452,7 @@ fn table(report: &Report, base: Currency, cash: &[Money]) -> String {
             signed_or_na(h.day),
             signed_or_na(h.gain),
             h.currency.as_ref().map_or("?", |c| c.code()),
-            if h.stale { "  (stale)" } else { "" },
+            stale_text(h),
         );
     }
     let line = |label: String, s: &Sum| {
@@ -377,6 +471,9 @@ fn table(report: &Report, base: Currency, cash: &[Money]) -> String {
     let repeats = matches!(report.by_currency.as_slice(), [one] if one.currency == base);
     if let Some(total) = report.total.as_ref().filter(|_| !repeats) {
         out += &line(format!("All in {}", base.code()), total);
+    }
+    if let Some(note) = report.prices_note(tz) {
+        out += &format!("\nPrices: {note}");
     }
     for r in &report.rates {
         out += &format!(
@@ -444,6 +541,9 @@ fn report_json(report: &Report, base: Currency, paper: bool, cash: &[Money]) -> 
                 "total_gain": h.gain,
                 "stale": h.stale,
                 "fetched_at": h.as_of,
+                "source": h.venue,
+                "time": h.price_ts_ns.map(utc_time),
+                "age_seconds": h.age_secs,
             })
         })
         .collect();
@@ -477,13 +577,14 @@ fn report_json(report: &Report, base: Currency, paper: bool, cash: &[Money]) -> 
     out
 }
 
-/// One line per holding, then a `total` line per currency and the `converted` one.
-fn report_csv(report: &Report) -> String {
+/// One line per holding, then a `total` line per currency and the `converted` one. Last those `held` at the
+/// broker, which are in no total.
+fn report_csv(report: &Report, held: Option<&broker::Held>) -> String {
     let mut out = String::from(
-        "row,symbol,currency,quantity,last,value,day_change,day_change_pct,total_gain,note",
+        "row,symbol,currency,quantity,last,value,day_change,day_change_pct,total_gain,note,source,time",
     );
     let text = |v: Option<Decimal>| v.map_or_else(String::new, |v| v.to_string());
-    let mut push = |cells: [String; 10]| {
+    let mut push = |cells: [String; 12]| {
         out.push('\n');
         out += &cells.map(|c| csv_escape(&c)).join(",");
     };
@@ -508,6 +609,8 @@ fn report_csv(report: &Report) -> String {
             String::new(),
             text(h.gain),
             notes.join("; "),
+            h.venue.clone(),
+            h.price_ts_ns.map(utc_time).unwrap_or_default(),
         ]);
     }
     let rate_note: Vec<String> = report
@@ -543,7 +646,45 @@ fn report_csv(report: &Report) -> String {
             text(sum.day_pct().map(|p| round(p, 2))),
             minor(sum.gain, sum.currency).to_string(),
             note,
+            String::new(),
+            String::new(),
         ]);
+    }
+    let Some(held) = held else { return out };
+    let mut row = |symbol: String,
+                   numbers: [Option<Decimal>; 4],
+                   note: String,
+                   price: Option<(String, i64)>| {
+        let [qty, last, value, day] = numbers.map(text);
+        let (source, time) = price.map_or_else(Default::default, |(s, ts_ns)| (s, utc_time(ts_ns)));
+        push([
+            "broker".into(),
+            symbol,
+            Currency::INR.code().into(),
+            qty,
+            last,
+            value,
+            day,
+            String::new(),
+            String::new(),
+            note,
+            source,
+            time,
+        ]);
+    };
+    match &held.shares {
+        Ok(shares) => {
+            for s in shares {
+                let numbers = [Some(s.qty), s.last, s.value(), s.day()];
+                row(
+                    s.id.to_string(),
+                    numbers,
+                    "from openalgo".into(),
+                    s.price.clone(),
+                );
+            }
+        }
+        Err(why) => row(String::new(), [None; 4], format!("openalgo: {why}"), None),
     }
     out
 }
@@ -554,6 +695,27 @@ pub(super) async fn run_watch(
     paper: bool,
     output: OutputFormat,
 ) -> Result<()> {
+    // What the broker holds is apart from the user's own holdings, so it also shows without any of those.
+    let held = match paper {
+        true => None,
+        false => broker::holdings(cfg, chrono::Utc::now().timestamp()).await,
+    };
+    if let Some(held) = held.as_ref().filter(|_| cfg.lots.is_empty()) {
+        match output {
+            OutputFormat::Human => println!("{}", held.table(&chrono::Local)),
+            OutputFormat::Json => {
+                let none = report(&[], &[], cfg.currency, 0);
+                let mut out = report_json(&none, cfg.currency, false, &[]);
+                out["broker"] = held.json();
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+            OutputFormat::Csv => println!(
+                "{}",
+                report_csv(&report(&[], &[], cfg.currency, 0), Some(held))
+            ),
+        }
+        return Ok(());
+    }
     let (report, cash, _) = load_report(cfg, paper).await?;
     match output {
         OutputFormat::Human if report.holdings.is_empty() => {
@@ -562,12 +724,20 @@ pub(super) async fn run_watch(
                 println!("{}", cash_line(c));
             }
         }
-        OutputFormat::Human => println!("{}", table(&report, cfg.currency, &cash)),
+        OutputFormat::Human => {
+            println!("{}", table(&report, cfg.currency, &cash, &chrono::Local));
+            if let Some(held) = &held {
+                println!("\n{}", held.table(&chrono::Local));
+            }
+        }
         OutputFormat::Json => {
-            let out = report_json(&report, cfg.currency, paper, &cash);
+            let mut out = report_json(&report, cfg.currency, paper, &cash);
+            if let Some(held) = &held {
+                out["broker"] = held.json();
+            }
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
-        OutputFormat::Csv => println!("{}", report_csv(&report)),
+        OutputFormat::Csv => println!("{}", report_csv(&report, held.as_ref())),
     }
     Ok(())
 }

@@ -1,12 +1,13 @@
 //! High-level partitioned `.swv` market-data vault API.
 
 use crate::catalog::{Catalog, SegmentMeta};
+use crate::damage::{Damaged, month_range};
 use crate::segment::{
-    ensure_bar_kind, infer_bars_scales, infer_ticks_scales, read_bars_segment,
+    ensure_bar_kind, fit_bars, fit_ticks, infer_bars_scales, infer_ticks_scales, read_bars_segment,
     read_book_l2_segment, read_ticks_segment, verify_segment_file, write_bars_segment,
     write_ticks_segment,
 };
-use crate::{SegmentKind, VaultError};
+use crate::{SegmentKind, SwvHeader, VaultError};
 use chrono::{DateTime, Datelike};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -15,12 +16,12 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use stockwise_types::{Bar, Dividend, InstrumentId, Tick, TypesError, private_fs};
+use stockwise_types::{Bar, Dividend, InstrumentId, Tick, TypesError, folders, private_fs};
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 /// Held while writing; both locks are released on drop.
-struct WriterLock<'a> {
+pub(crate) struct WriterLock<'a> {
     _file: fs::File,
     _thread: std::sync::MutexGuard<'a, ()>,
 }
@@ -66,8 +67,41 @@ struct WrittenPeriod {
     legacy: Option<(String, PathBuf)>,
 }
 
+/// Write the bars of one month to `path`, the oldest first, and describe the file for the catalog.
+fn write_month(
+    path: &Path,
+    rel_path: String,
+    instrument: &InstrumentId,
+    kind: SegmentKind,
+    period: String,
+    mut bars: Vec<Bar>,
+) -> Result<SegmentMeta, VaultError> {
+    fit_bars(&mut bars)?;
+    let (price_scale, qty_scale) = infer_bars_scales(&bars)?;
+    let (header, byte_len) = write_bars_segment(path, kind, price_scale, qty_scale, &bars)?;
+    let min_ts_ns = bars.first().map_or(0, |b| b.open_ts_ns);
+    Ok(SegmentMeta {
+        instrument: instrument.clone(),
+        kind,
+        period,
+        rel_path,
+        price_scale: header.price_scale,
+        qty_scale: header.qty_scale,
+        record_count: header.record_count,
+        min_ts_ns,
+        max_ts_ns: bars
+            .iter()
+            .map(|b| b.close_ts_ns)
+            .max()
+            .unwrap_or(min_ts_ns),
+        crc32: header.crc32,
+        byte_len,
+        updated_at_ns: now_unix_ns(),
+    })
+}
+
 /// Check `bars` and split them by UTC month.
-fn partition_bars(
+pub(crate) fn partition_bars(
     instrument: &InstrumentId,
     kind: SegmentKind,
     bars: &[Bar],
@@ -128,14 +162,10 @@ impl Vault {
         Ok(vault)
     }
 
-    /// Resolve the default local vault directory (`dirs::data_local_dir()/stockwise/vault`,
-    /// falling back to `~/.stockwise/vault`).
+    /// Where the user's saved prices are, see [`folders`].
     #[must_use]
     pub fn default_dir() -> PathBuf {
-        dirs::data_local_dir()
-            .map(|dir| dir.join("stockwise").join("vault"))
-            .or_else(|| dirs::home_dir().map(|home| home.join(".stockwise").join("vault")))
-            .unwrap_or_else(|| PathBuf::from(".stockwise").join("vault"))
+        folders::data_dir().join("vault")
     }
 
     /// Root directory containing `segments/` and `catalog.db`.
@@ -150,10 +180,10 @@ impl Vault {
         &self.catalog
     }
 
-    /// Partition `bars` by UTC `YYYY-MM`, merge with existing segments on disk, write `.swv`
-    /// files atomically, and register updated metadata in `catalog.db`.
-    pub fn write_bars(
+    /// [`Self::write_bars`] with prices as the files keep them.
+    pub(crate) fn write_bars_stored(
         &self,
+        _writer: &WriterLock<'_>,
         instrument: &InstrumentId,
         kind: SegmentKind,
         bars: &[Bar],
@@ -162,7 +192,6 @@ impl Vault {
         if partitions.is_empty() {
             return Ok(Vec::new());
         }
-        let _writer = self.lock_writer()?;
         let mut written = Vec::with_capacity(partitions.len());
         for (period, incoming) in partitions {
             let file = self.write_period(instrument, kind, period, incoming)?;
@@ -269,53 +298,77 @@ impl Vault {
         for bar in incoming {
             merged_map.insert(key(&bar), bar);
         }
-        let merged: Vec<Bar> = merged_map.into_values().collect();
-        let (price_scale, qty_scale) = infer_bars_scales(&merged)?;
-        let (header, byte_len) =
-            write_bars_segment(&abs_path, kind, price_scale, qty_scale, &merged)?;
-
-        let min_ts_ns = merged.first().map(|b| b.open_ts_ns).unwrap_or(0);
-        let max_ts_ns = merged
-            .iter()
-            .map(|b| b.close_ts_ns)
-            .max()
-            .unwrap_or(min_ts_ns);
-
+        let merged = merged_map.into_values().collect();
         Ok(WrittenPeriod {
-            meta: SegmentMeta {
-                instrument: instrument.clone(),
-                kind,
-                period,
-                rel_path,
-                price_scale: header.price_scale,
-                qty_scale: header.qty_scale,
-                record_count: header.record_count,
-                min_ts_ns,
-                max_ts_ns,
-                crc32: header.crc32,
-                byte_len,
-                updated_at_ns: now_unix_ns(),
-            },
+            meta: write_month(&abs_path, rel_path, instrument, kind, period, merged)?,
             path: abs_path,
             existed,
             legacy,
         })
     }
 
-    /// Read sorted, deduplicated bars for `instrument` and `kind` with
-    /// `open_ts_ns` in `[from_ts_ns, to_ts_ns]`.
-    pub fn read_bars(
+    /// Put `bars`, with prices as the files keep them, in the place of a whole series, all or nothing.
+    /// `also` changes the catalog in the same step.
+    ///
+    /// The new files go into a folder of their own, so the old series stays whole until the catalog
+    /// names the new one. A series changes between two folders, and what an interrupted call left in the
+    /// other one is removed by the next.
+    pub(crate) fn replace_series_stored(
         &self,
+        _writer: &WriterLock<'_>,
         instrument: &InstrumentId,
         kind: SegmentKind,
-        from_ts_ns: i64,
-        to_ts_ns: i64,
-    ) -> Result<Vec<Bar>, VaultError> {
-        let stored = &instrument.canonical();
-        self.read_bars_stored_as(stored, instrument, kind, from_ts_ns, to_ts_ns)
+        bars: &[Bar],
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), VaultError>,
+    ) -> Result<Vec<SegmentMeta>, VaultError> {
+        let id = &instrument.canonical();
+        let folder = format!(
+            "segments/{}/{}/{}",
+            sanitize_path_component(id.venue())?,
+            sanitize_path_component(id.symbol())?,
+            kind.as_str()
+        );
+        let mut folders = [folder.clone(), format!("{folder}-other")];
+        let in_first = format!("{}/", folders[0]);
+        let saved = self.catalog.list_segments(Some(id))?;
+        if saved
+            .iter()
+            .any(|s| s.kind == kind && s.rel_path.starts_with(&in_first))
+        {
+            folders.reverse();
+        }
+        let [new, old] = folders;
+        self.remove_folder(&new)?;
+        let written: Result<Vec<_>, VaultError> = partition_bars(instrument, kind, bars)?
+            .into_iter()
+            .map(|(period, month)| {
+                let rel_path = format!("{new}/{period}.swv");
+                let path = self.resolve_segment_path(&rel_path)?;
+                write_month(&path, rel_path, id, kind, period, month)
+            })
+            .collect();
+        let replaced = written.and_then(|written| {
+            self.catalog.replace_series(id, kind, &written, also)?;
+            Ok(written)
+        });
+        // Nothing reads the other folder now. If it cannot be removed, the next call tries again.
+        let _ = self.remove_folder(if replaced.is_ok() { &old } else { &new });
+        replaced
     }
 
-    /// [`Self::read_bars`] of the series saved under exactly the name `stored`.
+    fn remove_folder(&self, rel_path: &str) -> Result<(), VaultError> {
+        let path = self.root.join(rel_path);
+        match fs::remove_dir_all(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(VaultError::Io {
+                context: format!("remove {}", path.display()),
+                message: err.to_string(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::read_bars`] of the series saved under exactly the name `stored`, with prices as the
+    /// files keep them, without the months in `skip`.
     pub(crate) fn read_bars_stored_as(
         &self,
         stored: &InstrumentId,
@@ -323,6 +376,7 @@ impl Vault {
         kind: SegmentKind,
         from_ts_ns: i64,
         to_ts_ns: i64,
+        skip: &[Damaged],
     ) -> Result<Vec<Bar>, VaultError> {
         ensure_bar_kind(kind)?;
         if from_ts_ns > to_ts_ns {
@@ -333,6 +387,12 @@ impl Vault {
             .find_segments(stored, kind, from_ts_ns, to_ts_ns)?;
         let mut by_open_ts: BTreeMap<i64, Bar> = BTreeMap::new();
         for meta in segments {
+            // A bar belongs to the month it opens in, though it can end in the next one.
+            let elsewhere = month_range(&meta.period)
+                .is_some_and(|(first, last)| last < from_ts_ns || first > to_ts_ns);
+            if elsewhere || skip.iter().any(|d| d.period == meta.period) {
+                continue;
+            }
             let path = self.resolve_segment_path(&meta.rel_path)?;
             for bar in read_bars_segment(&path, instrument)? {
                 if bar.open_ts_ns >= from_ts_ns && bar.open_ts_ns <= to_ts_ns {
@@ -343,10 +403,10 @@ impl Vault {
         Ok(by_open_ts.into_values().collect())
     }
 
-    /// Partition `ticks` by UTC `YYYY-MM`, merge with existing segments on disk, write `.swv`
-    /// files atomically, and register updated metadata in `catalog.db`.
-    pub fn write_ticks(
+    /// [`Self::write_ticks`] with prices as the files keep them.
+    pub(crate) fn write_ticks_stored(
         &self,
+        _writer: &WriterLock<'_>,
         instrument: &InstrumentId,
         ticks: &[Tick],
     ) -> Result<Vec<SegmentMeta>, VaultError> {
@@ -367,7 +427,6 @@ impl Vault {
             partitions.entry(period).or_default().push(tick.clone());
         }
 
-        let _writer = self.lock_writer()?;
         let instrument = &instrument.canonical();
         let mut written = Vec::with_capacity(partitions.len());
         let updated_at_ns = now_unix_ns();
@@ -386,6 +445,7 @@ impl Vault {
                 merged.extend(read_ticks_segment(&abs_path, instrument)?);
             }
             merged.extend(incoming);
+            fit_ticks(&mut merged)?;
             merged.sort_by_key(|t| {
                 (
                     t.ts_ns,
@@ -426,18 +486,8 @@ impl Vault {
         Ok(written)
     }
 
-    /// Read sorted ticks for `instrument` with `ts_ns` in `[from_ts_ns, to_ts_ns]`.
-    pub fn read_ticks(
-        &self,
-        instrument: &InstrumentId,
-        from_ts_ns: i64,
-        to_ts_ns: i64,
-    ) -> Result<Vec<Tick>, VaultError> {
-        let stored = &instrument.canonical();
-        self.read_ticks_stored_as(stored, instrument, from_ts_ns, to_ts_ns)
-    }
-
-    /// [`Self::read_ticks`] of the series saved under exactly the name `stored`.
+    /// [`Self::read_ticks`] of the series saved under exactly the name `stored`, with prices as the
+    /// files keep them.
     pub(crate) fn read_ticks_stored_as(
         &self,
         stored: &InstrumentId,
@@ -505,30 +555,18 @@ impl Vault {
             .dividend_coverage(&instrument.canonical(), kind)
     }
 
-    /// Save the dividends of a downloaded range; see [`Catalog::replace_dividends`].
-    pub fn replace_dividends(
+    /// [`Self::replace_dividends`] with amounts as the catalog keeps them.
+    pub(crate) fn replace_dividends_stored(
         &self,
+        _writer: &WriterLock<'_>,
         instrument: &InstrumentId,
         kind: SegmentKind,
         asked: (i64, i64),
         dividends: &[Dividend],
         known: (i64, i64),
     ) -> Result<(), VaultError> {
-        let _writer = self.lock_writer()?;
         self.catalog
             .replace_dividends(&instrument.canonical(), kind, asked, dividends, known)
-    }
-
-    /// Saved dividends with an ex-date in `[from_ns, to_ns]`, oldest first.
-    pub fn dividends(
-        &self,
-        instrument: &InstrumentId,
-        kind: SegmentKind,
-        from_ns: i64,
-        to_ns: i64,
-    ) -> Result<Vec<Dividend>, VaultError> {
-        self.catalog
-            .dividends(&instrument.canonical(), kind, from_ns, to_ns)
     }
 
     /// Delete every stored bar of one series, with its coverage and dividends.
@@ -603,47 +641,15 @@ impl Vault {
             .collect())
     }
 
-    fn verify_one(&self, meta: &SegmentMeta) -> Result<(), VaultError> {
+    pub(crate) fn verify_one(&self, meta: &SegmentMeta) -> Result<(), VaultError> {
         let path = self.resolve_segment_path(&meta.rel_path)?;
         let (header, byte_len) = verify_segment_file(&path)?;
-        if header.kind != meta.kind {
-            return Err(VaultError::UnexpectedSegmentKind {
-                expected: meta.kind,
-                actual: header.kind,
-            });
-        }
-        if header.price_scale != meta.price_scale {
-            return Err(VaultError::ScaleMismatch {
-                field: "price_scale",
-                expected: meta.price_scale,
-                actual: header.price_scale,
-            });
-        }
-        if header.qty_scale != meta.qty_scale {
-            return Err(VaultError::ScaleMismatch {
-                field: "qty_scale",
-                expected: meta.qty_scale,
-                actual: header.qty_scale,
-            });
-        }
-        if header.crc32 != meta.crc32 {
-            return Err(VaultError::CrcMismatch {
-                expected: meta.crc32,
-                actual: header.crc32,
-            });
-        }
-        if header.record_count != meta.record_count || byte_len != meta.byte_len {
-            return Err(VaultError::PayloadLengthMismatch {
-                expected: meta.byte_len,
-                actual: byte_len,
-            });
-        }
-        Ok(())
+        fits_catalog(&header, byte_len, meta)
     }
 
     /// Writes read, merge and replace whole month files, so only one writer may run at
     /// a time, in this process (the mutex) or any other (the lock on `writer.lock`).
-    fn lock_writer(&self) -> Result<WriterLock<'_>, VaultError> {
+    pub(crate) fn lock_writer(&self) -> Result<WriterLock<'_>, VaultError> {
         let thread = self.write_lock.lock().map_err(|_| VaultError::Io {
             context: "lock vault writer".to_string(),
             message: "mutex poisoned".to_string(),
@@ -736,7 +742,7 @@ impl Vault {
         })
     }
 
-    fn relative_segment_path(
+    pub(crate) fn relative_segment_path(
         &self,
         instrument: &InstrumentId,
         kind: SegmentKind,
@@ -1183,7 +1189,7 @@ fn utc_period(ts_ns: i64) -> Result<String, VaultError> {
     Ok(format!("{:04}-{:02}", dt.year(), dt.month()))
 }
 
-fn now_unix_ns() -> i64 {
+pub(crate) fn now_unix_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -1197,6 +1203,47 @@ fn escape_csv(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// Whether what a file says about itself is what the catalog says about it. Reads nothing.
+pub(crate) fn fits_catalog(
+    header: &SwvHeader,
+    byte_len: u64,
+    meta: &SegmentMeta,
+) -> Result<(), VaultError> {
+    if header.kind != meta.kind {
+        return Err(VaultError::UnexpectedSegmentKind {
+            expected: meta.kind,
+            actual: header.kind,
+        });
+    }
+    if header.price_scale != meta.price_scale {
+        return Err(VaultError::ScaleMismatch {
+            field: "price_scale",
+            expected: meta.price_scale,
+            actual: header.price_scale,
+        });
+    }
+    if header.qty_scale != meta.qty_scale {
+        return Err(VaultError::ScaleMismatch {
+            field: "qty_scale",
+            expected: meta.qty_scale,
+            actual: header.qty_scale,
+        });
+    }
+    if header.crc32 != meta.crc32 {
+        return Err(VaultError::CrcMismatch {
+            expected: meta.crc32,
+            actual: header.crc32,
+        });
+    }
+    if header.record_count != meta.record_count || byte_len != meta.byte_len {
+        return Err(VaultError::PayloadLengthMismatch {
+            expected: meta.byte_len,
+            actual: byte_len,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

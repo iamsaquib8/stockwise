@@ -6,7 +6,7 @@ use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{CostModel, EngineError, PaperBackplane};
+use stockwise_engine::{CostModel, EngineError, PaperBackplane, PriceList};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
     Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
@@ -188,7 +188,7 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
     drop(old);
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 5);
+    assert_eq!(user_version(&db.path()), 7);
     // In the order they were placed. Unfilled Ioc and Day orders should not have been
     // left open.
     assert_eq!(open_ids(&paper), ["z-first", "a-second"]);
@@ -251,7 +251,7 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     let db = TempDb::new("newer");
     drop(db.open());
     let raw = Connection::open(db.path()).unwrap();
-    raw.execute_batch("PRAGMA user_version = 6; DROP TABLE cash;")
+    raw.execute_batch("PRAGMA user_version = 8; DROP TABLE cash;")
         .unwrap();
     let Err(err) = PaperBackplane::open(&db.path()) else {
         panic!("a newer ledger was opened");
@@ -259,8 +259,8 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     assert!(matches!(
         err,
         EngineError::NewerPaperLedger {
-            found: 6,
-            supported: 5
+            found: 8,
+            supported: 7
         }
     ));
     assert!(err.to_string().contains("update stockwise"), "{err}");
@@ -285,7 +285,24 @@ fn processes_opening_an_old_ledger_together_migrate_it_once() {
             s.spawn(|| db.open());
         }
     });
-    assert_eq!(user_version(&db.path()), 5);
+    assert_eq!(user_version(&db.path()), 7);
+}
+
+#[test]
+fn processes_creating_an_account_together_wait_for_each_other() {
+    for _ in 0..40 {
+        let db = TempDb::new("new");
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    start.wait();
+                    db.open()
+                });
+            }
+        });
+        assert_eq!(user_version(&db.path()), 7);
+    }
 }
 
 #[test]
@@ -639,7 +656,15 @@ fn a_missing_price_ends_one_shot_orders_and_keeps_a_stop_limit_triggered() {
 
 #[test]
 fn a_day_order_that_is_over_does_not_block_a_real_exit() {
+    use stockwise_bus::{Kind, notice};
+    thread_local!(static CANCELLED: std::cell::RefCell<Vec<String>> = Default::default());
+    notice::listen(Box::new(|told| {
+        if told.kind == Kind::OrderCancelled {
+            CANCELLED.with_borrow_mut(|all| all.push(told.message));
+        }
+    }));
     let db = TempDb::new("stale_day");
+    notice::watch_account(&db.path());
     let mut paper = db.open();
     funded(&mut paper);
     let aapl = "ALPACA:AAPL";
@@ -682,8 +707,13 @@ fn a_day_order_that_is_over_does_not_block_a_real_exit() {
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(open_ids(&paper).is_empty(), over, "{id}");
-        if !over {
+        let told = CANCELLED.take();
+        if over {
+            assert_eq!(told, ["paper order cancelled: sell 10 AAPL"], "{id}");
+        } else {
+            assert!(told.is_empty(), "{id}: {told:?}");
             paper.cancel_order(id).unwrap();
+            CANCELLED.take();
         }
     }
     // Two of the four exits sold. The next waiting order has to fit what is left.
@@ -800,7 +830,7 @@ fn a_waiting_exit_from_format_1_is_checked_when_it_fills() {
         .unwrap();
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 5);
+    assert_eq!(user_version(&db.path()), 7);
     let event = tick(aapl, soon(), dec!(120));
     let events = paper
         .on_market(&event, &small, &BTreeMap::new(), event.ts_ns())
@@ -882,7 +912,7 @@ fn a_waiting_exit_from_format_3_never_goes_short() {
         .unwrap();
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 5);
+    assert_eq!(user_version(&db.path()), 7);
     let sell = order("AAPL", "by-hand", Sell, dec!(100), OrderType::Market, Gtc);
     send(&mut paper, &sell, dec!(100));
     price(&mut paper, &tick("AAPL", soon(), dec!(111)));
@@ -924,4 +954,154 @@ fn a_day_order_lasts_for_a_session_that_runs_through_midnight_utc() {
             assert_eq!(events.len(), 1);
         }
     }
+}
+
+/// What became of an order while another program watched, told like that program heard it.
+#[test]
+fn the_end_of_an_order_can_be_looked_up_later() {
+    let db = TempDb::new("outcome");
+    let mut paper = db.open();
+    paper
+        .deposit(Money::new(dec!(1000), Currency::USD))
+        .unwrap();
+    let start = soon();
+    let (none, free) = (BTreeMap::new(), CostModel::none());
+    let mut place = |id: &str, symbol: &str, qty: Decimal| {
+        let intent = order(symbol, id, Buy, qty, OrderType::Market, Gtc);
+        let (at, usd) = (px(dec!(10)), Currency::USD);
+        paper
+            .submit_for_next_price(&intent, at, usd, &free, &risk(), &none, start)
+            .unwrap();
+    };
+    place("whole", "AAPL", dec!(10));
+    // Costs 20 at the open, so 900 pay for 45 of 90.
+    place("cut", "MSFT", dec!(90));
+    place("none", "NVDA", dec!(5));
+    place("waits", "TSLA", dec!(5));
+    let marks = BTreeMap::from([(inst("AAPL"), px(dec!(10))), (inst("MSFT"), px(dec!(20)))]);
+    let mut heard = BTreeMap::new();
+    for (symbol, price_then) in [("AAPL", dec!(10)), ("MSFT", dec!(20)), ("NVDA", dec!(10))] {
+        let quote = tick(symbol, start, price_then);
+        for event in paper.on_market(&quote, &risk(), &marks, start).unwrap() {
+            let id = event.client_order_id().to_string();
+            heard.entry(id).or_insert_with(Vec::new).push(event);
+        }
+    }
+    assert_eq!((heard["whole"].len(), heard["cut"].len()), (1, 2));
+
+    let later = db.open();
+    let kinds = |events: &[ExecutionEvent]| -> Vec<_> {
+        let kind = |e: &ExecutionEvent| match e {
+            ExecutionEvent::Filled(fill) => {
+                format!("{} filled {}", fill.client_order_id, fill.fill_qty)
+            }
+            ExecutionEvent::Rejected {
+                client_order_id, ..
+            } => format!("{client_order_id} refused"),
+            other => format!("{other:?}"),
+        };
+        events.iter().map(kind).collect()
+    };
+    for id in ["whole", "cut", "none"] {
+        assert_eq!(
+            kinds(&later.outcome(id).unwrap()),
+            kinds(&heard[id]),
+            "{id}"
+        );
+    }
+    assert!(later.outcome("waits").unwrap().is_empty());
+    paper.cancel_order("waits").unwrap();
+    let cancelled = later.outcome("waits").unwrap();
+    assert!(matches!(cancelled[..], [ExecutionEvent::Cancelled { .. }]));
+    assert!(later.outcome("unknown").unwrap().is_empty());
+    assert!(later.knows_order("waits").unwrap() && !later.knows_order("unknown").unwrap());
+}
+
+/// Another program fills a part of each order and refuses the rest, in one transaction. Whoever asks
+/// meanwhile hears of both or of neither.
+#[test]
+fn the_end_of_an_order_is_read_at_one_moment() {
+    const ORDERS: usize = 400;
+    let db = TempDb::new("one-moment");
+    let mut paper = db.open();
+    let id = |n: usize| format!("o{n}");
+    for n in 0..ORDERS {
+        let intent = order("AAPL", &id(n), Buy, dec!(2), OrderType::Market, Gtc);
+        paper.record_open_order(&intent, 1).unwrap();
+    }
+    let path = db.path();
+    let settled = std::thread::spawn(move || {
+        let mut other = Connection::open(path).unwrap();
+        other
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        for n in 0..ORDERS {
+            let both = other.transaction().unwrap();
+            both.execute(
+                "INSERT INTO fills (client_order_id, venue_order_id, instrument, side, fill_price, fill_qty,
+                                    fee_amount, fee_currency, ts_ns)
+                 VALUES (?1, ?1, 'AUTO:AAPL', 'BUY', '10', '1', '0', 'USD', 2)",
+                [id(n)],
+            )
+            .unwrap();
+            let end = "UPDATE orders SET status = 'cancelled' WHERE client_order_id = ?1";
+            both.execute(end, [id(n)]).unwrap();
+            both.commit().unwrap();
+        }
+    });
+    for n in 0..ORDERS {
+        loop {
+            let heard = paper.outcome(&id(n)).unwrap();
+            match heard[..] {
+                [] => {}
+                [ExecutionEvent::Filled(_), ExecutionEvent::Rejected { .. }] => break,
+                _ => panic!("order {n}: {heard:?}"),
+            }
+        }
+    }
+    settled.join().unwrap();
+}
+
+#[test]
+fn a_changed_order_keeps_the_charges_it_was_placed_with() {
+    let db = TempDb::new("kept_charges");
+    let (infy, inr) = (inst("INFY.NS"), Currency::INR);
+    let mut paper = db.open();
+    paper.deposit(Money::new(dec!(100000), inr)).unwrap();
+    let buy = OrderIntent::Submit {
+        client_order_id: "w".into(),
+        instrument: infy.clone(),
+        side: Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: limit(dec!(900)),
+        tif: Gtc,
+    };
+    let (old, new) = (
+        PriceList::Usual.for_instrument(&infy),
+        PriceList::Zerodha.for_instrument(&infy),
+    );
+    paper
+        .execute_order(&buy, px(dec!(1000)), inr, &old, &risk())
+        .unwrap();
+    // Another program, whose settings name a broker, changes the order.
+    let amend = OrderIntent::Amend {
+        client_order_id: "w".into(),
+        instrument: infy,
+        new_qty: None,
+        new_limit: Some(px(dec!(950))),
+    };
+    let mut paper = db.open();
+    paper
+        .execute_order(&amend, px(dec!(1000)), inr, &new, &risk())
+        .unwrap();
+    let now_ns = WallClock::new().now_ns();
+    let reached = tick("INFY.NS", now_ns, dec!(950));
+    let events = paper
+        .on_market(&reached, &risk(), &BTreeMap::new(), now_ns)
+        .unwrap();
+    let [ExecutionEvent::Filled(fill)] = &events[..] else {
+        panic!("{events:?}");
+    };
+    // 9,500: brokerage and STT 9.50 each, exchange 0.28215, SEBI 0.0095, GST, stamp duty 1.425.
+    assert_eq!(fill.fee, Money::new(dec!(22.48), inr));
 }

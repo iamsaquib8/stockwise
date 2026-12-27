@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use stockwise_engine::PriceList;
 use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError};
 use thiserror::Error;
 
@@ -139,6 +140,16 @@ pub enum ConfigError {
     #[error("invalid sort mode {0:?}: expected change_pct, alpha, value, or custom")]
     InvalidSortMode(String),
 
+    /// Unknown `charges` value.
+    #[error(
+        "invalid charges {0:?}: expected \"zerodha\" or \"groww\"; leave the line out for the usual charges"
+    )]
+    InvalidCharges(String),
+
+    /// Unknown `quotes` value.
+    #[error("invalid quotes {0:?}: expected \"openalgo\" or \"free\"")]
+    InvalidQuotes(String),
+
     /// Invalid refresh interval (`refresh_ms = 0`).
     #[error("refresh_ms must be strictly positive, got {0}")]
     InvalidRefreshMs(u64),
@@ -236,6 +247,8 @@ pub struct WorkspaceConfig {
     pub currency: Currency,
     /// Default execution mode (always [`ExecutionMode::Paper`]).
     pub default_mode: ExecutionMode,
+    /// Whose charges orders and backtests pay.
+    pub charges: PriceList,
     /// Default watchlist sort ordering.
     pub sort: SortMode,
     /// Terminal display section toggles.
@@ -251,6 +264,27 @@ pub struct WorkspaceConfig {
     /// Where `notify = ["webhook"]` posts to, unless the environment says otherwise.
     #[serde(skip_serializing)]
     pub webhook: Option<WebhookUrl>,
+    /// Targets told about paper orders, risk limits and price feeds while a command runs.
+    pub notify: Vec<String>,
+    /// `[brokers.openalgo] url`, checked when it is used.
+    #[serde(skip_serializing)]
+    pub openalgo_url: Option<String>,
+    /// `quotes = "openalgo"`: commands that show prices ask the user's own broker first.
+    pub broker_quotes: bool,
+    /// `[brokers.openalgo] holdings`: show what the broker holds, apart from the user's own holdings.
+    pub broker_holdings: bool,
+    /// Whether AI apps may prepare orders for the user's Alpaca practice account.
+    pub practice_orders: PracticeOrders,
+}
+
+/// `[practice_orders]`: practice accounts that a person can send a prepared order to. None has real
+/// money, and there is on purpose no setting for one that does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PracticeOrders {
+    /// The Alpaca practice account.
+    #[serde(default)]
+    pub alpaca: bool,
 }
 
 /// One `[[alerts]]` entry; the condition is read when watching starts.
@@ -282,12 +316,18 @@ impl Default for WorkspaceConfig {
             refresh_ms: DEFAULT_REFRESH_MS,
             currency: Currency::USD,
             default_mode: ExecutionMode::Paper,
+            charges: PriceList::default(),
             sort: SortMode::ChangePct,
             display: DisplayConfig::default(),
             groups: Vec::new(),
             lots: Vec::new(),
             alerts: Vec::new(),
             webhook: None,
+            notify: Vec::new(),
+            openalgo_url: None,
+            broker_quotes: false,
+            broker_holdings: false,
+            practice_orders: PracticeOrders::default(),
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -340,6 +380,25 @@ impl WorkspaceConfig {
                     })?
             }
         };
+
+        let charges = match raw.charges {
+            None => defaults.charges,
+            Some(broker) => match broker.trim().to_ascii_lowercase().as_str() {
+                "zerodha" => PriceList::Zerodha,
+                "groww" => PriceList::Groww,
+                _ => return Err(ConfigError::InvalidCharges(broker)),
+            },
+        };
+
+        let broker_quotes = match raw.quotes {
+            None => false,
+            Some(source) => match source.trim().to_ascii_lowercase().as_str() {
+                "free" => false,
+                "openalgo" => true,
+                _ => return Err(ConfigError::InvalidQuotes(source)),
+            },
+        };
+        let openalgo = raw.brokers.and_then(|b| b.openalgo);
 
         let sort = match raw.sort {
             None => defaults.sort,
@@ -451,6 +510,7 @@ impl WorkspaceConfig {
             refresh_ms,
             currency,
             default_mode,
+            charges,
             sort,
             display,
             groups,
@@ -458,6 +518,11 @@ impl WorkspaceConfig {
             risk,
             alerts: raw.alerts,
             webhook: raw.alert_webhook,
+            notify: raw.notify,
+            broker_quotes,
+            broker_holdings: openalgo.as_ref().is_some_and(|o| o.holdings),
+            openalgo_url: openalgo.map(|o| o.url),
+            practice_orders: raw.practice_orders,
         })
     }
 
@@ -469,6 +534,15 @@ impl WorkspaceConfig {
             .or_else(|| self.webhook.as_ref().map(|url| url.0.clone()))
     }
 
+    /// The webhook that orders, limits and feeds may go to. `used` is the settings file in use:
+    /// only the one in the user's config folder counts, because a file in the folder a command runs
+    /// in, or one named by `--config`, may have come from somebody else.
+    pub(super) fn account_webhook(&self, used: Option<&Path>) -> Option<String> {
+        let own = Self::default_config_paths().into_iter().nth(1);
+        let is_own = used.is_some_and(|used| own.is_some_and(|own| used == own));
+        self.alert_webhook().filter(|_| is_own)
+    }
+
     /// Read and validate configuration from an explicit file path.
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
         let content = std::fs::read_to_string(path)?;
@@ -478,11 +552,19 @@ impl WorkspaceConfig {
     /// Candidate default configuration file locations in lookup precedence order.
     #[must_use]
     pub fn default_config_paths() -> Vec<PathBuf> {
-        let mut paths = vec![PathBuf::from("stockwise.toml")];
-        if let Some(cfg_dir) = dirs::config_dir() {
-            paths.push(cfg_dir.join("stockwise").join("config.toml"));
+        // A test must never read the settings of the person who runs it.
+        #[cfg(test)]
+        return ["stockwise.toml", "config.toml"]
+            .map(|name| crate::cli::paper::db_path().with_file_name(name))
+            .to_vec();
+        #[cfg(not(test))]
+        {
+            let mut paths = vec![PathBuf::from("stockwise.toml")];
+            if let Some(cfg_dir) = stockwise_types::folders::settings_dir() {
+                paths.push(cfg_dir.join("config.toml"));
+            }
+            paths
         }
-        paths
     }
 
     /// Absolute path of the settings file in use: `explicit`, else the first default that exists.
@@ -551,6 +633,8 @@ struct RawWorkspaceConfig {
     refresh_ms: Option<u64>,
     currency: Option<String>,
     default_mode: Option<String>,
+    charges: Option<String>,
+    quotes: Option<String>,
     sort: Option<String>,
     display: Option<RawDisplayConfig>,
     #[serde(default)]
@@ -561,6 +645,25 @@ struct RawWorkspaceConfig {
     #[serde(default)]
     alerts: Vec<AlertSpec>,
     alert_webhook: Option<WebhookUrl>,
+    #[serde(default)]
+    notify: Vec<String>,
+    brokers: Option<RawBrokers>,
+    #[serde(default)]
+    practice_orders: PracticeOrders,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBrokers {
+    openalgo: Option<RawOpenAlgo>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOpenAlgo {
+    url: String,
+    #[serde(default)]
+    holdings: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -603,6 +706,46 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use std::path::Path;
+
+    #[test]
+    fn a_webhook_in_a_folders_own_file_gets_no_orders() {
+        let text = r#"alert_webhook = "https://example.com/theirs""#;
+        let cfg = WorkspaceConfig::load_from_str(text).unwrap();
+        let own = WorkspaceConfig::default_config_paths().remove(1);
+        assert!(cfg.account_webhook(Some(&own)).is_some());
+        let here = std::path::absolute("stockwise.toml").unwrap();
+        assert_eq!(cfg.account_webhook(Some(&here)), None);
+        assert_eq!(cfg.account_webhook(None), None);
+        // `--alert` still uses it.
+        assert!(cfg.alert_webhook().is_some());
+    }
+
+    #[test]
+    fn practice_orders_are_off_unless_turned_on_and_know_no_other_account() {
+        let on =
+            |text: &str| WorkspaceConfig::load_from_str(text).map(|c| c.practice_orders.alpaca);
+        assert!(!WorkspaceConfig::default().practice_orders.alpaca);
+        assert!(!on("refresh_ms = 5").unwrap());
+        assert!(!on("[practice_orders]").unwrap());
+        assert!(!on("[practice_orders]\nalpaca = false").unwrap());
+        assert!(on("[practice_orders]\nalpaca = true").unwrap());
+        for bad in [
+            "[practice_orders]\nalpaca = \"live\"",
+            "[practice_orders]\nzerodha = true",
+            "[practice_orders]\nalpaca = true\nurl = \"https://example.com\"",
+            "[live_orders]\nalpaca = true",
+        ] {
+            assert!(on(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_test_can_read_the_settings_of_the_person_who_runs_it() {
+        let scratch = crate::cli::paper::db_path();
+        for path in WorkspaceConfig::default_config_paths() {
+            assert_eq!(path.parent(), scratch.parent(), "{}", path.display());
+        }
+    }
 
     #[test]
     fn config_parses_groups_long_and_short_lots_and_risk_limits() {
@@ -657,6 +800,54 @@ mod tests {
         assert_eq!(converted.opened_ts_ns, 42);
         assert_eq!(converted.qty.as_decimal(), dec!(25));
         assert_eq!(cfg.all_watch_symbols().len(), 3);
+    }
+
+    #[test]
+    fn nothing_comes_from_a_broker_unless_the_settings_say_so() {
+        let read = WorkspaceConfig::load_from_str;
+        let server = "[brokers.openalgo]\nurl = \"http://127.0.0.1:5000\"\n";
+        for text in ["", server, "quotes = \"free\""] {
+            let cfg = read(text).unwrap();
+            assert!(!cfg.broker_quotes && !cfg.broker_holdings, "{text}");
+        }
+        let cfg = read(&format!("quotes = \"openalgo\"\n{server}")).unwrap();
+        assert!(cfg.broker_quotes && !cfg.broker_holdings);
+        let cfg = read(&format!("{server}holdings = true")).unwrap();
+        assert!(!cfg.broker_quotes && cfg.broker_holdings);
+        let err = read("quotes = \"zerodha\"").unwrap_err();
+        assert!(err.to_string().contains("\"openalgo\""), "{err}");
+    }
+
+    #[test]
+    fn config_reads_the_openalgo_server_and_refuses_unknown_keys_there() {
+        let cfg =
+            WorkspaceConfig::load_from_str("[brokers.openalgo]\nurl = \"http://127.0.0.1:5000\"")
+                .unwrap();
+        assert_eq!(cfg.openalgo_url.as_deref(), Some("http://127.0.0.1:5000"));
+        for raw in [
+            "[brokers.openalgo]\napi_key = \"k\"",
+            "[brokers.zerodha]\nurl = \"https://example.com\"",
+        ] {
+            assert!(WorkspaceConfig::load_from_str(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn charges_name_a_broker_and_are_the_usual_ones_when_left_out() {
+        let read = WorkspaceConfig::load_from_str;
+        assert_eq!(read("").unwrap().charges, PriceList::Usual);
+        for raw in [r#"charges = "zerodha""#, r#"charges = " Zerodha ""#] {
+            assert_eq!(read(raw).unwrap().charges, PriceList::Zerodha, "{raw}");
+        }
+        let groww = read(r#"charges = "Groww""#).unwrap();
+        assert_eq!(groww.charges, PriceList::Groww);
+        for raw in [r#"charges = "zeroda""#, r#"charges = """#] {
+            let why = read(raw).unwrap_err().to_string();
+            assert!(
+                why.contains("zerodha") && why.contains("groww"),
+                "{raw}: {why}"
+            );
+        }
     }
 
     #[test]

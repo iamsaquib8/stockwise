@@ -1,0 +1,1 @@
+- `order sell --dry-run --limit PRICE` accepts closing a holding whose symbol is gone, as the real order does ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

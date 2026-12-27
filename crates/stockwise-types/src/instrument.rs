@@ -2,6 +2,7 @@
 
 use crate::error::TypesError;
 use crate::money::{Currency, Price, Qty};
+use crate::quote_unit::QuoteUnit;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -21,13 +22,18 @@ use std::str::FromStr;
 pub struct InstrumentId {
     venue: Box<str>,
     symbol: Box<str>,
-    /// Yahoo ticker of the listing, when this name is not already `AUTO:` and that ticker.
-    ticker: Option<Box<Ticker>>,
+    known: Option<Box<Known>>,
 }
 
 /// Boxed as a whole, to keep the identifier and the errors that hold it small.
-#[derive(Debug, Clone)]
-struct Ticker(String);
+#[derive(Debug, Clone, Default)]
+struct Known {
+    /// Yahoo ticker of the listing, when this name is not already `AUTO:` and that ticker.
+    ticker: Option<String>,
+    /// What the price feed quotes the listing in, once it has said so. Two names stay equal
+    /// whatever is known here, so do not read it from a map key that may be older.
+    unit: Option<QuoteUnit>,
+}
 
 const AUTO: &str = "AUTO";
 
@@ -62,16 +68,24 @@ impl InstrumentId {
         let mut id = Self {
             venue: venue.to_ascii_uppercase().into(),
             symbol: symbol.to_ascii_uppercase().into(),
-            ticker: None,
+            known: None,
         };
-        id.ticker = id.listing_ticker().map(|t| Box::new(Ticker(t)));
+        id.known = id.listing_ticker().map(|ticker| {
+            Box::new(Known {
+                ticker: Some(ticker),
+                unit: None,
+            })
+        });
         id
     }
 
     fn key(&self) -> (&str, &str) {
-        match &self.ticker {
-            Some(ticker) => (AUTO, &ticker.0),
-            None => (&self.venue, &self.symbol),
+        match self.known.as_deref() {
+            Some(Known {
+                ticker: Some(ticker),
+                ..
+            }) => (AUTO, ticker),
+            _ => (&self.venue, &self.symbol),
         }
     }
 
@@ -80,11 +94,29 @@ impl InstrumentId {
     #[must_use]
     pub fn canonical(&self) -> Self {
         let (venue, symbol) = self.key();
-        Self {
+        let id = Self {
             venue: venue.into(),
             symbol: symbol.into(),
-            ticker: None,
+            known: None,
+        };
+        match self.unit() {
+            Some(unit) => id.with_unit(unit),
+            None => id,
         }
+    }
+
+    /// This listing with what the price feed quotes it in. Every tick, bar and dividend of the
+    /// feed names its instrument like this; the text form of an identifier leaves it out.
+    #[must_use]
+    pub fn with_unit(mut self, unit: QuoteUnit) -> Self {
+        self.known.get_or_insert_default().unit = Some(unit);
+        self
+    }
+
+    /// See [`Self::with_unit`].
+    #[must_use]
+    pub fn unit(&self) -> Option<QuoteUnit> {
+        self.known.as_ref()?.unit
     }
 
     /// `ids` without the later names of a listing that is already in the list.
@@ -97,8 +129,8 @@ impl InstrumentId {
 
     /// Whether this is the name [`Self::canonical`] gives.
     #[must_use]
-    pub const fn is_canonical(&self) -> bool {
-        self.ticker.is_none()
+    pub fn is_canonical(&self) -> bool {
+        self.known.as_ref().is_none_or(|k| k.ticker.is_none())
     }
 
     /// Construct a validated, uppercase-normalized `InstrumentId` from explicit `venue` and `symbol`.
@@ -136,8 +168,7 @@ impl InstrumentId {
             .any(|prefix| self.symbol().starts_with(prefix))
     }
 
-    /// Quote currency named by the symbol, or `fallback` when it does not settle one (see
-    /// [`Self::quote_currency`]).
+    /// [`Self::quote_currency`], or `fallback` when it is not known.
     #[must_use]
     pub fn infer_currency(&self, fallback: Currency) -> Currency {
         self.quote_currency().unwrap_or(fallback)

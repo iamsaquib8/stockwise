@@ -10,9 +10,11 @@ use crate::strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy
 use crate::strategy::Strategy;
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::str::FromStr;
-use stockwise_types::{InstrumentId, MarketEvent, Money, Qty, RiskLimits};
+use std::sync::Arc;
+use stockwise_types::{Bar, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
 
 /// Supported built-in declarative strategy kinds for TOML v2 files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -73,6 +75,8 @@ pub struct TomlStrategySpec {
     pub atr_stop_mult: Option<f64>,
     /// ATR period for `atr_stop_mult` (default 14).
     pub atr_period: Option<usize>,
+    /// Exit a long after it was held for this many bars. The bar it was bought on counts.
+    pub exit_after_bars: Option<usize>,
     /// Rebalance in every new period (for `rebalance`).
     pub every: Option<Every>,
     /// Rebalance when a holding is more than this many points off its target, such as `"5%"`
@@ -91,6 +95,9 @@ pub struct TomlStrategySpec {
     /// The symbols of the run, set by [`Self::with_symbols`].
     #[serde(skip)]
     pub symbols: Vec<InstrumentId>,
+    /// Bars of the other symbols that the rules look at, set by [`Self::with_references`].
+    #[serde(skip)]
+    pub references: Option<Arc<[Bar]>>,
 }
 
 impl TomlStrategySpec {
@@ -115,6 +122,7 @@ impl TomlStrategySpec {
             trailing_stop_pct: None,
             atr_stop_mult: None,
             atr_period: None,
+            exit_after_bars: None,
             every: None,
             drift: None,
             weights: None,
@@ -123,6 +131,7 @@ impl TomlStrategySpec {
             rank_by: None,
             min_trade: None,
             symbols: Vec::new(),
+            references: None,
         }
     }
 
@@ -160,6 +169,42 @@ impl TomlStrategySpec {
     pub fn with_symbols(mut self, symbols: &[InstrumentId]) -> Self {
         self.symbols = symbols.to_vec();
         self
+    }
+
+    /// The symbols that the rules look at with `of`, which need not be traded.
+    pub fn reference_symbols(&self) -> Result<Vec<InstrumentId>, EngineError> {
+        Ok(rules::references(&self.rule_text())?.0)
+    }
+
+    /// Bars needed of each of [`Self::reference_symbols`] before every condition can hold.
+    #[must_use]
+    pub fn reference_warmup_bars(&self) -> usize {
+        // Rules that do not parse never run.
+        rules::references(&self.rule_text()).map_or(0, |(_, bars)| bars)
+    }
+
+    /// Give the rules the finished bars of [`Self::reference_symbols`], of all times: a bar counts for
+    /// a decision only once it has ended.
+    #[must_use]
+    pub fn with_references(mut self, mut bars: Vec<Bar>) -> Self {
+        bars.sort_by_key(|bar| bar.close_ts_ns);
+        self.references = Some(bars.into());
+        self
+    }
+
+    /// The bars for the rules. Fails when they need some and got none.
+    fn known_references(&self) -> Result<&[Bar], EngineError> {
+        if let Some(bars) = &self.references {
+            return Ok(bars);
+        }
+        match self.reference_symbols()?.first() {
+            Some(symbol) => Err(EngineError::InvalidStrategySpec(format!(
+                "the rules look at {}, and this command does not load its prices; use `stockwise \
+                 backtest` or `stockwise run`",
+                symbol.to_string().trim_start_matches("AUTO:")
+            ))),
+            None => Ok(&[]),
+        }
     }
 
     /// Replace the size with `raw`: `"25%"` of account equity, or a fixed quantity such as `"10"`.
@@ -364,6 +409,13 @@ impl TomlStrategySpec {
             }
             StrategyKind::Rebalance => self.rebalance_label(),
         };
+        label.push_str(&self.stops_label());
+        label
+    }
+
+    /// The stops as [`Self::params_label`] writes them, each with a space before it.
+    fn stops_label(&self) -> String {
+        let mut label = String::new();
         if let Some(pct) = &self.trailing_stop_pct {
             label.push_str(&format!(" trailing_stop_pct={}", pct.trim()));
         }
@@ -373,7 +425,53 @@ impl TomlStrategySpec {
                 self.atr_period()
             ));
         }
+        if let Some(bars) = self.exit_after_bars {
+            label.push_str(&format!(" exit_after_bars={bars}"));
+        }
         label
+    }
+
+    /// The kind and the settings in effect, without name and size, and their SHA-256 as hex. A
+    /// saved record of a rule belongs to these settings.
+    #[must_use]
+    pub fn signal_settings(&self) -> (String, String) {
+        let mut spec = self.clone();
+        // "5" and "5.0" are the same stop.
+        if let Some(pct) = &mut spec.trailing_stop_pct
+            && let Ok(number) = Decimal::from_str(pct.trim())
+        {
+            *pct = number.normalize().to_string();
+        }
+        let kind = match self.kind {
+            StrategyKind::SmaCross => "sma_cross",
+            StrategyKind::RsiReversion => "rsi_reversion",
+            StrategyKind::Breakout => "breakout",
+            StrategyKind::Rules => "rules",
+            StrategyKind::Rebalance => "rebalance",
+        };
+        let params = if self.kind == StrategyKind::Rules {
+            // `params_label` names only the windows, so `>` and `<` would read the same.
+            let json = |list: &Option<Vec<RuleCondition>>| {
+                let one_space = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let list = list.iter().flatten().map(|c| c.map(one_space));
+                serde_json::Value::from_iter(list.map(|c| c.json())).to_string()
+            };
+            format!(
+                "entry={} filter={} exit={}{}",
+                json(&spec.entry),
+                json(&spec.filter),
+                json(&spec.exit),
+                spec.stops_label()
+            )
+        } else {
+            spec.params_label()
+        };
+        let settings = format!("{kind} {params}");
+        let hash = Sha256::digest(settings.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        (settings, hash)
     }
 
     /// Bars needed before the strategy can emit its first signal.
@@ -398,7 +496,7 @@ impl TomlStrategySpec {
     /// This spec (first) plus the valid parameter sets around it: each window at 0.5x, 1x and
     /// 1.5x (`breakout` also 0.75x, 1.25x and 2x), and RSI thresholds 5 points either side. For
     /// `rules`, each indicator's window alone, then all of them together. For `rebalance`, the other
-    /// periods, the drift at 0.5x and 1.5x, and the windows as for `rules`. Stops, sizes and the other
+    /// periods, the drift at 0.5x and 1.5x, and the windows as for `rules`. Exits, sizes and the other
     /// numbers in conditions stay as they are.
     #[must_use]
     pub fn parameter_neighbourhood(&self) -> Vec<Self> {
@@ -481,7 +579,9 @@ impl TomlStrategySpec {
         if self.kind == StrategyKind::Rebalance {
             let plan = self.rebalance_plan()?;
             let text = self.rule_text();
-            return Ok(Box::new(RebalanceStrategy::new(trimmed_name, plan, &text)?));
+            let bars = self.known_references()?;
+            let basket = RebalanceStrategy::new(trimmed_name, plan, &text, bars)?;
+            return Ok(Box::new(basket));
         }
         let (qty, size_rule) = self.sizing()?;
         let (trailing_pct, atr) = self.stops()?;
@@ -534,14 +634,21 @@ impl TomlStrategySpec {
                 Box::new(BreakoutStrategy::new(trimmed_name, lookback, qty))
             }
             StrategyKind::Rules => {
-                Box::new(RulesStrategy::new(trimmed_name, &self.rule_text(), qty)?)
+                let (text, bars) = (self.rule_text(), self.known_references()?);
+                Box::new(RulesStrategy::new(trimmed_name, &text, bars, qty)?)
             }
             StrategyKind::Rebalance => unreachable!("returned above"),
         };
-        let stopped: Box<dyn Strategy> = if trailing_pct.is_none() && atr.is_none() {
-            strategy
-        } else {
-            Box::new(TrailingStopStrategy::new(strategy, trailing_pct, atr))
+        let stops = |inner| TrailingStopStrategy::new(inner, trailing_pct, atr);
+        let stopped: Box<dyn Strategy> = match self.exit_after_bars {
+            Some(0) => {
+                return Err(EngineError::InvalidStrategySpec(
+                    "exit_after_bars must be 1 or more".into(),
+                ));
+            }
+            Some(bars) => Box::new(stops(strategy).with_exit_after(bars)),
+            None if trailing_pct.is_none() && atr.is_none() => strategy,
+            None => Box::new(stops(strategy)),
         };
         Ok(match size_rule {
             Some(rule) => Box::new(SizedStrategy::new(stopped, rule)),
@@ -556,20 +663,21 @@ pub fn parse_toml_strategy(toml_str: &str) -> Result<Box<dyn Strategy>, EngineEr
     spec.build()
 }
 
-fn load_toml_spec(path: &Path) -> Result<TomlStrategySpec, EngineError> {
+fn load_toml_spec(path: &Path) -> Result<(TomlStrategySpec, String), EngineError> {
     let text = std::fs::read_to_string(path).map_err(|source| EngineError::Io {
         path: path.display().to_string(),
         source,
     })?;
-    toml::from_str(&text).map_err(|source| EngineError::TomlParse {
+    let spec = toml::from_str(&text).map_err(|source| EngineError::TomlParse {
         path: path.display().to_string(),
         source,
-    })
+    })?;
+    Ok((spec, text))
 }
 
 /// Read and parse a TOML v2 strategy definition from `path`.
 pub fn load_toml_strategy(path: &Path) -> Result<Box<dyn Strategy>, EngineError> {
-    load_toml_spec(path)?.build()
+    load_toml_spec(path)?.0.build()
 }
 
 /// Resolve a built-in identifier or TOML v2 file path to its declarative spec.
@@ -577,14 +685,26 @@ pub fn resolve_strategy_spec(
     spec: &str,
     default_qty: Qty,
 ) -> Result<TomlStrategySpec, EngineError> {
+    Ok(resolve_strategy_source(spec, default_qty)?.0)
+}
+
+/// [`resolve_strategy_spec`] with the text of the file it was read from, which can change later. `None` for
+/// a built-in strategy.
+pub fn resolve_strategy_source(
+    spec: &str,
+    default_qty: Qty,
+) -> Result<(TomlStrategySpec, Option<String>), EngineError> {
     let trimmed = spec.trim();
     let (name, kind) = match trimmed {
         "sma-cross" | "sma_cross" => ("sma-cross", StrategyKind::SmaCross),
         "rsi-reversion" | "rsi_reversion" => ("rsi-reversion", StrategyKind::RsiReversion),
         "breakout" => ("breakout", StrategyKind::Breakout),
-        _ => return load_toml_spec(Path::new(trimmed)),
+        _ => {
+            let (spec, text) = load_toml_spec(Path::new(trimmed))?;
+            return Ok((spec, Some(text)));
+        }
     };
-    Ok(TomlStrategySpec::preset(name, kind, default_qty))
+    Ok((TomlStrategySpec::preset(name, kind, default_qty), None))
 }
 
 /// Resolve a strategy by built-in identifier or TOML v2 file path.
@@ -596,6 +716,83 @@ pub fn resolve_strategy(spec: &str, default_qty: Qty) -> Result<Box<dyn Strategy
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    fn settings(body: &str) -> (String, String) {
+        let spec: TomlStrategySpec = toml::from_str(body).unwrap();
+        spec.signal_settings()
+    }
+
+    #[test]
+    fn size_and_name_do_not_change_the_settings() {
+        let one = settings("name='a'\nkind='sma_cross'\norder_qty='1'");
+        let other = settings("name='b'\nkind='sma_cross'\nsize='25%'\nfast=10\nslow=30");
+        assert_eq!(one, other);
+        assert_eq!(one.0, "sma_cross fast=10 slow=30");
+    }
+
+    #[test]
+    fn a_changed_condition_changes_the_settings() {
+        let rules = |filter: &str| {
+            settings(&format!(
+                "name='t'\nkind='rules'\norder_qty='1'\nentry=['rsi(14) < 30']\n\
+                 exit=['rsi(14) > 70']\nfilter={filter}\ntrailing_stop_pct='5'"
+            ))
+        };
+        let above = rules("['close > sma(200)']");
+        assert_eq!(
+            above.0,
+            r#"rules entry=["rsi(14) < 30"] filter=["close > sma(200)"] exit=["rsi(14) > 70"] trailing_stop_pct=5"#
+        );
+        assert_eq!(above, rules("['  close  >   sma(200) ']"));
+        assert_ne!(above.1, rules("['close < sma(200)']").1);
+        let both = rules("['close > sma(200)', 'close > 5']");
+        let either = rules("[{ any_of = ['close > sma(200)', 'close > 5'] }]");
+        assert_ne!(both.1, either.1);
+    }
+
+    #[test]
+    fn an_exit_after_some_bars_is_part_of_the_settings() {
+        for kind in [
+            "kind='sma_cross'",
+            "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) > 70']",
+        ] {
+            let after = |exit: &str| settings(&format!("name='t'\norder_qty='1'\n{kind}\n{exit}"));
+            let ten = after("exit_after_bars=10");
+            assert!(ten.0.ends_with(" exit_after_bars=10"), "{}", ten.0);
+            assert_ne!(ten.1, after("exit_after_bars=11").1);
+            assert_ne!(ten.1, after("").1);
+        }
+    }
+
+    #[test]
+    fn a_stop_written_in_another_way_is_the_same_rule() {
+        for kind in [
+            "kind='sma_cross'",
+            "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) > 70']",
+        ] {
+            let stop = |pct: &str| {
+                settings(&format!(
+                    "name='t'\norder_qty='1'\n{kind}\ntrailing_stop_pct='{pct}'"
+                ))
+            };
+            let five = stop("5");
+            assert!(five.0.ends_with(" trailing_stop_pct=5"), "{}", five.0);
+            for same in ["5.0", " 5.00 ", "05"] {
+                assert_eq!(five, stop(same), "{same}");
+            }
+            assert_ne!(five.1, stop("5.5").1);
+        }
+    }
+
+    #[test]
+    fn the_hash_of_sma_cross_is_fixed() {
+        // A change of the label would cut every share off from its saved record.
+        let (_, hash) = settings("name='t'\nkind='sma_cross'\norder_qty='1'");
+        assert_eq!(
+            hash,
+            "cef6061cd45d2bc740c09ac42ca5405ad5fcba429d1077235fb19df2625bd3f5"
+        );
+    }
 
     #[test]
     fn a_setting_of_another_kind_is_refused_with_the_right_key() {
@@ -732,6 +929,7 @@ mod tests {
             ("atr_stop_mult = inf", "atr_stop_mult"),
             ("atr_stop_mult = 3.0\natr_period = 0", "atr_period"),
             ("atr_period = 14", "atr_stop_mult"),
+            ("exit_after_bars = 0", "exit_after_bars"),
         ] {
             match spec_with(extra).build() {
                 Err(EngineError::InvalidStrategySpec(msg)) => {
@@ -752,18 +950,18 @@ mod tests {
 
     #[test]
     fn stops_show_in_the_label_and_survive_the_neighbourhood() {
-        let spec = spec_with("trailing_stop_pct = '7.5'\natr_stop_mult = 3.0");
+        let spec =
+            spec_with("trailing_stop_pct = '7.5'\natr_stop_mult = 3.0\nexit_after_bars = 30");
         assert_eq!(
             spec.params_label(),
-            "lookback=20 trailing_stop_pct=7.5 atr_stop_mult=3 atr_period=14"
+            "lookback=20 trailing_stop_pct=7.5 atr_stop_mult=3 atr_period=14 exit_after_bars=30"
         );
         let sets = spec.parameter_neighbourhood();
         assert_eq!(sets.len(), 6);
         for s in sets {
-            assert!(
-                s.params_label()
-                    .ends_with("trailing_stop_pct=7.5 atr_stop_mult=3 atr_period=14")
-            );
+            assert!(s.params_label().ends_with(
+                "trailing_stop_pct=7.5 atr_stop_mult=3 atr_period=14 exit_after_bars=30"
+            ));
         }
     }
 

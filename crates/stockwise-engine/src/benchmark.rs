@@ -7,6 +7,7 @@ use crate::error::EngineError;
 use crate::replay::{ReplayConfig, ReplayResult, period_returns, push_value, return_moments};
 use crate::sim::NO_CASH;
 use crate::stats::probabilistic_sharpe;
+use crate::volume::VolumeEffects;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
@@ -86,7 +87,8 @@ pub struct Assessment {
     pub refused: Vec<RefusedOrders>,
     /// Why nothing was bought, when nothing was.
     pub no_trades_reason: Option<String>,
-    /// What the strategy says it could not do, such as a signal too small for one share.
+    /// What the strategy says it could not do, such as a signal too small for one share, and what the
+    /// costs take for granted.
     pub warnings: Vec<String>,
 }
 
@@ -456,6 +458,9 @@ fn no_trades_reason(
             if refused.len() > 1 { ", mostly" } else { "" },
             top.reason
         )
+    } else if !result.volume.cut.is_empty() {
+        "no order was filled: the bars traded too little for the volume limit to let one through"
+            .into()
     } else if !result.open_orders.is_empty() {
         format!(
             "no order was filled; {} still waited for a price when the data ended",
@@ -502,6 +507,30 @@ fn verdict(result: &ReplayResult, held: &Benchmark, index: Option<&Benchmark>) -
     )
 }
 
+/// Whether anything traded that was decided after the first buy. Buying once and holding is no timing,
+/// also when the volume of the bars delays that buy or spreads it over several days.
+fn decided_after_first_buy(result: &ReplayResult) -> bool {
+    let VolumeEffects { cut, due, .. } = &result.volume;
+    let due = |id: &str, ts_ns: i64| due.get(id).copied().unwrap_or(ts_ns);
+    let orders = result.fills.iter().map(|f| due(&f.venue_order_id, f.ts_ns));
+    let first = orders.clone().min().unwrap_or_default();
+    // A basket orders again what is missing of a cut buy.
+    let unfinished: BTreeSet<&InstrumentId> = cut
+        .iter()
+        .filter(|c| c.side == Side::Buy && c.filled < c.qty)
+        .filter(|c| due(&c.venue_order_id, i64::MAX) == first)
+        .map(|c| &c.instrument)
+        .collect();
+    let mut fills = result.fills.iter().zip(orders);
+    fills.any(|(f, at)| at != first && !(f.side == Side::Buy && unfinished.contains(&f.instrument)))
+}
+
+/// What [`assess`] says about every test of several symbols. StockWise does not know who was in an index
+/// in the past, and has no list of today's members either, so it says the same about every list.
+pub const CHOSEN_TODAY: &str = "this list of symbols was chosen today, most likely without those that did \
+     badly since and left an index or the market. The strategy and buy and hold then look better than \
+     they were, above all with today's members of an index";
+
 /// Put `result`, a replay of `events` with `cfg`, in context.
 ///
 /// `index` holds the bars of the market index, or says why there are none. `warmup` is the number
@@ -514,7 +543,7 @@ pub fn assess(
     index: Result<Vec<Bar>, String>,
     warmup: usize,
     ready: usize,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> Result<Assessment, EngineError> {
     let cost_model = &cfg.cost_model;
     let cash = result.initial_cash.amount;
@@ -526,6 +555,7 @@ pub fn assess(
     } else {
         Decimal::ONE
     };
+    let is_list = symbols.len() > 1;
     let mut buy_and_hold = hold(
         Vec::from_iter(symbols).join(","),
         events,
@@ -559,12 +589,7 @@ pub fn assess(
         Ok(index) => (Some(index), None),
         Err(note) => (None, Some(note)),
     };
-    // Buying once and holding is no timing.
-    let decided = result
-        .fills
-        .iter()
-        .any(|f| f.ts_ns != result.fills[0].ts_ns);
-    let timing_confidence = decided
+    let timing_confidence = decided_after_first_buy(result)
         .then(|| {
             timing_confidence(
                 &result.period_returns(),
@@ -581,12 +606,18 @@ pub fn assess(
             result.initial_cash,
         )
     });
+    let no_trades_reason = no_trades_reason(result, &refused, events, warmup, ready, &warnings);
+    // After the reason, which can be the first warning of the strategy.
+    warnings.extend(cost_model.assumption().map(String::from));
+    if is_list {
+        warnings.push(CHOSEN_TODAY.into());
+    }
     Ok(Assessment {
         dividends,
         verdict: verdict(result, &buy_and_hold, index.as_ref()),
         exposure: exposure(result),
         timing_confidence,
-        no_trades_reason: no_trades_reason(result, &refused, events, warmup, ready, &warnings),
+        no_trades_reason,
         warnings,
         buy_and_hold,
         index,
@@ -681,6 +712,7 @@ mod tests {
             risk_limits,
             allow_short: false,
             fill_timing: FillTiming::SameClose,
+            fill_model: crate::FillModel::Fixed,
             dividends: Default::default(),
         }
     }
@@ -697,6 +729,24 @@ mod tests {
             "name = \"b\"\nkind = \"breakout\"\norder_qty = \"{qty}\"\nlookback = {lookback}"
         );
         run_replay(parse_toml_strategy(&toml).unwrap().as_mut(), events, &cfg).unwrap()
+    }
+
+    #[test]
+    fn a_test_of_london_shares_says_that_it_counts_stamp_duty() {
+        let id: InstrumentId = "VOD.L".parse().unwrap();
+        let closes = [10, 10, 10, 11, 12, 13].map(Decimal::from);
+        let events = events(flat("VOD.L", &closes));
+        let r = replay(&events, dec!(1000), "1", 2, limits());
+        for (cost_model, told) in [
+            (CostModel::for_instrument(&id), true),
+            (CostModel::us_zero(), false),
+        ] {
+            let mut cfg = config(dec!(1000), limits());
+            cfg.cost_model = cost_model;
+            let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
+            assert_eq!(a.warnings.len(), usize::from(told), "{:?}", a.warnings);
+            assert!(a.warnings.iter().all(|w| w.contains("stamp duty")));
+        }
     }
 
     #[test]
@@ -857,6 +907,22 @@ mod tests {
             .unwrap();
             assert!(a.index.is_none() && a.index_note.is_some(), "{from}+{len}");
         }
+    }
+
+    #[test]
+    fn a_test_of_several_shares_says_that_the_list_is_from_today() {
+        let warnings = |ev: &[MarketEvent]| {
+            let result = replay(ev, dec!(1000), "1", 1, limits());
+            let cfg = config(dec!(1000), limits());
+            let own = vec!["an own warning".to_string()];
+            assess(&result, ev, &cfg, Err("none".into()), 1, 0, own)
+                .unwrap()
+                .warnings
+        };
+        let aapl = flat("AAPL", &[dec!(100), dec!(110)]);
+        assert_eq!(warnings(&events(aapl.clone())), ["an own warning"]);
+        let both = [aapl, flat("MSFT", &[dec!(100), dec!(90)])].concat();
+        assert_eq!(warnings(&events(both)), ["an own warning", CHOSEN_TODAY]);
     }
 
     #[test]

@@ -113,6 +113,8 @@ pub struct DayRow {
     pub symbol: String,
     /// BSE's number for the share; empty elsewhere.
     pub code: String,
+    /// International number of the share; empty where the file has none. See [`same_company`].
+    pub isin: String,
     /// First price.
     pub open: Decimal,
     /// Highest price.
@@ -125,6 +127,29 @@ pub struct DayRow {
     pub prev_close: Decimal,
     /// Shares traded; zero when an index has none.
     pub volume: Decimal,
+}
+
+/// Whether two ISINs are of shares of one company; `None` when they do not say.
+///
+/// A symbol can change and can go to another company later. The ISIN of an Indian company stays, except for
+/// its last digits, which are new after a split: `INE` and four characters are the company, and the two
+/// after them the kind of security. The units of all funds of one house begin alike, so there only the
+/// same ISIN proves anything.
+#[must_use]
+pub fn same_company(one: &str, other: &str) -> Option<bool> {
+    let whole = |isin: &str| isin.len() == 12 && isin.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !whole(one) || !whole(other) {
+        return None;
+    }
+    if one == other {
+        return Some(true);
+    }
+    let is_company = |isin: &str| isin.starts_with("INE");
+    match (is_company(one), is_company(other)) {
+        (true, true) => Some(one[..9] == other[..9]),
+        (false, false) => None,
+        _ => Some(false),
+    }
 }
 
 /// A parsed daily file.
@@ -481,6 +506,8 @@ pub fn parse_day(file: DayFile, day: NaiveDate, body: &[u8]) -> Result<ParsedDay
         .series
         .map(|(name, list)| Ok::<_, VenueError>((column(name)?, list)))
         .transpose()?;
+    // The files of the first years have none.
+    let isin = column("ISIN").ok();
     let date = column(l.date.0)?;
     let mut prices = [0; 4];
     for (at, name) in prices.iter_mut().zip(l.prices) {
@@ -530,6 +557,7 @@ pub fn parse_day(file: DayFile, day: NaiveDate, body: &[u8]) -> Result<ParsedDay
             sane.then(|| DayRow {
                 symbol: name,
                 code: code.map_or(String::new(), |at| get(at).to_string()),
+                isin: isin.map_or(String::new(), |at| get(at).to_string()),
                 open,
                 high,
                 low,

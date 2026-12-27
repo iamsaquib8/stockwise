@@ -87,7 +87,7 @@ fn look(path: &Path, cfg: &WorkspaceConfig, rows: &[Row], now: i64) -> Result<Lo
     // By identity: the price may have been fetched under another name of the share.
     let quotes: BTreeMap<InstrumentId, &Row> = rows
         .iter()
-        .filter_map(|r| Some((r.id.parse().ok()?, r)))
+        .filter_map(|r| Some((r.instrument()?, r)))
         .collect();
     let mut prices = waiting::Quotes::default();
     for position in &positions {
@@ -102,6 +102,15 @@ fn look(path: &Path, cfg: &WorkspaceConfig, rows: &[Row], now: i64) -> Result<Lo
         {
             // As for an order: what no feed prices is carried at cost.
             prices.prices.insert(id.clone(), cost);
+        }
+    }
+    let mut notes = Vec::new();
+    for id in prices.prices.keys().cloned().collect::<Vec<_>>() {
+        // As for an order: its price is no price of the holding.
+        if let Some(why) = account.currency_conflict(&id)? {
+            notes.push(why);
+            prices.prices.remove(&id);
+            prices.dates.remove(&id);
         }
     }
     prices.date_in(&mut account);
@@ -133,7 +142,6 @@ fn look(path: &Path, cfg: &WorkspaceConfig, rows: &[Row], now: i64) -> Result<Lo
     // What refuses orders now comes first, then what is not known, then the nearest limit.
     facts.sort_by_key(|f| std::cmp::Reverse((refuses(f), f.lost_today.is_none(), used(f))));
 
-    let mut notes = Vec::new();
     if account.clock_in_doubt() {
         notes.push(format!("Attention: {}.", waiting::CLOCK_IN_DOUBT));
     }
@@ -177,7 +185,10 @@ fn look(path: &Path, cfg: &WorkspaceConfig, rows: &[Row], now: i64) -> Result<Lo
 /// The row as the quote it came from, for the engine to date.
 fn dated(id: &InstrumentId, row: &Row, now: i64) -> Option<(Tick, QuoteDate)> {
     let tick = Tick {
-        instrument: id.clone(),
+        instrument: match row.unit {
+            Some(unit) => id.clone().with_unit(unit),
+            None => id.clone(),
+        },
         ts_ns: row.ts_ns?,
         last: Price::try_new(row.last?).ok()?,
         size: Qty::ZERO,

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Starts a paper strategy every day on a Mac. The paths are made up: put in your own.
+  The times are those of this Mac. Both must be after the close and before the next open, all year.
+  These fit New York shares on a Mac in New York. The second start does nothing if the first one worked.
+  How to use it: docs/paper.md, "Once a day".
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.stockwise.run-once</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/you/bin/stockwise</string>
+    <string>run</string>
+    <string>/Users/you/strategies/trend.toml</string>
+    <string>--symbols</string>
+    <string>AAPL,MSFT</string>
+    <string>--once</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict>
+      <key>Hour</key>
+      <integer>18</integer>
+      <key>Minute</key>
+      <integer>0</integer>
+    </dict>
+    <dict>
+      <key>Hour</key>
+      <integer>7</integer>
+      <key>Minute</key>
+      <integer>30</integer>
+    </dict>
+  </array>
+  <key>StandardOutPath</key>
+  <string>/Users/you/Library/Logs/stockwise-run-once.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/you/Library/Logs/stockwise-run-once.log</string>
+</dict>
+</plist>

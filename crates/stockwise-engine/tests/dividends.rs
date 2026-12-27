@@ -68,6 +68,7 @@ fn cfg(dividends: Vec<Dividend>) -> ReplayConfig {
         },
         allow_short: true,
         fill_timing: FillTiming::NextOpen,
+        fill_model: stockwise_engine::FillModel::Fixed,
         dividends: DividendSet {
             counted: true,
             dividends,

@@ -1,13 +1,20 @@
 //! Local chunked binary `.swv` market-data vault and SQLite WAL catalog for StockWise.
 
+mod bars_csv;
 pub mod catalog;
 pub mod crc32;
+mod damage;
 mod names;
+mod own;
 pub mod segment;
+mod units;
 pub mod vault;
 
+pub use bars_csv::{BadRow, CsvBars, ReadBars, read_bars_csv};
 pub use catalog::{Catalog, SegmentMeta};
 pub use crc32::{Crc32, crc32};
+pub use damage::{Damaged, SetAside};
+pub use own::OwnPrices;
 pub use segment::{
     BAR_RECORD_LEN, BOOK_L2_RECORD_LEN, BookL2Record, MAX_SCALE, TICK_RECORD_LEN,
     decimal_to_mantissa, infer_bars_scales, infer_ticks_scales, mantissa_to_decimal,
@@ -200,6 +207,31 @@ pub enum VaultError {
         context: String,
         /// Error message from `rusqlite::Error`.
         message: String,
+    },
+
+    /// Saved prices whose currency the price feed has not named yet, so they mean nothing.
+    #[error(
+        "the currency of the saved prices of {instrument} is not known yet, and its symbol does not tell; \
+         it is saved the next time its history is downloaded"
+    )]
+    UnknownCurrency {
+        /// The listing.
+        instrument: String,
+    },
+
+    /// The price feed names another currency than the saved prices are in.
+    #[error(
+        "{instrument} was saved in {saved}, and the price feed now quotes it in {now}; \
+         the new prices were not added to the saved ones. If the change is right, \
+         `stockwise order currency` with the symbol and the new code sets the saved ones aside and starts again"
+    )]
+    CurrencyChanged {
+        /// The listing.
+        instrument: String,
+        /// Unit of the saved prices.
+        saved: String,
+        /// Unit the feed names now.
+        now: String,
     },
 
     /// JSON serialization/deserialization failure.

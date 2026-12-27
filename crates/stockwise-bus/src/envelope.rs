@@ -110,6 +110,11 @@ pub enum BusEvent {
         /// Human-readable reason for tripping the kill switch.
         reason: String,
     },
+    /// Something without an event of its own changed, so whoever shows it reads it again.
+    Changed {
+        /// Name of what changed, agreed between publisher and reader.
+        what: String,
+    },
 }
 
 impl BusEvent {
@@ -121,6 +126,7 @@ impl BusEvent {
             Self::Execution(_) => EventPriority::Execution,
             Self::Order(_) => EventPriority::Order,
             Self::Market(_) => EventPriority::Market,
+            Self::Changed { .. } => EventPriority::Timer,
         }
     }
 
