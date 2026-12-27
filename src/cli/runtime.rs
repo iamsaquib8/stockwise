@@ -936,6 +936,7 @@ pub async fn run_tui(
     cfg: &WorkspaceConfig,
     config: Option<&std::path::Path>,
     symbols: &[String],
+    changes: Vec<String>,
 ) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         bail_invalid!(
@@ -943,9 +944,14 @@ pub async fn run_tui(
         );
     }
     let mut state = desk_state(cfg, symbols)?;
-    let mut held_note = None;
+    // One line is all there is. The other command lists the rest.
+    let mut held_note = changes.first().map(|first| match changes.len() {
+        1 => first.clone(),
+        n => format!("{n} notes on splits, see `stockwise watch --portfolio`: {first}"),
+    });
     match broker::quantities(cfg).await {
         Some(Ok(held)) if !held.is_empty() => state.add_broker_group("OpenAlgo", held),
+        Some(Ok(_)) if held_note.is_some() => {}
         Some(Ok(_)) => held_note = Some("OpenAlgo reports no holdings".to_string()),
         Some(Err(why)) => held_note = Some(format!("OpenAlgo holdings are not shown: {why}")),
         None => {}
