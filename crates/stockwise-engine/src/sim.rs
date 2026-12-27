@@ -267,7 +267,7 @@ pub enum OrderTerms {
 
 impl OrderTerms {
     fn of(&self, instrument: &InstrumentId, now_ns: i64) -> (Currency, CostModel) {
-        match self {
+        let (currency, cost_model) = match self {
             Self::Fixed {
                 currency,
                 cost_model,
@@ -284,7 +284,8 @@ impl OrderTerms {
                     list.unwrap_or_default().for_instrument(instrument),
                 )
             }
-        }
+        };
+        (currency, cost_model.at(now_ns))
     }
 }
 

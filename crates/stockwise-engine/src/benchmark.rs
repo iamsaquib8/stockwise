@@ -4,6 +4,7 @@
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
+use crate::fill::first_price_ts_ns;
 use crate::replay::{ReplayConfig, ReplayResult, period_returns, push_value, return_moments};
 use crate::sim::NO_CASH;
 use crate::stats::probabilistic_sharpe;
@@ -207,6 +208,7 @@ fn hold(
             dividends_received = dividends::add(dividends_received, cash)?;
             entry.1 = last;
         } else {
+            let cost_model = cost_model.at(first_price_ts_ns(event));
             let price = cost_model
                 .try_fill_price(Side::Buy, first)
                 .ok_or_else(overflow)?;

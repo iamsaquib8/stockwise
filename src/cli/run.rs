@@ -1093,7 +1093,8 @@ impl RunBroker {
             .prices
             .get(instrument)
             .ok_or_else(|| EngineError::MissingReferencePrice(instrument.clone()))?;
-        let costs = self.costs(instrument);
+        // By the day of the decision, as in a backtest. The order may count from the next day on.
+        let costs = self.costs(instrument).at(decided_ns);
         self.paper.set_allow_short(false);
         let answer = self.paper.submit_for_next_price(
             &intent,
