@@ -1100,3 +1100,65 @@ fn two_exits_share_the_volume_of_a_bar_also_when_only_exits_see_it() {
         assert_eq!(sold(true), dec!(100), "{by:?}");
     }
 }
+
+/// Two strategies want to sell the same shares, and by hand some of them were sold before. Together they sell
+/// what is there and no more, whether all orders see the price or only exits.
+#[test]
+fn two_exits_never_sell_more_than_the_account_holds() {
+    for (by, minutes) in [
+        (LimitedBy::Bar, 1),
+        (LimitedBy::Part(60), 60),
+        (LimitedBy::Day, 390),
+        (LimitedBy::Week, 5 * 1440),
+    ] {
+        let bar = |day| Bar {
+            close_ts_ns: open_ns(day) + minutes * MINUTE_NS - 1,
+            volume: dec!(1_000_000),
+            ..quiet_at("AAPL", day, 100).whole
+        };
+        for exits_only in [false, true] {
+            let (usd, none) = (Currency::USD, BTreeMap::new());
+            let mut paper = PaperBackplane::open_in_memory().unwrap();
+            paper.deposit(Money::new(dec!(100_000), usd)).unwrap();
+            paper.set_allow_short(false);
+            let by_hand = |paper: &mut PaperBackplane, order: OrderIntent| {
+                let costs = CostModel::none();
+                let done = paper.execute_order(&order, px(dec!(100)), usd, &costs, &risk());
+                assert!(matches!(done.unwrap(), ExecutionEvent::Filled(_)));
+            };
+            by_hand(&mut paper, market("held", "AAPL", Buy, 300));
+            let size = OrderSize::from_bars([&bar(-7)]).unwrap();
+            let costs = CostModel {
+                size: Some(size.limited(by)),
+                ..CostModel::none()
+            };
+            for id in ["run-1-a-1", "run-2-b-1"] {
+                let order = market(id, "AAPL", Sell, 150);
+                let sent = paper.submit_for_next_price(
+                    &order,
+                    px(dec!(100)),
+                    usd,
+                    &costs,
+                    &risk(),
+                    &none,
+                    open_ns(0),
+                );
+                assert!(matches!(sent.unwrap(), ExecutionEvent::Accepted { .. }));
+            }
+            paper.set_allow_short(true);
+            by_hand(&mut paper, market("by-hand", "AAPL", Sell, 100));
+            for day in 0..3 {
+                let price = NewPrice::whole(bar(7 * day), by);
+                if exits_only {
+                    paper.on_price_for_exits(&price, &risk(), &none, open_ns(30))
+                } else {
+                    paper.on_prices(vec![price], &risk(), &none, open_ns(30))
+                }
+                .unwrap();
+            }
+            let held = paper.ledger().position(&inst("AAPL"));
+            let left = held.map_or(Decimal::ZERO, |p| p.net_qty());
+            assert_eq!(left, dec!(0), "{by:?} {exits_only}");
+        }
+    }
+}
