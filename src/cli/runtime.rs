@@ -946,7 +946,7 @@ pub(super) fn desk_state(
     Ok(state)
 }
 
-/// Launch the 15-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
+/// Launch the 16-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
 ///
 /// `config` is the `--config` file, which is read again for each order.
 pub async fn run_mcp(
@@ -956,12 +956,22 @@ pub async fn run_mcp(
     transport: &str,
     port: Option<u16>,
 ) -> Result<()> {
-    let server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config)).streaming(
-        stockwise_mcp::StreamSettings {
+    let (settings, file) = (cfg.clone(), config.map(std::path::Path::to_path_buf));
+    let compare = move |asked| -> stockwise_mcp::Compared {
+        // As they are now, like the command. While they cannot be read, those of the start.
+        let now = super::load_config(file.as_deref());
+        let settings = now.unwrap_or_else(|_| settings.clone());
+        Box::pin(async move {
+            let compared = super::run_compare::for_ai(&settings, asked).await;
+            compared.map_err(|e| format!("{e:#}"))
+        })
+    };
+    let server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))
+        .comparing_runs(std::sync::Arc::new(compare))
+        .streaming(stockwise_mcp::StreamSettings {
             watch: parse_ids(&default_symbols_or_fallback(watch))?,
             ..Default::default()
-        },
-    );
+        });
     match transport {
         "stdio" => stockwise_mcp::serve_stdio(server).await,
         "http" => stockwise_mcp::serve_http(server, port.unwrap_or(8787)).await,

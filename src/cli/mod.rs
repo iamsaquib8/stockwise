@@ -1098,6 +1098,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 resolution: resolution.clone(),
                 size: size.clone(),
                 from: from.clone(),
+                name_only: false,
             };
             run_compare::run(&cfg, &args, format).await
         }

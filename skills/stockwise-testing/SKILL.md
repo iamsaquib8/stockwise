@@ -9,7 +9,7 @@ license: MIT
 ## MCP Tools
 
 - Only read: `list_strategies`
-- Change local data: `run_backtest`
+- Change local data: `run_backtest`, `compare_paper_run`
 
 `run_backtest` first downloads missing or stale bars into the vault, then replays
 one `symbol`, or several `symbols` such as `AAPL,MSFT,JNJ,JPM` in one account. It
@@ -25,9 +25,17 @@ skill. Below 0.95 say that it is no proof. With `cpcv`, `walkforward` and
 `monte_carlo`, the results `cpcv`, `walk_forward_choice` and `monte_carlo_first_pct`
 count all strategies together. The best of a few is not a recommendation.
 
+`compare_paper_run` tests a strategy that `stockwise run` has traded on paper over the
+same days, with the same settings, and lists the trades that only one of them made. Give
+it the strategy as the user gave it to `run`. When `too_few_trades` is set, say it before
+the numbers. Name the `reason` of a difference as it is given, and say that it is not
+known when it is `null`. A run that did better than its backtest is no sign that it goes
+on.
+
 ## CLI
 
 ```bash
+stockwise compare sma-cross --symbols AAPL,MSFT --json
 stockwise backtest sma-cross --symbols RELIANCE.NS,TCS.NS --walkforward --monte-carlo 200
 stockwise backtest rsi-reversion --symbols AAPL --from 2022-01-01 --size 25% --report report.html
 stockwise backtest sma-cross breakout --symbols AAPL --cpcv

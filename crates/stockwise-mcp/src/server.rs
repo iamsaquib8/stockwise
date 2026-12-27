@@ -1,4 +1,4 @@
-//! 15-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
+//! 16-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
 //!
 //! All tools return deterministic market data, local `.swv` vault records,
 //! historical backtest simulations, or paper-account operations. No live
@@ -7,6 +7,7 @@
 //! targets.
 
 use crate::orders::{self, Notes, Order};
+use crate::paper_run::RunComparer;
 use crate::sessions::{self, Calls, HttpSessions};
 use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
 use anyhow::{Context, Result};
@@ -55,7 +56,7 @@ operations for educational and research purposes only. Not financial advice, not
 recommendation, and not a SEBI-registered investment advisory or research analyst service. \
 No price targets or forecasts.";
 
-/// Canonical names of all 15 MCP tools exposed by [`StockWiseMcpServer`].
+/// Canonical names of all 16 MCP tools exposed by [`StockWiseMcpServer`].
 pub const TOOL_NAMES: &[&str] = &[
     "get_quote",
     "get_bars",
@@ -67,6 +68,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "vault_export",
     "list_strategies",
     "run_backtest",
+    "compare_paper_run",
     "get_paper_positions",
     "get_paper_fills",
     "preview_order",
@@ -109,12 +111,13 @@ impl McpContext {
     }
 }
 
-/// `rmcp` [`ServerHandler`] exposing StockWise's 15 trading, vault, backtest, and paper-order tools.
+/// `rmcp` [`ServerHandler`] exposing StockWise's 16 trading, vault, backtest, and paper-order tools.
 #[derive(Clone)]
 pub struct StockWiseMcpServer {
     ctx: Arc<McpContext>,
     hub: Arc<Hub>,
     session: Arc<Session>,
+    compare_run: Option<RunComparer>,
 }
 
 /// The subscriptions of one connection, by URI. They end with it.
@@ -159,7 +162,15 @@ impl StockWiseMcpServer {
             ctx,
             hub,
             session: Arc::default(),
+            compare_run: None,
         }
+    }
+
+    /// Let `compare_paper_run` work, with `compare`.
+    #[must_use]
+    pub fn comparing_runs(mut self, compare: RunComparer) -> Self {
+        self.compare_run = Some(compare);
+        self
     }
 
     /// Feed the live resources with `settings`.
@@ -287,6 +298,9 @@ impl StockWiseMcpServer {
             "vault_export" => tool_vault_export(&self.ctx, args).map_err(DispatchError::Tool),
             "list_strategies" => Ok(tool_list_strategies()),
             "run_backtest" => tool_run_backtest(&self.ctx, args)
+                .await
+                .map_err(DispatchError::Tool),
+            "compare_paper_run" => crate::paper_run::compare(self.compare_run.as_ref(), args)
                 .await
                 .map_err(DispatchError::Tool),
             "get_paper_positions" => tool_settled_positions(&self.ctx)
@@ -503,7 +517,7 @@ impl ServerHandler for StockWiseMcpServer {
     }
 }
 
-/// Serve the 15-tool StockWise MCP server over stdin/stdout.
+/// Serve the 16-tool StockWise MCP server over stdin/stdout.
 pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     let running = rmcp::serve_server(server, rmcp::transport::io::stdio())
         .await
@@ -515,7 +529,7 @@ pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     Ok(())
 }
 
-/// Serve the 15-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
+/// Serve the 16-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
 pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
     let config = StreamableHttpServerConfig::default().with_allowed_hosts([
         "localhost".to_string(),
@@ -582,7 +596,7 @@ fn read_only_remote() -> ToolAnnotations {
     annotations(true, false, true, true)
 }
 
-/// Build the complete list of all 15 MCP [`Tool`] definitions.
+/// Build the complete list of all 16 MCP [`Tool`] definitions.
 #[must_use]
 pub fn all_tools() -> Vec<Tool> {
     vec![
@@ -713,6 +727,21 @@ pub fn all_tools() -> Vec<Tool> {
         )
         .with_annotations(annotations(false, true, true, true)),
         Tool::new(
+            "compare_paper_run",
+            "Changes local data: first downloads missing or stale bars into the local vault, then compares a strategy that `stockwise run` has traded on paper with a backtest over the same days, symbols and settings. Shows both results and the trades that only one of them made, with the reason where it is known. The paper account is only read. Say `too_few_trades` and `notes` with the numbers. For several strategies against each other use `run_backtest` with `compare_with`. Paper trading only, not forecasts or advice.",
+            schema_obj(
+                json!({
+                    "strategy": { "type": "string", "description": "The strategy as given to `stockwise run`: a built-in name (sma-cross, rsi-reversion, breakout), the path of a .toml strategy file, or the name in that file." },
+                    "symbols": { "type": "string", "description": "The symbols that `run` traded, separated by commas. Needed only when it traded the strategy with several lists: without it the last settings count." },
+                    "resolution": { "type": "string", "enum": ["1d", "1m"], "description": "The bar size of `run`. Default: that of its last start." },
+                    "size": { "type": "string", "description": "The --size given to `run`, such as 20%. Default: that of its last start." },
+                    "from": { "type": "string", "description": "Leave out starts of `run` before this day, YYYY-MM-DD." }
+                }),
+                &["strategy"],
+            ),
+        )
+        .with_annotations(annotations(false, true, true, true)),
+        Tool::new(
             "get_paper_positions",
             "Changes local data: first corrects all holdings and waiting PAPER orders for new share splits, and fills or ends waiting orders against current prices, then returns cash, positions and the orders still waiting.",
             schema_obj(json!({}), &[]),
@@ -779,7 +808,7 @@ pub fn all_tools() -> Vec<Tool> {
 // Argument parsing & shared helpers
 // ---------------------------------------------------------------------------
 
-fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
+pub(crate) fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -787,7 +816,7 @@ fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, 
         .ok_or_else(|| format!("missing or invalid string parameter `{key}`"))
 }
 
-fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+pub(crate) fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -2537,10 +2566,10 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exact_fifteen_tools_with_valid_schemas() {
-        assert_eq!(TOOL_NAMES.len(), 15);
+    fn exposes_exact_sixteen_tools_with_valid_schemas() {
+        assert_eq!(TOOL_NAMES.len(), 16);
         let tools = all_tools();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
 
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(names.as_slice(), TOOL_NAMES);

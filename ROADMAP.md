@@ -54,7 +54,7 @@ Effort: S under a day, M a few days, L a week or more.
   with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
 - ✅ Paper positions and waiting orders that follow a split or bonus issue
   ([#511](https://github.com/iamsaquib8/stockwise/issues/511))
-- ✅ An MCP server with 15 tools for AI apps: paper orders only
+- ✅ An MCP server with 16 tools for AI apps: paper orders only
 - ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
   ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
 - ✅ `--json` and `--csv` on the commands, with coded errors

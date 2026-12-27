@@ -25,7 +25,7 @@ const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
 
 /// Download messages, returned to the caller in the tool result.
 #[derive(Default)]
-pub(crate) struct Notes(Mutex<Vec<String>>);
+pub struct Notes(Mutex<Vec<String>>);
 
 impl Notes {
     pub(crate) fn push(&self, note: String) {
@@ -37,7 +37,8 @@ impl Notes {
         }
     }
 
-    pub(crate) fn take(&self) -> Vec<String> {
+    /// The messages so far, which are gone afterwards.
+    pub fn take(&self) -> Vec<String> {
         self.0
             .lock()
             .map(|mut notes| std::mem::take(&mut *notes))

@@ -45,12 +45,12 @@ any program on your machine can call it.
 
 ## Tools
 
-There are 15 tools, grouped here by what they change.
+There are 16 tools, grouped here by what they change.
 
 | What it does | Tools |
 |---|---|
 | Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `get_paper_fills`, `preview_order` |
-| Changes saved price history | `vault_pull`, `run_backtest` |
+| Changes saved price history | `vault_pull`, `run_backtest`, `compare_paper_run` |
 | Changes the paper account | `get_paper_positions` (corrects splits and fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
 
@@ -73,6 +73,11 @@ differences are left:
   days of prices, where the command needs 40.
 - One `strategy` on one `symbol` without `size`: orders above your risk limits are refused instead of the
   whole test, and a test of fewer than 5 days is not refused.
+
+`compare_paper_run` shows how far a strategy that `stockwise run` traded on paper has drifted from its
+backtest, with the numbers of `stockwise compare`
+([paper trading](paper.md#compare-run-with-its-backtest)). It lists the newest 50 trades that only one of
+them made, and counts all. It only reads the paper account.
 
 ## Resources
 
