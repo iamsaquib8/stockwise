@@ -462,6 +462,7 @@ Name the shares in one of three ways, at most 100 in one check:
   "trades too little" and is not counted.
 - **A day counts as finished 20 minutes after the close**, because free prices can be late and the closing auction can
   still move them. Until then the answer is that of the day before. Coins do not wait: their day ends at midnight UTC.
+  A day in India counts from [16:00 there](paper.md#the-closing-price-in-india).
 - **Old prices give no answer.** A share that lacks the last trading day of its market gets NO ANSWER, and so does
   every share whose prices could not be updated or whose market has no price from the last 5 days.
 - **Markets without an index here**, which are all but the US and India, need a price from the last weekday before today,

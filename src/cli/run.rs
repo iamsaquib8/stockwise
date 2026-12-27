@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
+use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock, hours};
 use stockwise_engine::{
     Broker, ByVolume, CostModel, DEFAULT_ORDER_QTY, EngineError, LimitedBy, NewPrice, OrderSize,
     PaperBackplane, PortfolioLedger, PriceList, SplitCheck, Strategy, StrategyKind,
@@ -52,6 +52,9 @@ const DAY_NS: i64 = 24 * HOUR_NS;
 const AFTER_CLOSE_NS: i64 = 2 * HOUR_NS;
 /// How long after the close a venue's last price stands in for the official close at the earliest.
 const LAST_PRICE_SETTLED_NS: i64 = 5 * MINUTE_NS;
+/// Why `run` does not decide on an Indian day as soon as normal trading ends.
+const INDIA_WAITS: &str = "note: a day in India is decided on 30 minutes after normal trading, at 16:00 there. Its \
+     closing price can come from an auction that ends at 15:45, and free prices are up to 15 minutes late";
 /// How long after its end a bar that the rules look at is waited for, before a decision goes without
 /// it. Orders on daily bars fill at the next open, orders on minute bars right away.
 const REFERENCE_DAY_WAIT_NS: i64 = HOUR_NS;
@@ -1233,6 +1236,8 @@ struct Track {
     /// End of the bar being asked for, and how often it was not there yet.
     wanted_ns: i64,
     misses: u32,
+    /// Not asked for before: until then its close can still change.
+    first_try_ns: i64,
     next_try_ns: i64,
     failing: bool,
     /// The user knows that this bar is late.
@@ -1303,6 +1308,7 @@ async fn run(
         last_open_ns,
         wanted_ns: 0,
         misses: 0,
+        first_try_ns: 0,
         next_try_ns: 0,
         failing: false,
         told_late: false,
@@ -1418,6 +1424,16 @@ fn drop_unsettled(bars: &mut Vec<Bar>, unofficial: Option<Bar>, now_ns: i64) -> 
     }
     bars.retain(|b| *b != bar);
     None
+}
+
+/// From when on a strategy can decide on `bar`. A `run` that was started before that is in time for it.
+fn decidable_ns(kind: SegmentKind, bar: &Bar) -> i64 {
+    match kind {
+        SegmentKind::Bars1d => {
+            hours::close_final_ns(&bar.instrument, bar.open_ts_ns, bar.close_ts_ns)
+        }
+        _ => bar.close_ts_ns,
+    }
 }
 
 /// Bars in the order of time, those that run side by side in one group. As in a backtest, bars that
@@ -1633,7 +1649,7 @@ impl Runner<'_> {
         // A bar that ended while the history was loading is still to be decided on.
         history.retain(|b| match self.settings.decided.get(&b.instrument) {
             Some(open_ns) => b.open_ts_ns <= *open_ns,
-            None => b.close_ts_ns <= self.settings.started_ns,
+            None => decidable_ns(self.settings.kind, b) <= self.settings.started_ns,
         });
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
         let mut broker = WarmUp::default();
@@ -1720,6 +1736,10 @@ impl Runner<'_> {
             gaps.clear();
         } else {
             self.note(running);
+            let indian = |t: &Track| t.id.is_indian_market();
+            if kind == SegmentKind::Bars1d && self.tracks.iter().any(indian) {
+                self.note(INDIA_WAITS.to_string());
+            }
         }
         for (id, before_ns, after_ns) in gaps {
             self.note_missing_days(&id, before_ns, after_ns);
@@ -1759,11 +1779,13 @@ impl Runner<'_> {
                 return Some((now_ns.div_euclid(MINUTE_NS) + 1) * MINUTE_NS);
             }
             let (open, end) = session.next(now_ns)?;
-            Some(if kind == SegmentKind::Bars1m {
-                open + MINUTE_NS
-            } else {
-                end
-            })
+            if kind == SegmentKind::Bars1m {
+                return Some(open + MINUTE_NS);
+            }
+            // One that has just ended can still be waited for.
+            let wait_ns = hours::close_final_ns(id, open, end) - end;
+            let (_, end) = session.next(now_ns - wait_ns)?;
+            Some(end + wait_ns)
         });
         ends.min()
             .map_or("when its market opens".to_string(), |ts| {
@@ -1848,7 +1870,13 @@ impl Runner<'_> {
                 track.wanted_ns = end_ns;
                 track.misses = 0;
                 track.told_late = false;
-                track.next_try_ns = end_ns + if minutes { 3 * SECOND_NS } else { MINUTE_NS };
+                track.first_try_ns = if minutes {
+                    end_ns + 3 * SECOND_NS
+                } else {
+                    let settled_ns = hours::close_final_ns(&track.id, open_ns, end_ns);
+                    settled_ns.max(end_ns + MINUTE_NS)
+                };
+                track.next_try_ns = track.first_try_ns;
             }
             if now_ns < track.next_try_ns {
                 continue;
@@ -1879,7 +1907,12 @@ impl Runner<'_> {
                 leave_out_idle(&track.id, kind, &[], &odd, bars);
                 odd.retain(|o| series_key(kind, o.open_ts_ns) > last);
                 bars.retain(|b| {
-                    b.close_ts_ns <= now_ns
+                    let ended = if minutes {
+                        b.close_ts_ns <= now_ns
+                    } else {
+                        hours::is_final_day(b, now_ns)
+                    };
+                    ended
                         && series_key(kind, b.open_ts_ns) > last
                         // Yahoo stamps the minute still forming with its last trade, and adds the
                         // closing price as a minute after the session.
@@ -1989,7 +2022,9 @@ impl Runner<'_> {
                         // A signal is only worth its order while its bar is the latest.
                         let in_time = match &self.settings.once {
                             Some(once) => once.in_time.contains(&id),
-                            None => bar.close_ts_ns > self.settings.started_ns,
+                            None => {
+                                decidable_ns(self.settings.kind, &bar) > self.settings.started_ns
+                            }
                         };
                         let trade = n == newest && in_time;
                         due.push((i, trade, bar));

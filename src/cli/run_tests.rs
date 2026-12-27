@@ -55,6 +55,8 @@ struct Venue {
     late: Option<(i64, i64)>,
     /// What a finished day closes at while its official close is late.
     unofficial: Option<Bar>,
+    /// What the venue gives for the day of this bar until then, with the price before the closing auction.
+    before_final: Option<(Bar, i64)>,
     /// Given with every answer.
     odd: Vec<OddBar>,
     /// Nothing answers between these times.
@@ -226,9 +228,14 @@ impl MarketFeed for Venue {
         };
         let minutes = first_minutes.iter().filter(asked);
         let minutes = minutes.filter(|b| b.close_ts_ns <= now).cloned();
+        let early = self.before_final.as_ref().filter(|(_, until)| now < *until);
+        let shown = |b: Bar| match early {
+            Some((early, _)) if early.open_ts_ns == b.open_ts_ns => early.clone(),
+            _ => b,
+        };
         Ok(finished
             .chain(minutes)
-            .map(|b| as_of(&b, self.split.as_ref(), now))
+            .map(|b| as_of(&shown(b), self.split.as_ref(), now))
             .collect())
     }
 
@@ -329,6 +336,13 @@ fn us_days(count: i64) -> Vec<Bar> {
         })
         .take(usize::try_from(count).unwrap());
     walk(AAPL, 7, opens, 13 * HOUR_NS / 2)
+}
+
+/// Weekday sessions in Mumbai from Monday 2 March 2026.
+fn indian_days(count: usize) -> Vec<Bar> {
+    let days = (0..).map(|d| at("2026-03-02T03:45:00Z") + d * DAY_NS);
+    let opens = days.filter(|open| (*open / DAY_NS + 3) % 7 < 5).take(count);
+    walk(RELIANCE, 7, opens, 25 * HOUR_NS / 4)
 }
 
 fn limits() -> RiskLimits {
@@ -458,6 +472,8 @@ struct Session1 {
     daily: Vec<Bar>,
     late: Option<(i64, i64)>,
     unofficial: Option<Bar>,
+    /// What the venue gives for the day of this bar until then, with the price before the closing auction.
+    before_final: Option<(Bar, i64)>,
     /// Given with every answer.
     odd: Vec<OddBar>,
     down: Option<(i64, i64)>,
@@ -511,6 +527,7 @@ impl Session1 {
             daily: bars.to_vec(),
             late: None,
             unofficial: None,
+            before_final: None,
             odd: Vec::new(),
             down: None,
             hours: None,
@@ -575,6 +592,7 @@ impl Session1 {
             daily: [&self.daily[..], &self.references, &self.only_held].concat(),
             late: self.late,
             unofficial: self.unofficial.clone(),
+            before_final: self.before_final.clone(),
             odd: self.odd.clone(),
             down: self.down,
             hours: self.hours,
@@ -1116,7 +1134,9 @@ async fn an_indian_day_without_trading_is_no_bar() {
     // An order waits over the holiday, a holding is counted over it, and the first bar comes after it.
     for first in [friday, friday - 1, friday + 1] {
         let db = Db::new(&format!("idle-{first}"));
-        let (from, to) = (after(&bars, first - 1), after(&bars, bars.len() - 1));
+        // Half an hour after normal trading the day before is over.
+        let from = after(&bars, first - 1) + 30 * MINUTE_NS;
+        let to = after(&bars, bars.len() - 1);
         let said = session.run(&db, three_bars(), from, to).await;
         let want = backtest_from(three_bars(), &bars, first);
         assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
@@ -1129,6 +1149,52 @@ async fn an_indian_day_without_trading_is_no_bar() {
             .filter(|s| s.contains("no closing price for AUTO:RELIANCE.NS on 2026-01-26"));
         assert_eq!(missing.count(), 2, "awaited, then passed over: {said:#?}");
     }
+}
+
+/// The close of an Indian day can come from an auction after normal trading.
+#[tokio::test(start_paused = true)]
+async fn an_indian_day_is_decided_on_after_the_closing_auction() {
+    let bars = indian_days(25);
+    let want = backtest(sma(), &bars);
+    let fill_bar = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    let end = bars[fill_bar - 1].close_ts_ns;
+    // Until the auction is over, Yahoo has a close with which there would be no signal.
+    let mut session = Session1::daily(&bars);
+    let mut early = bars[fill_bar - 1].clone();
+    early.close = px(bars[fill_bar - 2].close.as_decimal() - dec!(100));
+    early.low = early.close;
+    session.before_final = Some((early, end + 16 * MINUTE_NS));
+    let db = Db::new("auction");
+    let from = after(&bars, 4) + HOUR_NS;
+    let said = session.run(&db, sma(), from, end + 29 * MINUTE_NS).await;
+    let day = bar_time(SegmentKind::Bars1d, bars[fill_bar - 1].open_ts_ns);
+    let head = format!("{day} AUTO:{RELIANCE} close");
+    assert!(!said.iter().any(|s| s.contains(&head)), "{said:#?}");
+    let told = said.iter().filter(|s| s.contains("at 16:00 there"));
+    assert_eq!(told.count(), 1, "{said:#?}");
+
+    let db = Db::new("auction-over");
+    let said = session.run(&db, sma(), from, end + 31 * MINUTE_NS).await;
+    assert!(said.iter().any(|s| s.contains(&head)), "{said:#?}");
+    assert_eq!(db.open().open_orders().unwrap().len(), 1, "{said:#?}");
+    // Started again while the auction runs, it is still in time for the day. After that it is too late.
+    for (minutes, orders) in [(15, 1), (29, 1), (31, 0)] {
+        let db = Db::new(&format!("auction-again-{minutes}"));
+        let again = end + minutes * MINUTE_NS;
+        let said = session.run(&db, sma(), again, end + HOUR_NS).await;
+        let waiting = db.open().open_orders().unwrap().len();
+        assert_eq!(waiting, orders, "{minutes}: {said:#?}");
+        let next = said
+            .iter()
+            .find(|s| s.contains("The first bar to trade on ends"));
+        let today = next.unwrap().contains(&format!("ends at {day} 10:30 UTC"));
+        assert_eq!(today, orders == 1, "{said:#?}");
+    }
+    // It fills at the next open, as in the backtest, and not at the price of the auction.
+    let db = Db::new("auction-fill");
+    let to = bars[fill_bar].close_ts_ns;
+    let said = session.run(&db, sma(), from, to).await;
+    assert_eq!(trades(&db.fills(), &bars), want[..1], "{said:#?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2709,6 +2775,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         daily: listed,
         late: None,
         unofficial: None,
+        before_final: None,
         down,
         hours: None,
         slow: None,

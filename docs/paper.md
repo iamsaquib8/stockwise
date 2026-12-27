@@ -191,7 +191,24 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
   For this the first quotes wait up to a minute for each other. Money from a sale counts from the next bar.
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
 - It decides when a bar ends, so a daily run must be on at the market's close, or be started
-  [once a day](#once-a-day).
+  [once a day](#once-a-day). In India it decides [at 16:00](#the-closing-price-in-india).
+
+### The closing price in India
+
+Since 7 December 2026 the official close of large NSE shares comes from an auction after normal trading. Trading
+ends at 15:30 and the auction at 15:45, and Yahoo's prices are up to 15 minutes late. So a day counts as finished
+from **16:00 Indian time** on, for every share and index of NSE and BSE, whether it has the auction or not. Until
+then `run`, `signal check`, `backtest`, `vault pull`, alerts on indicators and the backtests of the AI server use
+the day before.
+
+- **For Indian shares, `run --once` is the safest way**, started at 16:00 or later. An earlier start after 15:30
+  waits until 16:00 and says so.
+- **A `run` that stays on decides at 16:00.** One that is stopped before has not decided on the day. Started again
+  before 16:00 it still does.
+- **An order that `run` decides on that day fills at the next open,** never at the price of the auction.
+- **If you used a build from before this rule,** the prices saved in the afternoon can have an early close for the
+  newest day. The next download replaces it, so there is nothing to do. Trades of a paper account and saved
+  signals stay as they are; [`compare`](#compare-run-with-its-backtest) can show a difference on such a day.
 
 ### Once a day
 
@@ -269,8 +286,8 @@ that a `run` without `--once` missed are found with the prices, so without a con
 
 StockWise installs nothing by itself. Ready files with made-up paths are in
 [`examples/run-once`](../examples/run-once). Use full paths, and times that are after the close and before
-the next open all year, also when the clocks change. Two times a day, one in the evening and one in the
-morning, give it a second chance.
+the next open all year, also when the clocks change. For Indian shares take 16:00 Indian time or later. Two
+times a day, one in the evening and one in the morning, give it a second chance.
 
 These start in no particular folder, so put your settings into `stockwise/config.toml` in the
 [config directory](commands.md#configuration), or name the file with `--config`. With `notify` in there you
