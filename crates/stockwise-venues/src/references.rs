@@ -1,11 +1,11 @@
 //! Prices of the symbols that strategy rules look at without trading them: which ones a test needs, and
 //! what the user should know about them. The command and the AI server load the bars themselves.
 
-use crate::history::{DAY_NS, day_of, warmup_lead_ns};
+use crate::TimeFrame;
+use crate::history::{DAY_NS, day_of};
 use anyhow::{Result, bail};
 use stockwise_engine::{TomlStrategySpec, lead_bars};
 use stockwise_types::{Bar, InstrumentId, MarketEvent};
-use stockwise_vault::SegmentKind;
 
 /// A symbol whose last bar is older than this at the end of a test has stopped or is not up to date.
 const OLD_NS: i64 = 10 * DAY_NS;
@@ -30,11 +30,17 @@ pub struct Needed {
     /// How long before `from` to start loading, so that the indicators are ready.
     pub lead_ns: i64,
     warmup: usize,
+    frame: TimeFrame,
 }
 
 impl Needed {
     /// What the rules of `spec` need for a test over `events`, or `None` without bars to test.
-    pub fn new(spec: &TomlStrategySpec, kind: SegmentKind, events: &[MarketEvent]) -> Option<Self> {
+    pub fn new(
+        spec: &TomlStrategySpec,
+        frame: impl Into<TimeFrame>,
+        events: &[MarketEvent],
+    ) -> Option<Self> {
+        let frame = frame.into();
         let opens = events.iter().filter_map(|event| match event {
             MarketEvent::Bar(bar) => Some(bar.open_ts_ns),
             _ => None,
@@ -43,8 +49,9 @@ impl Needed {
         Some(Self {
             from: opens.min()?,
             end: events.iter().map(MarketEvent::ts_ns).max()?,
-            lead_ns: warmup_lead_ns(lead_bars(warmup), kind),
+            lead_ns: frame.lead_ns(lead_bars(warmup)),
             warmup,
+            frame,
         })
     }
 
@@ -55,6 +62,13 @@ impl Needed {
         };
         let (warmup, mut warnings) = (self.warmup, Vec::new());
         let ready = bars.iter().filter(|b| b.close_ts_ns < self.from).count();
+        if ready < warmup && self.frame.is_built() {
+            bail!(
+                "the rules need {warmup} {} bars of {} from before the test, and its prices give {ready}",
+                self.frame.adjective(),
+                name(id)
+            );
+        }
         if ready < warmup {
             warnings.push(format!(
                 "the rules need {warmup} bars of {} and it has {ready} from before the test, so \
@@ -77,6 +91,7 @@ impl Needed {
 mod tests {
     use super::*;
     use stockwise_types::Price;
+    use stockwise_vault::SegmentKind;
 
     fn bar(symbol: &str, day: i64) -> Bar {
         let price = Price::try_new(rust_decimal::Decimal::ONE_HUNDRED).unwrap();

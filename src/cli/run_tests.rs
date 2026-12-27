@@ -12,6 +12,8 @@ use stockwise_types::{OrderType, RiskLimits, SessionState, Split, SplitRatio, Ti
 use stockwise_venues::ReconnectPolicy;
 use stockwise_venues::risk::ReadLimits;
 
+#[path = "run_frames_tests.rs"]
+mod frames;
 #[path = "same_charges_tests.rs"]
 mod same_charges;
 
@@ -407,6 +409,8 @@ fn offline() -> LiveConfig {
 /// One start of the real loop, from `from_ns` to `to_ns`.
 struct Session1 {
     kind: SegmentKind,
+    /// The size the strategy sees, when it is built from bars of `kind`.
+    frame: Option<TimeFrame>,
     bars: Vec<Bar>,
     daily: Vec<Bar>,
     late: Option<(i64, i64)>,
@@ -460,6 +464,7 @@ impl Session1 {
     fn daily(bars: &[Bar]) -> Self {
         Self {
             kind: SegmentKind::Bars1d,
+            frame: None,
             bars: bars.to_vec(),
             daily: bars.to_vec(),
             late: None,
@@ -492,6 +497,19 @@ impl Session1 {
             charges: PriceList::default(),
             kept: Default::default(),
         }
+    }
+
+    /// The bars that the strategy sees of saved ones, as the command loads them.
+    fn built(&self, bars: Vec<Bar>, now: i64) -> Vec<Bar> {
+        let Some(frame) = self.frame else {
+            return bars;
+        };
+        let known = Known {
+            from: None,
+            to: i64::MAX,
+            now,
+        };
+        frame.build(bars, known).unwrap()
     }
 
     async fn run(
@@ -556,6 +574,10 @@ impl Session1 {
             .filter(|b| b.close_ts_ns < from_ns)
             .map(|b| as_of(b, self.split.as_ref(), if self.stale { 0 } else { from_ns }))
             .collect();
+        let history = self.built(history, from_ns);
+        for bars in known.values_mut() {
+            *bars = self.built(std::mem::take(bars), from_ns);
+        }
         let mut account = db.open();
         account
             .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
@@ -584,7 +606,7 @@ impl Session1 {
         });
         let settings = Settings {
             symbols,
-            kind: self.kind,
+            frame: self.frame.unwrap_or(self.kind.into()),
             fallback: Currency::USD,
             live: LiveConfig {
                 // Not in step with the loop, so that a quote can be what wakes it.
@@ -2477,9 +2499,10 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
             }
             let loaded = (saved.clone(), vec![(inst(AAPL), saved)]);
             let feed = venue(None, bars.clone());
-            let (history, looked_at) = at_current_prices(&feed, loaded, kind, clock.as_ref())
-                .await
-                .unwrap();
+            let (history, looked_at) =
+                at_current_prices(&feed, loaded, kind.into(), clock.as_ref())
+                    .await
+                    .unwrap();
             assert_eq!(history, bars[..11]);
             assert_eq!(looked_at[0].1, bars[..11]);
         }
@@ -2494,14 +2517,15 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
     let mut feed = venue(None, listed.clone());
     feed.unofficial = Some(bars[11].clone());
     let loaded = (saved, Vec::new());
-    let (history, _) = at_current_prices(&feed, loaded, kind, clock.as_ref())
+    let (history, _) = at_current_prices(&feed, loaded, kind.into(), clock.as_ref())
         .await
         .unwrap();
     assert_eq!(history, [&listed[..], &bars[11..]].concat());
     // It does not answer, or not about these days.
     for (down, listed) in [(Some((0, i64::MAX)), bars.clone()), (None, Vec::new())] {
         let loaded = (bars[..11].to_vec(), Vec::new());
-        let result = at_current_prices(&venue(down, listed), loaded, kind, clock.as_ref()).await;
+        let result =
+            at_current_prices(&venue(down, listed), loaded, kind.into(), clock.as_ref()).await;
         assert!(result.unwrap_err().to_string().contains("no prices for"));
     }
 }
@@ -2648,7 +2672,7 @@ async fn only_the_first_load_looks_for_other_names() {
     for (ids, looked_at) in [(&hdfc[..], &[][..]), (&[][..], &hdfc[..])] {
         for first in [true, false] {
             let kind = SegmentKind::Bars1d;
-            let loaded = load_bars(&feed, ids, looked_at, kind, &clock, first).await;
+            let loaded = load_bars(&feed, ids, looked_at, kind.into(), &clock, first).await;
             let text = format!("{:#}", loaded.unwrap_err());
             assert_eq!(text.contains("did you mean"), first, "{text}");
             assert!(text.contains("404"), "{text}");

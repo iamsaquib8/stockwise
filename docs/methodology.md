@@ -154,8 +154,8 @@ usual move of a bar x square root of (order size / usual volume of a bar)
   markets](https://arxiv.org/abs/1105.1694), Physical Review X 1, 021006 (2011). The law has a
   constant in front; setting it to 1 is our assumption, not a figure from the paper.
 - The usual volume is the average, and the usual move the root mean square of the change from close to
-  close, of the last 20 bars with trading. At the start of the data there can be fewer. Daily and minute
-  bars use the same formula.
+  close, of the last 20 bars with trading. At the start of the data there can be fewer. All
+  bar sizes use the same formula.
 - The size never costs more than half of the price. A limit order pays its limit or better, as before.
 
 **Quantity.** All orders on a bar together get at most 10% of its volume, in whole shares.
@@ -183,7 +183,7 @@ the order's currency. Fees count. Deposits do not.
 - A holding is measured from its last price before the day began, so an overnight gap belongs to the
   new day. A position opened today is measured from what it cost.
 - Selling does not change the figure: only what the holding lost today counts.
-- A daily bar counts for the day it opened on.
+- A daily bar counts for the day it opened on. A weekly bar has no days, so its whole move counts.
 - A waiting order can be filled by a bar from yesterday that only arrives today. What it gained
   yesterday does not count today; a loss on it does.
 - For US and Indian shares paper trading takes the start from the venue's previous close, which comes
@@ -226,8 +226,18 @@ as on any other day:
 
 ## Statistics
 
-- **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every
-  market and bar size. With minute bars the annual figure is therefore not comparable.
+- **Sharpe, Sortino**: from one return per bar, annualised with the number of bars in a year:
+
+  | Bar size | Bars in a year |
+  |---|---|
+  | `1d` and `1m`, every market | 252. With minute bars the annual figure is therefore not comparable |
+  | `1w` | 52 |
+  | `5m` to `1h`, shares | 252 times the bars of a full session: 7 hours in New York and Mumbai, 9 in London, 6 in Sydney |
+  | `5m` to `1h`, coins | 365 times those of 24 hours |
+
+  The Sharpe ratios of `--walkforward` and `--cpcv` use the same numbers. PSR, the timing score, PBO and the deflated
+  Sharpe work with single bars and need no year. A test of a month says little about a year, whatever the bar
+  size.
 - **PSR**: the probability that the true Sharpe ratio is above zero (Bailey and López de Prado). It is
   in the JSON output only: on random prices that rise 15% a year, about 4 in 10 strategies without
   skill reach 0.95.

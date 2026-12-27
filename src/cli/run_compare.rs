@@ -28,9 +28,10 @@ use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
     Price, Qty, RiskLimits, Side, Split,
 };
-use stockwise_vault::{SegmentKind, Vault, series_key};
-use stockwise_venues::history::{Reporter, day_of, load_with_lead, saved_dividends};
-use stockwise_venues::{KeylessRouter, MarketFeed, waiting};
+use stockwise_vault::Vault;
+use stockwise_venues::frames::{self, LATE_MINUTE_NS};
+use stockwise_venues::history::{Reporter, day_of, saved_dividends};
+use stockwise_venues::{KeylessRouter, MarketFeed, TimeFrame, waiting};
 
 /// Below this many trades on either side the output says that they prove nothing.
 const ENOUGH_TRADES: usize = 30;
@@ -369,10 +370,10 @@ pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<C
         .map(runtime::parse_ids)
         .transpose()?;
     let ids = ids.map(BTreeSet::from_iter);
-    let kind = args
+    let frame = args
         .resolution
         .as_deref()
-        .map(history::bar_kind)
+        .map(history::time_frame)
         .transpose()?;
     let (from, _) = history::date_range(args.from.as_deref(), None)?;
     let asked = |p: &Past| -> Result<bool> {
@@ -382,7 +383,7 @@ pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<C
             let traded = s.ids().unwrap_or_default();
             *ids == BTreeSet::from_iter(traded)
         }) && size.is_none_or(|size| s.size.as_deref() == Some(size))
-            && kind.is_none_or(|kind| history::bar_kind(&s.resolution).is_ok_and(|k| k == kind))
+            && frame.is_none_or(|frame| TimeFrame::parse(&s.resolution) == Ok(frame))
             && from.is_none_or(|from| s.started_ns >= from))
     };
     let mut newest = None;
@@ -494,27 +495,30 @@ impl Chosen {
         self.first().decides_since_ns()
     }
 
-    fn kind(&self) -> Result<SegmentKind> {
-        history::bar_kind(&self.last().settings.resolution)
+    fn frame(&self) -> Result<TimeFrame> {
+        history::time_frame(&self.last().settings.resolution)
     }
 
     /// Bars that ended later are not compared.
-    fn end_ns(&self, kind: SegmentKind) -> i64 {
+    fn end_ns(&self, frame: TimeFrame) -> i64 {
         let last = self.last();
         let decided = last.bars.iter().map(|b| b.close_ns).max();
         match last.stopped_ns {
             Some(at_ns) => at_ns,
             // It may still be on, and wait for a bar that has just ended.
-            None => (last.last_ns - late_ns(kind)).max(decided.unwrap_or(i64::MIN)),
+            None => (last.last_ns - late_ns(frame)).max(decided.unwrap_or(i64::MIN)),
         }
     }
 }
 
-fn late_ns(kind: SegmentKind) -> i64 {
-    if kind == SegmentKind::Bars1d {
-        LATE_NS
-    } else {
-        LATE_NS / 60
+/// How long after its end `run` can still wait for a bar.
+fn late_ns(frame: TimeFrame) -> i64 {
+    match frame {
+        TimeFrame::D1 => LATE_NS,
+        TimeFrame::M1 => LATE_NS / 60,
+        // From Friday to Saturday, when Friday was a holiday.
+        TimeFrame::W1 => 48 * LATE_NS,
+        _ => LATE_MINUTE_NS + LATE_NS / 60,
     }
 }
 
@@ -524,12 +528,14 @@ async fn load(
     chosen: &Chosen,
     report: &dyn Reporter,
 ) -> Result<Loaded> {
-    let kind = chosen.kind()?;
-    let end_ns = chosen.end_ns(kind);
+    let frame = chosen.frame()?;
+    // What comes after the end says whether the last bar is whole. `compare` leaves it out again.
+    let more_ns = if frame.is_built() { frame.span_ns() } else { 0 };
+    let end_ns = chosen.end_ns(frame).saturating_add(more_ns);
     // All of them, as `run` does: some averages depend on where they begin.
     let bars_of = async |id: &InstrumentId| -> Result<Vec<Bar>> {
         bhavcopy::refuse_raw(id)?;
-        load_with_lead(feed, vault, id, kind, (None, Some(end_ns)), 0, report).await
+        frames::load(feed, vault, id, frame, (None, Some(end_ns)), 0, report).await
     };
     let mut out = Loaded::default();
     for id in chosen.last().settings.spec()?.reference_symbols()? {
@@ -545,7 +551,7 @@ async fn load(
         if let Some(unit) = bars.first().and_then(|b| b.instrument.unit()) {
             id = id.with_unit(unit);
         }
-        let (dividends, complete) = saved_dividends(vault, &id, kind, &bars)?;
+        let (dividends, complete) = saved_dividends(vault, &id, frame.base(), &bars)?;
         if !id.is_crypto_pair() {
             let from_ns = chosen.start_ns();
             match feed.fetch_history(&id, "1d", from_ns, history::now_ns()).await {
@@ -647,9 +653,9 @@ impl Strategy for Noted<'_> {
     }
 }
 
-fn bar_time(kind: SegmentKind, open_ns: i64) -> String {
+fn bar_time(frame: TimeFrame, open_ns: i64) -> String {
     let time = DateTime::from_timestamp_nanos(open_ns);
-    let format = if kind == SegmentKind::Bars1d {
+    let format = if !frame.is_intraday() {
         "%Y-%m-%d"
     } else {
         "%Y-%m-%d %H:%M"
@@ -661,7 +667,7 @@ fn bar_time(kind: SegmentKind, open_ns: i64) -> String {
 fn trades(
     asked: &[Decision],
     fills: &[Fill],
-    kind: SegmentKind,
+    frame: TimeFrame,
     until_ns: impl Fn(&InstrumentId) -> i64,
 ) -> Result<Vec<Trade>> {
     let mut by_id: BTreeMap<&str, Vec<&Fill>> = BTreeMap::new();
@@ -683,7 +689,7 @@ fn trades(
         out.push(Trade {
             symbol: instrument.to_string(),
             side: decision.side,
-            signal: bar_time(kind, decision.open_ns),
+            signal: bar_time(frame, decision.open_ns),
             signal_open_ns: decision.open_ns,
             filled_ns: fills.iter().map(|f| f.ts_ns).min().unwrap_or_default(),
             qty,
@@ -756,7 +762,7 @@ fn worth_before(ledger: &PortfolioLedger, currency: Currency, ts_ns: i64) -> Res
 
 /// Everything about one currency.
 struct Pair<'a> {
-    kind: SegmentKind,
+    frame: TimeFrame,
     basket: bool,
     starts: &'a [Past],
     account: &'a Account,
@@ -768,17 +774,17 @@ struct Pair<'a> {
 
 impl Pair<'_> {
     fn key(&self, d: &Decision) -> Key {
-        let bar = series_key(self.kind, d.open_ns);
+        let bar = self.frame.key(&d.instrument, d.open_ns);
         (d.instrument.clone(), d.side == Side::Buy, bar)
     }
 
     /// Why `run` could not decide on that bar of `id`, if it could not.
     fn missed(&self, id: &InstrumentId, open_ns: i64, close_ns: i64) -> Option<String> {
         let name = id.to_string();
-        let bar = series_key(self.kind, open_ns);
+        let bar = self.frame.key(id, open_ns);
         let seen = |p: &Past| {
             let mut bars = p.bars.iter();
-            bars.find(|b| b.symbol == name && series_key(self.kind, b.open_ns) == bar)
+            bars.find(|b| b.symbol == name && self.frame.key(id, b.open_ns) == bar)
                 .map(|b| b.traded)
         };
         let seen: Vec<bool> = self.starts.iter().filter_map(seen).collect();
@@ -791,10 +797,11 @@ impl Pair<'_> {
                     .into(),
             );
         }
-        let when = if self.kind == SegmentKind::Bars1d {
-            "at the close"
-        } else {
-            "at the end of that minute"
+        let when = match self.frame {
+            TimeFrame::D1 => "at the close",
+            TimeFrame::M1 => "at the end of that minute",
+            TimeFrame::W1 => "when that week was over",
+            _ => "at the end of that bar",
         };
         let mut unsure = false;
         for past in self.starts {
@@ -803,7 +810,7 @@ impl Pair<'_> {
             }
             match past.stopped_ns {
                 Some(at_ns) if close_ns > at_ns => {}
-                Some(at_ns) if close_ns > at_ns - late_ns(self.kind) => {
+                Some(at_ns) if close_ns > at_ns - late_ns(self.frame) => {
                     return Some("`run` was stopped before it had the closing price".into());
                 }
                 // It crashed, or it went on and could not write any more.
@@ -821,9 +828,9 @@ impl Pair<'_> {
     fn why_not_run(&self, trade: &Trade) -> Option<String> {
         let d = &trade.decision;
         // A basket decides once all of its symbols have the price of that day.
-        let day = series_key(self.kind, d.open_ns);
+        let day = self.frame.key(&d.instrument, d.open_ns);
         let bars = self.tested.iter().filter(|b| {
-            let same = series_key(self.kind, b.open_ts_ns) == day;
+            let same = self.frame.key(&b.instrument, b.open_ts_ns) == day;
             same && (self.basket || b.instrument == d.on)
         });
         let missed = |b: &Bar| self.missed(&b.instrument, b.open_ts_ns, b.close_ts_ns);
@@ -881,7 +888,7 @@ impl Pair<'_> {
                 .filter_map(first)
                 .chain(anew)
                 .collect();
-            let day = |ns| series_key(self.kind, ns);
+            let day = |ns| self.frame.key(&d.instrument, ns);
             return restarts.into_iter().any(|ns| day(ns) == day(d.open_ns)).then(|| {
                 "`run` brings a basket back to its weights after each start and each split, a backtest only once".into()
             });
@@ -990,10 +997,10 @@ pub(super) fn compare(
         notes: found,
     } = loaded;
     let account = &account.in_new_shares(&splits)?;
-    let (settings, kind) = (&chosen.last().settings, chosen.kind()?);
+    let (settings, frame) = (&chosen.last().settings, chosen.frame()?);
     let spec = settings.spec()?.with_references(references);
     let start_ns = chosen.start_ns();
-    let end_ns = chosen.end_ns(kind);
+    let end_ns = chosen.end_ns(frame);
     let compared = |b: &&Bar| b.close_ts_ns > start_ns && b.close_ts_ns <= end_ns;
     let all: Vec<&Bar> = prices
         .iter()
@@ -1007,15 +1014,22 @@ pub(super) fn compare(
         bail_invalid!(
             "no bar has ended while `run` traded `{}` since {}, so there is nothing to compare yet",
             settings.name,
-            bar_time(SegmentKind::Bars1m, start_ns)
+            bar_time(TimeFrame::M1, start_ns)
         );
     };
     let in_time: BTreeSet<(String, i64)> = (chosen.starts.iter())
         .flat_map(|p| p.bars.iter().filter(|b| b.traded))
-        .map(|b| (b.symbol.clone(), series_key(kind, b.open_ns)))
+        .filter_map(|b| {
+            Some((
+                b.symbol.clone(),
+                frame.key(&b.symbol.parse().ok()?, b.open_ns),
+            ))
+        })
         .collect();
-    let traded =
-        |b: &&&Bar| in_time.contains(&(b.instrument.to_string(), series_key(kind, b.open_ts_ns)));
+    let traded = |b: &&&Bar| {
+        let key = frame.key(&b.instrument, b.open_ts_ns);
+        in_time.contains(&(b.instrument.to_string(), key))
+    };
     let (bars, bars_traded) = (all.len(), all.iter().filter(traded).count());
 
     let mut notes = [&chosen.notes[..], &found].concat();
@@ -1032,7 +1046,7 @@ pub(super) fn compare(
             spec: &spec,
             splits: &splits,
             risk: settings.risk,
-            kind,
+            frame,
             start_ns,
             end_ns,
         };
@@ -1045,8 +1059,8 @@ pub(super) fn compare(
         size: settings.size.clone(),
         resolution: settings.resolution.clone(),
         symbols: settings.symbols.clone(),
-        from: bar_time(kind, first),
-        to: bar_time(kind, last),
+        from: bar_time(frame, first),
+        to: bar_time(frame, last),
         starts: chosen.starts.len(),
         bars,
         bars_traded,
@@ -1103,7 +1117,7 @@ struct Test<'a> {
     spec: &'a TomlStrategySpec,
     splits: &'a [Split],
     risk: RiskLimits,
-    kind: SegmentKind,
+    frame: TimeFrame,
     start_ns: i64,
     end_ns: i64,
 }
@@ -1186,7 +1200,7 @@ impl Test<'_> {
             tested.iter().map(|b| (b.instrument.clone(), b)).collect();
         let until_ns = |id: &InstrumentId| last.get(id).map_or(i64::MIN, |b| b.close_ts_ns);
         let side = Pair {
-            kind: self.kind,
+            frame: self.frame,
             basket: self.spec.kind == StrategyKind::Rebalance,
             starts: &self.chosen.starts,
             account: self.account,
@@ -1195,8 +1209,8 @@ impl Test<'_> {
             backtest: &backtest,
             noted: &noted,
         };
-        let by_run = trades(&side.asked_by_run, &ledger.fills, self.kind, until_ns)?;
-        let by_test = trades(&noted.asked, &backtest.fills, self.kind, until_ns)?;
+        let by_run = trades(&side.asked_by_run, &ledger.fills, self.frame, until_ns)?;
+        let by_test = trades(&noted.asked, &backtest.fills, self.frame, until_ns)?;
         let (only_run, only_backtest, in_both, different_quantity) = side.split(&by_run, &by_test);
 
         let own: BTreeSet<&str> = by_run.iter().map(|t| t.decision.id.as_str()).collect();

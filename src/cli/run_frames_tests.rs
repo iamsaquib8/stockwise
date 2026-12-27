@@ -1,0 +1,356 @@
+//! The real loop on bars that are built from saved ones: it trades as a backtest on the same bars does.
+
+use super::*;
+
+/// Sessions before 1 June 2026, so that the trading hours are known.
+pub(super) fn sessions() -> Vec<Bar> {
+    let day = at("2026-05-25T13:30:00Z");
+    walk(AAPL, 1, (0..5).map(|d| day + d * DAY_NS), 13 * HOUR_NS / 2)
+}
+
+/// The minutes of `count` sessions from Monday 1 June 2026 on, and their hours.
+pub(super) fn hourly_days(count: i64) -> (Vec<Bar>, Vec<Bar>) {
+    let minutes = minutes(AAPL, 0, count);
+    let hours = TimeFrame::H1.build(minutes.clone(), KNOWN).unwrap();
+    assert_eq!(hours.len() as i64, 7 * count);
+    (minutes, hours)
+}
+
+const KNOWN: Known = Known {
+    from: None,
+    to: i64::MAX,
+    now: i64::MAX,
+};
+
+/// `bars` at prices that swing from each `per` bars to the next, so that a strategy on built bars trades
+/// often. `shift` moves the swings.
+pub(super) fn swinging(mut bars: Vec<Bar>, per: usize, shift: usize) -> Vec<Bar> {
+    const LEVELS: [usize; 10] = [0, 50, 90, 40, 10, 70, 30, 100, 60, 20];
+    for (n, bar) in bars.iter_mut().enumerate() {
+        let level = 1000 + LEVELS[(n / per + shift) % LEVELS.len()];
+        let price = |v: usize| px(Decimal::from(v));
+        (bar.open, bar.close) = (price(level + n % 5), price(level + n * 3 % 7));
+        (bar.high, bar.low) = (price(level + 8), price(level - 1));
+    }
+    bars
+}
+
+fn minutes(symbol: &str, shift: usize, count: i64) -> Vec<Bar> {
+    let first = at("2026-06-01T13:30:00Z");
+    let opens = (0..count).flat_map(|d| (0..390).map(move |m| first + d * DAY_NS + m * MINUTE_NS));
+    swinging(walk(symbol, 1, opens, MINUTE_NS), 60, shift)
+}
+
+/// Days whose prices swing from week to week.
+pub(super) fn weekly_days(count: i64) -> Vec<Bar> {
+    swinging(us_days(count), 5, 0)
+}
+
+pub(super) fn by_hour(minutes: &[Bar]) -> Session1 {
+    let mut session = Session1::daily(minutes);
+    session.kind = SegmentKind::Bars1m;
+    session.frame = Some(TimeFrame::H1);
+    session.daily = sessions();
+    // A quote comes within the first half of a minute, which has the open.
+    session.poll_secs = Some(20);
+    session
+}
+
+pub(super) fn by_week(days: &[Bar]) -> Session1 {
+    let mut session = Session1::daily(days);
+    session.frame = Some(TimeFrame::W1);
+    session.poll_secs = Some(1_800);
+    session
+}
+
+pub(super) fn weeks(days: &[Bar]) -> Vec<Bar> {
+    TimeFrame::W1.build(days.to_vec(), KNOWN).unwrap()
+}
+
+/// Shortly after bar `n` has ended.
+fn soon(bars: &[Bar], n: usize) -> i64 {
+    bars[n].close_ts_ns + 2 * MINUTE_NS
+}
+
+/// Trades more often than [`sma`]: the loop goes through every half minute of a week.
+fn quick() -> Box<dyn Strategy> {
+    Box::new(SmaCrossStrategy::new("quick", 1, 3, Qty::new(dec!(3))))
+}
+
+fn quick_trailing() -> Box<dyn Strategy> {
+    Box::new(TrailingStopStrategy::new(quick(), Some(dec!(1)), None))
+}
+
+fn decisions(said: &[String]) -> Vec<&String> {
+    said.iter().filter(|s| s.contains(" close ")).collect()
+}
+
+async fn trades_by_the_hour(tag: &str, strategy: fn() -> Box<dyn Strategy>) {
+    let (minutes, hours) = hourly_days(3);
+    let last = hours.len() - 1;
+    // `run` starts to trade after the first five, with nothing in the account.
+    let want = backtest(strategy(), &hours[if tag == "three" { 5 } else { 0 }..]);
+    let want: Vec<_> = want
+        .into_iter()
+        .filter(|t| t.0 > hours[4].open_ts_ns)
+        .collect();
+    assert!(want.len() > 3, "{want:?}");
+    let db = Db::new(&format!("hours-{tag}"));
+    let said = by_hour(&minutes)
+        .run(&db, strategy(), soon(&hours, 4), soon(&hours, last))
+        .await;
+    assert_eq!(trades(&db.fills(), &hours), want, "{tag} {said:#?}");
+    let decided = decisions(&said);
+    assert_eq!(decided.len(), last - 4, "{said:#?}");
+    // The last bar of a day is half an hour, and named by its start.
+    assert!(decided[1].starts_with("2026-06-01 19:30 UTC"), "{said:#?}");
+    assert!(said[0].contains("AAPL, hourly bars"), "{said:#?}");
+    let first = "The first bar to trade on ends at 2026-06-01 19:30 UTC";
+    assert!(said[0].contains(first), "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hourly_bars_trade_as_in_the_backtest() {
+    trades_by_the_hour("quick", quick).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hourly_bars_with_an_exit_after_some_bars_trade_as_in_the_backtest() {
+    trades_by_the_hour("three", three_bars).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn five_minute_bars_trade_as_in_the_backtest() {
+    let minutes = swinging(minutes(AAPL, 0, 1), 5, 0);
+    let bars = TimeFrame::M5.build(minutes.clone(), KNOWN).unwrap();
+    let mut session = by_hour(&minutes);
+    session.frame = Some(TimeFrame::M5);
+    let want = backtest(quick(), &bars[2..]);
+    assert!(want.len() > 8, "{want:?}");
+    let db = Db::new("five");
+    let from = bars[2].close_ts_ns + 10 * SECOND_NS;
+    session.run(&db, quick(), from, soon(&bars, 77)).await;
+    assert_eq!(trades(&db.fills(), &bars), want);
+}
+
+async fn trades_by_the_week(tag: &str, strategy: fn() -> Box<dyn Strategy>) {
+    // Without a Friday and, two weeks later, a Monday.
+    let mut days = weekly_days(65);
+    for day in ["2026-04-03", "2026-04-13"] {
+        let holiday = at(&format!("{day}T13:30:00Z"));
+        let before = days.len();
+        days.retain(|b| b.open_ts_ns != holiday);
+        assert_eq!(days.len(), before - 1);
+    }
+    let weeks = weeks(&days);
+    assert_eq!(weeks.len(), 13);
+    let want = backtest(strategy(), &weeks[3..]);
+    assert!(want.len() > 2, "{want:?}");
+    let db = Db::new(&format!("weeks-{tag}"));
+    // It sees the first weeks before it starts, and trades none of them.
+    let mut session = by_week(&days);
+    session.bars.retain(|b| b.open_ts_ns >= weeks[3].open_ts_ns);
+    session.daily = session.bars.clone();
+    let said = session
+        .run(&db, strategy(), after(&weeks, 3), after(&weeks, 12))
+        .await;
+    assert_eq!(trades(&db.fills(), &weeks), want, "{tag} {said:#?}");
+    let decided = decisions(&said);
+    assert_eq!(decided.len(), 9, "{said:#?}");
+    // The week of Good Friday is over on Saturday.
+    let first = decided[0];
+    assert!(
+        first.starts_with("week to 2026-04-02 AUTO:AAPL close"),
+        "{first}"
+    );
+    let late = |s: &&String| s.contains("no closing price for");
+    let late = said.iter().find(late).unwrap();
+    assert!(late.contains("on 2026-04-03 yet"), "{late}");
+    assert!(late.contains("on Saturday at 12:00 UTC"), "{late}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn weekly_bars_trade_as_in_the_backtest() {
+    trades_by_the_week("quick", quick).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn weekly_bars_with_a_trailing_stop_trade_as_in_the_backtest() {
+    trades_by_the_week("trail", quick_trailing).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_decided_on_friday_waits_for_monday() {
+    let days = weekly_days(60);
+    let weeks = weeks(&days);
+    let want = backtest(quick(), &weeks);
+    let bought = weeks
+        .iter()
+        .position(|w| w.open_ts_ns == want[0].0)
+        .unwrap();
+    // Until Sunday the venue shows the last price of Friday, with a time after the close.
+    let db = Db::new("friday");
+    let sunday = weeks[bought].open_ts_ns - 12 * HOUR_NS;
+    let session = by_week(&days);
+    let said = session.run(&db, quick(), after(&weeks, 2), sunday).await;
+    assert!(
+        said.iter().any(|s| s.contains("BUY 3 at market")),
+        "{said:#?}"
+    );
+    assert!(db.fills().is_empty(), "{:?}", db.fills());
+    // The next start finds the order, and Monday's first price fills it.
+    let to = weeks[bought].open_ts_ns + HOUR_NS;
+    session.run(&db, quick(), sunday, to).await;
+    assert_eq!(trades(&db.fills(), &weeks), want[..1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_hour_waits_for_its_last_minute() {
+    let (minutes, hours) = hourly_days(2);
+    let end = |n: usize| hours[n].close_ts_ns + 1;
+    // The last minute of one hour comes ten minutes late, as with delayed prices.
+    let mut session = by_hour(&minutes);
+    let last = end(5) - MINUTE_NS;
+    session.late = Some((last, 10 * MINUTE_NS));
+    // All after it are later still in such a feed.
+    session.bars.retain(|b| b.open_ts_ns <= last);
+    let db = Db::new("late-minute");
+    let said = session
+        .run(&db, sma(), soon(&hours, 4), end(5) + 9 * MINUTE_NS)
+        .await;
+    assert!(decisions(&said).is_empty(), "{said:#?}");
+    let said = session
+        .run(&db, sma(), soon(&hours, 4), end(5) + 12 * MINUTE_NS)
+        .await;
+    let close = hours[5].close.as_decimal().normalize();
+    let decided = decisions(&said);
+    assert_eq!(decided.len(), 1, "{said:#?}");
+    assert!(decided[0].contains(&format!("close {close}:")), "{said:#?}");
+
+    // Nothing traded in the last minute. The next trade settles it.
+    let thin: Vec<Bar> = minutes
+        .iter()
+        .filter(|b| b.open_ts_ns != last)
+        .cloned()
+        .collect();
+    let hours = TimeFrame::H1.build(thin.clone(), KNOWN).unwrap();
+    let db = Db::new("thin-minute");
+    let end = hours[5].close_ts_ns + 3 * MINUTE_NS;
+    let said = by_hour(&thin).run(&db, sma(), soon(&hours, 4), end).await;
+    let close = hours[5].close.as_decimal().normalize();
+    let decided = decisions(&said);
+    assert_eq!(decided.len(), 1, "{said:#?}");
+    assert!(decided[0].contains(&format!("close {close}:")), "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hours_wait_for_the_symbol_the_rules_look_at() {
+    let (minutes, hours) = hourly_days(3);
+    let other = super::frames::minutes("NVDA", 3, 3);
+    let looked_at = TimeFrame::H1.build(other.clone(), KNOWN).unwrap();
+    let want = backtest(follows("NVDA", &looked_at), &hours[5..]);
+    assert!(want.len() > 3, "{want:?}");
+    let mut session = by_hour(&minutes);
+    session.references = other;
+    let open = sessions()[4].open_ts_ns;
+    session.hours = Some((open, open + 13 * HOUR_NS / 2));
+    // The last minute of an hour comes late for one that decides something.
+    let first = hours
+        .iter()
+        .position(|h| h.open_ts_ns == want[0].0)
+        .unwrap();
+    session.late = Some((hours[first].open_ts_ns - MINUTE_NS, 20 * SECOND_NS));
+    let db = Db::new("hours-looked-at");
+    let said = session
+        .run(&db, follows("NVDA", &[]), soon(&hours, 4), soon(&hours, 20))
+        .await;
+    let when = |all: &[Trade]| -> Vec<_> { all.iter().map(|t| (t.0, t.1)).collect() };
+    assert_eq!(when(&trades(&db.fills(), &hours)), when(&want), "{said:#?}");
+}
+
+/// A split in the middle of a week: the strategy starts again on prices of the new shares.
+#[tokio::test(start_paused = true)]
+async fn a_split_inside_a_week_costs_no_decision() {
+    let days = weekly_days(65);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let other = swinging(walk("NVDA", 6, opens, 13 * HOUR_NS / 2), 5, 3);
+    let (own, looked_at) = (weeks(&days), weeks(&other));
+    let want = backtest(follows("NVDA", &looked_at), &own[7..]);
+    assert!(want.len() > 1, "{want:?}");
+    let wednesday = days
+        .iter()
+        .position(|d| d.open_ts_ns == own[8].open_ts_ns)
+        .unwrap()
+        + 2;
+    let mut session = by_week(&days);
+    session.references = other;
+    session.split = Some(Split {
+        instrument: inst("NVDA"),
+        ex_ns: days[wednesday].open_ts_ns,
+        ratio: SplitRatio::try_new(dec!(10), dec!(1)),
+    });
+    let db = Db::new("weeks-split");
+    let (from, to) = (after(&own, 6), after(&own, 12));
+    let said = session.run(&db, follows("NVDA", &[]), from, to).await;
+    let ended_ns = go_on(&mut session, &said, from);
+    let said = session.run(&db, follows("NVDA", &[]), ended_ns, to).await;
+    assert_eq!(trades(&db.fills(), &own), want, "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_basket_of_weeks_is_brought_to_its_weights() {
+    let days = weekly_days(60);
+    let mut both = days.clone();
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    both.extend(walk("MSFT", 21, opens, 13 * HOUR_NS / 2));
+    let own = weeks(&days);
+    let mut session = by_week(&both);
+    session.basket = true;
+    let db = Db::new("weeks-basket");
+    let said = session
+        .run(&db, basket(), after(&own, 5), after(&own, 8))
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 2, "{said:#?}");
+    // Decided at the end of the first week that it saw, and filled at the next open.
+    let monday = own[7].open_ts_ns;
+    assert!(
+        fills
+            .iter()
+            .all(|f| (monday..monday + HOUR_NS).contains(&f.ts_ns))
+    );
+    assert!(said[0].contains("at the end of the next week"), "{said:#?}");
+}
+
+#[test]
+fn the_newest_week_ends_on_friday_and_that_of_a_coin_on_sunday() {
+    let us = Session::from_daily(
+        &inst(AAPL),
+        &History {
+            bars: sessions(),
+            ..History::default()
+        },
+    )
+    .unwrap();
+    let newest = |session: &Session, symbol: &str, now: &str| {
+        let (open, end) = session
+            .newest(&inst(symbol), TimeFrame::W1, at(now))
+            .unwrap();
+        let text = |ns| {
+            DateTime::from_timestamp_nanos(ns)
+                .format("%m-%d %H:%M")
+                .to_string()
+        };
+        (text(open), text(end))
+    };
+    let week = |a: &str, b: &str| (a.to_string(), b.to_string());
+    let before = week("06-01 13:30", "06-05 20:00");
+    assert_eq!(newest(&us, AAPL, "2026-06-05T20:00:00Z"), before);
+    assert_eq!(newest(&us, AAPL, "2026-06-12T19:59:00Z"), before);
+    assert_eq!(
+        newest(&us, AAPL, "2026-06-05T19:59:00Z"),
+        week("05-25 13:30", "05-29 20:00")
+    );
+    let coin = newest(&Session::ALWAYS, "BTC-USD", "2026-06-08T00:00:00Z");
+    assert_eq!(coin, week("06-01 00:00", "06-08 00:00"));
+}

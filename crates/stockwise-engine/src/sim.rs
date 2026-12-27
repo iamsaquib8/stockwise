@@ -352,6 +352,15 @@ impl SimBroker {
         Ok(())
     }
 
+    /// Pay what went ex inside `event`, once its opening orders are filled.
+    fn pay_dividends_within(&mut self, event: &MarketEvent) -> Result<(), EngineError> {
+        for dividend in self.dividends.take_within(event) {
+            let paid = pay(&mut self.ledger, &dividend, dividend.ex_ns)?;
+            self.dividend_payments.extend(paid);
+        }
+        Ok(())
+    }
+
     /// Cash, positions and fills.
     #[must_use]
     pub const fn ledger(&self) -> &PortfolioLedger {
@@ -500,22 +509,24 @@ impl SimBroker {
     }
 
     /// Close the begun bars that end with `event`, if it is one of them.
-    fn close_begun(&mut self, event: &MarketEvent) {
+    fn close_begun(&mut self, event: &MarketEvent) -> Result<(), EngineError> {
         let ends = |s: &Shown| s.event.ts_ns() == event.ts_ns();
         if !self
             .begun
             .iter()
             .any(|s| ends(s) && s.event.instrument() == event.instrument())
         {
-            return;
+            return Ok(());
         }
         let (closing, begun) = std::mem::take(&mut self.begun).into_iter().partition(ends);
         self.begun = begun;
         for mut shown in closing {
+            self.pay_dividends_within(&shown.event)?;
             self.close(&mut shown);
             self.untold.append(&mut shown.executions);
             self.closed.push(shown.event.instrument().clone());
         }
+        Ok(())
     }
 
     /// Place, cancel or amend an order decided on the event last given to [`Self::on_market`].
@@ -1510,7 +1521,7 @@ impl Broker for SimBroker {
         event: &MarketEvent,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        self.close_begun(event);
+        self.close_begun(event)?;
         let closed = self.closed.iter().position(|i| i == event.instrument());
         if let Some(n) = closed {
             // The strategy hears of all the fills before it sees the first of these bars.
@@ -1519,6 +1530,7 @@ impl Broker for SimBroker {
             return Ok(std::mem::take(&mut self.untold));
         }
         self.pay_dividends(event, now_ns)?;
+        self.pay_dividends_within(event)?;
         Ok(Self::on_market(self, event, now_ns))
     }
 

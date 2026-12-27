@@ -3,6 +3,7 @@
 pub mod brokers;
 mod currency;
 pub mod feeds;
+pub mod frames;
 pub mod history;
 pub mod http;
 pub mod instruments;
@@ -27,6 +28,7 @@ pub use feeds::{
     MIN_POLL_INTERVAL, Source, SymbolState, SymbolStatus, YahooFeed, ensure_bookable,
     ensure_supported, quote_currency_known, route_venue, venue_label,
 };
+pub use frames::TimeFrame;
 pub use http::{USER_AGENT, build_http_client, sha256_hex};
 pub use secrets::{
     MemoryKeyring, OsKeyring, PLACEHOLDER_PREFIX, SERVICE, Secret, SecretBackend, SecretError,

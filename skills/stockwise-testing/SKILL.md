@@ -44,7 +44,11 @@ stockwise backtest sma-cross breakout --symbols AAPL --cpcv
 - Built-in strategies: `sma-cross`, `rsi-reversion`, `breakout`. A TOML strategy
   file path works too.
 - `--from` and `--to` (`YYYY-MM-DD`) pick the range; bars the vault lacks are
-  downloaded first. `--resolution` is `1d` or `1m`.
+  downloaded first.
+- `--resolution` is `1m`, `5m`, `15m`, `30m`, `1h`, `1d` (default) or `1w`. Hours
+  begin with the exchange's session, and weeks end with their last trading day.
+  Free sources keep about a month of minutes, from which `5m` to `1h` are built. If
+  that is too little, the test is refused: say so, and offer `1d`.
 - `--report FILE` also writes an HTML report. `--size` sets the size of each buy.
 - A buy gets what the free cash pays for, charges included; the rest is refused as
   "not enough cash". If that happened often, say so: the test traded less than

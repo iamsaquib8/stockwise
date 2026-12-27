@@ -156,8 +156,8 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
 stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 ```
 
-`run` paper-trades a strategy on the same finished bars that `backtest` uses (`--resolution 1d` or
-`1m`) and fills on live quotes.
+`run` paper-trades a strategy on the same finished bars that `backtest` uses, of any
+[bar size](backtesting.md#bar-sizes), and fills on live quotes.
 
 - It says at once how many symbols it loads. A terminal then shows the place of each symbol. Without a
   terminal, a load that takes longer than a few seconds prints a line now and then. All of this goes to
@@ -169,6 +169,13 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
 - It decides when a bar ends, so a daily run must be on at the market's close, or be started
   [once a day](#once-a-day).
+- **Bars of 5 minutes to an hour** are over once their last minute is there, or a later one. When neither
+  comes, for example because nothing trades, `run` waits half an hour. Yahoo gives some exchanges 15 to 20 minutes
+  late, London and Sydney among them, so the decision comes that much later than in a backtest.
+- **A weekly run** must be on when Friday's closing price comes, soon after the close, and its orders fill at the
+  next open. When Friday is a holiday, the week counts as over on Saturday at 12:00 UTC, so leave `run` on until
+  then.
+- **It does not start** when the free source has fewer bars of that size than the strategy needs.
 
 ### Once a day
 
@@ -298,6 +305,8 @@ the paper account.
 - **Splits** are no difference: trades from before one are shown in new shares, and a note names it. A strategy
   that buys a fixed number of shares buys old ones in the backtest too until that day. If the price source
   cannot be asked, a note says that a split would show as a difference.
+- **Every [bar size](backtesting.md#bar-sizes)** of `run` can be compared. `--resolution` picks one when you ran the
+  strategy on several.
 - **Several currencies** give one result each, because each has its own cash. Symbols of one currency share its
   cash and pay their own charges, such as AAPL and BTC-USD.
 
