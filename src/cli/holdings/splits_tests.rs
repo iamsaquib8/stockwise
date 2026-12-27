@@ -446,3 +446,58 @@ async fn many_shares_are_asked_for_a_few_at_a_time() {
         "{said:?}"
     );
 }
+
+/// `order rename` changes the symbol in the saved file. Number, cost and date stay those of the broker's file, so the
+/// split counts once, whether the share was shown under its old symbol before that or not.
+#[tokio::test]
+async fn a_share_with_a_new_symbol_gets_its_split_once() {
+    // 10 shares at 1500 are 20 at 750, and the 4 at 100 that were there under the new symbol are 8 at 50.
+    let want = [(dec!(20), dec!(750)), (dec!(8), dec!(50))];
+    let cfg = WorkspaceConfig::default();
+    for shown_before in [true, false] {
+        let folder = Folder::new(&format!("splits-renamed-{shown_before}"));
+        let shares = [
+            ("OLD.NS", dec!(10), dec!(1500)),
+            ("NEW.NS", dec!(4), dec!(100)),
+        ];
+        save(&folder, Broker::Groww, Some("2026-12-01"), &shares);
+        if shown_before {
+            let both = [
+                ("OLD.NS", "2026-12-10", dec!(2), dec!(1)),
+                ("NEW.NS", "2026-12-10", dec!(2), dec!(1)),
+            ];
+            let (lots, _) = see(&folder, &cfg, &Feed::with(&both), NOW).await;
+            assert_eq!(lots, want);
+        }
+        super::super::rename(&folder.saved(), &id("OLD.NS"), &id("NEW.NS")).unwrap();
+        // Yahoo now has the whole history, with the split, under the new symbol only.
+        let feed = Feed::with(&[("NEW.NS", "2026-12-10", dec!(2), dec!(1))]);
+        for _ in 0..2 {
+            let (lots, said) = see(&folder, &cfg, &feed, NOW).await;
+            assert_eq!(lots, want, "shown before: {shown_before}");
+            assert_eq!(said.len(), 2, "{said:?}");
+            assert!(said.iter().all(|s| s.starts_with("NEW.NS: ")), "{said:?}");
+        }
+        assert!(!feed.asked.lock().unwrap().contains(&"OLD.NS".to_string()));
+        let saved = load(&folder.saved(), Broker::Groww).unwrap().unwrap();
+        let saved: Vec<_> = saved
+            .holdings
+            .iter()
+            .map(|h| (h.symbol.as_str(), h.quantity, h.average_price))
+            .collect();
+        let file = [
+            ("NEW.NS", dec!(10), dec!(1500)),
+            ("NEW.NS", dec!(4), dec!(100)),
+        ];
+        assert_eq!(saved, file);
+        // The file of the broker from after the split has the new number, and is not corrected.
+        save(
+            &folder,
+            Broker::Groww,
+            Some("2026-12-20"),
+            &[("NEW.NS", dec!(28), dec!(550))],
+        );
+        let (lots, said) = see(&folder, &cfg, &feed, NOW).await;
+        assert_eq!((lots, said), (vec![(dec!(28), dec!(550))], vec![]));
+    }
+}
