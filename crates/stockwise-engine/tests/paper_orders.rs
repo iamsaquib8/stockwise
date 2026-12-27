@@ -1134,3 +1134,52 @@ fn a_changed_order_keeps_the_charges_it_was_placed_with() {
     // 9,500: brokerage and STT 9.50 each, exchange 0.28215, SEBI 0.0095, GST, stamp duty 1.425.
     assert_eq!(fill.fee, Money::new(dec!(22.48), inr));
 }
+
+/// BSE takes less from 1 January 2027 on. The day on which an order is placed counts, also for one program that is
+/// on over New Year, and one that waits then keeps what it was placed with.
+#[test]
+fn an_order_pays_the_exchange_charge_of_the_day_it_is_placed_on() {
+    let db = TempDb::new("new-year");
+    let (sbin, inr) = (inst("SBIN.BO"), Currency::INR);
+    let mut paper = db.open();
+    paper.deposit(Money::new(dec!(100000), inr)).unwrap();
+    // As a program makes them once, when it starts.
+    let costs = CostModel {
+        slippage_bps: Decimal::ZERO,
+        ..PriceList::Zerodha.for_instrument(&sbin)
+    };
+    // 10:00 in India on 31 December 2026, a Thursday.
+    let thursday = 1_798_691_400 * 1_000_000_000_i64;
+    let mut place = |id: &str, limit_at: Decimal, at_ns: i64| {
+        let buy = order("SBIN.BO", id, Buy, dec!(10), limit(limit_at), Gtc);
+        let sent = paper.submit_for_next_price(
+            &buy,
+            px(dec!(1000)),
+            inr,
+            &costs,
+            &risk(),
+            &BTreeMap::from([(sbin.clone(), px(dec!(1000)))]),
+            at_ns,
+        );
+        assert!(
+            matches!(sent, Ok(ExecutionEvent::Accepted { .. })),
+            "{sent:?}"
+        );
+    };
+    place("waits", dec!(900), thursday);
+    place("new", dec!(900), thursday + DAY_NS);
+    let monday = thursday + 4 * DAY_NS;
+    let reached = tick("SBIN.BO", monday, dec!(900));
+    let mut paper = db.open();
+    let events = paper
+        .on_market(&reached, &risk(), &BTreeMap::new(), monday)
+        .unwrap();
+    let paid: Vec<_> = (events.iter())
+        .map(|event| match event {
+            ExecutionEvent::Filled(fill) => (fill.client_order_id.as_str(), fill.fee.amount),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    // 9,000: STT 9, stamp duty 1.35, SEBI 0.009, exchange 0.3375 or 0.27, and 18% GST on the last two.
+    assert_eq!(paid, [("waits", dec!(10.76)), ("new", dec!(10.68))]);
+}

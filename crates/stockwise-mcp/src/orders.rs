@@ -284,7 +284,7 @@ async fn send(
         })
     })?;
     let reference_price = tick.last;
-    let mut cost_model = order.cost_model.clone();
+    let mut cost_model = order.cost_model.at(now_ns);
     if let (None, Some(router)) = (order.limit, &ctx.router) {
         match waiting::order_size(router, id, now_ns).await {
             Ok(size) => cost_model.size = Some(size),
