@@ -425,7 +425,7 @@ pub enum Command {
         #[arg(long, requires = "report")]
         force: bool,
         /// Use an exchange's official daily files (Indian shares), adjusted for splits
-        /// and bonuses on NSE. Default: the keyless feed for the symbol.
+        /// and bonuses. Default: the keyless feed for the symbol.
         #[arg(long, value_enum)]
         source: Option<bhavcopy::Source>,
         /// Test on the prices you loaded with `vault import`. Downloaded ones are not used.
