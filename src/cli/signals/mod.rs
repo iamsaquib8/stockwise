@@ -4,7 +4,9 @@
 mod list;
 mod log;
 mod output;
+mod past;
 mod prices;
+mod scored;
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
@@ -23,7 +25,7 @@ use std::path::PathBuf;
 use std::slice::from_ref;
 use stockwise_engine::benchmark::market_index;
 use stockwise_engine::{
-    Answer, DEFAULT_ORDER_QTY, PriceList, Saved, ShareSignal, SignalLog, StrategyKind,
+    Answer, DEFAULT_ORDER_QTY, LogEntry, PriceList, Saved, ShareSignal, SignalLog, StrategyKind,
     TomlStrategySpec, resolve_strategy_spec, test_share,
 };
 use stockwise_types::{Bar, InstrumentId, Qty};
@@ -53,6 +55,14 @@ pub enum SignalCommand {
         /// Also the checks that said HOLD or OUT, not only ENTER and EXIT.
         #[arg(long)]
         all: bool,
+    },
+    /// Show how the saved signals turned out after 20 trading days, against ordinary days of the same
+    /// shares.
+    #[command(after_help = "Example: stockwise signal score --strategy sma-cross")]
+    Score {
+        /// Only this rule with the settings it has now: a built-in name or a `.toml` rule file.
+        #[arg(long)]
+        strategy: Option<String>,
     },
 }
 
@@ -143,19 +153,34 @@ pub(crate) async fn run(
         } => {
             let choose = symbols::chooser(format);
             let wanted = wanted(symbols, strategy.as_deref(), *all, choose)?;
-            let path = log_path();
-            let saved = SignalLog::open_existing(&path).and_then(|log| match log {
-                Some(log) => log.entries(),
-                None => Ok(Vec::new()),
-            });
-            let saved = saved
-                .with_context(|| format!("failed to read the signal log at {}", path.display()))?;
-            list::emit(&saved, &wanted, format)
+            list::emit(&saved()?, &wanted, format)
+        }
+        SignalCommand::Score { strategy } => {
+            let wanted = wanted(&[], strategy.as_deref(), true, None)?;
+            let saved = saved()?;
+            let vault = Vault::open(&paper::vault_dir())?;
+            let feed = KeylessRouter::new()?;
+            let scores =
+                scored::scores(&feed, &vault, &saved, &wanted, cfg.charges, now_ns()).await;
+            if let Some(warning) = scored::not_updated_text(&scores.not_updated) {
+                eprintln!("warning: {warning}");
+            }
+            scored::emit(&scores, &saved, &wanted, format)
         }
     }
 }
 
-/// Which saved signals `signal list` shows.
+/// The saved signals, newest first.
+fn saved() -> Result<Vec<LogEntry>> {
+    let path = log_path();
+    let read = || match SignalLog::open_existing(&path)? {
+        Some(log) => log.entries(),
+        None => Ok(Vec::new()),
+    };
+    read().with_context(|| format!("failed to read the signal log at {}", path.display()))
+}
+
+/// Which saved signals to show.
 fn wanted(
     symbols: &[String],
     strategy: Option<&str>,

@@ -18,7 +18,7 @@ use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{Note, Reporter, load_with_lead, saved_dividends, warmup_lead_ns};
 use stockwise_venues::{MarketFeed, VenueError, route_venue};
 
-const KIND: SegmentKind = SegmentKind::Bars1d;
+pub(super) const KIND: SegmentKind = SegmentKind::Bars1d;
 /// When the newest price of a market is older than this many days, none of its shares has an answer.
 const OLDEST_DAYS: i64 = 5;
 /// How long after its close a session counts as finished. Free Indian prices are about 15 minutes late,
@@ -57,10 +57,10 @@ pub(super) struct ForSignal {
 }
 
 #[derive(Default)]
-struct Noted {
+pub(super) struct Noted {
     /// Why the prices could not be updated, in plain words.
-    stale: Option<String>,
-    unofficial: Option<Bar>,
+    pub stale: Option<String>,
+    pub unofficial: Option<Bar>,
 }
 
 impl ForSignal {
@@ -76,7 +76,7 @@ impl ForSignal {
         self.counted && matches!(note, Note::Downloading { .. } | Note::Finished)
     }
 
-    fn into_noted(self) -> Noted {
+    pub(super) fn into_noted(self) -> Noted {
         self.noted.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -126,7 +126,7 @@ fn http_status(raw: &str) -> Option<u16> {
 }
 
 /// Whether the session of `bar` is over and its close can be used. Coins have no closing auction.
-fn is_finished(bar: &Bar, now_ns: i64) -> bool {
+pub(super) fn is_finished(bar: &Bar, now_ns: i64) -> bool {
     let wait_ns = if bar.instrument.is_crypto_pair() {
         0
     } else {

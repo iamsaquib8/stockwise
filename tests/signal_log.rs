@@ -121,7 +121,7 @@ fn no_command_changes_or_deletes_a_signal() {
         .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(names, ["check", "list", "help"]);
+    assert_eq!(names, ["check", "list", "score", "help"]);
 }
 
 #[test]

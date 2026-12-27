@@ -61,6 +61,30 @@ another record.
 
 Each answer is [saved when it is made](commands.md#saved-signals) and is never changed afterwards, not even when a price is corrected later.
 
+### How saved signals are scored
+
+`stockwise signal score` asks whether the days after ENTER were better than ordinary days of the same share.
+
+- **The clock starts at the first open after the signal was saved**, not at the price of the signal, which was gone by
+  then. It ends at the close of the 20th trading day. A check that was made late starts late.
+- **Trading days are those of the index.** So 20 days also pass for a share that was suspended. When it did not trade on
+  the last day, its next price ends the period: nobody could sell before. Shares without an index use their own days.
+- **Splits and dividends.** Both prices are from today's history, which is adjusted for splits, so a split in between
+  changes nothing. A dividend counts when the share was held over the close before the ex-date. The saved price of a
+  signal is only shown, never used.
+- **Ordinary days** are all days since the first check of the share on which no ENTER began, each followed for 20 trading days in the
+  same way. They need no check of their own, because they are about the share and not about the rule. Each
+  share weighs as much as it has ENTER signals. So a share that always rises does not make a rule look good.
+- **The verdict** compares ENTER with ordinary days, both against the index. The difference has to be more than what
+  buying and selling costs, with the charges and the account of `signal check`. The table itself is before costs.
+- **It can still be luck.** 30 signals are not many. Signals of the same weeks overlap and share the same news, so the count
+  proves less than it seems to. That is also why they have to come from at least 10 different days.
+- **It is not the result of your rule.** The rule sells when its own exit says so, and not after 20 days. For that result
+  see the record of `signal check` and the [backtest](backtesting.md).
+- **One signal counts once**, also when its order waited for days because too little was traded.
+- A signal waits until the official close of its last day is out, so that a finished score does not move. A price that
+  the source corrects later can still change it.
+
 ## Money
 
 Prices, quantities, cash and fees use exact decimals. Indicators, chart positions and ratios use

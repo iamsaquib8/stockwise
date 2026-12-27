@@ -21,7 +21,7 @@ pub(super) struct Wanted {
 }
 
 impl Wanted {
-    fn fits(&self, entry: &LogEntry) -> bool {
+    pub(super) fn fits(&self, entry: &LogEntry) -> bool {
         (self.ids.is_empty() || self.ids.contains(&entry.instrument))
             && (self.settings_hash.as_ref()).is_none_or(|hash| *hash == entry.settings_hash)
     }
@@ -83,6 +83,15 @@ impl<'a> Rules<'a> {
         )
     }
 
+    /// The name and the settings of the rule of `entry`.
+    pub(super) fn title(&self, entry: &LogEntry) -> String {
+        let rule = self
+            .0
+            .iter()
+            .find(|(hash, ..)| *hash == entry.settings_hash);
+        rule.map_or_else(String::new, |(_, label, text)| format!("{label} {text}"))
+    }
+
     fn label(&self, entry: &LogEntry) -> &str {
         let rule = self
             .0
@@ -92,22 +101,32 @@ impl<'a> Rules<'a> {
     }
 }
 
-pub(super) fn human(saved: &[LogEntry], wanted: &Wanted) -> String {
+/// What to say when none of `saved` is `wanted`.
+pub(super) fn nothing(saved: &[LogEntry], wanted: &Wanted) -> Option<String> {
     if saved.is_empty() {
-        return "No signals are saved yet. This makes and saves the first one:\n\n  \
-                stockwise signal check sma-cross --symbols AAPL\n"
-            .into();
+        return Some(
+            "No signals are saved yet. This makes and saves the first one:\n\n  \
+             stockwise signal check sma-cross --symbols AAPL\n"
+                .into(),
+        );
     }
-    let (shown, left) = wanted.of(saved);
-    if shown.is_empty() && left == 0 {
+    if !saved.iter().any(|entry| wanted.fits(entry)) {
         let mut text = "No saved signal fits.".to_string();
         if wanted.settings_hash.is_some() {
             text.push_str(
                 " A rule with a changed setting is another rule: without `--strategy` you see all of them.",
             );
         }
-        return wrapped("", &text);
+        return Some(wrapped("", &text));
     }
+    None
+}
+
+pub(super) fn human(saved: &[LogEntry], wanted: &Wanted) -> String {
+    if let Some(text) = nothing(saved, wanted) {
+        return text;
+    }
+    let (shown, left) = wanted.of(saved);
     let mut out = String::new();
     if shown.is_empty() {
         out.push_str("No ENTER or EXIT is saved.\n");
