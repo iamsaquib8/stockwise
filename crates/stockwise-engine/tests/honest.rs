@@ -64,7 +64,8 @@ fn config(cost_model: CostModel) -> ReplayConfig {
 
 fn replay(spec: &TomlStrategySpec, events: &[MarketEvent]) -> ReplayResult {
     let cfg = config(CostModel::in_delivery());
-    run_replay(spec.clone().build().unwrap().as_mut(), events, &cfg).unwrap()
+    let mut strategy = spec.clone().for_backtest().build().unwrap();
+    run_replay(strategy.as_mut(), events, &spec.config(&cfg).unwrap()).unwrap()
 }
 
 fn built_in(name: &str) -> TomlStrategySpec {
@@ -150,11 +151,30 @@ fn later_prices_never_change_earlier_trades() {
         .cloned()
         .collect();
 
-    let mut traded = 0;
+    // Indian shares cannot be sold short, so a strategy that does so gets the same prices under other names.
+    let elsewhere: Vec<MarketEvent> = events
+        .iter()
+        .map(|event| match event {
+            MarketEvent::Bar(bar) => MarketEvent::Bar(Bar {
+                instrument: format!("{}.DE", bar.instrument.symbol()).parse().unwrap(),
+                ..bar.clone()
+            }),
+            _ => unreachable!(),
+        })
+        .collect();
+
+    let (mut traded, mut sold_short) = (0, 0);
     for spec in specs {
         let spec = spec.with_symbols(&ids);
+        let events = if spec.short_terms().unwrap().is_some() {
+            sold_short += 1;
+            &elsewhere
+        } else {
+            &events
+        };
+        let past = &events[..CUT * symbols.len()];
         let short = replay(&spec.clone().with_references(index_past.clone()), past).fills;
-        let mut long = replay(&spec.clone().with_references(index.clone()), &events).fills;
+        let mut long = replay(&spec.clone().with_references(index.clone()), events).fills;
         if spec.name == "market_filter" {
             assert!(!short.is_empty(), "the filter let nothing through");
         }
@@ -162,6 +182,7 @@ fn later_prices_never_change_earlier_trades() {
         traded += usize::from(!short.is_empty());
         assert_eq!(short, long, "{} used later prices", spec.name);
     }
+    assert!(sold_short > 0, "no example sells short");
     assert!(
         traded >= 5,
         "only {traded} strategies traded before the cut"

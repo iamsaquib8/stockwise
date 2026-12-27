@@ -420,7 +420,18 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
   nothing else. An older one is refused, and so is one without a date if the saved shares have one.
 - **Typed `[[lots]]` stay.** If you typed the same shares before, both are counted. The import tells you
   which ones.
-- **Splits and bonus issues** after the date of the file are not applied. Download a new file.
+- **Splits and bonus issues** after the date of the file are applied when your holdings are shown: on the desk, in
+  `watch --portfolio`, `statusbar --portfolio` and `dashboard`. The number of shares and the average cost change, and
+  what you paid in all stays the same. A note says so. The ratios are Yahoo's, asked for once a day for each share.
+  - The saved file is not changed, so a newer import is never corrected a second time.
+  - The new number counts from the first price of the new shares.
+  - A broker can add bonus shares some days after that day. For a file from the first four days, StockWise changes
+    nothing and asks you to compare the number.
+  - Nothing is guessed. After a demerger or a split without a clear ratio, and for a file without a date, the
+    share is named and stays as it is. Import a new file then.
+  - Typed `[[lots]]` have no date either. For 90 days after a split a note names the share and the ratio, also when you have
+    changed the lot already.
+  - A fraction of a share stays visible. Your broker pays it out in cash, so its next file has fewer.
 - A row that cannot be read is named by its number, and then nothing is imported. A file in which a needed
   column is missing or there twice is refused too: neither Groww nor Zerodha documents its files, so StockWise
   reads only the names it knows. For Zerodha they come from public programs that read the same files, and nobody
@@ -617,7 +628,7 @@ newest first. It downloads nothing.
 - **What is saved:** the time, the trading day, the share, the answer and the day it dates from, the close, its currency,
   its source and whether it was official, the rule's name and settings with their fingerprint, and the version of
   StockWise.
-- **What is not saved:** NO ANSWER, because it is no signal, and a check with `--from`, because another period can change the answer. Days on which you made no check are not filled in later.
+- **What is not saved:** NO ANSWER, because it is no signal, and a check with `--from`, because another period can change the answer. Also not a signal from prices of the [second source](data.md#a-second-source-for-daily-us-prices). Days on which you made no check are not filled in later.
 - When the log cannot be written, the answers are still shown, with a warning on stderr. That day is then missing in your
   record, unless you check again before the next trading day ends. In JSON, `saved` is `null` and `not_saved` says why.
 
@@ -817,6 +828,9 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 
 For `openalgo`, `login` and `test` need the server's address in the settings file, and `test` reads
 more than the balances. See [OpenAlgo](brokers.md#openalgo).
+
+`massive` is not a broker but a [second source for daily US
+prices](data.md#a-second-source-for-daily-us-prices). It needs your own account and key there.
 
 ## mcp
 

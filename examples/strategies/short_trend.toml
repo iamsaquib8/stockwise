@@ -1,0 +1,12 @@
+# Sells short when the 20-day average falls below the 50-day average, and buys back when it rises above it
+# or when the price is 10% above its lowest close since the sale. For backtests only:
+#   stockwise backtest examples/strategies/short_trend.toml --symbols AAPL
+# borrow_rate is made up. Use the rate that your broker shows for the share.
+name = "short_trend"
+kind = "sma_cross"
+fast = 20
+slow = 50
+size = "25%"
+side = "short"
+borrow_rate = "3%"
+trailing_stop_pct = "10"

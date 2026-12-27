@@ -266,6 +266,7 @@ pub(crate) fn summarize(
     received: Decimal,
     held: Decimal,
     initial_cash: Money,
+    short: bool,
 ) -> DividendSummary {
     let return_pct = received
         .checked_div(initial_cash.amount)
@@ -276,9 +277,14 @@ pub(crate) fn summarize(
     let mut note = if !set.counted {
         "Not counted: they were switched off, so holding shares is understated.".to_string()
     } else if !received.is_zero() || !held.is_zero() {
+        let (what, amount) = if received < Decimal::ZERO {
+            ("paid to the lenders of the shares", received.abs())
+        } else {
+            ("received before tax", received)
+        };
         format!(
-            "{} received before tax, {return_pct:.2} points of the return. Buy and hold received {}.",
-            money(received),
+            "{} {what}, {return_pct:.2} points of the return. Buy and hold received {}.",
+            money(amount),
             money(held)
         )
     } else if set.dividends.is_empty() && !set.missing.is_empty() {
@@ -293,8 +299,10 @@ pub(crate) fn summarize(
             .map(|id| id.to_string().trim_start_matches("AUTO:").to_string())
             .collect();
         note.push_str(&format!(
-            " Dividends of {} are not available for all of these dates, so the returns can be understated.",
-            names.join(", ")
+            " Dividends of {} are not available for all of these dates, so the returns can be {}.",
+            names.join(", "),
+            // The owner gets them, and who sold short pays them.
+            if short { "overstated" } else { "understated" }
         ));
     }
     DividendSummary {

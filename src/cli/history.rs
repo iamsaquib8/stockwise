@@ -14,9 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use stockwise_types::{Bar, InstrumentId};
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault};
+use stockwise_venues::feeds::massive;
 use stockwise_venues::frames::Known;
 use stockwise_venues::history::{self, Note, Reporter, start_of};
-use stockwise_venues::{KeylessRouter, MarketFeed, OddBar, TimeFrame, VenueError};
+use stockwise_venues::{Instead, KeylessRouter, MarketFeed, OddBar, TimeFrame, VenueError};
 
 pub use history::Synced;
 pub(crate) use history::{DAY_NS, day_of, missing, now_ns, range_of, session_date};
@@ -234,12 +235,14 @@ pub(crate) fn say_odd(id: &InstrumentId, odd: &[OddBar]) {
 /// Words the notes on stderr.
 pub(super) struct Terminal;
 
-/// [`Terminal`] that keeps a last bar without an official close for the caller to report.
+/// [`Terminal`] that keeps a last bar without an official close, and another source than usual, for the
+/// caller to report.
 #[derive(Default)]
 struct ForReport {
     /// The refresh failed, and the saved bars have to do.
     stale: AtomicBool,
     unofficial: Mutex<Option<Bar>>,
+    instead: Mutex<Option<Instead>>,
     place: Option<Place>,
 }
 
@@ -248,6 +251,9 @@ impl Reporter for ForReport {
         match (note, &self.place) {
             (Note::Unofficial { bar }, _) => {
                 *self.unofficial.lock().unwrap_or_else(|e| e.into_inner()) = Some(bar.clone());
+            }
+            (Note::Instead { instead, .. }, _) => {
+                *self.instead.lock().unwrap_or_else(|e| e.into_inner()) = Some(instead.clone());
             }
             (
                 Note::Downloading {
@@ -306,6 +312,15 @@ impl Reporter for Terminal {
             }
             Note::Unofficial { bar } => eprintln!("note: {}", history::unofficial_text(bar)),
             Note::Odd { id, odd } => say_odd(id, odd),
+            Note::Instead { instead, .. } => eprintln!("note: {}", instead.text()),
+            Note::NotInstead { id, why } => {
+                clear_progress();
+                eprintln!("note: {}", history::not_instead_text(id, why));
+            }
+            Note::Waiting { id, wait } => {
+                clear_progress();
+                eprintln!("note: {}", history::waiting_text(id, wait));
+            }
         }
     }
 
@@ -341,18 +356,24 @@ pub(super) async fn load_frame(
     from: Option<i64>,
     to: Option<i64>,
     lead_ns: i64,
-) -> Result<(Vec<Bar>, Option<Bar>)> {
+) -> Result<Loaded> {
     ensure_frame(frame, id)?;
     let start = frame.base_from(vault, id, from, to)?;
     // Without a first day the strategy gets ready on the first bars there are.
     let lead_ns = if from.is_some() { lead_ns } else { 0 };
     let kind = frame.base();
-    let loaded = load_saved(place, source, feed, vault, id, kind, start, to, lead_ns).await?;
+    let mut loaded = load_saved(place, source, feed, vault, id, kind, start, to, lead_ns).await?;
     // Of exchange files only the saved ones come before the first day.
     let known = start.filter(|_| source.is_none());
-    let known = Known::of(frame, known.map(|from| from.saturating_sub(lead_ns)), to);
+    let mut known = Known::of(frame, known.map(|from| from.saturating_sub(lead_ns)), to);
+    if loaded.instead.is_some() {
+        // It has nothing older, so a first week can lack its first days.
+        let oldest = massive::oldest_ns(now_ns());
+        known.from = known.from.map(|from| from.max(oldest));
+    }
     let known = loaded.known(known);
-    Ok((build(frame, loaded.bars, known)?, loaded.unofficial))
+    loaded.bars = build(frame, loaded.bars, known)?;
+    Ok(loaded)
 }
 
 /// Refuse a size whose bars cannot be built for `id`.
@@ -395,6 +416,8 @@ pub(super) struct Loaded {
     pub(super) bars: Vec<Bar>,
     /// The last of them, when its official close is not published yet.
     pub(super) unofficial: Option<Bar>,
+    /// Set when all of them are from another source than usual, or built from bars that are.
+    pub(super) instead: Option<Instead>,
     /// Nobody could be asked for newer ones.
     stale: bool,
 }
@@ -433,6 +456,7 @@ pub(super) async fn load_saved(
         return Ok(Loaded {
             bars,
             unofficial: None,
+            instead: None,
             stale: true,
         });
     }
@@ -442,10 +466,11 @@ pub(super) async fn load_saved(
     };
     let range = (from, to);
     let bars = history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await?;
-    let unofficial = report.unofficial.into_inner();
+    let (unofficial, instead) = (report.unofficial.into_inner(), report.instead.into_inner());
     Ok(Loaded {
         bars,
         unofficial: unofficial.unwrap_or_else(|e| e.into_inner()),
+        instead: instead.unwrap_or_else(|e| e.into_inner()),
         stale: report.stale.into_inner(),
     })
 }

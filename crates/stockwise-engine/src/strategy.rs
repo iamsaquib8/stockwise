@@ -41,6 +41,10 @@ impl<'a> StrategyContext<'a> {
         self.last_prices.get(inst).copied()
     }
 
+    pub(crate) const fn prices(&self) -> &BTreeMap<InstrumentId, Price> {
+        self.last_prices
+    }
+
     /// Cash plus open positions at their last prices, in `currency`.
     pub fn equity(&self, currency: Currency) -> Result<Decimal, EngineError> {
         self.ledger.equity(currency, self.last_prices)
