@@ -151,6 +151,8 @@ struct Sizes {
     asked: Option<InstrumentId>,
     /// An order for this share was not sent for want of an answer.
     wanted: Option<InstrumentId>,
+    /// What the ticket was told then. It goes with the answer.
+    told: Option<String>,
     /// The answers are from this UTC day.
     day: i64,
 }
@@ -162,6 +164,7 @@ impl Sizes {
             task: JoinSet::new(),
             asked: None,
             wanted: None,
+            told: None,
             day: 0,
         }
     }
@@ -171,6 +174,10 @@ impl Sizes {
         let day = state.now_ns.div_euclid(86_400 * 1_000_000_000);
         if std::mem::replace(&mut self.day, day) != day {
             state.order_sizes.clear();
+            // An answer on its way is one for the days before.
+            self.task.abort_all();
+            self.task = JoinSet::new();
+            self.asked = None;
         }
         let mut changed = false;
         while let Some(done) = self.task.try_join_next() {
@@ -178,6 +185,13 @@ impl Sizes {
             if let Ok((id, size)) = done {
                 state.order_sizes.insert(id, size);
                 changed = true;
+                // Only its own words: anything else in there was said since, and still holds.
+                let told = self.told.take();
+                if let Some(ticket) = state.order_ticket.as_mut().filter(|_| told.is_some())
+                    && ticket.error == told
+                {
+                    ticket.error = None;
+                }
             }
         }
         if state.order_ticket.is_none() {
@@ -208,10 +222,12 @@ impl Sizes {
         (!state.order_sizes.contains_key(&id)).then(|| {
             // Also while the symbol is still being typed.
             self.wanted = Some(id.clone());
-            format!(
+            let why = format!(
                 "No order placed: still reading how much of {} is traded. Try again in a moment.",
                 id.symbol()
-            )
+            );
+            self.told = Some(why.clone());
+            why
         })
     }
 }
@@ -495,6 +511,11 @@ impl WaitingOrders {
             self.held |= limits.exits_only;
             let shown = waiting::show_missed(paper, missed, limits, state.now_ns);
             changed |= report_waiting(state, paper, shown);
+            // An order of `run` that got its price is told by no event.
+            if state.waiting_orders.iter().any(|o| o.by_volume.is_some()) {
+                let _ = sync_paper_state(state, paper);
+                changed = true;
+            }
             if let Some(note) = paper.take_size_notes().pop() {
                 state.status_line = note;
                 changed = true;
@@ -1201,6 +1222,48 @@ mod tests {
             "{}",
             state.status_line
         );
+    }
+
+    /// The wait for an answer leaves the ticket with that answer, and an old one does not count on the next day.
+    #[tokio::test]
+    async fn an_answer_about_the_size_ends_its_own_message_and_only_on_its_day() {
+        let (mut state, _) = quoted("SAP.DE", &["EUR"]);
+        let id: InstrumentId = "SAP.DE".parse().unwrap();
+        let mut sizes = Sizes::new(Arc::new(KeylessRouter::new().unwrap()));
+        state.open_order_ticket();
+        // No question of its own: the limit is filled in.
+        assert!(!sizes.pump(&mut state));
+        let answer = |sizes: &mut Sizes| {
+            let id = id.clone();
+            sizes.asked = Some(id.clone());
+            sizes
+                .task
+                .spawn(async move { (id, Err("no answer".to_string())) });
+        };
+        let error = |state: &DeskState| state.order_ticket.as_ref().unwrap().error.clone();
+        for other in [false, true] {
+            state.order_sizes.clear();
+            let why = sizes.refuses(&state, "SAP.DE").unwrap();
+            let shown = if other {
+                "Rejected: too large".into()
+            } else {
+                why
+            };
+            set_ticket_error(&mut state, shown.clone());
+            answer(&mut sizes);
+            while !state.order_sizes.contains_key(&id) {
+                tokio::task::yield_now().await;
+                sizes.pump(&mut state);
+            }
+            assert_eq!(error(&state), other.then_some(shown));
+        }
+
+        sizes.wanted = None;
+        answer(&mut sizes);
+        state.now_ns += 86_400 * 1_000_000_000;
+        tokio::task::yield_now().await;
+        assert!(!sizes.pump(&mut state));
+        assert!(state.order_sizes.is_empty() && sizes.asked.is_none());
     }
 
     #[test]

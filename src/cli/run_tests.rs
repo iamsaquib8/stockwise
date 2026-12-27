@@ -2035,6 +2035,45 @@ async fn an_order_is_booked_once_enough_was_traded_for_it() {
     }
 }
 
+/// The volume of a long list is asked for in parts, and every order is still booked soon.
+#[tokio::test(start_paused = true)]
+async fn the_orders_of_many_shares_are_booked_within_minutes() {
+    let days = us_days(8);
+    let names = [
+        AAPL, "MSFT", "NVDA", "JPM", "KO", "PG", "WMT", "XOM", "CVX", "HD", "JNJ", "MRK",
+    ];
+    let mut bars = Vec::new();
+    for (name, seed) in names.iter().zip(3..) {
+        bars.extend(walk(
+            name,
+            seed,
+            days.iter().map(|b| b.open_ts_ns),
+            13 * HOUR_NS / 2,
+        ));
+    }
+    bars.sort_by_key(|b| b.open_ts_ns);
+    let text = "name = \"all\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > 1\"]\n\
+                exit = [\"close < 1\"]\n";
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+    let db = Db::new("many");
+    let to = days[6].open_ts_ns + 4 * MINUTE_NS;
+    let session = Session1::daily(&bars);
+    let said = session
+        .run(&db, spec.build().unwrap(), after(&days, 4), to)
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), names.len(), "{said:#?}");
+    for fill in fills {
+        let day = bars
+            .iter()
+            .find(|b| b.instrument == fill.instrument && b.open_ts_ns == days[6].open_ts_ns);
+        // The first quote of the day, whenever the volume was there.
+        let slipped = fill.fill_price.as_decimal() / day.unwrap().open.as_decimal();
+        assert!(slipped > dec!(1) && slipped < dec!(1.002), "{fill:?}");
+        assert!(fill.ts_ns < days[6].open_ts_ns + MINUTE_NS, "{fill:?}");
+    }
+}
+
 /// A run that has ended left a large sale of a share that this one does not trade.
 #[tokio::test(start_paused = true)]
 async fn an_order_left_by_another_run_is_settled_too() {

@@ -398,6 +398,10 @@ fn a_day_without_trading_fills_nothing_and_the_order_waits_for_the_next() {
     assert_eq!((fills.len(), fills[0].1), (1, 22));
 }
 
+fn quiet_at(name: &str, n: i64, price: i64) -> Day {
+    day(name, n, price.into(), price.into(), &[2_000; 5], 0)
+}
+
 struct Random(u64);
 
 impl Random {
@@ -605,6 +609,108 @@ fn the_bar_of_a_day_settles_an_order_also_after_the_next_day_has_begun() {
         (fill.fill_qty.as_decimal(), fill.fill_price),
         (dec!(100), px(dec!(110)))
     );
+}
+
+/// An amended order gets a price from after the change. What was traded before still lets it through.
+#[test]
+fn an_amended_order_gets_a_new_price_and_keeps_the_volume_of_the_day() {
+    let past = moving(&["AAPL"], quiet, 0);
+    let size = OrderSize::from_bars(past.iter().map(|d| &d[0].whole)).unwrap();
+    let costs = CostModel {
+        size: Some(size.limited(LimitedBy::Day)),
+        ..CostModel::none()
+    };
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    paper
+        .deposit(Money::new(dec!(100_000), Currency::USD))
+        .unwrap();
+    let (none, usd) = (BTreeMap::new(), Currency::USD);
+    let send = |paper: &mut PaperBackplane, order: &OrderIntent, at_ns| {
+        paper
+            .submit_for_next_price(order, px(dec!(100)), usd, &costs, &risk(), &none, at_ns)
+            .unwrap()
+    };
+    let order = market("s-1", "AAPL", Buy, 150);
+    send(&mut paper, &order, open_ns(21) - MINUTE_NS);
+    let minute = |n: i64, price: Decimal| {
+        let mut bar = day("AAPL", 21, price, price, &[1_000], 0).minutes.remove(0);
+        bar.open_ts_ns += n * MINUTE_NS;
+        bar.close_ts_ns += n * MINUTE_NS;
+        bar
+    };
+    let show = |paper: &mut PaperBackplane, bar: Bar| {
+        let now_ns = bar.close_ts_ns;
+        let event = MarketEvent::Bar(bar);
+        paper
+            .on_market(&event, &risk(), &BTreeMap::new(), now_ns)
+            .unwrap()
+    };
+    // Priced at 100, and 100 of the 150 are covered.
+    assert_eq!(show(&mut paper, minute(0, dec!(100))), []);
+    let amend = OrderIntent::Amend {
+        client_order_id: "s-1".into(),
+        instrument: inst("AAPL"),
+        new_qty: Some(Qty::new(dec!(200))),
+        new_limit: None,
+    };
+    let changed = send(&mut paper, &amend, open_ns(21) + MINUTE_NS);
+    assert!(
+        matches!(changed, ExecutionEvent::Accepted { .. }),
+        "{changed:?}"
+    );
+    let waits = paper.open_orders().unwrap()[0].by_volume.unwrap();
+    assert_eq!(waits.priced, None);
+    // The second 1,000 shares cover the 200, at the price that they traded at.
+    let filled = show(&mut paper, minute(1, dec!(120)));
+    let [ExecutionEvent::Filled(fill)] = &filled[..] else {
+        panic!("{filled:?}");
+    };
+    assert_eq!(fill.fill_qty.as_decimal(), dec!(200));
+    assert!(fill.fill_price.as_decimal() > dec!(120), "{fill:?}");
+}
+
+/// The venue never gives the bar of the day on which the order got its price. A backtest does not see that day,
+/// and fills the order at the next open.
+#[test]
+fn a_day_without_a_bar_is_no_day_in_the_paper_account_either() {
+    let days = moving(&["AAPL"], |name, n| quiet_at(name, n, 100 + n), 3);
+    let setup = Setup {
+        days: days
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| *n != 21)
+            .map(|(_, d)| d.clone())
+            .collect(),
+        first: 20,
+        plan: vec![(20, market("s-1", "AAPL", Buy, 50))],
+        cash: dec!(100_000),
+        costs: CostModel::none(),
+    };
+    let tested = setup.backtest();
+    let size = OrderSize::from_bars(days[..21].iter().map(|d| &d[0].whole)).unwrap();
+    let costs = CostModel {
+        size: Some(size.limited(LimitedBy::Day)),
+        ..CostModel::none()
+    };
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let (none, usd) = (BTreeMap::new(), Currency::USD);
+    paper.deposit(Money::new(dec!(100_000), usd)).unwrap();
+    let (order, at_ns) = (market("s-1", "AAPL", Buy, 50), open_ns(21) - MINUTE_NS);
+    paper
+        .submit_for_next_price(&order, px(dec!(100)), usd, &costs, &risk(), &none, at_ns)
+        .unwrap();
+    // The quote comes, and only 100 shares in the one minute that is known.
+    let missing = day("AAPL", 21, dec!(121), dec!(121), &[100], 0)
+        .minutes
+        .remove(0);
+    let next = days[22][0].whole.clone();
+    for bar in [missing, next] {
+        let now_ns = bar.close_ts_ns;
+        let event = MarketEvent::Bar(bar);
+        paper.on_market(&event, &risk(), &none, now_ns).unwrap();
+    }
+    assert_eq!(tested.len(), 1);
+    assert_eq!(got(&paper.ledger().fills), tested);
 }
 
 /// While a sale of one strategy goes on, that of another one is not taken for the same.

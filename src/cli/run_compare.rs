@@ -855,14 +855,14 @@ impl Pair<'_> {
             let cut = &self.backtest.volume.cut;
             return match self.noted.ended.get(&asked.id) {
                 Some(Some(reason)) => Some(format!("the backtest refused it: {reason}")),
-                _ if cut.iter().any(|c| c.client_order_id == asked.id) => {
-                    Some(if self.starts.iter().all(|past| past.settings.by_volume) {
+                _ if cut.iter().any(|c| c.client_order_id == asked.id) => Some(
+                    if started_by(self.starts, &d.id).is_some_and(|p| p.settings.by_volume) {
                         "too little was traded for the volume limit of the backtest".into()
                     } else {
                         "too little was traded for the volume limit of a backtest, which `run` did not have then"
                             .into()
-                    })
-                }
+                    },
+                ),
                 _ => None,
             };
         }
@@ -1240,10 +1240,10 @@ impl Test<'_> {
                 "{} order(s) of the backtest got less than they wanted, because it fills only a part of a bar's \
                  volume. `run` {}.",
                 backtest.volume.cut.len(),
-                if self.chosen.starts.iter().all(|past| past.settings.by_volume) {
-                    "has the same limit"
-                } else {
-                    "had no such limit in the version that ran then"
+                match self.chosen.starts.iter().filter(|p| p.settings.by_volume).count() {
+                    0 => "had no such limit in the version that ran then",
+                    n if n == self.chosen.starts.len() => "has the same limit",
+                    _ => "has the same limit since an update, and its first starts had none",
                 }
             ));
         }
@@ -1273,6 +1273,14 @@ impl Test<'_> {
 }
 
 /// The orders of `run` in `ids`, with the bars they were decided on.
+/// The start of `run` that sent the order `id`, which is named after the time it loaded its prices.
+fn started_by<'a>(starts: &'a [Past], id: &str) -> Option<&'a Past> {
+    let (time, _) = id.strip_prefix("run-")?.split_once('-')?;
+    let loaded_ns: i64 = time.parse().ok()?;
+    let before = starts.iter().filter(|p| p.settings.started_ns <= loaded_ns);
+    before.max_by_key(|p| p.settings.started_ns)
+}
+
 fn asked_by_run(starts: &[Past], ids: &[InstrumentId]) -> Result<Vec<Decision>> {
     let mut out = Vec::new();
     for bar in starts.iter().flat_map(|p| &p.bars) {
