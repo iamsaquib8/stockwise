@@ -223,6 +223,7 @@ fn an_order_by_hand_is_named_and_a_foreign_holding_is_not_the_runs_result() {
         id: "run-1-sma-cross-1".into(),
         symbol: "AUTO:AAPL".into(),
         side: Side::Sell,
+        reason: None,
     };
     let mut lines: Vec<Line> = days[36..].iter().map(|b| seen(b, Vec::new())).collect();
     lines[2] = seen(&days[38], vec![sold]);
@@ -262,7 +263,11 @@ fn an_order_by_hand_is_named_and_a_foreign_holding_is_not_the_runs_result() {
     );
     assert!(notes.contains("1 other trade(s)"), "{notes}");
     let text = human(&out);
-    assert!(text.contains("the reason is not known"), "{text}");
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("the reason is not known"), "{text}");
+    // The backtest knows why it bought, and an old file does not say why `run` sold.
+    assert!(flat.contains("(sma(10) crosses above sma(30))"), "{text}");
+    assert_eq!(m.only_run[0].signal_reason, None);
 }
 
 #[test]

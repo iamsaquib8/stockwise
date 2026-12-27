@@ -109,8 +109,8 @@ mod tests {
     use serde_json::Value;
     use std::collections::BTreeSet;
     use stockwise_engine::{
-        CostModel, ReplayConfig, benchmark::assess, monte_carlo_bootstrap, resolve_strategy,
-        resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
+        CostModel, ReplayConfig, benchmark::assess, breakdown, monte_carlo_bootstrap,
+        resolve_strategy, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
     };
     use stockwise_mcp::ConnectReport;
     use stockwise_types::{Bar, Currency, Fill, InstrumentId, Lot, MarketEvent, Price, Qty, Side};
@@ -376,6 +376,7 @@ mod tests {
                 run_walk_forward(&events, 0, 150, 60, 60, &cfg, |_| Ok(strategy())).unwrap(),
             ),
             cpcv: Some(run_cpcv(&spec, &[], &events, &cfg).unwrap()),
+            breakdown: breakdown(&result, &[], &events).unwrap(),
             assessment: assess(&result, &events, &cfg, Ok(bars()), 30, 0, Vec::new()).unwrap(),
             result,
         }
