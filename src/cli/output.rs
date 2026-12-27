@@ -230,6 +230,7 @@ mod tests {
         ("order status", "json, csv"),
         ("order positions", "json, csv"),
         ("order check", "json, csv"),
+        ("alert check", "json, csv"),
         (
             "alert set",
             "none: reads the address from stdin, prints text",

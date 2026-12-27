@@ -115,7 +115,8 @@ Both need a setting.
 ## Alerts
 
 StockWise can tell you about prices, paper orders, risk limits and lost price feeds. It does so only while
-a command runs.
+a command runs. To get price alerts without leaving a window open, let the computer start
+[`alert check`](#check-your-alerts-once) now and then.
 
 ### Triggers you write
 
@@ -136,6 +137,59 @@ stockwise watch COINBASE:BTC-USD --stream --alert "COINBASE:BTC-USD imbalance > 
 
 An alert fires once, and again only after the condition was clearly false. When a feed has no bid
 and ask, or no order book, StockWise says so.
+
+### Check your alerts once
+
+```bash
+stockwise alert check --dry-run     # shows what it would tell
+stockwise alert check
+```
+
+This checks every `[[alerts]]` of your settings once, sends what is new to the targets under its `notify`, and ends.
+StockWise installs nothing: your own cron, launchd or systemd starts it, such as every 5 minutes.
+
+```toml
+[[alerts]]
+when = "INFY.NS > 1700"
+notify = ["slack"]
+```
+
+- **Told once.** What was told is kept in `alerts.db` beside `paper.db`. While the condition stays true, the next checks
+  say nothing. It is told again after a check at which it was clearly false (0.1% back past the level), and a percent
+  change also in the next session.
+- **It sees only the prices at the time of a check.** A price that is past the level for a minute between two checks is
+  missed. `watch --stream` sees it.
+- **`crosses` compares with the check before.** The first check only takes note of the price, and says so.
+- **Old prices.** The last price of a day that came after the check before is judged once, also when the market is closed,
+  and the message says when it was made. The same price is never told twice. For Indian shares such a price
+  need not be the day's close, which can come from the auction that ends at 15:40.
+- **Daily indicators** are judged on finished days only, and on every day since the check before.
+- **`spread` and `imbalance`** need a stream, so they are named and left out.
+- **A message that does not go out** is sent by the next check, with the time when it happened. If a target took a
+  message but its reply got lost, it gets it twice, with the same `id` for a webhook.
+- **Two checks at the same time** send one message.
+- **`watch --stream` keeps no notes**, so it can tell the same thing a second time.
+
+| Exit code | What it means |
+|---|---|
+| 0 | Every alert was checked, and every message went out. Whether something was told is in the output (`result` and `sent` with `--json`) |
+| 1 | A price source did not answer, an alert cannot be judged, or a message did not go out. The output names it. The other alerts were checked and told |
+| 2 | The command was typed wrong |
+
+With cron, on a computer that is set to Indian time. The first two lines are for Indian shares, from 9:15 to a last check
+at 16:00. The other two are for US shares, whose hours move by one hour with summer time there, so the lines cover both:
+
+```text
+*/5 9-15 * * 1-5      /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+0 16 * * 1-5          /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+*/5 19-23 * * 1-5     /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+*/5 0-2 * * 2-6       /home/you/.local/bin/stockwise alert check >> /home/you/alerts.log 2>&1
+```
+
+Each start checks all your alerts, whichever market is open. cron starts in no particular folder and may not reach your
+keyring: put the settings into `config.toml` in your [config directory](#configuration) or name them with
+`--config`, and see [what else holds for a start by the computer](paper.md#signal-check-once-a-day). Send yourself a test
+first, with `stockwise alert test slack`.
 
 ### What StockWise tells you by itself
 
@@ -782,7 +836,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `alerts.db` (alerts that were told), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
