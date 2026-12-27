@@ -1426,6 +1426,16 @@ fn drop_unsettled(bars: &mut Vec<Bar>, unofficial: Option<Bar>, now_ns: i64) -> 
     None
 }
 
+/// From when on a strategy can decide on `bar`. A `run` that was started before that is in time for it.
+fn decidable_ns(kind: SegmentKind, bar: &Bar) -> i64 {
+    match kind {
+        SegmentKind::Bars1d => {
+            hours::close_final_ns(&bar.instrument, bar.open_ts_ns, bar.close_ts_ns)
+        }
+        _ => bar.close_ts_ns,
+    }
+}
+
 /// Bars in the order of time, those that run side by side in one group. As in a backtest, bars that
 /// end together keep the order of the symbols. Around a half day the bars of one day can end hours
 /// apart, and an order that fills at the open of one must not know the close of another.
@@ -1639,7 +1649,7 @@ impl Runner<'_> {
         // A bar that ended while the history was loading is still to be decided on.
         history.retain(|b| match self.settings.decided.get(&b.instrument) {
             Some(open_ns) => b.open_ts_ns <= *open_ns,
-            None => b.close_ts_ns <= self.settings.started_ns,
+            None => decidable_ns(self.settings.kind, b) <= self.settings.started_ns,
         });
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
         let mut broker = WarmUp::default();
@@ -1769,11 +1779,13 @@ impl Runner<'_> {
                 return Some((now_ns.div_euclid(MINUTE_NS) + 1) * MINUTE_NS);
             }
             let (open, end) = session.next(now_ns)?;
-            Some(if kind == SegmentKind::Bars1m {
-                open + MINUTE_NS
-            } else {
-                hours::close_final_ns(id, open, end)
-            })
+            if kind == SegmentKind::Bars1m {
+                return Some(open + MINUTE_NS);
+            }
+            // One that has just ended can still be waited for.
+            let wait_ns = hours::close_final_ns(id, open, end) - end;
+            let (_, end) = session.next(now_ns - wait_ns)?;
+            Some(end + wait_ns)
         });
         ends.min()
             .map_or("when its market opens".to_string(), |ts| {
@@ -2010,7 +2022,9 @@ impl Runner<'_> {
                         // A signal is only worth its order while its bar is the latest.
                         let in_time = match &self.settings.once {
                             Some(once) => once.in_time.contains(&id),
-                            None => bar.close_ts_ns > self.settings.started_ns,
+                            None => {
+                                decidable_ns(self.settings.kind, &bar) > self.settings.started_ns
+                            }
                         };
                         let trade = n == newest && in_time;
                         due.push((i, trade, bar));
