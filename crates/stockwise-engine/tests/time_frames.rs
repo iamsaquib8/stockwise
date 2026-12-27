@@ -398,15 +398,18 @@ fn the_index_covers_the_same_weeks_as_the_share() {
     let events: Vec<_> = std::iter::once(tuesday).chain(rest).collect();
     let cfg = cfg(Vec::new());
     let result = script(&events, &cfg, &[]);
-    let index = |weeks: std::ops::Range<i64>| {
-        let bars = weeks.map(|n| week("^GSPC", n, dec!(100) + Decimal::from(n * 10), dec!(200)));
+    let index = |weeks: &[i64]| {
+        let bars = weeks
+            .iter()
+            .copied()
+            .map(|n| week("^GSPC", n, dec!(100) + Decimal::from(n * 10), dec!(200)));
         let bars = bars.map(|event| match event {
             MarketEvent::Bar(bar) => bar,
             _ => unreachable!(),
         });
         assess(&result, &events, &cfg, Ok(bars.collect()), 0, 0, Vec::new()).unwrap()
     };
-    let seen = index(-2..6).index.unwrap();
+    let seen = index(&[-2, -1, 0, 1, 2, 3, 4, 5]).index.unwrap();
     assert_eq!(seen.equity_curve.len(), 4);
     // From the open of the first week on, at 100.
     assert!(
@@ -414,9 +417,9 @@ fn the_index_covers_the_same_weeks_as_the_share() {
         "{}",
         seen.total_return_pct
     );
-    // An index without one of the weeks is not compared, and that is said.
-    for short in [1..4, 0..3] {
-        let seen = index(short);
+    // An index without one of the weeks is not compared, and that is said. In the middle a fall could be missed.
+    for short in [[1, 2, 3], [0, 1, 2], [0, 2, 3]] {
+        let seen = index(&short);
         assert_eq!(seen.index, None);
         assert!(seen.index_note.unwrap().contains("do not cover"));
     }
