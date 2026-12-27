@@ -62,7 +62,7 @@ pub use indicators::{
 };
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
-pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
+pub use paper::{PaperBackplane, PaperBroker, check_order_pricing, opening_buys};
 pub use paper_copy::copy_database;
 pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};
 pub use paper_trades::{RoundTrip, TripState};
@@ -84,8 +84,8 @@ pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, e
 pub use strategy::{MissedRebalance, Strategy, StrategyContext};
 pub use today::{QuoteDate, StartPrice};
 pub use toml_strategy::{
-    StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy, resolve_strategy,
-    resolve_strategy_source, resolve_strategy_spec,
+    Explained, StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy,
+    resolve_strategy, resolve_strategy_source, resolve_strategy_spec,
 };
 pub use validation::{
     BestOf, CpcvReport, CpcvTrial, MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange,

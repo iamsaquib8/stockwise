@@ -154,7 +154,9 @@ stockwise backtest examples/strategies/weekly_trend.toml --symbols RELIANCE.NS
 - Everything behind the name is counted in the larger bars: `close[1] on 1w` is the weekly close of one more week ago.
 - With another symbol, write `on` before `of`: `sma(40) on 1w of ^NSEI`.
 - Weeks are the same as with [`--resolution 1w`](#bar-sizes). The first one of the prices is left out, because its
-  beginning can be missing. `sma(30) on 1w` needs 31 weeks from before the test, which StockWise loads by itself.
+  beginning can be missing.
+- **It needs many earlier prices.** `sma(30) on 1w` needs 31 weeks from before the test, about seven months. StockWise
+  loads them by itself, so a test over one year downloads most of the year before as well.
 - It works wherever a rule can look at another symbol, so not in alerts.
 
 ### Rules that look at another symbol

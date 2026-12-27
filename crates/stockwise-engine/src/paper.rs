@@ -1068,6 +1068,29 @@ fn announce_cancelled(id: &str, side: &str, qty: &str, instrument: &str) {
     notice::send(notice.with("order_id", id));
 }
 
+/// The purchases among `orders` that would do more than close a short position. Several can close one together.
+#[must_use]
+pub fn opening_buys(
+    orders: impl IntoIterator<Item = OpenOrder>,
+    ledger: &PortfolioLedger,
+) -> Vec<OpenOrder> {
+    let mut short: BTreeMap<InstrumentId, Decimal> = BTreeMap::new();
+    let mut opens = |order: &OpenOrder| {
+        let left = short.entry(order.instrument.clone()).or_insert_with(|| {
+            let held = ledger.position(&order.instrument);
+            held.map_or(Decimal::ZERO, |held| (-held.net_qty()).max(Decimal::ZERO))
+        });
+        let qty = order.qty.as_decimal();
+        let closes = qty <= *left;
+        if closes {
+            *left -= qty;
+        }
+        !closes
+    };
+    let buys = orders.into_iter().filter(|order| order.side == Side::Buy);
+    buys.filter(|order| opens(order)).collect()
+}
+
 /// Tell the alert targets that today's loss is at the daily loss limit.
 fn announce_daily_loss(sim: &SimBroker, limit: Decimal, day: i64) {
     let ledger = &sim.ledger;
@@ -1393,6 +1416,20 @@ impl PaperBackplane {
         let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
         let why = "another program is changing the paper account right now; try again";
         Err(rusqlite::Error::SqliteFailure(busy, Some(why.into())).into())
+    }
+
+    /// Save the account as it is in memory to `path`, a new file, to try something on it. With
+    /// [`Self::look`] this makes a copy without touching the account, not even its write-ahead log.
+    pub fn save_scratch(&self, path: &Path) -> Result<(), EngineError> {
+        private_fs::prepare_sqlite(path);
+        let mut to = Connection::open(path)?;
+        match Backup::new(&self.conn, &mut to)?.step(-1)? {
+            StepResult::Done => Ok(()),
+            _ => {
+                let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+                Err(rusqlite::Error::SqliteFailure(busy, None).into())
+            }
+        }
     }
 
     /// Whether all that was read since [`Self::open_read_only`] is from one state of the account.
@@ -2386,6 +2423,32 @@ impl PaperBackplane {
             }
             None => self.recent_fills(limit),
         }
+    }
+
+    /// Cancel the waiting purchases whose id is `own`, but not those that only close a short position, see
+    /// [`opening_buys`]. The position is the one of this moment: no other program trades in between.
+    pub fn cancel_opening_buys(
+        &mut self,
+        own: impl Fn(&str) -> bool,
+    ) -> Result<Vec<OpenOrder>, EngineError> {
+        let mut ended = Vec::new();
+        self.with_current(|conn, ledger| {
+            let waiting = load_waiting_from_conn(conn, ledger)?;
+            let waiting = waiting.into_iter().map(|(order, _)| order.shown());
+            ended = opening_buys(waiting.filter(|o| own(&o.client_order_id)), ledger);
+            for order in &ended {
+                conn.execute(
+                    "UPDATE orders SET status = 'cancelled' WHERE client_order_id = ?1",
+                    params![order.client_order_id],
+                )?;
+            }
+            Ok(())
+        })?;
+        for order in ended.iter().filter(|_| self.told) {
+            let (qty, instrument) = (order.qty.as_decimal(), order.instrument.to_string());
+            announce_cancelled(&order.client_order_id, "Buy", &qty.to_string(), &instrument);
+        }
+        Ok(ended)
     }
 
     /// Cancel an open/accepted order by `client_order_id` in the SQLite orders table.

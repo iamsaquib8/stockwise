@@ -34,6 +34,31 @@ Claude Desktop extension (`.mcpb`) always uses the usual folder.
 To add it by hand, run the command `stockwise` with the arguments `mcp --config` and the full path of
 your settings file, or with `mcp` alone if you have none. For your own folder add `--data-dir` and its full path.
 
+### Reading only
+
+```bash
+stockwise connect cursor --read-only
+```
+
+The app can then look at everything and test strategies, but it gets no tool that changes the paper account or
+prepares an order. **Use this if `stockwise run` trades a strategy on your paper account.** One order by an
+assistant in the middle of a long run changes the cash and the positions of the strategy, and
+[the comparison with its backtest](paper.md#compare-run-with-its-backtest) is spoiled.
+
+- `place_paper_order`, `cancel_paper_order` and the tools for your
+  [practice account](#orders-for-your-alpaca-practice-account) are not there. An app that calls one anyway gets an
+  error with the code `rejected`.
+- `get_paper_positions` only reads. Waiting orders are not checked and new share splits are not corrected; `as_of`
+  and `note` say how old the picture is.
+- `vault_pull`, `run_backtest` and `compare_paper_run` still download prices into your saved price history, because a
+  test needs them.
+
+To go back, connect again without the option. If you connect again for another reason, such as an update, give the option
+again: `connect` says so when an app that could only read gets all tools. To start the server yourself, use `stockwise mcp --read-only`, also with
+`--transport http`. It is about the tools of this server: an assistant that can run programs on your
+computer can still use the `stockwise` commands. The Claude Desktop extension (`.mcpb`) always has all tools, so connect
+`claude-desktop` with the command instead.
+
 ## HTTP
 
 ```bash
@@ -45,11 +70,11 @@ any program on your machine can call it.
 
 ## Tools
 
-There are 16 tools, grouped here by what they change.
+There are 17 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 15.
 
 | What it does | Tools |
 |---|---|
-| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `get_paper_fills`, `preview_order` |
+| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `check_strategy`, `get_paper_fills`, `preview_order` |
 | Changes saved price history | `vault_pull`, `run_backtest`, `compare_paper_run` |
 | Changes the paper account | `get_paper_positions` (corrects splits and fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
@@ -65,6 +90,15 @@ A refused order can come in two ways, so an app has to look for both. `place_pap
 the code `rejected` when the order could not even be checked, for example because a holding has no price.
 `preview_order` says `allowed: false` with a `reject_reason` instead of the event. `stage_practice_order` always
 gives the error.
+
+`get_bars` returns the newest prices, or those of the days from `from` to `to`. For a long period, `summary` gives the
+first and last close, the highest and lowest price and the number of days in place of the rows. `vault_export` returns
+what is saved in your price history, as JSON or CSV, also the prices that `vault record` saved.
+
+An answer has 100 bars (`get_bars`) or 200 records (`vault_export`) unless the app asks for more with `limit`, at most
+5,000. Many apps cannot show more than about 200 in a chat. An answer that does not have all of them says so in `cut`,
+with how many are left and the `skip` for the next part. `get_bars` saves nothing: days that are not in your price
+history come from the price feed each time.
 
 `run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
 `AAPL,MSFT,JNJ,JPM`. Several symbols share one account and must trade in one currency. This is also how
@@ -88,6 +122,21 @@ differences are left:
 backtest, with the numbers of `stockwise compare`
 ([paper trading](paper.md#compare-run-with-its-backtest)). It lists the newest 50 trades that only one of
 them made, and counts all. It only reads the paper account.
+
+### A rule that you describe in the chat
+
+You can describe a rule in your own words, also to an app that has no access to your files. The app writes it as the text
+of a [strategy file](backtesting.md#strategy-files):
+
+1. `check_strategy` says what StockWise understood: when the rule buys and sells, the size and the stops. It downloads
+   nothing. An error names the line and what was expected there, so that the app can correct it. Read this part: it is
+   where you see whether the app understood you.
+2. `run_backtest` takes the text as `strategy`. In `compare_with` a text stands between lines with `---`, next to names and
+   files.
+3. Both answers have the text as `strategy_text`. To use the rule with `stockwise run`, save that as a `.toml` file yourself.
+
+A text can have 16,384 bytes. It is read as settings only: no program runs, it cannot name a file, and StockWise does not
+save the text. A rule can also [sell short](backtesting.md#selling-short), in a backtest only.
 
 ### Orders for your Alpaca practice account
 

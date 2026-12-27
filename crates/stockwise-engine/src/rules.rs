@@ -114,7 +114,7 @@ pub struct AnyOf {
 }
 
 impl RuleCondition {
-    fn texts(&self) -> &[String] {
+    pub(crate) fn texts(&self) -> &[String] {
         match self {
             Self::One(text) => std::slice::from_ref(text),
             Self::Any(any) => &any.any_of,
@@ -1081,6 +1081,19 @@ impl Rules {
     fn windowed(&self) -> impl Iterator<Item = &Indicator> {
         self.indicators.iter().filter(|i| !i.windows.is_empty())
     }
+}
+
+/// The sizes of the larger bars that the rules look at.
+pub(crate) fn larger_sizes(text: &RuleText) -> Vec<BarSize> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let indicators = Rules::parse(text).map(|rules| rules.indicators);
+    indicators
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|i| i.on)
+        .collect()
 }
 
 /// Fail when the rules look at bars that are not larger than their own.

@@ -132,3 +132,18 @@ async fn the_account_first_would_lose_a_day() {
     let said = starts(&mut once, &copied, always_in_and_out, &at[3..4]).await;
     assert_eq!(count(&said, "another paper account"), 1, "{said:#?}");
 }
+
+/// The command saves the pause before it cancels. A copy in the middle of that can have both or only the pause,
+/// but never an account without the orders and no word of the pause.
+#[test]
+fn a_copy_never_has_the_cancelled_orders_without_the_pause() {
+    let (db, copied) = (Db::new("copy-pause"), Db::new("copy-pause-copy"));
+    db.open();
+    let from = places(&db);
+    let mut draft = Draft::begin(&copied.0, &from).unwrap();
+    draft.notes(&from).unwrap();
+    db.pauses().pause("sma", 1).unwrap();
+    draft.account(&from).unwrap();
+    draft.finish().unwrap();
+    assert!(copied.pauses().look("sma").0.is_some());
+}

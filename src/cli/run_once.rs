@@ -296,7 +296,8 @@ impl Once {
         };
         // An order waits for a price from after the day it was decided on, and before the next one opens.
         let mut placed = account.orders_after(*first_ns)?;
-        placed.retain(|(order, ..)| is_order_of(strategy, order));
+        let names = self.days.names(strategy);
+        placed.retain(|(order, ..)| waiting::strategy_of(order, &names) == Some(strategy));
         // Those that were there when the last decision was noted can have a later time: a close that came late
         // was decided on in the next session.
         let noted = |id: &InstrumentId| {
@@ -351,20 +352,17 @@ impl Once {
     }
 }
 
-/// Whether `run` stored `id` for an order of this strategy: `<name>-<number>`, or `<name>-stop-<number>`.
-pub(super) fn is_order_of(strategy: &str, id: &str) -> bool {
-    let own = waiting::strategy_order_id(id).and_then(|id| id.strip_prefix(strategy));
-    let number = own.and_then(|rest| rest.strip_prefix('-'));
-    let number = number.map(|rest| rest.strip_prefix("stop-").unwrap_or(rest));
-    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// The last order that the strategy placed in the two weeks before the bar that opened at `open_ns`, or
 /// after it. An older one is of no day that is still to be decided on.
-fn last_order(account: &PaperBackplane, strategy: &str, open_ns: i64) -> Result<Option<String>> {
+fn last_order(
+    (account, days): (&PaperBackplane, &Days),
+    strategy: &str,
+    open_ns: i64,
+) -> Result<Option<String>> {
     let placed = account.orders_after(open_ns - 14 * DAY_NS)?;
     let mut own = placed.into_iter().map(|(id, ..)| id);
-    Ok(own.rfind(|id| is_order_of(strategy, id)))
+    let names = days.names(strategy);
+    Ok(own.rfind(|id| waiting::strategy_of(id, &names) == Some(strategy)))
 }
 
 /// Whether the day of a finished bar can still be traded.
@@ -415,7 +413,7 @@ impl Runner<'_> {
         else {
             return;
         };
-        let last = last_order(&self.broker.paper, self.strategy.name(), open_ns);
+        let last = last_order((&self.broker.paper, days), self.strategy.name(), open_ns);
         if let Err(e) = last.and_then(|last| days.note(id, open_ns, last)) {
             let text =
                 format!("warning: `run --once` will not know which days `run` decided on: {e:#}");
@@ -456,7 +454,8 @@ impl Runner<'_> {
                     self.broker.told_fills.insert(id.clone(), heard);
                     for event in self.broker.paper.outcome(id)?.into_iter().skip(heard) {
                         let filled = matches!(event, ExecutionEvent::Filled(_));
-                        if !filled {
+                        // A pause says itself what it ended.
+                        if !filled && self.broker.paused.is_none() {
                             notes.push(format!(
                                 "warning: an order for {instrument} ended without filling whole. It gets a tenth of what is traded \
                                  in a day at most. A late start also judges the risk limits with the prices of now, and a `run` that \
@@ -740,11 +739,23 @@ impl Runner<'_> {
                 orders.insert(id, order.instrument);
             }
         }
+        // One that ended after the strategy placed it, and that it has not heard of: the next start tells it.
+        for (instrument, untold) in &self.broker.untold {
+            for one in untold {
+                if matches!(one.event, ExecutionEvent::Cancelled { .. }) {
+                    orders.insert(one.stored_id.clone(), instrument.clone());
+                }
+            }
+        }
         let told_fills = self.broker.told_fills.iter();
         let told_fills = told_fills.filter(|(id, _)| orders.contains_key(*id));
         let told_fills = told_fills.map(|(id, n)| (id.clone(), *n)).collect();
         let newest_ns = opens.values().max().copied().unwrap_or(0);
-        let last = last_order(&self.broker.paper, self.strategy.name(), newest_ns)?;
+        let last = last_order(
+            (&self.broker.paper, &once.days),
+            self.strategy.name(),
+            newest_ns,
+        )?;
         let last_fill = self.broker.paper.ledger().fills.last();
         let kept = Kept {
             last_fill: last_fill.map(|fill| fill.client_order_id.clone()),
@@ -828,9 +839,12 @@ impl Runner<'_> {
             ));
         }
         let name = self.strategy.name();
-        let waiting = self.broker.paper.open_orders()?;
-        let own = waiting.iter().filter(|o| {
-            is_order_of(name, &o.client_order_id) && self.settings.symbols.contains(&o.instrument)
+        let open = self.broker.paper.open_orders()?;
+        let once = self.settings.once.as_ref();
+        let names = once.map(|once| once.days.names(name)).unwrap_or_default();
+        let own = open.iter().filter(|o| {
+            waiting::strategy_of(&o.client_order_id, &names) == Some(name)
+                && self.settings.symbols.contains(&o.instrument)
         });
         let own = own.count();
         if own > 0 {
@@ -839,6 +853,9 @@ impl Runner<'_> {
             ));
         }
         self.list_missed();
+        // The last look, for a pause that came while the orders were placed.
+        self.broker.read_pause()?;
+        self.report_executions();
         if round.missing.is_empty() {
             return Ok(());
         }

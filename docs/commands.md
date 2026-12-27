@@ -741,6 +741,21 @@ effect and is [deprecated](stability.md#how-changes-are-announced).
 
 `--resolution` takes the same [bar sizes](backtesting.md#bar-sizes) as `backtest`. `--once` needs `1d`.
 
+## pause and resume
+
+```bash
+stockwise pause sma-cross
+stockwise resume sma-cross
+```
+
+`pause` stops a paper strategy from buying, for a `run` that is on and for `run --once`. It cancels the waiting
+purchases of that strategy and lists them first. Sales, stops and other exits go on. `resume` lets it buy
+again. See [Pause a strategy](paper.md#pause-a-strategy).
+
+`<STRATEGY>` is what you gave to `run`, or the name in the file. A strategy that `run` has never traded is an error.
+Neither has `--csv`. `pause --json` has `strategy`, `paused`, `since` and `cancelled_orders`; `resume --json` has `strategy`,
+`paused` and `was_paused`.
+
 ## compare
 
 ```bash
@@ -823,18 +838,22 @@ prices](data.md#a-second-source-for-daily-us-prices). It needs your own account 
 ```bash
 stockwise mcp
 stockwise mcp --transport http --port 8787
+stockwise mcp --read-only
 ```
 
-The MCP server. `--transport` is `stdio` (default) or `http`. See [MCP and AI hosts](ai.md).
+The MCP server. `--transport` is `stdio` (default) or `http`. With `--read-only` it has no tool that changes the paper
+account or prepares an order. See [MCP and AI hosts](ai.md).
 
 ## connect
 
 ```bash
 stockwise connect --list
 stockwise connect claude-code
+stockwise connect claude-code --read-only
 ```
 
-Registers the MCP server with an AI host. Without a host, or with `--list`, it changes nothing.
+Registers the MCP server with an AI host. Without a host, or with `--list`, it changes nothing. `--read-only` registers it
+[for reading only](ai.md#reading-only).
 
 ## Symbols
 
@@ -901,7 +920,7 @@ stockwise folder
 ```
 
 - **What goes there:** `paper.db`, `signals.db` (saved signals), `alerts.db` (alerts that were told), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
-  shares and trades), `reports/`, `run-history/`, `run-days/`, `cache/`, and everything else that StockWise
+  shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
 - **It needs a full path.** An empty value, a path such as `data` or `~/data` in quotes, or a folder that cannot

@@ -1,5 +1,9 @@
 //! Declarative TOML strategy parser and strategy resolver.
 
+mod explain;
+
+pub use explain::Explained;
+
 use crate::calendar::BarSize;
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};

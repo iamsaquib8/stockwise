@@ -6,6 +6,7 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
+use crate::cli::pause::{PAUSED, Pause, Pauses};
 use crate::cli::report::short;
 use crate::cli::run_log::{self, Past, Seen};
 use crate::cli::{OutputFormat, bhavcopy, csv_escape, history, paper, runtime};
@@ -247,6 +248,8 @@ pub(super) struct Chosen {
     /// The oldest first, all with the same settings.
     pub(super) starts: Vec<Past>,
     pub(super) notes: Vec<String>,
+    /// When the strategy was paused.
+    pub(super) pauses: Vec<Pause>,
 }
 
 /// Compare what `args` ask for. What there is to say about the prices goes to `report`.
@@ -265,6 +268,12 @@ async fn comparison(
     };
     let mut chosen = choose(starts, args, &account)?;
     chosen.notes.extend(charges_note(&chosen, cfg.charges));
+    match Pauses::beside(&path).of(&chosen.last().settings.name) {
+        Ok(pauses) => chosen.pauses = pauses,
+        Err(why) => chosen.notes.push(format!(
+            "It is not known when the strategy was paused, so a trade can be missing without a reason: {why:#}"
+        )),
+    }
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
     let loaded = load(&feed, &vault, &chosen, report).await?;
@@ -462,6 +471,7 @@ pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<C
     Ok(Chosen {
         starts: fitting,
         notes,
+        pauses: Vec::new(),
     })
 }
 
@@ -832,6 +842,9 @@ fn worth_before(account: &Account, currency: Currency, ts_ns: i64) -> Result<Dec
     Ok((cash + held.sum::<Decimal>()).round_dp(currency.minor_scale()))
 }
 
+/// Why `run` left out a trade while the strategy was paused.
+const WAS_PAUSED: &str = "the strategy was paused then";
+
 /// Everything about one currency.
 struct Pair<'a> {
     frame: TimeFrame,
@@ -839,6 +852,7 @@ struct Pair<'a> {
     /// It holds only so many shares, see `max_positions`.
     picks: bool,
     starts: &'a [Past],
+    pauses: &'a [Pause],
     account: &'a Account,
     tested: &'a [Bar],
     asked_by_run: Vec<Decision>,
@@ -915,9 +929,13 @@ impl Pair<'_> {
         if let Some(asked) = self.asked_by_run.iter().find(|a| self.key(a) == key) {
             let mut ended = self.starts.iter().filter_map(|p| p.ended.get(&asked.id));
             let filled = |f: &Fill| f.client_order_id == asked.id;
+            let reason = ended.next().cloned().flatten();
+            let paused = self.pauses.iter().any(|p| p.ended.contains(&asked.id));
             return Some(if self.account.ledger.fills.iter().any(filled) {
                 "`run` made it too, but after the last bar compared".into()
-            } else if let Some(Some(reason)) = ended.next() {
+            } else if reason.as_deref() == Some(PAUSED) || paused {
+                WAS_PAUSED.into()
+            } else if let Some(reason) = reason {
                 format!("the paper account refused it: {reason}")
             } else if self.account.waiting.contains(&asked.id) {
                 "the order of `run` still waits for a price".into()
@@ -925,8 +943,16 @@ impl Pair<'_> {
                 "the order of `run` ended without a fill".into()
             });
         }
+        // A paused basket asks for nothing. `run --once` can decide long after the close.
+        if self.basket && self.paused(d.close_ns, trade.filled_ns) {
+            return Some(WAS_PAUSED.into());
+        }
         let held = self.account.held(&d.instrument, d.close_ns);
         self.position_reason("the paper account", d.side, held)
+    }
+
+    fn paused(&self, from_ns: i64, to_ns: i64) -> bool {
+        self.pauses.iter().any(|p| p.meets(from_ns, to_ns))
     }
 
     fn why_not_backtest(&self, trade: &Trade) -> Option<String> {
@@ -1292,6 +1318,7 @@ impl Test<'_> {
             basket: self.spec.kind == StrategyKind::Rebalance,
             picks: self.spec.max_positions.is_some(),
             starts: &self.chosen.starts,
+            pauses: &self.chosen.pauses,
             account: self.account,
             tested: &tested,
             asked_by_run: asked_by_run(&self.chosen.starts, &ids)?,
