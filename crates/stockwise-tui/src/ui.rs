@@ -142,7 +142,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 
     let muted = Style::default().fg(TEXT_MUTED);
     let account = Span::styled(
-        format!(" {}", state.account().label()),
+        format!(" {}", state.holder()),
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     );
     let group = Span::styled(
@@ -280,6 +280,9 @@ fn total_lines(state: &DeskState, width: u16) -> Vec<Line<'static>> {
                     ],
                 ),
             ];
+            if state.at_broker() {
+                parts.pop();
+            }
             if let Some(source) = source {
                 parts.push((1, vec![Span::styled(format!("  ({source})"), muted)]));
             }

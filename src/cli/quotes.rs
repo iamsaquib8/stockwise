@@ -6,7 +6,7 @@ use anyhow::Result;
 use chrono::{DateTime, Local, SecondsFormat, TimeZone, Utc};
 use serde::Serialize;
 use stockwise_types::{Currency, InstrumentId, Price, Tick, fmt_age};
-use stockwise_venues::{VenueError, quote_currency_known, route_venue, venue_label};
+use stockwise_venues::{Quoted, VenueError, quote_currency_known, route_venue, venue_label};
 
 /// Live quote row returned by `stockwise watch`. A symbol with no quote has only
 /// `symbol`, `venue`, `source` and `error`.
@@ -34,6 +34,21 @@ pub struct QuoteRow {
     /// For a symbol whose source failed. Apart from `last`, so that nobody takes it for current.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_good: Option<LastGood>,
+    /// Why the price is not from the source that the user chose.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_note: Option<String>,
+}
+
+impl QuoteRow {
+    /// The row of a quote from the source that answered.
+    pub(super) fn shown(id: &InstrumentId, quoted: &Quoted) -> Self {
+        Self {
+            venue: quoted.source.clone(),
+            source: quoted.source.clone(),
+            source_note: quoted.note.clone(),
+            ..quote_row(id, &quoted.tick, quoted.prev)
+        }
+    }
 }
 
 /// The last price of a source that does not answer now. Only for showing.
@@ -173,6 +188,7 @@ pub(super) fn quote_row(id: &InstrumentId, tick: &Tick, prev: Option<Price>) -> 
         source: route_venue(id).to_string(),
         time: Some(utc_time(tick.ts_ns)),
         last_good: None,
+        source_note: None,
     }
 }
 
@@ -194,6 +210,7 @@ pub(super) fn failed_row(id: &InstrumentId, err: &VenueError) -> QuoteRow {
         source: route_venue(id).to_string(),
         time: None,
         last_good: None,
+        source_note: None,
     }
 }
 
@@ -273,11 +290,12 @@ fn csv_row(r: &QuoteRow) -> String {
             .map(|l| l.age_seconds.to_string())
             .unwrap_or_default(),
         text(&last_good.and_then(|l| l.currency.clone())),
+        text(&r.source_note),
     ]
     .join(",")
 }
 
-const CSV_HEADER: &str = "symbol,venue,last,bid,ask,spread,size,ts_ns,currency,prev_close,change_pct,error,source,time,last_good_price,last_good_time,last_good_age_seconds,last_good_currency";
+const CSV_HEADER: &str = "symbol,venue,last,bid,ask,spread,size,ts_ns,currency,prev_close,change_pct,error,source,time,last_good_price,last_good_time,last_good_age_seconds,last_good_currency,source_note";
 
 pub(super) fn emit_quotes(
     format: OutputFormat,
@@ -374,7 +392,7 @@ mod tests {
         assert_eq!(json[0]["time"], "2023-11-14T22:13:20Z");
         assert!(CSV_HEADER.contains(",error,source,time"));
         let csv = csv_row(&rows[0]);
-        assert!(csv.ends_with(",yahoo,2023-11-14T22:13:20Z,,,,"), "{csv}");
+        assert!(csv.ends_with(",yahoo,2023-11-14T22:13:20Z,,,,,"), "{csv}");
         assert_eq!(csv.split(',').count(), CSV_HEADER.split(',').count());
 
         let text = shown(&rows);
@@ -429,7 +447,7 @@ mod tests {
         assert_eq!(last.age_seconds, 3 * 3600);
         let csv = csv_row(&row);
         assert!(
-            csv.ends_with(",yahoo,,1.267,2023-11-14T22:13:20Z,10800,GBP"),
+            csv.ends_with(",yahoo,,1.267,2023-11-14T22:13:20Z,10800,GBP,"),
             "{csv}"
         );
         assert_eq!(csv.split(',').count(), CSV_HEADER.split(',').count());

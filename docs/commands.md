@@ -107,6 +107,10 @@ Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For other n
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
 without a price or a current exchange rate is named and left out of the total. It takes no symbols.
 
+Prices of NSE and BSE shares can come from [your own broker](brokers.md#quotes-from-your-broker), and `--portfolio` and
+`dashboard` can also show [what your broker holds](brokers.md#holdings-at-your-broker), apart from your own holdings.
+Both need a setting.
+
 ## Alerts
 
 StockWise can tell you about prices, paper orders, risk limits and lost price feeds. It does so only while
@@ -586,7 +590,7 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 
 | Command | What it does |
 |---|---|
-| `stockwise venue ls` | List venues, whether credentials are stored and whether a saved login has expired (`login` and `login_expires_at` in JSON and CSV) |
+| `stockwise venue ls` | List venues, whether credentials are stored, whether a saved login has expired (`login` and `login_expires_at` in JSON and CSV), and which source gives the quotes (`quotes`) |
 | `stockwise venue status [VENUE]` | The same, for one venue |
 | `stockwise venue login <VENUE>` | Read credential JSON from stdin and store it |
 | `stockwise venue test <VENUE>` | Fetch a quote, or ask the broker for balances |
@@ -697,6 +701,7 @@ currency = "USD"
 default_mode = "paper"        # "live" is refused
 # charges = "zerodha"         # or "groww": your broker's price list for NSE and BSE
 # alert_webhook = "https://..."
+# quotes = "openalgo"         # ask your own OpenAlgo server first for NSE and BSE prices
 # notify = ["desktop"]        # paper orders, risk limits, price feeds and `run --once`
 sort = "change_pct"           # change_pct, alpha, value, custom
 
@@ -729,6 +734,7 @@ kill_switch_armed = false
 
 # [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
 # url = "http://127.0.0.1:5000"
+# holdings = true             # also show what your broker holds
 
 [practice_orders]             # off unless you add it
 alpaca = true                 # AI apps may prepare orders for your Alpaca practice account

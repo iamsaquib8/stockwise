@@ -1,5 +1,6 @@
 //! Multi-venue `MarketFeed` and `ExecutionVenue` traits, OS keyring secrets, and connectors.
 
+pub mod broker_quotes;
 pub mod brokers;
 mod currency;
 pub mod feeds;
@@ -11,10 +12,12 @@ pub mod references;
 pub mod risk;
 pub mod secrets;
 pub mod session;
+pub mod sources;
 pub mod splits;
 pub mod traits;
 pub mod waiting;
 
+pub use broker_quotes::{BrokerQuotes, Quoted};
 pub use brokers::{
     AccountOrder, AccountState, AlpacaCredentials, AlpacaVenue, AngelCredentials, AngelVenue,
     DhanCredentials, DhanVenue, FyersCredentials, FyersVenue, Holding, IbkrConfig, IbkrVenue,
