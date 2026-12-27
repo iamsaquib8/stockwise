@@ -2,8 +2,11 @@
 
 A complete strategy plugin in Rust, with no dependencies: the built-in `rsi`
 strategy (enter when RSI(14) falls below 30, exit above 70, Wilder smoothing)
-compiled to WebAssembly. StockWise's tests check that it gives exactly the
-built-in's signals for every grid combination.
+compiled to WebAssembly.
+
+**StockWise 0.9 does not load WASM strategies**
+([current limits](../../docs/backtesting.md#current-limits)). The plugin runs in
+0.8.2 only.
 
 It is its own Cargo project, not part of the StockWise build.
 
@@ -19,10 +22,10 @@ The plugin is `target/wasm32-unknown-unknown/release/wasm_strategy_rsi.wasm`
 
 ## Run
 
-StockWise needs the `wasm-plugins` feature:
+StockWise 0.8.2 needs the `wasm-plugins` feature:
 
 ```bash
-cargo install stockwise --features wasm-plugins
+cargo install stockwise --version 0.8.2 --features wasm-plugins
 
 P=target/wasm32-unknown-unknown/release/wasm_strategy_rsi.wasm
 stockwise backtest strategies $P                 # check it loads
@@ -48,8 +51,8 @@ where) as `rsiw.wasm` and run `-s rsiw`.
 
 Each price series runs in a fresh instance, so the thread-local state starts
 over every time. The full ABI and the sandbox limits are in
-[docs/backtesting.md](../../docs/backtesting.md#wasm-plugins).
+[the backtesting page of 0.8.2](https://github.com/iamsaquib8/stockwise/blob/v0.8.2/docs/backtesting.md#wasm-plugins).
 
 Any language that targets `wasm32-unknown-unknown` (or produces a module with
 no imports) works: C, Zig, AssemblyScript, TinyGo, or hand-written WAT like
-[`src/backtest/fixtures/level.wat`](../../src/backtest/fixtures/level.wat).
+[`level.wat`](https://github.com/iamsaquib8/stockwise/blob/v0.8.2/src/backtest/fixtures/level.wat).
