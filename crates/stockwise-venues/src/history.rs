@@ -973,7 +973,11 @@ pub async fn load_bars(
         synced = Err(err);
     }
     let mut bars = vault.read_bars(id, kind, start, end)?;
-    bars.retain(|b| b.close_ts_ns <= now_ns());
+    // An older version can have saved an Indian day before its closing auction was over.
+    bars.retain(|b| match kind {
+        SegmentKind::Bars1d => hours::is_final_day(b, now_ns()),
+        _ => b.close_ts_ns <= now_ns(),
+    });
     // Older versions saved them. The day before the first one can be a week back.
     let before = vault.read_bars(id, kind, start.saturating_sub(10 * DAY_NS), start - 1);
     leave_out_idle(id, kind, &before.unwrap_or_default(), &[], &mut bars);

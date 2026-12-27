@@ -196,14 +196,31 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
   For this the first quotes wait up to a minute for each other. Money from a sale counts from the next bar.
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
 - It decides when a bar ends, so a daily run must be on at the market's close, or be started
-  [once a day](#once-a-day).
+  [once a day](#once-a-day). In India it decides [at 16:00](#the-closing-price-in-india).
 - **Bars of 5 minutes to an hour** are over once their last minute is there, or a later one. When neither
   comes, for example because nothing trades, `run` waits half an hour. Yahoo gives some exchanges 15 to 20 minutes
   late, London and Sydney among them, so the decision comes that much later than in a backtest.
-- **A weekly run** must be on when Friday's closing price comes, soon after the close, and its orders fill at the
-  next open. When Friday is a holiday, the week counts as over on Saturday at 12:00 UTC, so leave `run` on until
-  then.
+- **A weekly run** must be on when Friday's closing price comes, soon after the close and in India at 16:00. Its
+  orders fill at the next open. When Friday is a holiday, the week counts as over on Saturday at 12:00 UTC, so
+  leave `run` on until then.
 - **It does not start** when the free source has fewer bars of that size than the strategy needs.
+
+### The closing price in India
+
+Since 7 December 2026 the official close of large NSE shares comes from an auction after normal trading. Trading
+ends at 15:30 and the auction at 15:45, and Yahoo's prices are up to 15 minutes late. So a day counts as finished
+from **16:00 Indian time** on, for every share and index of NSE and BSE, whether it has the auction or not. Until
+then `run`, `signal check`, `backtest`, `vault pull`, alerts on indicators and the backtests of the AI server use
+the day before.
+
+- **For Indian shares, `run --once` is the safest way**, started at 16:00 or later. An earlier start after 15:30
+  waits until 16:00 and says so.
+- **A `run` that stays on decides at 16:00.** One that is stopped before has not decided on the day.
+- **Bars shorter than a day** leave the auction out. The last one of a day ends at 15:30 and does not wait for it.
+- **An order that `run` decides on that day fills at the next open,** never at the price of the auction.
+- **If you used a build from before this rule,** the prices saved in the afternoon can have an early close for the
+  newest day. The next download replaces it, so there is nothing to do. Trades of a paper account and saved
+  signals stay as they are; [`compare`](#compare-run-with-its-backtest) can show a difference on such a day.
 
 ### Once a day
 
@@ -253,8 +270,8 @@ and a basket begins again. To start again with a new account, remove both.
 
 StockWise installs nothing by itself. Ready files with made-up paths are in
 [`examples/run-once`](../examples/run-once). Use full paths, and times that are after the close and before
-the next open all year, also when the clocks change. Two times a day, one in the evening and one in the
-morning, give it a second chance.
+the next open all year, also when the clocks change. For Indian shares take 16:00 Indian time or later. Two
+times a day, one in the evening and one in the morning, give it a second chance.
 
 These start in no particular folder, so put your settings into `stockwise/config.toml` in the
 [config directory](commands.md#configuration), or name the file with `--config`. With `notify` in there you

@@ -472,7 +472,7 @@ impl Runner<'_> {
         loop {
             for track in &mut self.tracks {
                 // The pauses of a `run` that stays on are too long here.
-                track.next_try_ns = track.next_try_ns.min(track.wanted_ns + MINUTE_NS);
+                track.next_try_ns = track.next_try_ns.min(track.first_try_ns);
                 if !self.broker.sessions.contains_key(&track.id) {
                     self.session_due_ns.remove(&track.id);
                 }
@@ -578,7 +578,15 @@ impl Runner<'_> {
                 let failed = answer.and_then(|bars| bars.as_ref().err());
                 // Without any price of that day its market did not open.
                 if failed.is_some() || priced_ns.is_none_or(|ns| ns >= open_ns - slack) {
-                    let why = failed.map_or(String::new(), |why| format!(" ({why})"));
+                    let why = match failed {
+                        Some(why) => format!(" ({why})"),
+                        None if now_ns < track.first_try_ns => format!(
+                            ", because it can change until the closing auction is over and free prices show it, \
+                             {} UTC",
+                            DateTime::from_timestamp_nanos(track.first_try_ns).format("%H:%M")
+                        ),
+                        None => String::new(),
+                    };
                     let day = day_of(&track.id, open_ns);
                     lacks(format!("no closing price of {} for {day}{why}", track.id));
                 }

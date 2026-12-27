@@ -557,3 +557,48 @@ async fn a_start_on_friday_evening_trades_no_week_that_had_ended() {
     let said = session.run(&db, quick(), evening, monday).await;
     assert_eq!(trades(&db.fills(), &short), want[..1], "{said:#?}");
 }
+
+/// Friday's official close in Mumbai comes from an auction after 15:30, and is there from 16:00 on. The week
+/// waits for it, and the last hour of a day, which leaves the auction out, does not.
+#[tokio::test(start_paused = true)]
+async fn a_week_in_india_waits_for_the_official_close_and_an_hour_does_not() {
+    let first = at("2026-12-07T03:45:00Z");
+    let length = 375 * MINUTE_NS;
+    let opens = (0..26).filter(|d| d % 7 < 5).map(|d| first + d * DAY_NS);
+    let days = swinging(walk(RELIANCE, 1, opens, length), 5, 0);
+    let weeks = weeks(&days);
+    assert_eq!(weeks.len(), 4);
+    let mut session = by_week(&days);
+    session.poll_secs = Some(60);
+    let end = weeks[1].close_ts_ns + 1;
+    assert_eq!(end, at("2026-12-18T10:00:00Z"));
+    for (minutes, count) in [(29, 0), (32, 1)] {
+        let db = Db::new(&format!("mumbai-week-{minutes}"));
+        let until = end + minutes * MINUTE_NS;
+        let said = session.run(&db, quick(), end - HOUR_NS, until).await;
+        assert_eq!(decisions(&said).len(), count, "{minutes} {said:#?}");
+        assert!(
+            said[0].contains("ends at 2026-12-18 10:30 UTC"),
+            "{said:#?}"
+        );
+        assert!(
+            said.iter().any(|s| s.contains("at 16:00 there")),
+            "{said:#?}"
+        );
+    }
+
+    let opens = (0..375).map(|m| at("2026-12-18T03:45:00Z") + m * MINUTE_NS);
+    let minutes = swinging(walk(RELIANCE, 1, opens, MINUTE_NS), 60, 0);
+    let mut session = by_hour(&minutes);
+    session.daily = days
+        .into_iter()
+        .filter(|d| d.open_ts_ns < end - DAY_NS)
+        .collect();
+    let db = Db::new("mumbai-hour");
+    let said = session
+        .run(&db, quick(), end - 5 * MINUTE_NS, end + MINUTE_NS)
+        .await;
+    let decided = decisions(&said);
+    assert_eq!(decided.len(), 1, "{said:#?}");
+    assert!(decided[0].starts_with("2026-12-18 09:45 UTC"), "{said:#?}");
+}

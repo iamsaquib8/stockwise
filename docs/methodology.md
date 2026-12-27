@@ -13,7 +13,7 @@ The same input gives the same orders.
 `stockwise signal check` makes each answer in three steps:
 
 1. It updates the daily prices of the share and takes finished days only: those whose session ended at least 20
-   minutes ago, and for coins every day that is over. When the official close is not out yet, it uses Yahoo's last
+   minutes ago, [30 in India](paper.md#the-closing-price-in-india), and for coins every day that is over. When the official close is not out yet, it uses Yahoo's last
    price of that day and says so.
 2. It runs your rule on that one share with the engine of `backtest`: orders fill at the next open, with charges,
    dividends and the volume limit.

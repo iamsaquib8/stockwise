@@ -3,7 +3,7 @@
 use crate::TzRule;
 use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use std::ops::Range;
-use stockwise_types::{InstrumentId, exchange_suffix};
+use stockwise_types::{Bar, InstrumentId, exchange_suffix};
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
 const DAY_NS: i64 = 1_440 * MINUTE_NS;
@@ -248,6 +248,31 @@ pub fn day_start_ns(instrument: &InstrumentId, day: i64) -> i64 {
         .saturating_sub(offset_ns(day_zone(instrument), day))
 }
 
+/// How long after normal trading a closing price from India can still change. Since 7 December 2026 the
+/// official close of large NSE shares comes from an auction. It takes orders until 15:40 and matches them
+/// until 15:45, and free prices are up to 15 minutes late. The same for every Indian share and index,
+/// whichever have the auction.
+const INDIA_CLOSE_NS: i64 = 30 * MINUTE_NS;
+
+/// From when on the closing price of the day that opened at `open_ns`, and whose normal trading ended at
+/// `end_ns`, can be the official one. An answer from before that must not be taken for it.
+#[must_use]
+pub fn close_final_ns(instrument: &InstrumentId, open_ns: i64, end_ns: i64) -> i64 {
+    // Without the hours of the session a day is said to end 24 hours after its open.
+    let whole_day = end_ns.saturating_sub(open_ns) > DAY_NS / 2;
+    if instrument.is_indian_market() && !whole_day {
+        end_ns.saturating_add(INDIA_CLOSE_NS)
+    } else {
+        end_ns
+    }
+}
+
+/// Whether the closing price of the daily `bar` can be the official one at `now_ns`.
+#[must_use]
+pub fn is_final_day(bar: &Bar, now_ns: i64) -> bool {
+    close_final_ns(&bar.instrument, bar.open_ts_ns, bar.close_ts_ns) <= now_ns
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +288,23 @@ mod tests {
 
     fn day(date: &str) -> i64 {
         ns(&format!("{date}T00:00:00Z")) / DAY_NS
+    }
+
+    #[test]
+    fn a_close_in_india_is_final_after_the_auction_and_the_delay_of_the_prices() {
+        let (open, end) = (ns("2026-12-28T03:45:00Z"), ns("2026-12-28T10:00:00Z"));
+        let last = ns("2026-12-28T10:30:00Z");
+        for symbol in ["INFY.NS", "NSE:INFY", "RELIANCE.BO", "^NSEI", "^BSESN"] {
+            assert_eq!(close_final_ns(&id(symbol), open, end), last, "{symbol}");
+        }
+        for symbol in ["AAPL", "VOD.L", "BTC-USD"] {
+            assert_eq!(close_final_ns(&id(symbol), open, end), end, "{symbol}");
+        }
+        // Without the hours of the session.
+        assert_eq!(
+            close_final_ns(&id("INFY.NS"), open, open + DAY_NS),
+            open + DAY_NS
+        );
     }
 
     #[test]
