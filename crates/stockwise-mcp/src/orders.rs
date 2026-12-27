@@ -5,7 +5,6 @@ use crate::ToolError;
 use crate::server::McpContext;
 use crate::tool_error::{plain, saying, whole};
 use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +12,7 @@ use std::sync::{Mutex, PoisonError};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane};
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
+    Currency, ExecutionEvent, InstrumentId, OrderIntent, OrderType, Position, Price, Qty,
     RiskLimits, Side, TimeInForce, private_fs,
 };
 use stockwise_venues::history::{
@@ -23,9 +22,6 @@ use stockwise_venues::risk::ForWaiting;
 use stockwise_venues::{ensure_bookable, ensure_supported, waiting, with_currency};
 
 const OFFLINE: &str = "live quotes are not enabled (offline mode)";
-
-/// Starting paper cash of each currency, the same as the `stockwise order` command's.
-const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
 
 /// Download messages, returned to the caller in the tool result.
 #[derive(Default)]
@@ -91,8 +87,9 @@ pub(crate) fn take_format_change(ctx: &McpContext) -> Option<String> {
 
 /// Open the paper account. See [`take_format_change`].
 pub(crate) fn open(ctx: &McpContext) -> Result<PaperBackplane, ToolError> {
-    let paper =
+    let mut paper =
         PaperBackplane::open(&ctx.paper_db_path).map_err(saying("failed to open paper ledger"))?;
+    paper.set_starting_cash(ctx.starting_cash.clone());
     if let Some(what) = paper.format_change() {
         let mut changes = FORMAT_CHANGES
             .lock()
@@ -322,8 +319,10 @@ async fn send(
     let changed = paper.currency_conflict(id).map_err(plain)?;
     if changed.is_none() {
         paper
-            .ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))
+            .begin_currency(currency)
             .map_err(saying("failed to seed paper cash"))?;
+        let unused = paper.starting_cash_note(currency).map_err(failed())?;
+        unused.into_iter().for_each(|note| notes.push(note));
     }
 
     let mut quotes = waiting::Quotes::default();

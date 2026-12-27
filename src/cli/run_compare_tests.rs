@@ -51,6 +51,7 @@ fn account(fills: &[Fill]) -> Account {
         ledger,
         made: fills.to_vec(),
         waiting: BTreeSet::new(),
+        starting_cash: Default::default(),
     }
 }
 
@@ -222,6 +223,7 @@ fn an_order_by_hand_is_named_and_a_foreign_holding_is_not_the_runs_result() {
         id: "run-1-sma-cross-1".into(),
         symbol: "AUTO:AAPL".into(),
         side: Side::Sell,
+        reason: None,
     };
     let mut lines: Vec<Line> = days[36..].iter().map(|b| seen(b, Vec::new())).collect();
     lines[2] = seen(&days[38], vec![sold]);
@@ -229,6 +231,7 @@ fn an_order_by_hand_is_named_and_a_foreign_holding_is_not_the_runs_result() {
         at_ns: days[59].close_ts_ns + 1,
     });
     let chosen = Chosen {
+        pauses: Vec::new(),
         starts: vec![past(settings("sma-cross", start, None), lines)],
         notes: Vec::new(),
     };
@@ -261,7 +264,11 @@ fn an_order_by_hand_is_named_and_a_foreign_holding_is_not_the_runs_result() {
     );
     assert!(notes.contains("1 other trade(s)"), "{notes}");
     let text = human(&out);
-    assert!(text.contains("the reason is not known"), "{text}");
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("the reason is not known"), "{text}");
+    // The backtest knows why it bought, and an old file does not say why `run` sold.
+    assert!(flat.contains("(sma(10) crosses above sma(30))"), "{text}");
+    assert_eq!(m.only_run[0].signal_reason, None);
 }
 
 #[test]
@@ -287,6 +294,7 @@ fn few_trades_prove_nothing_and_every_format_says_so() {
     ];
     let second = past(settings("sma-cross", late, None), lines);
     let chosen = Chosen {
+        pauses: Vec::new(),
         starts: vec![first, second],
         notes: Vec::new(),
     };
@@ -324,6 +332,7 @@ fn only_a_run_that_noted_its_end_is_said_to_have_been_off() {
     let last = || later(58, vec![seen(&days[59], Vec::new())]);
     let why = |starts: Vec<Past>| {
         let chosen = Chosen {
+            pauses: Vec::new(),
             starts,
             notes: Vec::new(),
         };
@@ -406,6 +415,7 @@ async fn saved_prices_are_enough_without_internet_and_the_account_is_not_changed
         at_ns: days[55].close_ts_ns + 1,
     }];
     let chosen = Chosen {
+        pauses: Vec::new(),
         starts: vec![past(settings("sma-cross", start, None), lines)],
         notes: Vec::new(),
     };
@@ -452,6 +462,7 @@ async fn a_symbol_that_is_gone_is_no_wrong_name() {
         }
         kept.symbols = vec![traded.into()];
         let chosen = Chosen {
+            pauses: Vec::new(),
             starts: vec![past(kept, Vec::new())],
             notes: Vec::new(),
         };

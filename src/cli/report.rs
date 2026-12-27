@@ -7,6 +7,7 @@ use crate::cli::quotes::utc_time;
 use crate::cli::{OutputFormat, csv_escape, report_html};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate};
+use rust_decimal::Decimal;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -17,10 +18,11 @@ use stockwise_engine::benchmark::{
     total_return_index,
 };
 use stockwise_engine::{
-    CpcvReport, CpcvTrial, DEFAULT_MAX_VOLUME_PCT, FillModel, FillTiming, MonteCarloSummary,
-    ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
+    Breakdown, CpcvReport, CpcvTrial, DEFAULT_MAX_VOLUME_PCT, FillModel, FillTiming,
+    MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec,
+    WalkForwardReport,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, StartingCash};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{day_of, session_date, unofficial_text};
 use stockwise_venues::{Instead, MarketFeed, TimeFrame, quote_currency_known, route_venue};
@@ -55,6 +57,8 @@ pub struct BacktestArgs {
     pub dividends: bool,
     /// Size of each buy, instead of the strategy's own.
     pub size: Option<String>,
+    /// Starting cash, instead of the one in the settings.
+    pub cash: Option<Decimal>,
     /// Symbols, dates and bar size.
     pub query: BarQuery,
     /// Where to save the HTML page.
@@ -100,6 +104,8 @@ pub struct BacktestOutput {
     pub monte_carlo: Option<MonteCarloSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpcv: Option<CpcvReport>,
+    /// Months, shares and falls.
+    pub breakdown: Breakdown,
     #[serde(flatten)]
     pub assessment: Assessment,
 }
@@ -157,6 +163,23 @@ pub struct Run {
     /// Open time of each bar by its close time: fills and equity carry the close, which for a
     /// saved daily bar can already be the next day.
     opens: BTreeMap<i64, i64>,
+    /// The closes of each share by the time their bar opened, in the order of `ids`. Only for a page.
+    pub(super) prices: Vec<(InstrumentId, Vec<(i64, Decimal)>)>,
+}
+
+fn closes(
+    ids: &[InstrumentId],
+    events: &[MarketEvent],
+) -> Vec<(InstrumentId, Vec<(i64, Decimal)>)> {
+    let mut all: BTreeMap<&InstrumentId, Vec<(i64, Decimal)>> = BTreeMap::new();
+    for event in events {
+        if let MarketEvent::Bar(bar) = event {
+            let close = (bar.open_ts_ns, bar.close.as_decimal());
+            all.entry(&bar.instrument).or_default().push(close);
+        }
+    }
+    let mut own = |id: &InstrumentId| (id.clone(), all.remove(id).unwrap_or_default());
+    ids.iter().map(&mut own).collect()
 }
 
 impl Run {
@@ -178,10 +201,14 @@ impl Run {
             .collect();
         Self {
             args: args.clone(),
-            ids,
             spec,
             config,
             frame,
+            prices: match args.report {
+                Some(_) => closes(&ids, events),
+                None => Vec::new(),
+            },
+            ids,
             opens,
         }
     }
@@ -244,10 +271,14 @@ impl Run {
 
     /// The year that the value at the close `ts_ns` belongs to. A week can begin in the year before.
     pub(super) fn year(&self, ts_ns: i64) -> i32 {
-        let close = self.ids.first().filter(|_| self.frame == TimeFrame::W1);
-        close.map_or_else(
-            || DateTime::from_timestamp_nanos(self.opened(ts_ns)).year(),
-            |id| hours::session_date(id, ts_ns).year(),
+        let day_ns = match self.frame {
+            TimeFrame::W1 => ts_ns,
+            _ => self.opened(ts_ns),
+        };
+        // By the day at the exchange, like the months: in Sydney a session opens the evening before in UTC.
+        self.ids.first().map_or_else(
+            || DateTime::from_timestamp_nanos(day_ns).year(),
+            |id| hours::session_date(id, day_ns).year(),
         )
     }
 
@@ -337,6 +368,11 @@ impl Run {
         }
         if let Some(size) = &self.args.size {
             words.extend(["--size".into(), size.clone()]);
+        }
+        // Also when it is from the settings, which may be others where the command is repeated.
+        let cash = self.config.initial_cash.amount;
+        if self.args.cash.is_some() || cash != StartingCash::DEFAULT {
+            words.extend(["--cash".into(), cash.normalize().to_string()]);
         }
         if self.args.walkforward {
             words.push("--walkforward".into());

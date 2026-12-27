@@ -420,7 +420,18 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
   nothing else. An older one is refused, and so is one without a date if the saved shares have one.
 - **Typed `[[lots]]` stay.** If you typed the same shares before, both are counted. The import tells you
   which ones.
-- **Splits and bonus issues** after the date of the file are not applied. Download a new file.
+- **Splits and bonus issues** after the date of the file are applied when your holdings are shown: on the desk, in
+  `watch --portfolio`, `statusbar --portfolio` and `dashboard`. The number of shares and the average cost change, and
+  what you paid in all stays the same. A note says so. The ratios are Yahoo's, asked for once a day for each share.
+  - The saved file is not changed, so a newer import is never corrected a second time.
+  - The new number counts from the first price of the new shares.
+  - A broker can add bonus shares some days after that day. For a file from the first four days, StockWise changes
+    nothing and asks you to compare the number.
+  - Nothing is guessed. After a demerger or a split without a clear ratio, and for a file without a date, the
+    share is named and stays as it is. Import a new file then.
+  - Typed `[[lots]]` have no date either. For 90 days after a split a note names the share and the ratio, also when you have
+    changed the lot already.
+  - A fraction of a share stays visible. Your broker pays it out in cash, so its next file has fewer.
 - A row that cannot be read is named by its number, and then nothing is imported. A file in which a needed
   column is missing or there twice is refused too: neither Groww nor Zerodha documents its files, so StockWise
   reads only the names it knows. For Zerodha they come from public programs that read the same files, and nobody
@@ -506,6 +517,7 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--from`, `--to` | First and last day (`YYYY-MM-DD`) |
 | `--resolution` | [Bar size](backtesting.md#bar-sizes): `1m`, `5m`, `15m`, `30m`, `1h`, `1d` (default) or `1w` |
 | `--size` | `25%` of the account, or a quantity |
+| `--cash <AMOUNT>` | Starting cash in the currency of the symbols. Else [your settings](paper.md#choose-the-starting-cash), then 100000 |
 | `--fill` | `next-open` (default) or `close` |
 | `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
 | `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
@@ -729,6 +741,21 @@ effect and is [deprecated](stability.md#how-changes-are-announced).
 
 `--resolution` takes the same [bar sizes](backtesting.md#bar-sizes) as `backtest`. `--once` needs `1d`.
 
+## pause and resume
+
+```bash
+stockwise pause sma-cross
+stockwise resume sma-cross
+```
+
+`pause` stops a paper strategy from buying, for a `run` that is on and for `run --once`. It cancels the waiting
+purchases of that strategy and lists them first. Sales, stops and other exits go on. `resume` lets it buy
+again. See [Pause a strategy](paper.md#pause-a-strategy).
+
+`<STRATEGY>` is what you gave to `run`, or the name in the file. A strategy that `run` has never traded is an error.
+Neither has `--csv`. `pause --json` has `strategy`, `paused`, `since` and `cancelled_orders`; `resume --json` has `strategy`,
+`paused` and `was_paused`.
+
 ## compare
 
 ```bash
@@ -893,7 +920,7 @@ stockwise folder
 ```
 
 - **What goes there:** `paper.db`, `signals.db` (saved signals), `alerts.db` (alerts that were told), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
-  shares and trades), `reports/`, `run-history/`, `run-days/`, `cache/`, and everything else that StockWise
+  shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
 - **It needs a full path.** An empty value, a path such as `data` or `~/data` in quotes, or a folder that cannot
@@ -953,6 +980,9 @@ max_order_notional = "100000"
 max_position_weight_pct = "25"
 max_daily_loss = "5000"
 kill_switch_armed = false
+
+[paper]                       # what a new paper account and a backtest begin with; else 100000
+cash = { INR = "500000", USD = "10000" }
 
 # [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
 # url = "http://127.0.0.1:5000"

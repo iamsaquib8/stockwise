@@ -26,6 +26,7 @@ fn app(settings: PathBuf, asked: Arc<AtomicUsize>) -> App {
     });
     App {
         fetch,
+        look: Arc::new(|_| Box::pin(async {})),
         saved: Arc::new(|_| Vec::new()),
         last_test: PathBuf::from("/nonexistent/last-backtest.json"),
         paper: PathBuf::from("/nonexistent/paper.db"),

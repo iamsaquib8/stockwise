@@ -15,7 +15,30 @@ stockwise order status
 
 It is a SQLite file, `stockwise/paper.db`, in your OS data directory (`~/.local/share` on Linux,
 `~/Library/Application Support` on macOS). Each currency starts with 100,000 the first time you
-trade in it. There is no reset command; remove the file to start again.
+trade in it, or with [the amount you choose](#choose-the-starting-cash). There is no reset command;
+remove the file to start again.
+
+### Choose the starting cash
+
+100,000 is a lot in dollars and little in rupees. Set the size of the account you have in mind in your
+[settings file](commands.md#configuration), for each currency:
+
+```toml
+[paper]
+cash = { INR = "500000", USD = "10000" }
+```
+
+- `order`, `run`, the desk and the AI server all use it. `backtest` does too, unless you give `--cash`.
+- **It counts only when a currency is used for the first time in an account.** Cash that is there already
+  never changes. If the account began with another amount, `order`, `run` and the desk say that the
+  setting has no effect.
+- A new account begins at once with your main currency, `currency` in the settings, and with every other
+  one at the first order in it.
+- For another amount you need a new account: move `paper.db` away, with `paper.db-wal` and `paper.db-shm`
+  if they are there, or set `STOCKWISE_DATA_DIR` to a folder of its own.
+- [`compare`](#compare-run-with-its-backtest) begins its backtest with what the account really had.
+- [Risk limits](#risk-limits) do not grow with the account. `max_order_notional` stays at 100,000,
+  which is 20% of an account of 500,000.
 
 ## Going back to an older version
 
@@ -41,6 +64,9 @@ To go back, stop `run`, close the desk and quit your AI apps first. Then, in the
 3. Install and start the older version.
 
 Orders from after the date of the copy are not in it.
+
+An older version also refuses a settings file with `[paper]`, because it does not know that key. Take
+[`[paper]`](#choose-the-starting-cash) out first.
 
 ## Orders and fills
 
@@ -257,6 +283,7 @@ stockwise order rename ZOMATO.NS ETERNAL.NS
   computer was switched off.
 - `run --once` goes on with the next day: no day is decided on twice or left out. The strategy begins anew from
   the prices and the account, as after a split, so a basket is brought to its target weights again.
+- A desk or a `run` on other shares can stay on. Its waiting orders are not affected.
 - `compare` and `report` find earlier runs under the new symbol. The list of saved signals keeps the old symbol
   for old signals.
 - It is refused when you already have a position or a waiting order under the new symbol: two shares are never
@@ -470,6 +497,34 @@ set to Indian time:
 - cron and systemd may not reach your keyring. Then set the address in the environment, such as
   `STOCKWISE_ALERT_SLACK`, in a file that only you can read.
 - Send yourself a test first: `stockwise alert test slack`.
+
+### Pause a strategy
+
+```bash
+stockwise pause sma-cross
+stockwise resume sma-cross
+```
+
+A paused strategy buys nothing and still sells. That is not the same as stopping `run`: then its stops do not work
+either.
+
+- **Sales, stops and other exits go on.** Leave `run` on, or keep starting `run --once`.
+- **Purchases are left out.** The output names each one: `refused: the strategy is paused`.
+- **Waiting purchases are cancelled.** `pause` lists them first. `resume` does not bring them back. One that only closes
+  a short position stays, because that is an exit. If another program gives such an order a price in the same
+  moment, it can still fill.
+- **After `resume` it buys at its next signal.** The ones in between are not made up for.
+- **It lasts until `resume`**, also over restarts of `run` and of the computer.
+- **It goes by the name of the strategy**, so a strategy that you run on two lists of symbols is paused on both.
+- **It loosens nothing.** The kill switch and your limits count as before, also after `resume`.
+
+**A paused basket does not rebalance.** Its shares stay as they are, and none is sold, also one that its rules would
+drop. A sale that already waits still fills. To sell a share, use `stockwise order sell`. After `resume` it
+rebalances when its next bar has ended, if that was due in the meantime.
+
+`run --status` and the monthly `report` name the pause, and `compare` gives it as the reason of a missing trade. The file is
+`paused.json` beside `paper.db`. While it cannot be read, no strategy buys anything, because nobody knows
+which ones are paused. Waiting purchases are kept, and can fill once it can be read again.
 
 ### Compare `run` with its backtest
 

@@ -6,6 +6,7 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
+use crate::cli::pause::{PAUSED, Pause, Pauses};
 use crate::cli::report::short;
 use crate::cli::run_log::{self, Past, Seen};
 use crate::cli::{OutputFormat, bhavcopy, csv_escape, history, paper, runtime};
@@ -20,13 +21,14 @@ use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, OrderTerms, PaperBackplane,
-    PortfolioLedger, PriceList, ReplayConfig, ReplayResult, Strategy, StrategyContext,
-    StrategyKind, TomlStrategySpec, benchmark::display_money, resolve_strategy_spec, run_replay_on,
+    PortfolioLedger, PriceList, Reason, Reasons, ReplayConfig, ReplayResult, Strategy,
+    StrategyContext, StrategyKind, TomlStrategySpec, benchmark::display_money,
+    resolve_strategy_spec, run_replay_on,
 };
 use stockwise_mcp::{CompareRun, Notes};
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
-    Price, Qty, RiskLimits, Side, Split,
+    Price, Qty, RiskLimits, Side, Split, StartingCash,
 };
 use stockwise_vault::Vault;
 use stockwise_venues::frames::{self, LATE_MINUTE_NS};
@@ -129,6 +131,8 @@ struct Trade {
     charges: Decimal,
     /// Why the other one did not make it. `None` when that is not known.
     reason: Option<String>,
+    /// What the strategy sent the order for. `None` when it was not noted.
+    signal_reason: Option<String>,
     #[serde(skip)]
     instrument: InstrumentId,
     #[serde(skip)]
@@ -147,6 +151,8 @@ struct Decision {
     on: InstrumentId,
     open_ns: i64,
     close_ns: i64,
+    /// Why the strategy asked for it.
+    why: Option<Reason>,
 }
 
 /// What makes two trades the same one: the share, whether it is a buy, and the bar.
@@ -161,6 +167,8 @@ pub(super) struct Account {
     pub(super) made: Vec<Fill>,
     /// Ids of the orders that wait for a price.
     pub(super) waiting: BTreeSet<String>,
+    /// What a currency that it does not have yet begins with.
+    pub(super) starting_cash: StartingCash,
 }
 
 impl Account {
@@ -176,6 +184,7 @@ impl Account {
                 ledger: paper.ledger().clone(),
                 made,
                 waiting: waiting.map(|o| o.client_order_id).collect(),
+                starting_cash: StartingCash::default(),
             };
             if paper.is_current() {
                 return Ok(read);
@@ -239,6 +248,8 @@ pub(super) struct Chosen {
     /// The oldest first, all with the same settings.
     pub(super) starts: Vec<Past>,
     pub(super) notes: Vec<String>,
+    /// When the strategy was paused.
+    pub(super) pauses: Vec<Pause>,
 }
 
 /// Compare what `args` ask for. What there is to say about the prices goes to `report`.
@@ -251,9 +262,18 @@ async fn comparison(
     // The history first: `run` writes to it only after the account has the fill, so the account has every
     // trade in it.
     let starts = run_log::read_all(&run_log::dir_beside(&path))?;
-    let account = Account::read(&path)?;
+    let account = Account {
+        starting_cash: cfg.starting_cash.clone(),
+        ..Account::read(&path)?
+    };
     let mut chosen = choose(starts, args, &account)?;
     chosen.notes.extend(charges_note(&chosen, cfg.charges));
+    match Pauses::beside(&path).of(&chosen.last().settings.name) {
+        Ok(pauses) => chosen.pauses = pauses,
+        Err(why) => chosen.notes.push(format!(
+            "It is not known when the strategy was paused, so a trade can be missing without a reason: {why:#}"
+        )),
+    }
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
     let loaded = load(&feed, &vault, &chosen, report).await?;
@@ -451,6 +471,7 @@ pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<C
     Ok(Chosen {
         starts: fitting,
         notes,
+        pauses: Vec::new(),
     })
 }
 
@@ -625,6 +646,7 @@ impl Strategy for Noted<'_> {
                     *qty = Qty::new(new.round_dp(8));
                 }
             }
+            let why: BTreeMap<String, Reason> = self.strategy.reasons().into_iter().collect();
             self.asked.extend(intents.iter().filter_map(|i| match i {
                 OrderIntent::Submit {
                     client_order_id,
@@ -638,11 +660,16 @@ impl Strategy for Noted<'_> {
                     on: bar.instrument.clone(),
                     open_ns: bar.open_ts_ns,
                     close_ns: bar.close_ts_ns,
+                    why: why.get(client_order_id).cloned(),
                 }),
                 _ => None,
             }));
         }
         intents
+    }
+
+    fn reasons(&self) -> Reasons {
+        self.strategy.reasons()
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
@@ -717,6 +744,7 @@ fn trades(
             price: average(value, qty).unwrap_or_default(),
             charges,
             reason: None,
+            signal_reason: decision.why.as_ref().map(|why| why.text.clone()),
             instrument,
             value,
             decision: decision.clone(),
@@ -765,9 +793,12 @@ fn outcome(
 }
 
 /// What the account was worth in `currency` before `ts_ns`, holdings at what they cost.
-fn worth_before(ledger: &PortfolioLedger, currency: Currency, ts_ns: i64) -> Result<Decimal> {
-    let start = ledger.cash.get(&currency);
-    let mut cash = start.map_or(paper::DEFAULT_PAPER_CASH, |money| money.amount);
+fn worth_before(account: &Account, currency: Currency, ts_ns: i64) -> Result<Decimal> {
+    let ledger = &account.ledger;
+    let start = ledger.cash.get(&currency).copied();
+    let mut cash = start
+        .unwrap_or_else(|| account.starting_cash.of(currency))
+        .amount;
     let mut then = PortfolioLedger::new();
     for fill in ledger.fills.iter().filter(|f| f.fee.currency == currency) {
         if fill.ts_ns >= ts_ns {
@@ -781,11 +812,15 @@ fn worth_before(ledger: &PortfolioLedger, currency: Currency, ts_ns: i64) -> Res
     Ok((cash + held.sum::<Decimal>()).round_dp(currency.minor_scale()))
 }
 
+/// Why `run` left out a trade while the strategy was paused.
+const WAS_PAUSED: &str = "the strategy was paused then";
+
 /// Everything about one currency.
 struct Pair<'a> {
     frame: TimeFrame,
     basket: bool,
     starts: &'a [Past],
+    pauses: &'a [Pause],
     account: &'a Account,
     tested: &'a [Bar],
     asked_by_run: Vec<Decision>,
@@ -862,9 +897,13 @@ impl Pair<'_> {
         if let Some(asked) = self.asked_by_run.iter().find(|a| self.key(a) == key) {
             let mut ended = self.starts.iter().filter_map(|p| p.ended.get(&asked.id));
             let filled = |f: &Fill| f.client_order_id == asked.id;
+            let reason = ended.next().cloned().flatten();
+            let paused = self.pauses.iter().any(|p| p.ended.contains(&asked.id));
             return Some(if self.account.ledger.fills.iter().any(filled) {
                 "`run` made it too, but after the last bar compared".into()
-            } else if let Some(Some(reason)) = ended.next() {
+            } else if reason.as_deref() == Some(PAUSED) || paused {
+                WAS_PAUSED.into()
+            } else if let Some(reason) = reason {
                 format!("the paper account refused it: {reason}")
             } else if self.account.waiting.contains(&asked.id) {
                 "the order of `run` still waits for a price".into()
@@ -872,8 +911,16 @@ impl Pair<'_> {
                 "the order of `run` ended without a fill".into()
             });
         }
+        // A paused basket asks for nothing. `run --once` can decide long after the close.
+        if self.basket && self.paused(d.close_ns, trade.filled_ns) {
+            return Some(WAS_PAUSED.into());
+        }
         let held = self.account.held(&d.instrument, d.close_ns);
         self.position_reason("the paper account", d.side, held)
+    }
+
+    fn paused(&self, from_ns: i64, to_ns: i64) -> bool {
+        self.pauses.iter().any(|p| p.meets(from_ns, to_ns))
     }
 
     fn why_not_backtest(&self, trade: &Trade) -> Option<String> {
@@ -1184,8 +1231,10 @@ impl Test<'_> {
             return Ok(None);
         }
 
-        let ledger = &self.account.ledger;
-        let initial = Money::new(worth_before(ledger, currency, self.start_ns)?, currency);
+        let initial = Money::new(
+            worth_before(self.account, currency, self.start_ns)?,
+            currency,
+        );
         if initial.amount <= Decimal::ZERO {
             bail_invalid!(
                 "the paper account had no money in {} when `run` started, so a backtest cannot begin with the same",
@@ -1232,12 +1281,14 @@ impl Test<'_> {
             frame: self.frame,
             basket: self.spec.kind == StrategyKind::Rebalance,
             starts: &self.chosen.starts,
+            pauses: &self.chosen.pauses,
             account: self.account,
             tested: &tested,
             asked_by_run: asked_by_run(&self.chosen.starts, &ids)?,
             backtest: &backtest,
             noted: &noted,
         };
+        let ledger = &self.account.ledger;
         let by_run = trades(&side.asked_by_run, &ledger.fills, self.frame, until_ns)?;
         let by_test = trades(&noted.asked, &backtest.fills, self.frame, until_ns)?;
         let (only_run, only_backtest, in_both, different_quantity) = side.split(&by_run, &by_test);
@@ -1333,6 +1384,7 @@ fn asked_by_run(starts: &[Past], ids: &[InstrumentId]) -> Result<Vec<Decision>> 
                     on: bar.symbol.parse()?,
                     open_ns: bar.open_ns,
                     close_ns: bar.close_ns,
+                    why: order.reason.clone(),
                 });
             }
         }
@@ -1346,7 +1398,8 @@ fn notes(c: &Comparison) -> impl Iterator<Item = &String> {
     few.chain(&c.notes)
 }
 
-const CSV_HEADER: &str = "made_by,symbol,side,signal,filled_ns,qty,price,charges,currency,reason\n";
+const CSV_HEADER: &str =
+    "made_by,symbol,side,signal,filled_ns,qty,price,charges,currency,reason,signal_reason\n";
 
 /// One row per trade that only one of them made.
 fn csv(c: &Comparison) -> String {
@@ -1356,7 +1409,7 @@ fn csv(c: &Comparison) -> String {
         let tested = m.only_backtest.iter().map(|t| ("backtest", t));
         for (who, t) in run.chain(tested) {
             out.push_str(&format!(
-                "{who},{},{:?},{},{},{},{},{},{},{}\n",
+                "{who},{},{:?},{},{},{},{},{},{},{},{}\n",
                 csv_escape(&t.symbol),
                 t.side,
                 t.signal,
@@ -1365,7 +1418,8 @@ fn csv(c: &Comparison) -> String {
                 t.price,
                 t.charges,
                 m.currency.code(),
-                csv_escape(t.reason.as_deref().unwrap_or_default())
+                csv_escape(t.reason.as_deref().unwrap_or_default()),
+                csv_escape(t.signal_reason.as_deref().unwrap_or_default())
             ));
         }
     }
@@ -1504,12 +1558,13 @@ fn market_text(m: &Market, named: bool) -> String {
         ));
         for t in trades {
             let what = format!(
-                "    {} {} {} {} at {}:",
+                "    {} {} {} {} at {}{}:",
                 t.signal,
                 if t.side == Side::Buy { "BUY" } else { "SELL" },
                 t.qty.normalize(),
                 short(&t.symbol),
-                price(t.price)
+                price(t.price),
+                (t.signal_reason.as_ref()).map_or_else(String::new, |why| format!(" ({why})"))
             );
             let why = t.reason.as_deref().unwrap_or("the reason is not known");
             out.push_str(&wrapped(&what, why));

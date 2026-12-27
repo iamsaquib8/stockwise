@@ -845,3 +845,40 @@ fn many_missed_days_are_shortened_in_the_text() {
     assert!(text.starts_with("2026-12-03, "), "{text}");
     assert!(text.ends_with("2026-12-12 and 2 before them"), "{text}");
 }
+
+#[tokio::test]
+async fn a_paused_strategy_is_named_and_can_be_up_to_date() {
+    let home = Home::with_account("paused");
+    home.evenings("sma-cross", &["AAPL"], &WEEK);
+    home.evenings("breakout", &["AAPL"], &WEEK[..2]);
+    let pauses = Pauses::beside(&home.account());
+    pauses
+        .pause("breakout", at("2026-12-21T09:30:00Z"))
+        .unwrap();
+    pauses
+        .resume("breakout", at("2026-12-22T09:30:00Z"))
+        .unwrap();
+    pauses
+        .pause("sma-cross", at("2026-12-23T09:30:00Z"))
+        .unwrap();
+    let feed = Feed::at("2026-12-24T23:00:00Z");
+    let (json, text) = home.ask(&feed, Some("sma-cross")).await.unwrap();
+    let state = &json["strategies"][0];
+    assert_eq!(state["paused_since"], "2026-12-23T09:30:00Z");
+    assert_eq!(state["behind"], false);
+    assert!(
+        text.contains("paused       since 2026-12-23 09:30 UTC: it buys nothing"),
+        "{text}"
+    );
+    let (json, text) = home.ask(&feed, Some("breakout")).await.unwrap();
+    assert_eq!(json["strategies"][0]["paused_since"], Value::Null);
+    assert!(!text.contains("paused"), "{text}");
+
+    std::fs::write(home.account().with_file_name("paused.json"), "{").unwrap();
+    let (json, _) = home.see(&feed).await;
+    let notes = json["notes"].as_array().unwrap();
+    let told = notes
+        .iter()
+        .filter(|n| n.to_string().contains("no strategy buys"));
+    assert_eq!(told.count(), 1, "{json:#}");
+}

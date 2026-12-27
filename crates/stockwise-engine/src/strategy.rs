@@ -2,6 +2,7 @@
 
 use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
+use crate::reason::Reasons;
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -100,6 +101,11 @@ pub trait Strategy: Send {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent>;
+
+    /// Why the orders of the last [`Self::on_event`] were sent. A wrapper has to pass them on.
+    fn reasons(&self) -> Reasons {
+        Reasons::new()
+    }
 
     /// React to a sequenced execution event (ack, fill, cancel, reject).
     fn on_execution(&mut self, _env: &EventEnvelope<ExecutionEvent>, _ctx: &StrategyContext<'_>) {}

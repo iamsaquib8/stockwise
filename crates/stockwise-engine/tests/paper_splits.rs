@@ -5,10 +5,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use stockwise_engine::{
-    BookedSplit, CostModel, EngineError, PaperBackplane, PriceList, QuoteDate, SplitOutcome,
-    StartPrice,
+    BookedSplit, CostModel, PaperBackplane, PriceList, QuoteDate, SplitOutcome, StartPrice,
 };
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
@@ -1225,6 +1223,69 @@ fn an_old_symbol_that_another_company_has_now_is_a_holding_of_its_own() {
     assert_eq!(of(old), (dec!(3), dec!(40)));
 }
 
+/// A desk or a `run` that is open during a rename has the price of the holding under its old symbol only. That is
+/// the price of the same shares, so an order of another share fills as if nothing had happened.
+#[test]
+fn a_rename_does_not_cost_the_waiting_order_of_another_share() {
+    let (old, new, third) = ("NSE:OLDNAME", "NSE:NEWNAME", "NSE:THIRD");
+    let other = "NSE:OTHER";
+    // What the program knows: the price of the old symbol, none at all, or one of before a split.
+    for case in ["known", "twice", "nothing", "split since", "another share"] {
+        let account = Account::new(&format!("meanwhile-{}", case.replace(' ', "-")));
+        let mut paper = account.open();
+        fund(&mut paper, old);
+        buy(&mut paper, old, "a", dec!(10), dec!(100), FRIDAY);
+        let order = ("o", Side::Buy, dec!(1), None);
+        place(&mut paper, other, order, dec!(100), FRIDAY + 1);
+
+        let mut elsewhere = account.open();
+        elsewhere.rename(&inst(old), &inst(new)).unwrap();
+        let mut at_ns = FRIDAY + 2;
+        match case {
+            "twice" => {
+                // The program looks at the account in between.
+                paper.look_at(&BTreeMap::new()).unwrap();
+                elsewhere.rename(&inst(new), &inst(third)).unwrap();
+            }
+            "split since" => {
+                at_ns = MONDAY + 2;
+                booked(elsewhere.book_split(&split(new, 5, 1), MONDAY + 1).unwrap());
+            }
+            "another share" => buy(&mut elsewhere, old, "b", dec!(1), dec!(7), FRIDAY + 1),
+            _ => {}
+        }
+        let marks = match case {
+            "nothing" => BTreeMap::new(),
+            _ => BTreeMap::from([(inst(old), px(dec!(100)))]),
+        };
+        let tick = Tick {
+            instrument: inst(other),
+            ts_ns: at_ns,
+            last: px(dec!(100)),
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        };
+        let date = |ts_ns| QuoteDate {
+            ts_ns: Some(ts_ns),
+            start: None,
+        };
+        let dates = [(inst(old), date(FRIDAY)), (inst(other), date(at_ns))];
+        paper.set_quote_dates(&dates.into());
+        let event = MarketEvent::Tick(tick);
+        let events = paper.on_market(&event, &risk(), &marks, at_ns).unwrap();
+        let as_expected = match case {
+            "known" | "twice" => matches!(&events[..], [ExecutionEvent::Filled(_)]),
+            // It waits for a price of the new shares.
+            "split since" => events.is_empty() && !paper.open_orders().unwrap().is_empty(),
+            // A holding without a price for any other reason goes on keeping orders from adding risk.
+            _ => matches!(&events[..], [ExecutionEvent::Cancelled { .. }]),
+        };
+        assert!(as_expected, "{case}: {events:?}");
+    }
+}
+
 #[test]
 fn programs_that_rename_and_trade_at_once_lose_nothing() {
     let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
@@ -1238,38 +1299,12 @@ fn programs_that_rename_and_trade_at_once_lose_nothing() {
         let mut paper = PaperBackplane::open(&path).unwrap();
         paper.rename(&inst(old), &inst(new)).is_ok()
     };
-    // Like the desk or a `run` on another share. It still knows the holding by the old symbol, so its next
-    // order can be refused for want of a price. With the next price it knows the new one, and goes on.
-    let refused = AtomicUsize::new(0);
+    // Like the desk or a `run` on another share, which knows the holding by the old symbol for a while.
     let trade = || {
         let mut paper = PaperBackplane::open(&path).unwrap();
-        let other = "NSE:OTHER";
         for n in 0..10 {
-            let order = OrderIntent::Submit {
-                client_order_id: format!("o{n}"),
-                instrument: inst(other),
-                side: Side::Buy,
-                qty: Qty::new(dec!(1)),
-                order_type: OrderType::Market,
-                tif: TimeInForce::Gtc,
-            };
-            let (free, at_ns) = (CostModel::none(), FRIDAY + n);
-            loop {
-                let (price, marks) = (px(dec!(100)), marks(&paper));
-                let ccy = currency(other);
-                let sent =
-                    paper.submit_for_next_price(&order, price, ccy, &free, &risk(), &marks, at_ns);
-                match sent {
-                    Ok(_) => break,
-                    Err(EngineError::UnpricedHolding { instrument, .. }) => {
-                        assert_eq!(instrument, inst(new));
-                        assert_eq!(refused.fetch_add(1, Ordering::Relaxed), 0, "only once");
-                        quote(&mut paper, other, dec!(100), at_ns);
-                    }
-                    Err(e) => panic!("{e}"),
-                }
-            }
-            assert_eq!(quote(&mut paper, other, dec!(100), at_ns), 1);
+            let id = format!("o{n}");
+            buy(&mut paper, "NSE:OTHER", &id, dec!(1), dec!(100), FRIDAY + n);
         }
     };
     std::thread::scope(|threads| {

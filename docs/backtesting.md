@@ -220,7 +220,8 @@ equal-weight basket needs at least four symbols. Put a long list in a text file 
 - [Large orders](#large-orders) cost more, and a bar fills only a part of its volume.
 - Backtest and paper trading share one set of rules for orders. `run` has [the same volume
   limit](paper.md#the-size-of-an-order).
-- Starting cash is 100,000 in the instrument's currency.
+- Starting cash is 100,000 in the instrument's currency. `--cash 500000` or [your
+  settings](paper.md#choose-the-starting-cash) choose another amount, and the report names it.
 - A buy gets what the free cash pays for, charges included. The rest is refused and counted. An
   order that fills the moment it is placed, as with `--fill close` or `order buy` at a live price, is
   refused whole. Money from a sale or a dividend counts from the next bar. Buying back a short always
@@ -313,7 +314,30 @@ buys once and holds gets no score.
 stockwise backtest sma-cross --symbols AAPL --report aapl.html
 ```
 
-`--report` also saves one HTML page. `--force` replaces a file StockWise did not write.
+`--report` also saves one HTML page. `--force` replaces a file StockWise did not write. Besides the numbers above it has:
+
+- **Return by month**, with the year at the end. A `*` marks a month of which the test does not cover every weekday,
+  such as the first or the last one. The months of a year multiply to the year's return; they do not add up to it. There is
+  no such table for weekly bars, because a week can lie in two months.
+- **Result by share**, in a test on several: closed trades and their result after charges, what is still held at the last
+  price, and how many percentage points of the return the share brought. All of them add up to the final value. The order is
+  that of `--symbols`.
+- **The five deepest falls** below an earlier high: the first day, the lowest day, the day on which the high was reached
+  again or `not recovered`, the depth and the length in calendar days.
+
+- **Buys and sells on the price**: the closing prices of each traded share, with a triangle that points up for a buy and
+  one that points down for a sale. In a test on several shares each one is folded, up to 20. A share with more than 1,000
+  fills shows the newest ones and says how many are missing. The prices are adjusted for splits, as in the test. The page
+  contains prices of a data source, so keep it for your own use. Shares with prices from
+  [Massive](data.md#a-second-source-for-daily-us-prices) get no chart, because its terms do not allow passing them on.
+- **Why positions were closed**: the number of sales for each reason, how many had a gain, and their result after charges.
+  The reasons are the exit rule, the trailing stop, the ATR stop, the number of bars, a rebalance, and what is still open at the
+  end. One order counts once, however many bars it took. When a stop and the exit rule meet on one bar, the stop is named.
+- **Beside each trade** stands the condition that caused it, such as `close < lowest(10)`. A sale also says how far the
+  closing prices went up and down from the average purchase price while the position was held.
+
+`--json` has the numbers under `breakdown`. [`compare`](commands.md#compare) names the condition behind each trade that only `run` or
+only the backtest made. A `run` of an older version did not note it.
 
 For Indian shares you can test on the exchanges' own files with `--source nse`. See
 [official Indian prices](data.md#official-indian-prices).
