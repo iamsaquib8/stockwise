@@ -54,7 +54,7 @@ pub enum Every {
 impl Every {
     const ALL: [Self; 4] = [Self::Week, Self::Month, Self::Quarter, Self::Year];
 
-    const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Week => "week",
             Self::Month => "month",
