@@ -385,6 +385,75 @@ async fn try_order(
     (event, notes)
 }
 
+/// Commands that waited for each other go on in the same moment, and a clock that counts microseconds gives some of
+/// them the same time.
+#[test]
+fn commands_that_read_the_same_time_all_place_their_order() {
+    const COMMANDS: usize = 24;
+    let dir = std::env::temp_dir().join(format!("stockwise-same-time-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("paper.db");
+    drop(open_account_at(&path, Currency::USD).unwrap());
+    let now_ns = WallClock::new().now_ns();
+    let coin: InstrumentId = "BTC-USD".parse().unwrap();
+    let at_once = std::sync::Barrier::new(COMMANDS);
+    let command = || {
+        let mut paper = open_account_at(&path, Currency::USD).unwrap();
+        let feed = Feed {
+            quotes: vec![quote(&coin, dec!(100), now_ns)],
+            ..Feed::default()
+        };
+        let intent = OrderIntent::Submit {
+            client_order_id: format!("cli-{now_ns}"),
+            instrument: coin.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        let (cfg, free, mut notes) = (WorkspaceConfig::default(), CostModel::none(), Vec::new());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all();
+        let runtime = { runtime }.build().unwrap();
+        runtime.block_on(async {
+            let market = OrderType::Market;
+            let price = market_price(&feed, &coin, market, false, now_ns, &mut notes).await;
+            at_once.wait();
+            submit(
+                &feed,
+                &mut paper,
+                &cfg,
+                &intent,
+                &free,
+                price.unwrap(),
+                &mut notes,
+            )
+            .await
+        })
+    };
+    let said: Vec<_> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..COMMANDS).map(|_| scope.spawn(command)).collect();
+        all.into_iter().map(|one| one.join().unwrap()).collect()
+    });
+    // Each command names the order that is in the account.
+    let mut named: Vec<_> = (said.iter())
+        .map(|event| match event {
+            Ok(ExecutionEvent::Filled(fill)) => fill.client_order_id.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    named.sort();
+    let paper = open_account_at(&path, Currency::USD).unwrap();
+    let fills = paper.recent_fills(100).unwrap();
+    let mut booked: Vec<_> = fills.iter().map(|f| f.client_order_id.clone()).collect();
+    booked.sort();
+    assert_eq!(named, booked);
+    booked.dedup();
+    assert_eq!(booked.len(), COMMANDS);
+    drop(paper);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_holding_without_a_current_price_stops_a_buy_that_adds_risk() {
     let mut paper = with_a_gone_holding();
