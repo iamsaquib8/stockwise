@@ -29,6 +29,10 @@ fn offered() -> Vec<(&'static str, Value)> {
         ("vault_export", json!({ "symbol": "AAPL" })),
         ("list_strategies", json!({})),
         (
+            "check_strategy",
+            json!({ "strategy": "name = 'b'\nkind = 'breakout'\norder_qty = '1'" }),
+        ),
+        (
             "run_backtest",
             json!({ "strategy": "breakout", "symbol": "AAPL" }),
         ),

@@ -70,11 +70,11 @@ any program on your machine can call it.
 
 ## Tools
 
-There are 16 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 14.
+There are 17 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 15.
 
 | What it does | Tools |
 |---|---|
-| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `get_paper_fills`, `preview_order` |
+| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `check_strategy`, `get_paper_fills`, `preview_order` |
 | Changes saved price history | `vault_pull`, `run_backtest`, `compare_paper_run` |
 | Changes the paper account | `get_paper_positions` (corrects splits and fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
@@ -122,6 +122,21 @@ differences are left:
 backtest, with the numbers of `stockwise compare`
 ([paper trading](paper.md#compare-run-with-its-backtest)). It lists the newest 50 trades that only one of
 them made, and counts all. It only reads the paper account.
+
+### A rule that you describe in the chat
+
+You can describe a rule in your own words, also to an app that has no access to your files. The app writes it as the text
+of a [strategy file](backtesting.md#strategy-files):
+
+1. `check_strategy` says what StockWise understood: when the rule buys and sells, the size and the stops. It downloads
+   nothing. An error names the line and what was expected there, so that the app can correct it. Read this part: it is
+   where you see whether the app understood you.
+2. `run_backtest` takes the text as `strategy`. In `compare_with` a text stands between lines with `---`, next to names and
+   files.
+3. Both answers have the text as `strategy_text`. To use the rule with `stockwise run`, save that as a `.toml` file yourself.
+
+A text can have 16,384 bytes. It is read as settings only: no program runs, it cannot name a file, and StockWise does not
+save the text.
 
 ### Orders for your Alpaca practice account
 

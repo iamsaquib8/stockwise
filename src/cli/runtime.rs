@@ -950,7 +950,7 @@ pub(super) fn desk_state(
     Ok(state)
 }
 
-/// Launch the 16-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
+/// Launch the 17-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
 ///
 /// `config` is the `--config` file, which is read again for each order.
 pub async fn run_mcp(

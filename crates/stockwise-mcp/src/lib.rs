@@ -16,6 +16,7 @@ pub mod server;
 mod sessions;
 pub mod staged;
 mod strategy_file;
+mod strategy_text;
 mod streams;
 mod tool_error;
 

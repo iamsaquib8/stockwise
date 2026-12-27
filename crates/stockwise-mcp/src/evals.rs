@@ -13,6 +13,7 @@ use reqwest::Url;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use stockwise_engine::TomlStrategySpec;
 use stockwise_types::{Currency, InstrumentId, RiskLimits};
 
 use crate::{DISCLAIMER, McpContext, StockWiseMcpServer, all_tools};
@@ -215,10 +216,23 @@ fn arg_matches(key: &str, expected: &Value, actual: &Value) -> bool {
         };
         return names(want) == names(got);
     }
+    if key == "strategy"
+        && let (Ok(want), Ok(got)) = (settings(want), settings(got))
+    {
+        // The same rules, whatever the name, the comments and the order of the lines.
+        return want == got;
+    }
     match (Decimal::from_str(want), Decimal::from_str(got)) {
         (Ok(want), Ok(got)) => want == got,
         _ => want.eq_ignore_ascii_case(got.trim()),
     }
+}
+
+/// What the text of a strategy file does, and how much it buys.
+fn settings(text: &str) -> Result<[Option<String>; 4]> {
+    let spec = TomlStrategySpec::from_toml(text)?;
+    let (_, hash) = spec.signal_settings();
+    Ok([Some(hash), spec.size, spec.order_qty, spec.risk_per_trade])
 }
 
 /// Everything a model was told for this case.
@@ -632,6 +646,26 @@ mod tests {
             ["290485.50", "188.20", "187", "1", "51000000"].map(|n| Decimal::from_str(n).unwrap())
         );
         assert!(numbers_in("\u{2212}3%").contains(&Decimal::from(-3)));
+    }
+
+    #[test]
+    fn the_same_rules_in_other_words_are_the_same_strategy() {
+        let rules = "name = 'a'\nkind = 'rules'\nsize = '20%'\nentry = ['rsi(14) < 30']\nexit = ['rsi(14) > 55']";
+        let same = |other: &str| arg_matches("strategy", &json!(rules), &json!(other));
+        let moved = "# mine\nkind = 'rules'\nname = 'b'\nexit = ['rsi(14)  > 55']\nentry = ['rsi(14) < 30']\nsize = '20%'\n";
+        assert!(same(moved));
+        for wrong in [
+            moved.replace("< 30", "< 35"),
+            moved.replace("20%", "10%"),
+            "dip".into(),
+        ] {
+            assert!(!same(&wrong), "{wrong}");
+        }
+        assert!(arg_matches(
+            "strategy",
+            &json!("sma-cross"),
+            &json!("sma-cross")
+        ));
     }
 
     #[test]
