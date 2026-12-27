@@ -1184,6 +1184,24 @@ async fn a_signal_pays_the_charges_of_the_chosen_broker() {
     }
 }
 
+/// The session of 1 January opens in Sydney at 23:00 UTC on 31 December.
+#[tokio::test]
+async fn a_test_in_sydney_begins_on_the_first_day_asked_for() {
+    let vault = TempVault::new("sydney-start");
+    let bars = [
+        ending("BHP.AX", "2026-03-04", &rising(3)),
+        ending("^AXJO", "2026-03-04", &[]),
+        ending("INFY.NS", "2026-03-04", &rising(3)),
+        ending("^NSEI", "2026-03-04", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    for row in rows(&feed, &vault, RULE, &["BHP.AX", "INFY.NS"]).await {
+        let first_ns = row.signal.unwrap().first_ns;
+        let day = stockwise_bus::hours::session_date(&row.id, first_ns);
+        assert_eq!(day.to_string(), FROM, "{}", row.id);
+    }
+}
+
 #[tokio::test]
 async fn an_armed_kill_switch_changes_nothing() {
     let vault = TempVault::new("switch");
