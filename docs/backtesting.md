@@ -310,7 +310,8 @@ differences between `run` and a backtest did to your own strategy, use
   answers.
 - **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
   exchange files. A day with [impossible prices](data.md#days-with-impossible-prices) is named only when
-  it is downloaded.
+  it is downloaded. [`stockwise vault check`](data.md#missing-days-and-odd-jumps) finds such days later, but
+  only where another saved symbol of the same market traded.
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
   outside the US saves every day as if it ended early. This matters only in a test with several symbols.
   Move the `vault` folder away and download again on a full trading day.

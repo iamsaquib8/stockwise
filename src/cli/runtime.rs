@@ -12,7 +12,9 @@ use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbol_file::SymbolFile;
 use crate::cli::symbols;
-use crate::cli::{OutputFormat, VaultCommand, broker, csv_escape, output, own, paper, statusbar};
+use crate::cli::{
+    OutputFormat, VaultCommand, broker, csv_escape, output, own, paper, statusbar, vault_check,
+};
 use anyhow::{Context, Result, bail};
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
@@ -184,8 +186,12 @@ fn export_text(vault: &Vault, id: &InstrumentId, picked: bool, format: &str) -> 
     })
 }
 
-/// Execute `stockwise vault <pull|record|ls|verify|export>`.
+/// Execute `stockwise vault <pull|record|ls|verify|check|export>`.
 pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()> {
+    // Before the vault is opened, which can change it.
+    if let VaultCommand::Check(args) = action {
+        return vault_check::run(args, format);
+    }
     let vault_dir = paper::vault_dir();
     let vault = Vault::open(&vault_dir)
         .with_context(|| format!("failed to open vault at {}", vault_dir.display()))?;
@@ -325,6 +331,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             }
             Ok(())
         }
+        VaultCommand::Check(_) => unreachable!("answered above"),
         VaultCommand::Export {
             symbol,
             format: export_fmt,
