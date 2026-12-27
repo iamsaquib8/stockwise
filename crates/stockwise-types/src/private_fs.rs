@@ -6,6 +6,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Create `dir` and its missing parents owner-only. Directories that already
 /// exist are never changed, because StockWise may not have created them.
@@ -68,6 +69,27 @@ pub fn prepare_sqlite(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+/// Longest wait for another program that creates the same database.
+const CREATION_WAIT: Duration = Duration::from_secs(5);
+
+/// Run `set_up`, which turns on write-ahead logging, again while another program holds the database. SQLite
+/// waits for a lock by itself, but not for this change of a new file: of two programs that make it at the
+/// same moment, the second fails at once.
+pub fn set_up_sqlite<E>(
+    is_busy: impl Fn(&E) -> bool,
+    mut set_up: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    let began = Instant::now();
+    loop {
+        match set_up() {
+            Err(err) if is_busy(&err) && began.elapsed() < CREATION_WAIT => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Remove group and other access from an existing regular file. A failure (for
