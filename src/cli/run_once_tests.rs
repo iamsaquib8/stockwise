@@ -3,9 +3,6 @@
 use super::*;
 use stockwise_engine::TomlStrategySpec;
 
-#[path = "run_once_partly_tests.rs"]
-mod partly;
-
 type Build = fn() -> Box<dyn Strategy>;
 
 /// Weekday sessions without two holidays: a Thursday, and a Monday after a weekend.
@@ -139,6 +136,9 @@ fn interrupt(db: &Db, before: &serde_json::Value) {
 fn count(said: &[String], text: &str) -> usize {
     said.iter().filter(|s| s.contains(text)).count()
 }
+
+#[path = "run_once_partly_tests.rs"]
+mod partly;
 
 /// The trades of a `run` that stayed on from just before the close of day 5.
 async fn stayed_on(tag: &str, on: &mut Session1, build: Build, from: i64, to: i64) -> Vec<Trade> {
