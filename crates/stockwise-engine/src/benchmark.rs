@@ -692,7 +692,7 @@ fn about_short(short: &ShortSummary, open_orders: &[OpenOrder], currency: Curren
     if let Some(first) = short.forced_covers.first() {
         about.push(format!(
             "the account could no longer cover its losses {}: it was worth {} {} and owed shares for {}. Below \
-             {MAINTENANCE_PCT}% everything is bought back at the next open",
+             {MAINTENANCE_PCT}% everything is bought back, from the next open on",
             match covers.len() {
                 1 => "once".to_string(),
                 n => format!("{n} times, first"),
@@ -700,6 +700,12 @@ fn about_short(short: &ShortSummary, open_orders: &[OpenOrder], currency: Curren
             display_money(first.equity, currency),
             currency.code(),
             display_money(first.owed, currency),
+        ));
+    }
+    if short.ends_uncovered {
+        about.push(format!(
+            "at the last close the account was worth less than {MAINTENANCE_PCT}% of the shares it owed. A broker would \
+             buy everything back at the next open, which the data does not have"
         ));
     }
     let stuck = |o: &&OpenOrder| o.client_order_id.starts_with(FORCED_ID);

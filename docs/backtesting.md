@@ -153,7 +153,8 @@ trailing_stop_pct = "10"      # optional
 - **The account has to cover it.** All shares owed together can be worth at most what the account is worth when
   they are sold. The money of the sale is security and pays for nothing else.
 - **A large rise ends it.** When the account is worth less than 30% of the shares it owes at a close, everything is
-  bought back at the next open. A jump can still cost more than the account has. The result is then below
+  bought back, from the next open on. When little is traded that takes several bars, and what is left is still
+  owed. A jump can still cost more than the account has. The result is then below
   -100%, as it would be for you. Sharpe, Sortino and the drawdown count no changes below zero, and `--monte-carlo`
   ends at -100%.
 - **Every [bar size](#bar-sizes) works.** Borrowing goes by nights and not by bars: a week costs seven, and the hours of

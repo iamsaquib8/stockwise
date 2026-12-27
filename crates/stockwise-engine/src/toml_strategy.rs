@@ -516,7 +516,9 @@ impl TomlStrategySpec {
             label.push_str(&format!(" exit_after_bars={bars}"));
         }
         if let (Some("short"), Some(rate)) = (self.side.as_deref(), &self.borrow_rate) {
-            label.push_str(&format!(" side=short borrow_rate={}", rate.trim()));
+            // Without spaces, because the settings of a label are apart by one.
+            let rate: String = rate.split_whitespace().collect();
+            label.push_str(&format!(" side=short borrow_rate={rate}"));
         }
         label
     }

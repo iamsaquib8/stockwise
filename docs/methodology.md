@@ -246,8 +246,10 @@ short strategy uses no borrowed money, as a strategy that buys does not.
 **When it ends.** At each close:
 
 ```text
-buy everything back at the next open if  account value < 30% x value of the shares owed
+buy everything back from the next open on if  account value < 30% x value of the shares owed
 ```
+
+The [volume limit](backtesting.md#large-orders) counts for these purchases too, so they can take several bars.
 
 30% is the least that [FINRA rule 4210](https://www.finra.org/rules-guidance/rulebooks/finra-rules/4210) lets a US
 broker ask for most shares. For shares under 16.67 it is more, which is not counted.
