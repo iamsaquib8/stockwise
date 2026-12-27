@@ -2,6 +2,7 @@
 //! portfolio ledger, pre-trade risk gate, replay/paper/live backplanes, and
 //! quantitative validation statistics for StockWise.
 
+pub mod alert_notes;
 pub mod benchmark;
 pub mod comparison;
 pub mod costs;
@@ -41,6 +42,7 @@ pub mod validation;
 pub mod verdict;
 pub mod volume;
 
+pub use alert_notes::{AlertCheck, AlertNotes, AlertState, QueuedAlert};
 pub use comparison::{Candidate, Choice, Highest, Together, compare_candidates};
 pub use costs::{Brokerage, Charges, CostEstimate, CostModel, Least, PriceList, SmallSale};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
