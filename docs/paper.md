@@ -193,6 +193,8 @@ and holidays.
 - **When a closing price is late** or there is no connection, it tries for up to an hour. Then it fails and names
   the share, and you can start it again until the market opens. The other shares are traded, but a basket needs
   the prices of all.
+- **For a long list** use [`--file`](commands.md#symbols-from-a-file), with the full path of the file when the
+  computer starts it. A changed list is a changed setting for a basket, so it rebalances at once.
 - **When a `run` is on for only some of the symbols**, it fails and decides nothing. Start it without those.
 - It works with daily bars and with shares. Coins trade without a break, so leave `run` on for them.
 
