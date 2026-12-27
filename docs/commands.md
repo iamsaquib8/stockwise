@@ -41,7 +41,8 @@ line, with spaces too. A symbol that cannot be read, or that is there twice unde
 command before it starts, and the message names each line. When a price source does not have a symbol, the
 message names its line too. The report names the file (`symbols_file` with `--json`), without its folder.
 
-A computer that starts `stockwise` by itself may do so in another folder, so give it the full path of the file.
+The path counts from the folder you are in, also with [`--data-dir`](#one-folder-for-everything). A computer
+that starts `stockwise` by itself may do so in another folder, so give it the full path of the file.
 
 ## Tab completion
 
