@@ -163,10 +163,22 @@ impl PaperBackplane {
         old: &InstrumentId,
         new: &InstrumentId,
     ) -> Result<Decimal, EngineError> {
+        self.rename_with(old, new, || Ok(()))
+    }
+
+    /// [`Self::rename`] together with `others`, what else has the old symbol. They come once the account has
+    /// agreed and before it is saved. When they fail, the account stays as it was.
+    pub fn rename_with(
+        &mut self,
+        old: &InstrumentId,
+        new: &InstrumentId,
+        others: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Decimal, EngineError> {
         self.with_current(|conn, ledger| {
             check(conn, ledger, old, new)?;
             let [from, to] = [old, new].map(|id| id.canonical().to_string());
-            move_rows(conn, &from, &to)
+            move_rows(conn, &from, &to)?;
+            others().map_err(refuse)
         })?;
         let held = self.ledger().position(new);
         Ok(held.map_or(Decimal::ZERO, |p| p.net_qty()))

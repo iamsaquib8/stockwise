@@ -9,12 +9,11 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, bail_invalid, bail_rejected};
 use crate::cli::run_days::{self, Renaming};
 use crate::cli::{OutputFormat, holdings, own, paper, run_log, symbols};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use stockwise_engine::{PaperBackplane, price_jumped};
-use stockwise_types::{Bar, InstrumentId, Price, private_fs};
+use stockwise_types::{Bar, InstrumentId, Price};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{DAY_NS, now_ns, session_date};
 use stockwise_venues::{KeylessRouter, MarketFeed, ensure_supported};
@@ -99,58 +98,9 @@ impl Newer for Option<(Price, i64)> {
     }
 }
 
-/// The files that a rename changes besides the account, as they were.
-struct Before(Vec<(PathBuf, Option<Vec<u8>>)>);
-
-impl Before {
-    fn of(places: &Places<'_>) -> Result<Self> {
-        let mut paths = vec![run_log::renames_in(&run_log::dir_beside(places.paper))];
-        for dir in [places.holdings, &run_days::dir_beside(places.paper)] {
-            let entries = match std::fs::read_dir(dir) {
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                entries => entries.with_context(|| format!("cannot read {}", dir.display()))?,
-            };
-            for entry in entries {
-                let path = entry?.path();
-                if path.extension().is_some_and(|e| e == "json") {
-                    paths.push(path);
-                }
-            }
-        }
-        // An import can write this one for the first time.
-        paths.push(places.holdings.join(holdings::SYMBOLS));
-        let mut files = Vec::new();
-        for path in paths {
-            let body = match std::fs::read(&path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
-                body => Some(body.with_context(|| format!("cannot read {}", path.display()))?),
-            };
-            files.push((path, body));
-        }
-        Ok(Self(files))
-    }
-
-    /// Put back what has changed since.
-    fn restore(&self) -> std::io::Result<()> {
-        for (path, before) in &self.0 {
-            match before {
-                None => match std::fs::remove_file(path) {
-                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                },
-                Some(before) if std::fs::read(path).is_ok_and(|now| now == *before) => {}
-                Some(before) => {
-                    let draft = path.with_extension("back");
-                    private_fs::write(&draft, before)?;
-                    std::fs::rename(&draft, path)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Change every place, or none.
+/// Change every place. A refusal of the account comes before anything is changed. When a file cannot be
+/// written after that, the account stays as it was, and the same command does the rest: each step can be done
+/// twice. Nothing is put back, because another program may have written the same file since.
 fn change(
     places: &Places<'_>,
     held: &Renaming,
@@ -158,24 +108,34 @@ fn change(
     in_account: bool,
     now_ns: i64,
 ) -> Result<()> {
-    let before = Before::of(places)?;
-    // The account last: with it there the command finds the share again if the program is killed in between,
-    // and each of the other steps can be done twice.
-    let change = || -> Result<()> {
-        run_log::note_rename(&run_log::dir_beside(places.paper), old, new, now_ns)?;
-        holdings::rename(places.holdings, old, new, true)?;
+    // The imports last: without anything in the account it is by them that the command finds the share.
+    let files = || -> Result<()> {
         held.rename([old, new])?;
-        if in_account {
-            PaperBackplane::open(places.paper)?.rename(old, new)?;
-        }
-        Ok(())
+        run_log::note_rename(&run_log::dir_beside(places.paper), old, new, now_ns)?;
+        holdings::rename(places.holdings, old, new)
     };
-    change().map_err(|error| match before.restore() {
-        Ok(()) => error.context("nothing was renamed"),
-        Err(why) => error.context(format!(
-            "the rename stopped half way, and could not be taken back ({why}); run the same command again"
-        )),
-    })
+    let again = |error: anyhow::Error| {
+        error.context(format!(
+            "the rename is not finished, and the paper account is as before; run the same command again to move \
+             the rest to {}",
+            name(new)
+        ))
+    };
+    if !in_account {
+        return files().map_err(again);
+    }
+    let mut failed = None;
+    let renamed = PaperBackplane::open(places.paper)?.rename_with(old, new, || {
+        files().map_err(|e| {
+            let text = format!("{e:#}");
+            failed = Some(e);
+            text
+        })
+    });
+    match (renamed, failed) {
+        (_, Some(e)) => Err(again(e)),
+        (renamed, None) => Ok(renamed.map(|_| ())?),
+    }
 }
 
 /// Where the settings name `id`. That file is the user's own, so it is not changed.
@@ -223,7 +183,7 @@ async fn rename(
     // Before a mistyped symbol gets a holding.
     let quote = symbols::suggest(new, feed.fetch_quote(new).await).await?;
     let (paper, last) = in_paper(places.paper, [old, new])?;
-    let imported = holdings::rename(places.holdings, old, new, false)?;
+    let imported = holdings::booked(places.holdings, old, new)?;
     let mut found = Found {
         old: name(old),
         new: name(new),
@@ -299,7 +259,7 @@ async fn rename(
     };
     // The answer can take a while, and it was about what was shown.
     if in_paper(places.paper, [old, new])?.0 != paper
-        || holdings::rename(places.holdings, old, new, false)? != imported
+        || holdings::booked(places.holdings, old, new)? != imported
     {
         bail_rejected!(
             "what is booked under {} changed while this waited, so nothing was renamed; run the command again",

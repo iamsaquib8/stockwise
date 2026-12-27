@@ -198,7 +198,8 @@ stockwise order rename ZOMATO.NS ETERNAL.NS
   it says so: check that before you agree.
 - Shares you imported from a broker are added to those that the same import has under the new symbol, and it says
   so first.
-- It changes everything or nothing.
+- A refusal changes nothing. If a file cannot be written on the way, the paper account stays as it was: run the
+  same command again, and it does the rest.
 - Your settings file is not changed. If it has the old symbol, you are told where.
 
 ## Run

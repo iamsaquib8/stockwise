@@ -381,15 +381,13 @@ async fn a_change_while_the_question_waits_stops_the_rename() {
 }
 
 #[tokio::test]
-async fn a_rename_that_fails_half_way_is_taken_back() {
+async fn a_refusal_changes_nothing_and_a_failure_is_finished_by_the_same_command() {
     let world = World::new("half");
     let dir = run_days::dir_beside(&world.paper());
-    let days = run_days::Days::claim(&dir, "sma", &[id("OLD.NS")]).unwrap();
-    days.unwrap().note(&id("OLD.NS"), 7, None).unwrap();
-    // The account comes last. Another program has ordered the new symbol just before, so it refuses.
-    let mut paper = PaperBackplane::open(&world.paper()).unwrap();
-    order(&mut paper, "NEW.NS", "b", now_ns());
-    drop(paper);
+    for (strategy, share) in [("sma", "OLD.NS"), ("other", "KEPT.NS")] {
+        let days = run_days::Days::claim(&dir, strategy, &[id(share)]).unwrap();
+        days.unwrap().note(&id(share), 7, None).unwrap();
+    }
     let texts = || -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = world.files();
         // Locks are empty, and the helper files of the account come and go.
@@ -397,31 +395,55 @@ async fn a_rename_that_fails_half_way_is_taken_back() {
         files
     };
     let before = texts();
-    assert_eq!(before.len(), 4);
+    assert_eq!(before.len(), 5);
     let places = Places {
         paper: &world.paper(),
         holdings: &world.0.join("holdings"),
         vault: &world.vault(),
     };
     let symbols = [&id("OLD.NS"), &id("NEW.NS")];
-    let held = Renaming::hold(&dir, symbols, true).unwrap().unwrap();
-    let failed = change(&places, &held, symbols, true, now_ns()).unwrap_err();
-    let failed = format!("{failed:#}");
-    assert!(failed.contains("nothing was renamed"), "{failed}");
-    assert!(failed.contains("a waiting order of its own"), "{failed}");
-    assert!(texts() == before, "a file changed");
-    let paper = PaperBackplane::open(&world.paper()).unwrap();
-    assert!(paper.ledger().position(&id("OLD.NS")).is_some());
-    drop(held);
+    let change_all = || {
+        let held = Renaming::hold(&dir, symbols, true).unwrap().unwrap();
+        change(&places, &held, symbols, true, now_ns()).map_err(|e| format!("{e:#}"))
+    };
+    let held = |symbol: &str| {
+        let paper = PaperBackplane::open(&world.paper()).unwrap();
+        let position = paper.ledger().position(&id(symbol));
+        position.map(|p| p.net_qty()).unwrap_or_default()
+    };
 
+    // Another program has ordered the new symbol after the question.
+    let mut paper = PaperBackplane::open(&world.paper()).unwrap();
+    order(&mut paper, "NEW.NS", "b", now_ns());
+    let refused = change_all().unwrap_err();
+    assert!(refused.contains("a waiting order of its own"), "{refused}");
+    assert!(texts() == before, "a file changed");
+    assert_eq!(held("OLD.NS"), dec!(10));
     // The command says so before it asks.
-    let asked = || -> bool { panic!("asked although it cannot be done") };
     let feed = Feed {
         since_ns: 0,
         reused: false,
     };
+    let asked = || -> bool { panic!("asked although it cannot be done") };
     let refused = world.rename_after(&feed, ["OLD.NS", "NEW.NS"], asked).await;
     assert!(refused.unwrap_err().to_string().contains("never joined"));
+    paper.cancel_order("b").unwrap();
+    drop(paper);
+
+    // Something is in the way of one file.
+    let history = run_log::dir_beside(&world.paper());
+    std::fs::write(&history, b"").unwrap();
+    let failed = change_all().unwrap_err();
+    assert!(failed.contains("run the same command again"), "{failed}");
+    assert_eq!((held("OLD.NS"), held("NEW.NS")), (dec!(10), dec!(0)));
+    std::fs::remove_file(&history).unwrap();
+    let found = world.rename(0, ["OLD.NS", "NEW.NS"], true).await.unwrap();
+    assert!(found.renamed);
+    assert_eq!((held("OLD.NS"), held("NEW.NS")), (dec!(0), dec!(10)));
+    assert!(!world.read("groww.json").contains("OLD.NS"));
+    let saved = |strategy| run_days::look(&dir, strategy).unwrap().shares;
+    assert_eq!(saved("sma")["AUTO:NEW.NS"].decided_ns, 7);
+    assert_eq!(saved("other")["AUTO:KEPT.NS"].decided_ns, 7);
 }
 
 /// Two terminals with the same command. One of them must not take back what the other did.

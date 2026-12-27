@@ -11,7 +11,7 @@ mod zerodha;
 
 use super::config::{ConfigLot, WorkspaceConfig};
 use super::error::bail_invalid;
-use super::{OutputFormat, csv_escape};
+use super::{OutputFormat, csv_escape, run_days};
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Subcommand, ValueEnum};
@@ -26,7 +26,7 @@ use stockwise_types::{InstrumentId, Price, Qty, private_fs};
 use stockwise_venues::YahooFeed;
 
 /// The symbol of each ISIN that was matched.
-pub(super) const SYMBOLS: &str = "symbols.json";
+const SYMBOLS: &str = "symbols.json";
 
 /// Version of the saved files.
 const FORMAT: u32 = 1;
@@ -178,6 +178,17 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .with_context(|| format!("cannot save `{}`", path.display()))
 }
 
+/// Do `work`, which reads a file here and writes it again, while no other import does the same. Otherwise the
+/// one that writes last would throw away what the other has just saved.
+fn alone<T>(folder: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let path = folder.join("import.lock");
+    let _lock = private_fs::create_dir_all(folder)
+        .and_then(|()| run_days::open_lock(&path))
+        .and_then(|file| file.lock().map(|()| file))
+        .with_context(|| format!("cannot lock `{}`", path.display()))?;
+    work()
+}
+
 fn load(folder: &Path, broker: Broker) -> Result<Option<Snapshot>> {
     let path = snapshot_path(folder, broker);
     let snapshot: Option<Snapshot> = read_json(&path)?;
@@ -196,62 +207,94 @@ fn indian(id: &InstrumentId) -> Option<String> {
     (symbol.ends_with(".NS") || symbol.ends_with(".BO")).then_some(symbol)
 }
 
-/// Give the imported shares and trades of `old` the symbol `new`, and use it for later imports too. Returns
-/// a line for each broker that has any. Without `save` it only looks.
-pub(super) fn rename(
-    folder: &Path,
-    old: &InstrumentId,
-    new: &InstrumentId,
-    save: bool,
-) -> Result<Vec<String>> {
+/// The imports of one broker.
+struct Imported {
+    broker: Broker,
+    snapshot: Option<Snapshot>,
+    trades: Vec<trades::Trade>,
+}
+
+fn all_imported(folder: &Path) -> Result<Vec<Imported>> {
+    let brokers = Broker::value_variants().iter();
+    brokers
+        .map(|&broker| {
+            Ok(Imported {
+                broker,
+                snapshot: load(folder, broker)?,
+                trades: trades::saved(folder, broker)?,
+            })
+        })
+        .collect()
+}
+
+/// What imports have under `old`, a line for each broker that has any.
+pub(super) fn booked(folder: &Path, old: &InstrumentId, new: &InstrumentId) -> Result<Vec<String>> {
     let (Some(old), Some(new)) = (indian(old), indian(new)) else {
         return Ok(Vec::new());
     };
-    let (mut lines, mut isins) = (Vec::new(), Vec::new());
-    for &broker in Broker::value_variants() {
-        let mut snapshot = load(folder, broker)?;
-        let mut all = trades::saved(folder, broker)?;
-        let has_new = all.iter().any(|t| t.symbol == new)
-            || (snapshot.iter().flat_map(|s| &s.holdings)).any(|h| h.symbol == new);
-        let shares = snapshot.iter_mut().flat_map(|s| &mut s.holdings);
-        let mut shares: Vec<_> = shares.filter(|h| h.symbol == old).collect();
-        let mut trades: Vec<_> = all.iter_mut().filter(|t| t.symbol == old).collect();
-        if shares.is_empty() && trades.is_empty() {
+    let mut lines = Vec::new();
+    for one in all_imported(folder)? {
+        let shares = || one.snapshot.iter().flat_map(|s| &s.holdings);
+        let held: Vec<_> = shares().filter(|h| h.symbol == old).collect();
+        let trades = one.trades.iter().filter(|t| t.symbol == old).count();
+        if held.is_empty() && trades == 0 {
             continue;
         }
-        let held: Decimal = shares.iter().map(|h| h.quantity).sum();
+        let quantity: Decimal = held.iter().map(|h| h.quantity).sum();
         let mut line = format!(
-            "imported from {}: {} held, {} trade(s)",
-            broker.name(),
-            held.normalize(),
-            trades.len()
+            "imported from {}: {} held, {trades} trade(s)",
+            one.broker.name(),
+            quantity.normalize()
         );
         // The file of the broker is the truth here, and comes anew with each import.
-        if has_new {
+        if shares().any(|h| h.symbol == new) || one.trades.iter().any(|t| t.symbol == new) {
             line += &format!("; added to what is there under {new}");
         }
         lines.push(line);
-        isins.extend(shares.iter().map(|h| h.isin.clone()));
-        isins.extend(trades.iter().map(|t| t.isin.clone()));
-        let (any_shares, any_trades) = (!shares.is_empty(), !trades.is_empty());
-        for share in &mut shares {
-            share.symbol.clone_from(&new);
-        }
-        for trade in &mut trades {
-            trade.symbol.clone_from(&new);
-        }
-        if save && any_shares {
-            write_json(&snapshot_path(folder, broker), &snapshot)?;
-        }
-        if save && any_trades {
-            trades::save(folder, broker, &all)?;
-        }
-    }
-    if save && !isins.is_empty() {
-        let chosen: Vec<_> = isins.into_iter().map(|isin| (isin, new.clone())).collect();
-        isin::remember(&folder.join(SYMBOLS), &chosen, Vec::new())?;
     }
     Ok(lines)
+}
+
+/// Give the imported shares and trades of `old` the symbol `new`, and use it for later imports too. After a
+/// failure it can be done again.
+pub(super) fn rename(folder: &Path, old: &InstrumentId, new: &InstrumentId) -> Result<()> {
+    let (Some(old), Some(new)) = (indian(old), indian(new)) else {
+        return Ok(());
+    };
+    if !folder.exists() {
+        return Ok(());
+    }
+    alone(folder, || {
+        let mut all = all_imported(folder)?;
+        let mut chosen = Vec::new();
+        for one in &all {
+            let shares = one.snapshot.iter().flat_map(|s| &s.holdings);
+            let shares = shares.map(|h| (&h.symbol, &h.isin));
+            let trades = one.trades.iter().map(|t| (&t.symbol, &t.isin));
+            let own = shares.chain(trades).filter(|(symbol, _)| **symbol == old);
+            chosen.extend(own.map(|(_, isin)| (isin.clone(), new.clone())));
+        }
+        if chosen.is_empty() {
+            return Ok(());
+        }
+        // First, because without a share under the old symbol nobody would come back for it.
+        isin::add(&folder.join(SYMBOLS), &chosen, Vec::new())?;
+        for one in &mut all {
+            let shares = one.snapshot.iter_mut().flat_map(|s| &mut s.holdings);
+            let mut shares: Vec<_> = shares.filter(|h| h.symbol == old).collect();
+            shares.iter_mut().for_each(|h| h.symbol.clone_from(&new));
+            if !shares.is_empty() {
+                write_json(&snapshot_path(folder, one.broker), &one.snapshot)?;
+            }
+            let trades = one.trades.iter_mut();
+            let mut trades: Vec<_> = trades.filter(|t| t.symbol == old).collect();
+            trades.iter_mut().for_each(|t| t.symbol.clone_from(&new));
+            if !trades.is_empty() {
+                trades::save(folder, one.broker, &one.trades)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The imported trades of each broker that has any, oldest first.
@@ -545,14 +588,16 @@ fn outcome(changed: bool, saved: bool, path: &Path) -> String {
 /// Save what the user agreed to, unless another import saved something since the preview.
 fn save(folder: &Path, found: &Found) -> Result<()> {
     let broker = found.new.broker;
-    if load(folder, broker)? != found.old {
-        bail_invalid!(
-            "your saved {} holdings changed while this import was waiting, so nothing was saved; \
-             run the command again",
-            broker.name()
-        );
-    }
-    write_json(&snapshot_path(folder, broker), &found.new)
+    alone(folder, || {
+        if load(folder, broker)? != found.old {
+            bail_invalid!(
+                "your saved {} holdings changed while this import was waiting, so nothing was saved; \
+                 run the command again",
+                broker.name()
+            );
+        }
+        write_json(&snapshot_path(folder, broker), &found.new)
+    })
 }
 
 /// Execute `stockwise holdings`.

@@ -88,7 +88,8 @@ fn file_name(text: &str) -> String {
     out
 }
 
-fn open_lock(path: &Path) -> std::io::Result<File> {
+/// Open the lock file at `path`, and create it if there is none.
+pub(super) fn open_lock(path: &Path) -> std::io::Result<File> {
     match private_fs::create_new(path) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => OpenOptions::new().write(true).open(path),
         created => created,
@@ -244,7 +245,7 @@ impl Renaming {
             held: Vec::new(),
         };
         if create {
-            // One rename at a time: one that fails puts the files back as it found them.
+            // One rename at a time, so that the second sees what the first has done.
             let cannot = || format!("cannot lock {}", dir.join("rename.lock").display());
             private_fs::create_dir_all(dir).with_context(cannot)?;
             let one = open_lock(&dir.join("rename.lock")).with_context(cannot)?;
