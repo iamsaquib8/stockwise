@@ -302,6 +302,30 @@ fn a_message_about_very_many_shares_fits_and_says_how_many_it_left_out() {
     assert_eq!(changes.as_array().unwrap().len(), 100);
 }
 
+#[test]
+fn a_long_message_never_loses_its_last_sentence() {
+    let end = " This is the output of a rule you chose, not advice.";
+    let reason = |n: usize| Answer::NoAnswer(format!("reason {n} {}", "long ".repeat(60)));
+    // As many reasons as shares, beside an ENTER.
+    let mut news = vec![one("INFY.NS", Answer::Enter, "2026-03-05", "2026-03-05")];
+    news.extend((0..100).map(|n| one(&format!("S{n}.NS"), reason(n), "2026-03-04", "2026-03-04")));
+    let text = message(&news.iter().collect::<Vec<_>>()).message;
+    assert!(text.chars().count() <= MAX_NEWS_CHARS, "{text}");
+    assert!(text.ends_with(end), "{text}");
+    assert!(text.contains(" ENTER on 5 Mar 2026: INFY.NS."), "{text}");
+    assert!(text.contains(" NO ANSWER for 90 more shares."), "{text}");
+
+    // Changes of very many days, after a target was out of reach for months.
+    let days = (0..100).map(|n| {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap() + chrono::Days::new(n);
+        one("INFY.NS", Answer::Enter, &day.to_string(), &day.to_string())
+    });
+    let days: Vec<News> = days.collect();
+    let text = message(&days.iter().collect::<Vec<_>>()).message;
+    assert!(text.chars().count() <= MAX_NEWS_CHARS, "{text}");
+    assert!(text.ends_with(&format!("…{end}")), "{text}");
+}
+
 #[tokio::test]
 async fn a_long_message_arrives_whole() {
     let mut told = Told::new(&["200 OK"]).await;

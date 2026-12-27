@@ -21,6 +21,10 @@ use stockwise_types::InstrumentId;
 
 /// The longest name of a rule in a message.
 const NAME_CHARS: usize = 60;
+/// The longest reason for NO ANSWER in a message that is too long otherwise.
+const REASON_CHARS: usize = 100;
+/// No message goes out without it, however long the rest is.
+const END: &str = " This is the output of a rule you chose, not advice.";
 
 /// The targets that `notify` names, checked before anything is downloaded.
 pub(super) fn targets(names: &[String]) -> Result<Vec<Target>> {
@@ -186,9 +190,14 @@ pub(super) fn message(news: &[&News]) -> Notice {
     let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
     let name: String = words.join(" ").chars().take(NAME_CHARS).collect();
     // Only a message about very many shares needs fewer names.
-    let long = [usize::MAX, 40, 20, 10, 5].map(|most| sentence(&name, news, most));
-    let fits = |text: &&String| text.chars().count() <= MAX_NEWS_CHARS;
-    let text = long.iter().find(fits).unwrap_or(&long[4]).clone();
+    let room = MAX_NEWS_CHARS - END.len();
+    let texts = [usize::MAX, 40, 20, 10, 5].map(|most| changes(&name, news, most));
+    let fits = |text: &&String| text.chars().count() <= room;
+    let text = match texts.iter().find(fits) {
+        Some(text) => text.clone(),
+        None => texts[4].chars().take(room - 1).chain(['…']).collect(),
+    };
+    let text = text + END;
 
     let share = |one: &&&News| -> Value {
         json!({
@@ -215,7 +224,8 @@ pub(super) fn message(news: &[&News]) -> Notice {
         .with("no_answer", no_answer.collect::<Vec<Value>>())
 }
 
-fn sentence(name: &str, news: &[&News], most: usize) -> String {
+/// What `news` tell, with at most `most` names or reasons in a row.
+fn changes(name: &str, news: &[&News], most: usize) -> String {
     let share = |id: &InstrumentId| short(&id.to_string());
     let since = |one: &News| one.since.map(day_text).unwrap_or_default();
     let mut signals: BTreeMap<(Reverse<Option<NaiveDate>>, bool), Vec<String>> = BTreeMap::new();
@@ -250,10 +260,18 @@ fn sentence(name: &str, news: &[&News], most: usize) -> String {
     if !between.is_empty() {
         out.push_str(&format!(" Between two checks: {}.", some(&between, most)));
     }
-    for (why, names) in &unknown {
+    for (why, names) in unknown.iter().take(most) {
+        let mut why = why.to_string();
+        if most < usize::MAX && why.chars().count() > REASON_CHARS {
+            why = why.chars().take(REASON_CHARS).chain(['…']).collect();
+        }
         out.push_str(&format!(" NO ANSWER for {}: {why}.", some(names, most)));
     }
-    out.push_str(" This is the output of a rule you chose, not advice.");
+    let left: usize = unknown.values().skip(most).map(Vec::len).sum();
+    if left > 0 {
+        let shares = if left == 1 { "share" } else { "shares" };
+        out.push_str(&format!(" NO ANSWER for {left} more {shares}."));
+    }
     out
 }
 
