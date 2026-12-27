@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::slice::from_ref;
 use std::sync::Mutex;
+use stockwise_bus::hours;
 use stockwise_engine::benchmark::{index_name, is_crypto, market_index};
 use stockwise_engine::{CostModel, DividendSet, lead_bars};
 use stockwise_types::{Bar, InstrumentId, MarketEvent, exchange_suffix};
@@ -23,8 +24,9 @@ use stockwise_venues::{Instead, MarketFeed, VenueError, route_venue, sources, ve
 pub(super) const KIND: SegmentKind = SegmentKind::Bars1d;
 /// When the newest price of a market is older than this many days, none of its shares has an answer.
 const OLDEST_DAYS: i64 = 5;
-/// How long after its close a session counts as finished. Free Indian prices are about 15 minutes late,
-/// and the closing auction needs 5. Until then the price of a day can still change.
+/// How long after its close a session counts as finished. Free prices can be 15 minutes late, and a
+/// closing auction needs 5. Until then the price of a day can still change. India needs longer, see
+/// [`hours::is_final_day`].
 const SETTLED_NS: i64 = 20 * 60 * 1_000_000_000;
 /// How many days of an index to look at for the last trading day.
 const INDEX_DAYS: i64 = 15;
@@ -125,7 +127,7 @@ pub(super) fn is_finished(bar: &Bar, now_ns: i64) -> bool {
     } else {
         SETTLED_NS
     };
-    bar.close_ts_ns.saturating_add(wait_ns) <= now_ns
+    bar.close_ts_ns.saturating_add(wait_ns) <= now_ns && hours::is_final_day(bar, now_ns)
 }
 
 /// How far a check of several shares is.

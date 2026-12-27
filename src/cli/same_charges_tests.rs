@@ -328,7 +328,8 @@ impl Desk {
             ..Session1::daily(&days)
         };
         let strategy = || self.strategy().build().unwrap();
-        let (start, decided) = (after(&days, 5), after(&days, 6));
+        // The first one stays on until the closing auction is over.
+        let (start, decided) = (after(&days, 5), after(&days, 6) + 30 * MINUTE_NS);
         let sold = days[9].open_ts_ns + 10 * MINUTE_NS;
         session.run(&db, strategy(), start, decided).await;
         let model = waiting_model(&db.0.join("paper.db"));

@@ -7,14 +7,16 @@ mod output;
 mod past;
 mod prices;
 mod scored;
+mod tell;
 
+use crate::cli::alerts::Courier;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::exchange_time::{hours_known, time_zone};
 use crate::cli::history::{DAY_NS, date_range, now_ns};
 use crate::cli::symbol_file::SymbolFile;
-use crate::cli::{OutputFormat, paper, report, symbols};
-use anyhow::{Context, Result, bail};
+use crate::cli::{OutputFormat, paper, report, run, symbols};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::DateTime;
 use clap::{ArgGroup, Args, Subcommand};
 use list::Wanted;
@@ -87,6 +89,10 @@ pub struct CheckArgs {
     /// Do not save the answers in your signal log.
     #[arg(long)]
     no_log: bool,
+    /// Send one message to the targets of `notify` when your rule changed to ENTER or EXIT since the last
+    /// saved check, or has no answer. The same day is not told twice.
+    #[arg(long, conflicts_with_all = ["no_log", "from"])]
+    tell_changes: bool,
 }
 
 /// A check that can start.
@@ -147,13 +153,14 @@ impl Row {
 }
 
 /// Execute `stockwise signal …`.
-pub(crate) async fn run(
+pub(crate) async fn execute(
     cfg: &WorkspaceConfig,
     action: &SignalCommand,
+    webhook: Option<String>,
     format: OutputFormat,
 ) -> Result<()> {
     match action {
-        SignalCommand::Check(args) => run_check(cfg, args, format).await,
+        SignalCommand::Check(args) => run_check(cfg, args, webhook, format).await,
         SignalCommand::List {
             symbols,
             strategy,
@@ -207,7 +214,47 @@ fn wanted(
     })
 }
 
-async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat) -> Result<()> {
+async fn run_check(
+    cfg: &WorkspaceConfig,
+    args: &CheckArgs,
+    webhook: Option<String>,
+    format: OutputFormat,
+) -> Result<()> {
+    if !args.tell_changes {
+        let (rows, spec, from_ns) = checked(cfg, args, format).await?.0;
+        return shown(&rows, &spec, from_ns, format);
+    }
+    let targets = tell::targets(&cfg.notify)?;
+    // The computer may have started this, and then nobody reads what it prints.
+    let told = |e: &anyhow::Error| run::tell_failure("signal check", &args.strategy, e);
+    let ((rows, spec, from_ns), warning) =
+        checked(cfg, args, format).await.inspect_err(|e| told(e))?;
+    // Before the answers are printed: whoever reads those may stop reading.
+    let courier = Courier::new(webhook);
+    let sent = match warning {
+        Some(warning) => Err(anyhow!(warning)),
+        None => tell::tell(&log_path(), &rows, &spec, (&targets, &courier), &now_ns).await,
+    };
+    let printed = shown(&rows, &spec, from_ns, format);
+    let sent = sent.inspect_err(|e| told(e))?;
+    for note in &sent.notes {
+        eprintln!("note: {note}");
+    }
+    if !sent.failed.is_empty() {
+        bail!(tell::not_sent(&sent.failed));
+    }
+    printed
+}
+
+/// The rows of a check, its rule and the first day of the test.
+type Checked = (Vec<Row>, TomlStrategySpec, i64);
+
+/// Load the prices, test the rule and save the answers. Also returns why they could not be saved.
+async fn checked(
+    cfg: &WorkspaceConfig,
+    args: &CheckArgs,
+    format: OutputFormat,
+) -> Result<(Checked, Option<String>)> {
     let began_ns = now_ns();
     let mut args = args.clone();
     // The settings and a list file would bring the same question every time.
@@ -233,14 +280,22 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     if let Some(file) = &file {
         name_lines(&mut rows, file);
     }
+    let mut warning = None;
     if args.no_log {
         leave_out(&mut rows, NOT_ASKED);
     } else if args.from.is_some() {
         leave_out(&mut rows, IS_OTHER_PERIOD);
-    } else if let Some(warning) = keep(&mut rows, &spec, &log_path(), now_ns()) {
+    } else {
+        warning = keep(&mut rows, &spec, &log_path(), now_ns());
+    }
+    if let Some(warning) = &warning {
         eprintln!("warning: {warning}");
     }
-    output::emit(&rows, &spec, from_ns, format)?;
+    Ok(((rows, spec, from_ns), warning))
+}
+
+fn shown(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64, format: OutputFormat) -> Result<()> {
+    output::emit(rows, spec, from_ns, format)?;
     if rows.iter().all(|row| row.tested().is_err()) {
         bail!("no share has an answer");
     }
@@ -256,6 +311,7 @@ fn request(cfg: &WorkspaceConfig, args: &CheckArgs, now_ns: i64) -> Result<Reque
         file,
         from,
         no_log: _,
+        tell_changes: _,
     } = args;
     let file = SymbolFile::given(file.as_deref())?;
     let ids = InstrumentId::one_per_listing(shares(cfg, symbols, group.as_deref(), file.as_ref())?);

@@ -261,6 +261,13 @@ fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
     Ok(found)
 }
 
+/// Turn on write-ahead logging, also while another program does the same: with a new account, and with a copy
+/// of one, which is a plain file until it is opened.
+fn set_pragmas(conn: &Connection) -> rusqlite::Result<()> {
+    let busy = |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+    private_fs::set_up_sqlite(busy, || conn.execute_batch(PRAGMAS_SQL))
+}
+
 /// Bring the account to the format of this version. An account of an earlier one is first copied
 /// beside `path`, and without a copy it stays as it is. Returns what to tell the user about it.
 fn prepare_schema(
@@ -274,9 +281,7 @@ fn prepare_schema(
     let mut told = None;
     if schema_version(conn)? < SCHEMA_VERSION {
         if !has_tables(conn)? {
-            let busy =
-                |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
-            private_fs::set_up_sqlite(busy, || conn.execute_batch(PRAGMAS_SQL))?;
+            set_pragmas(conn)?;
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the file while this one waited for the lock.
@@ -309,7 +314,7 @@ fn prepare_schema(
             notice::warn(format!("note: {what}"));
         }
     }
-    conn.execute_batch(PRAGMAS_SQL)?;
+    set_pragmas(conn)?;
     if has_old_names(conn)? {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         merge_names(&tx)?;
@@ -930,20 +935,15 @@ fn fills_of(conn: &Connection, client_order_id: &str) -> Result<Vec<Fill>, Engin
     Ok(out)
 }
 
-/// Stored status of an order that has ended, from the last thing that happened to it. One that
-/// traded in part before it was refused is stored as cancelled.
+/// Stored status of an order that has ended, from the last thing that happened to it, also when a part of it
+/// traded before. [`PaperBackplane::outcome`] tells a strategy from this whether to try the rest again.
 fn final_status(events: &[ExecutionEvent], client_order_id: &str) -> &'static str {
     let mut own = events
         .iter()
         .filter(|e| e.client_order_id() == client_order_id);
-    let first = own.next();
-    match own.next_back().or(first) {
+    match own.next_back() {
         Some(ExecutionEvent::Filled(_)) => "filled",
-        Some(ExecutionEvent::Rejected { .. })
-            if !matches!(first, Some(ExecutionEvent::Filled(_))) =>
-        {
-            "rejected"
-        }
+        Some(ExecutionEvent::Rejected { .. }) => "rejected",
         _ => "cancelled",
     }
 }
@@ -1103,7 +1103,9 @@ type PlainFile = (std::path::PathBuf, Option<FileState>);
 
 /// Open the account at `path` so that nothing can change it, and nothing appears beside it while nobody
 /// writes. Then its state is returned as well: see [`PaperBackplane::is_current`].
-fn read_only_connection(path: &Path) -> Result<(Connection, Option<PlainFile>), EngineError> {
+pub(crate) fn read_only_connection(
+    path: &Path,
+) -> Result<(Connection, Option<PlainFile>), EngineError> {
     // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
     let path = &path.canonicalize().map_err(|source| EngineError::Io {
         path: path.display().to_string(),
@@ -1136,7 +1138,7 @@ fn read_only_connection(path: &Path) -> Result<(Connection, Option<PlainFile>), 
 }
 
 /// `None` while another program has the file open for writing, or when it cannot be read.
-fn file_state(path: &Path) -> Option<FileState> {
+pub(crate) fn file_state(path: &Path) -> Option<FileState> {
     use std::io::Read;
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
@@ -2240,9 +2242,9 @@ impl PaperBackplane {
         let mut events: Vec<_> = fills.into_iter().map(ExecutionEvent::Filled).collect();
         let client_order_id = client_order_id.to_string();
         match status.as_deref() {
-            // What the cash did not pay for was refused.
+            // What the cash did not pay for. An older version saved it as cancelled when a part had filled.
             Some("rejected") => {}
-            Some("cancelled") if !events.is_empty() => {}
+            // By the user, or the rest of an order that the volume cut.
             Some("cancelled") => {
                 events.push(ExecutionEvent::Cancelled { client_order_id });
                 return Ok(events);

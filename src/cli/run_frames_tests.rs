@@ -557,3 +557,64 @@ async fn a_start_on_friday_evening_trades_no_week_that_had_ended() {
     let said = session.run(&db, quick(), evening, monday).await;
     assert_eq!(trades(&db.fills(), &short), want[..1], "{said:#?}");
 }
+
+/// Friday's official close in Mumbai comes from an auction after 15:30, and is there some time later. The week
+/// waits for it, and the last hour of a day, which leaves the auction out, does not.
+#[tokio::test(start_paused = true)]
+async fn a_week_in_india_waits_for_the_official_close_and_an_hour_does_not() {
+    let first = at("2026-11-23T03:45:00Z");
+    let length = 375 * MINUTE_NS;
+    let opens = (0..40).filter(|d| d % 7 < 5).map(|d| first + d * DAY_NS);
+    let days = swinging(walk(RELIANCE, 1, opens, length), 5, 4);
+    let weeks = weeks(&days);
+    assert_eq!(weeks.len(), 6);
+    let mut session = by_week(&days);
+    session.poll_secs = Some(60);
+    // The strategy buys after the fourth week.
+    let end = weeks[3].close_ts_ns + 1;
+    assert_eq!(end, at("2026-12-18T10:00:00Z"));
+    let last_ns = hours::close_final_ns(&inst(RELIANCE), end - length, end);
+    assert!(last_ns > end);
+    let first_end = format!("ends at {}", bar_time(SegmentKind::Bars1m, last_ns));
+    for (minutes, count) in [(-1, 0), (2, 1)] {
+        let db = Db::new(&format!("mumbai-week-{count}"));
+        let until = last_ns + minutes * MINUTE_NS;
+        let said = session.run(&db, quick(), end - HOUR_NS, until).await;
+        assert_eq!(decisions(&said).len(), count, "{minutes} {said:#?}");
+        assert!(said[0].contains(&first_end), "{said:#?}");
+        assert!(
+            said.iter()
+                .any(|s| s.contains("a day in India is decided on")),
+            "{said:#?}"
+        );
+    }
+    // Started again while the auction runs, it is still in time for the week. After that it is too late.
+    let mut orders = Vec::new();
+    for (from, in_time) in [
+        (end - HOUR_NS, true),
+        (end + 15 * MINUTE_NS, true),
+        (last_ns + 1, false),
+    ] {
+        let db = Db::new(&format!("mumbai-week-again-{from}"));
+        let said = session.run(&db, quick(), from, last_ns + HOUR_NS).await;
+        assert_eq!(decisions(&said).len(), usize::from(in_time), "{said:#?}");
+        assert_eq!(said[0].contains(&first_end), in_time, "{said:#?}");
+        orders.push(db.open().open_orders().unwrap().len());
+    }
+    assert_eq!(orders, [1, 1, 0]);
+
+    let opens = (0..375).map(|m| at("2026-12-18T03:45:00Z") + m * MINUTE_NS);
+    let minutes = swinging(walk(RELIANCE, 1, opens, MINUTE_NS), 60, 0);
+    let mut session = by_hour(&minutes);
+    session.daily = days
+        .into_iter()
+        .filter(|d| d.open_ts_ns < end - DAY_NS)
+        .collect();
+    let db = Db::new("mumbai-hour");
+    let said = session
+        .run(&db, quick(), end - 5 * MINUTE_NS, end + MINUTE_NS)
+        .await;
+    let decided = decisions(&said);
+    assert_eq!(decided.len(), 1, "{said:#?}");
+    assert!(decided[0].starts_with("2026-12-18 09:45 UTC"), "{said:#?}");
+}

@@ -11,7 +11,7 @@ mod zerodha;
 
 use super::config::{ConfigLot, WorkspaceConfig};
 use super::error::bail_invalid;
-use super::{OutputFormat, csv_escape};
+use super::{OutputFormat, csv_escape, run_days};
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Subcommand, ValueEnum};
@@ -176,6 +176,17 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .and_then(|()| private_fs::write(&new, &body))
         .and_then(|()| std::fs::rename(&new, path))
         .with_context(|| format!("cannot save `{}`", path.display()))
+}
+
+/// Do `work`, which reads a file here and writes it again, while no other import does the same. Otherwise the
+/// one that writes last would throw away what the other has just saved.
+fn alone<T>(folder: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let path = folder.join("import.lock");
+    let _lock = private_fs::create_dir_all(folder)
+        .and_then(|()| run_days::open_lock(&path))
+        .and_then(|file| file.lock().map(|()| file))
+        .with_context(|| format!("cannot lock `{}`", path.display()))?;
+    work()
 }
 
 fn load(folder: &Path, broker: Broker) -> Result<Option<Snapshot>> {
@@ -481,14 +492,16 @@ fn outcome(changed: bool, saved: bool, path: &Path) -> String {
 /// Save what the user agreed to, unless another import saved something since the preview.
 fn save(folder: &Path, found: &Found) -> Result<()> {
     let broker = found.new.broker;
-    if load(folder, broker)? != found.old {
-        bail_invalid!(
-            "your saved {} holdings changed while this import was waiting, so nothing was saved; \
-             run the command again",
-            broker.name()
-        );
-    }
-    write_json(&snapshot_path(folder, broker), &found.new)
+    alone(folder, || {
+        if load(folder, broker)? != found.old {
+            bail_invalid!(
+                "your saved {} holdings changed while this import was waiting, so nothing was saved; \
+                 run the command again",
+                broker.name()
+            );
+        }
+        write_json(&snapshot_path(folder, broker), &found.new)
+    })
 }
 
 /// Execute `stockwise holdings`.

@@ -24,6 +24,7 @@ use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 mod saved;
 mod scored;
+mod told;
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const WARMUP: usize = 10;
@@ -480,7 +481,7 @@ async fn an_index_keeps_the_days_of_its_own_market() {
 }
 
 #[tokio::test]
-async fn a_day_is_finished_twenty_minutes_after_the_close() {
+async fn a_day_is_finished_some_minutes_after_the_close() {
     let bars = [
         days("INFY.NS", "2026-03-05"),
         days("^NSEI", "2026-03-05"),
@@ -489,10 +490,11 @@ async fn a_day_is_finished_twenty_minutes_after_the_close() {
         days("^SP500TR", "2026-03-05"),
         days("BTC-USD", "2026-03-05"),
     ];
-    // India closes at 10:00 UTC and New York at 21:00.
+    // India closes at 10:00 UTC, with an auction until 10:15, and New York at 21:00.
     for (n, (symbol, index, now, last)) in [
         ("INFY.NS", "^NSEI", "2026-03-05T10:05:00Z", "2026-03-04"),
-        ("INFY.NS", "^NSEI", "2026-03-05T10:25:00Z", "2026-03-05"),
+        ("INFY.NS", "^NSEI", "2026-03-05T10:29:00Z", "2026-03-04"),
+        ("INFY.NS", "^NSEI", "2026-03-05T10:31:00Z", "2026-03-05"),
         ("AAPL", "^GSPC", "2026-03-05T21:05:00Z", "2026-03-04"),
         ("AAPL", "^GSPC", "2026-03-05T21:25:00Z", "2026-03-05"),
     ]

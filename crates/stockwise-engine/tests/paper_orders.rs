@@ -305,6 +305,35 @@ fn processes_creating_an_account_together_wait_for_each_other() {
     }
 }
 
+/// A copy of an account is a plain file, which the first program that opens it changes to write-ahead logging.
+#[test]
+fn processes_opening_a_copied_account_together_wait_for_each_other() {
+    let old = include_str!("fixtures/paper_format_5.sql");
+    for round in 0..40 {
+        let db = TempDb::new("copied");
+        if round % 2 == 0 {
+            drop(db.open());
+        } else {
+            let raw = Connection::open(db.path()).unwrap();
+            raw.execute_batch(old).unwrap();
+        }
+        let raw = Connection::open(db.path()).unwrap();
+        let mode = raw.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0));
+        assert_eq!(mode, Ok("delete".to_string()));
+        drop(raw);
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    start.wait();
+                    db.open()
+                });
+            }
+        });
+        assert_eq!(user_version(&db.path()), 7);
+    }
+}
+
 #[test]
 fn processes_seeing_the_same_price_fill_an_order_once() {
     let db = TempDb::new("once");
@@ -579,7 +608,7 @@ fn whether_the_limits_were_applied_survives_a_restart() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(status, "cancelled");
+    assert_eq!(status, "rejected");
 
     // An entry that passed the limits is not refused for a gap.
     let entry = order(aapl, "entry", Buy, dec!(100), stop(dec!(100)), Gtc);
@@ -1044,7 +1073,7 @@ fn the_end_of_an_order_is_read_at_one_moment() {
                 [id(n)],
             )
             .unwrap();
-            let end = "UPDATE orders SET status = 'cancelled' WHERE client_order_id = ?1";
+            let end = "UPDATE orders SET status = 'rejected' WHERE client_order_id = ?1";
             both.execute(end, [id(n)]).unwrap();
             both.commit().unwrap();
         }
