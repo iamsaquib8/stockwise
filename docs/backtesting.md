@@ -171,7 +171,8 @@ equal-weight basket needs at least four symbols. Put a long list in a text file 
 - With several symbols, all of a day's opens and fills come before the first close. Signals of the same
   day are handled in the order of `--symbols`, which matters when the cash is not enough for all.
 - [Large orders](#large-orders) cost more, and a bar fills only a part of its volume.
-- Backtest and paper trading share one set of rules for orders. Only the backtest looks at volume.
+- Backtest and paper trading share one set of rules for orders. `run` has [the same volume
+  limit](paper.md#the-size-of-an-order).
 - Starting cash is 100,000 in the instrument's currency.
 - A buy gets what the free cash pays for, charges included. The rest is refused and counted. An
   order that fills the moment it is placed, as with `--fill close` or `order buy` at a live price, is
@@ -185,7 +186,7 @@ equal-weight basket needs at least four symbols. Put a long list in a text file 
 ### Large orders
 
 An order gets at most 10% of a bar's volume, and [costs more the larger it
-is](methodology.md#large-orders-in-a-backtest). For 100 shares of a large company this hardly changes
+is](methodology.md#large-orders). For 100 shares of a large company this hardly changes
 anything.
 
 ```bash
@@ -311,8 +312,13 @@ differences between `run` and a backtest did to your own strategy, use
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
   outside the US saves every day as if it ended early. This matters only in a test with several symbols.
   Move the `vault` folder away and download again on a full trading day.
-- **Paper orders and `run` do not look at volume.** The day's volume is not known while it trades, so a
-  large order is neither cut for it nor costs more. It does better there than in a backtest.
+- **An order that you place yourself on paper is not cut for the volume.** It costs more the larger it is, by the
+  rule of a backtest, but it always fills whole.
+- **`run` can fill an order of a coin or a thinly traded share a little differently than a backtest.** It adds up
+  the volume of the minutes until an order is covered. When a venue later lowers the volume of that day, the
+  backtest can cut an order that `run` filled.
+- **On minute bars, a `run` that was off while an order waited** counts each minute it missed on its own, as a
+  backtest does. On daily bars it counts the whole day.
 - **When the bars of one day end at different times**, an order decided when the first one ends can already
   know how much of another share was bought that morning. That quantity depends on the other share's volume
   for the whole day. Bars that end together have no such gap.

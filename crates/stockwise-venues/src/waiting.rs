@@ -1,25 +1,40 @@
 //! Waiting paper orders and the prices they missed while no program was watching. The commands, the
 //! MCP server and the desk all fill them from here.
 
-use crate::history::odd_texts;
+use crate::history::{leave_out_idle, odd_texts};
 use crate::risk::ForWaiting;
 use crate::splits::{self, Found};
 use crate::{MarketFeed, OddBar, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use stockwise_engine::{
-    EngineError, NewPrice, OpenOrder, PaperBackplane, QuoteDate, SplitCheck, split_since,
+    EngineError, LimitedBy, NewPrice, OpenOrder, OrderSize, PaperBackplane, QuoteDate, SplitCheck,
+    split_since,
 };
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, SplitRatio, Tick,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, Qty, SplitRatio,
+    Tick,
 };
+use stockwise_vault::SegmentKind;
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 
+/// No session is shorter.
+const SHORTEST_SESSION_NS: i64 = 3 * 60 * MINUTE_NS;
+
+/// How far back daily bars are read to tell how much of a share is usually traded: 20 days with trading,
+/// also around the longest holidays.
+const USUAL_NS: i64 = 45 * DAY_NS;
+
 /// Longest a caller waits for the prices its waiting orders missed, after the look for splits.
 const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Longest an order placed by hand waits for the volumes that its size is judged by.
+const SIZE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Warning for when [`PaperBackplane::clock_in_doubt`].
 pub const CLOCK_IN_DOUBT: &str = "this computer's clock is or was wrong, so the daily loss limit \
@@ -89,6 +104,8 @@ pub fn average_cost(position: &Position) -> Option<Price> {
 pub struct Missed {
     /// Finished bars since the orders were placed and then the current quotes, oldest first.
     events: Vec<MarketEvent>,
+    /// Finished days of the shares whose orders are limited by the volume of a day, oldest first.
+    days: Vec<Bar>,
     /// Current price of each holding and ordered instrument.
     quotes: Quotes,
     /// Splits to book before anything else.
@@ -106,6 +123,7 @@ impl Missed {
     pub fn without(&mut self, ids: &BTreeSet<InstrumentId>) {
         self.events
             .retain(|event| !ids.contains(event.instrument()));
+        self.days.retain(|bar| !ids.contains(&bar.instrument));
         self.quotes.prices.retain(|id, _| !ids.contains(id));
         self.quotes.dates.retain(|id, _| !ids.contains(id));
     }
@@ -177,6 +195,64 @@ fn minute_history_ns(instrument: &InstrumentId) -> i64 {
     } else {
         3 * DAY_NS
     }
+}
+
+/// The finished daily bars since `from_ns`, without the days that Yahoo makes up for a share that did not
+/// trade.
+async fn finished_days(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    from_ns: i64,
+    now_ns: i64,
+) -> Result<Vec<Bar>, VenueError> {
+    let history = feed.fetch_history(id, "1d", from_ns, now_ns).await?;
+    let mut bars = history.bars;
+    bars.sort_by_key(|bar| bar.open_ts_ns);
+    leave_out_idle(id, SegmentKind::Bars1d, &[], &history.odd, &mut bars);
+    bars.retain(|bar| bar.close_ts_ns <= now_ns);
+    Ok(bars)
+}
+
+/// What the size of an order for `id` placed by hand costs, by the days that are over. Without an answer
+/// `Err` has what the user has to know: the order fills at the fixed slippage.
+pub async fn order_size(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    now_ns: i64,
+) -> Result<OrderSize, String> {
+    let days = finished_days(feed, id, now_ns - USUAL_NS, now_ns);
+    let why = match tokio::time::timeout(SIZE_TIMEOUT, days).await {
+        Ok(Ok(days)) => match OrderSize::from_bars(&days) {
+            Some(size) => return Ok(size),
+            None => "it is not known how much of it is traded".to_string(),
+        },
+        Ok(Err(e)) => format!("its daily volume could not be read: {e}"),
+        Err(_) => "its daily volume did not come in time".to_string(),
+    };
+    Err(format!(
+        "the size of the order was not checked, so {id} has the usual slippage, whatever the quantity: {why}"
+    ))
+}
+
+/// What the size of a market order for `qty` adds to its cost at `price`, for the user before it is sent.
+/// `None` when it is not known.
+#[must_use]
+pub fn size_text(size: &OrderSize, price: Price, qty: Qty, currency: Currency) -> Option<String> {
+    let bps = size.impact_bps(qty);
+    let value = price.as_decimal().checked_mul(qty.as_decimal())?;
+    let cost = value.checked_mul(bps)?.checked_div(dec!(10000))?;
+    // A cost that would show as nothing.
+    let least = Decimal::new(1, currency.minor_scale());
+    let cost = if cost < least {
+        format!("less than {least}")
+    } else {
+        format!("about {}", cost.round_dp(currency.minor_scale()))
+    };
+    Some(format!(
+        "for its size the order pays {cost} {} ({}% of its value) on top of the usual slippage",
+        currency.code(),
+        (bps / dec!(100)).round_dp(4).normalize()
+    ))
 }
 
 /// Say which prices an order has not met.
@@ -273,7 +349,17 @@ async fn fetch_missed(
         let first = since.entry(&o.instrument).or_insert(o.placed_ns);
         *first = o.placed_ns.min(*first);
     }
+    // Since when an order can have been waiting for the volume of a day.
+    let mut by_day: BTreeMap<&InstrumentId, i64> = BTreeMap::new();
+    for o in orders {
+        if let Some(by) = o.by_volume.filter(|by| by.limited_by == LimitedBy::Day) {
+            let from_ns = by.priced.map_or(o.placed_ns, |(_, ts_ns)| ts_ns);
+            let first = by_day.entry(&o.instrument).or_insert(from_ns);
+            *first = from_ns.min(*first);
+        }
+    }
     let mut events = Vec::new();
+    let mut days = Vec::new();
     let mut ticks: Vec<Tick> = Vec::new();
     let mut quotes = Quotes::default();
     for (id, since_ns) in since {
@@ -285,6 +371,16 @@ async fn fetch_missed(
                     notes.push(format!("could not check the waiting orders for {id}: {e}"));
                     continue;
                 }
+            }
+        }
+        // No day that began since then can be over earlier.
+        let waits = by_day.get(id).copied();
+        if let Some(from_ns) = waits.filter(|from| now_ns - from >= SHORTEST_SESSION_NS) {
+            match finished_days(feed, id, from_ns - DAY_NS, now_ns).await {
+                Ok(bars) => days.extend(bars),
+                Err(e) => notes.push(format!(
+                    "the volume of {id} could not be read, so its orders wait for that: {e}"
+                )),
             }
         }
         match fetch_dated_quote(feed, id, now_ns).await {
@@ -313,8 +409,10 @@ async fn fetch_missed(
     events.sort_by_key(|e| (e.ts_ns(), e.instrument().canonical()));
     ticks.sort_by_key(|t| t.ts_ns);
     events.extend(ticks.into_iter().map(MarketEvent::Tick));
+    days.sort_by_key(|bar| bar.close_ts_ns);
     Missed {
         events,
+        days,
         quotes,
         found: Found::default(),
     }
@@ -346,6 +444,7 @@ pub fn show_missed(
     }
     let mut marks = missed.quotes.prices;
     let mut out = Vec::new();
+    let mut days = missed.days.into_iter().peekable();
     // Bars that end together are shown to the orders before any of their closes counts. The quotes at
     // the end are all current.
     let is_tick = |event: &MarketEvent| matches!(event, MarketEvent::Tick(_));
@@ -361,6 +460,15 @@ pub fn show_missed(
             MarketEvent::Bar(bar) => bar.close_ts_ns,
             _ => now_ns,
         };
+        // A day that was over by then has all its minutes, and an order takes what that day let through
+        // before it meets the next one.
+        while let Some(first) = days.peek().map(|day| day.close_ts_ns)
+            && (first < together[0].ts_ns() || is_tick(&together[0]))
+        {
+            let ended = |day: &Bar| day.close_ts_ns == first;
+            let ended: Vec<_> = std::iter::from_fn(|| days.next_if(ended)).collect();
+            out.extend(on_volume(paper, ended, limits, &marks, first)?);
+        }
         let prices = together.iter().cloned().map(NewPrice::from).collect();
         out.extend(on_prices(paper, prices, limits, &marks, acted_ns)?);
         marks.extend(together.iter().filter_map(|event| {
@@ -371,6 +479,11 @@ pub fn show_missed(
             };
             Some((event.instrument().clone(), last))
         }));
+    }
+    let mut days: Vec<_> = days.collect();
+    for ended in days.chunk_by_mut(|a, b| a.close_ts_ns == b.close_ts_ns) {
+        let ended_ns = ended[0].close_ts_ns;
+        out.extend(on_volume(paper, ended.to_vec(), limits, &marks, ended_ns)?);
     }
     Ok(out)
 }
@@ -393,7 +506,9 @@ pub async fn catch_up(
     paper.set_looked_for_splits(now_ns);
     notes.extend(missed.currency_conflicts(paper)?);
     let limits = limits(notes);
-    show_missed(paper, missed, limits, now_ns)
+    let shown = show_missed(paper, missed, limits, now_ns);
+    notes.extend(paper.take_size_notes());
+    shown
 }
 
 /// Why no order for `id` may be sent after the [`catch_up`] at `looked_ns`: it is held or ordered, and
@@ -462,6 +577,18 @@ pub fn on_prices(
     Ok(out)
 }
 
+/// Show finished `bars` to the orders that the volume limits, see [`PaperBackplane::on_volume`].
+pub fn on_volume(
+    paper: &mut PaperBackplane,
+    bars: Vec<Bar>,
+    limits: impl Into<ForWaiting>,
+    marks: &BTreeMap<InstrumentId, Price>,
+    now_ns: i64,
+) -> Result<Vec<ExecutionEvent>, EngineError> {
+    let ForWaiting { limits, exits_only } = limits.into();
+    paper.on_volume(bars, exits_only, &limits, marks, now_ns)
+}
+
 /// The id a strategy gave an order that `run` stored as `run-<time>-<id>`; `None` for others.
 pub fn strategy_order_id(stored: &str) -> Option<&str> {
     let (time, id) = stored.strip_prefix("run-")?.split_once('-')?;
@@ -471,10 +598,9 @@ pub fn strategy_order_id(stored: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
     use stockwise_engine::{CostModel, StartPrice};
     use stockwise_types::{
-        Fill, Money, OrderIntent, OrderType, Qty, RiskLimits, SessionState, Side, TimeInForce,
+        Fill, Money, OrderIntent, OrderType, RiskLimits, SessionState, Side, TimeInForce,
     };
 
     const LIMITS: RiskLimits = RiskLimits {
@@ -907,5 +1033,180 @@ mod tests {
         let cost = average_cost(&held).unwrap();
         assert_eq!(cost.as_decimal(), dec!(750));
         assert_eq!(held.checked_unrealized_pnl(cost).unwrap(), dec!(0));
+    }
+
+    /// 1,000 shares trade a day: 300 in each of the first three minutes, and 100 later.
+    struct Traded {
+        first_open_ns: i64,
+        days: i64,
+    }
+
+    impl Traded {
+        const LEN_NS: i64 = 390 * MINUTE_NS;
+
+        fn bar(&self, open_ts_ns: i64, len_ns: i64, price: i64, volume: Decimal) -> Bar {
+            Bar {
+                instrument: "AAPL".parse().unwrap(),
+                open_ts_ns,
+                close_ts_ns: open_ts_ns + len_ns - 1,
+                open: px(price),
+                high: px(price),
+                low: px(price),
+                close: px(price),
+                volume,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MarketFeed for Traded {
+        fn id(&self) -> &str {
+            "traded"
+        }
+
+        async fn fetch_quote(&self, _: &InstrumentId) -> Result<Tick, VenueError> {
+            // The close of the last day, which fills nothing at night.
+            let open_ns = self.first_open_ns + (self.days - 1) * DAY_NS;
+            let mut last = tick("AAPL", 100, open_ns + Self::LEN_NS);
+            last.session = SessionState::PostMarket;
+            Ok(last)
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            unreachable!()
+        }
+
+        async fn fetch_history(
+            &self,
+            _: &InstrumentId,
+            resolution: &str,
+            from_ns: i64,
+            to_ns: i64,
+        ) -> Result<crate::History, VenueError> {
+            let opens = (0..self.days).map(|n| self.first_open_ns + n * DAY_NS);
+            let all: Vec<_> = if resolution == "1d" {
+                opens
+                    .map(|open| self.bar(open, Self::LEN_NS, 100, dec!(1000)))
+                    .collect()
+            } else {
+                let minutes = opens.flat_map(|open| (0..3).map(move |n| open + n * MINUTE_NS));
+                minutes
+                    .map(|open| self.bar(open, MINUTE_NS, 100, dec!(300)))
+                    .collect()
+            };
+            let asked = |b: &Bar| (from_ns..=to_ns).contains(&b.open_ts_ns);
+            Ok(crate::History {
+                bars: all.into_iter().filter(asked).collect(),
+                ..crate::History::default()
+            })
+        }
+    }
+
+    /// `run` was off for two days. The next command fills what those days let through, and only once.
+    #[tokio::test]
+    async fn a_large_order_of_run_that_nobody_watched_gets_a_part_of_each_day() {
+        let today_ns = now().div_euclid(DAY_NS) * DAY_NS;
+        let first_open_ns = today_ns - 30 * DAY_NS + 14 * 60 * MINUTE_NS;
+        let feed = Traded {
+            first_open_ns,
+            days: 25,
+        };
+        let id = "AAPL".parse().unwrap();
+        let held_ns = first_open_ns + 22 * DAY_NS;
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        let (usd, none) = (Currency::USD, BTreeMap::new());
+        paper.deposit(Money::new(dec!(100000), usd)).unwrap();
+        let day = |n: i64| first_open_ns + n * DAY_NS;
+        let send = |paper: &mut PaperBackplane, side, qty: i64, at_ns, limited| {
+            let size = OrderSize::from_bars(&[feed.bar(day(0), DAY_NS / 2, 100, dec!(1000))]);
+            let costs = CostModel {
+                size: size.filter(|_| limited).map(|s| s.limited(LimitedBy::Day)),
+                ..CostModel::none()
+            };
+            let mut order = buy("AAPL", qty);
+            if let OrderIntent::Submit {
+                side: s,
+                tif,
+                client_order_id,
+                ..
+            } = &mut order
+            {
+                (*s, *tif) = (side, TimeInForce::Ioc);
+                *client_order_id = format!("run-1-{side:?}");
+            }
+            paper
+                .submit_for_next_price(&order, px(100), usd, &costs, &LIMITS, &none, at_ns)
+                .unwrap()
+        };
+        // 250 shares are held, bought without a limit.
+        send(&mut paper, Side::Buy, 250, held_ns, false);
+        let bought = MarketEvent::Bar(feed.bar(held_ns, MINUTE_NS, 100, dec!(1)));
+        paper
+            .on_market(&bought, &LIMITS, &none, held_ns + MINUTE_NS)
+            .unwrap();
+        send(
+            &mut paper,
+            Side::Sell,
+            250,
+            day(22) + 12 * 60 * MINUTE_NS,
+            true,
+        );
+
+        let mut parts = Vec::new();
+        for _ in 0..2 {
+            let mut notes = Vec::new();
+            let limits = |_: &mut Vec<String>| ForWaiting::from(&LIMITS);
+            // Not today, so that the time of day this test runs at does not matter.
+            let now_ns = day(24) + 13 * 60 * MINUTE_NS;
+            let events = catch_up(&feed, &mut paper, limits, now_ns, &mut notes)
+                .await
+                .unwrap();
+            for event in events {
+                let ExecutionEvent::Filled(fill) = event else {
+                    panic!("{event:?} {notes:?}");
+                };
+                parts.push((fill.ts_ns, fill.fill_qty.as_decimal()));
+            }
+        }
+        assert_eq!(parts, [(day(23), dec!(100)), (day(24), dec!(100))]);
+        let left = paper.open_orders().unwrap();
+        assert_eq!(left[0].qty.as_decimal(), dec!(50));
+        assert_eq!(paper.ledger().position(&id).unwrap().net_qty(), dec!(50));
+    }
+
+    #[tokio::test]
+    async fn the_size_of_an_order_by_hand_is_judged_by_the_days_before_it() {
+        let day_ns = now().div_euclid(DAY_NS) * DAY_NS;
+        let feed = Traded {
+            first_open_ns: day_ns - 30 * DAY_NS,
+            days: 25,
+        };
+        let id: InstrumentId = "AAPL".parse().unwrap();
+        // A price that never moves costs nothing more, whatever the size.
+        let size = order_size(&feed, &id, now()).await.unwrap();
+        assert_eq!(size.impact_bps(Qty::new(dec!(500))), dec!(0));
+        let nothing = Traded { days: 0, ..feed };
+        let why = order_size(&nothing, &id, now()).await.unwrap_err();
+        assert!(why.contains("was not checked"), "{why}");
+
+        let bars = [(100, 1), (102, 2)].map(|(price, n)| {
+            let mut bar = nothing.bar(n * DAY_NS, DAY_NS / 2, price, dec!(10000));
+            bar.open = px(100);
+            bar
+        });
+        // Moves of 0% and 2%: the usual one is 1.4142%. 100 shares are 1% of the volume, so a tenth of that.
+        let size = OrderSize::from_bars(&bars).unwrap();
+        let text = size_text(&size, px(102), Qty::new(dec!(100)), Currency::USD).unwrap();
+        assert_eq!(
+            text,
+            "for its size the order pays about 14.42 USD (0.1414% of its value) on top of the usual slippage"
+        );
+        let small = size_text(&size, px(1), Qty::new(dec!(1)), Currency::USD).unwrap();
+        assert!(small.contains("less than 0.01 USD"), "{small}");
     }
 }

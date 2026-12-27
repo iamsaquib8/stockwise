@@ -855,10 +855,14 @@ impl Pair<'_> {
             let cut = &self.backtest.volume.cut;
             return match self.noted.ended.get(&asked.id) {
                 Some(Some(reason)) => Some(format!("the backtest refused it: {reason}")),
-                _ if cut.iter().any(|c| c.client_order_id == asked.id) => Some(
-                    "too little was traded for the volume limit of a backtest, which `run` does not have"
-                        .into(),
-                ),
+                _ if cut.iter().any(|c| c.client_order_id == asked.id) => {
+                    Some(if self.starts.iter().all(|past| past.settings.by_volume) {
+                        "too little was traded for the volume limit of the backtest".into()
+                    } else {
+                        "too little was traded for the volume limit of a backtest, which `run` did not have then"
+                            .into()
+                    })
+                }
                 _ => None,
             };
         }
@@ -1234,8 +1238,13 @@ impl Test<'_> {
         if !backtest.volume.cut.is_empty() {
             notes.push(format!(
                 "{} order(s) of the backtest got less than they wanted, because it fills only a part of a bar's \
-                 volume. `run` has no such limit.",
-                backtest.volume.cut.len()
+                 volume. `run` {}.",
+                backtest.volume.cut.len(),
+                if self.chosen.starts.iter().all(|past| past.settings.by_volume) {
+                    "has the same limit"
+                } else {
+                    "had no such limit in the version that ran then"
+                }
             ));
         }
         let enough = by_run.len().min(by_test.len()) >= ENOUGH_TRADES;

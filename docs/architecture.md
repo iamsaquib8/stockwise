@@ -43,7 +43,7 @@ packaging/            installers and package recipes
 3. The engine passes events to a strategy, which returns order intents.
 4. The risk gate accepts or refuses each intent.
 5. A replay, paper or live backplane fills it. Replay and paper share one set of
-   rules for orders; only replay also looks at volume. Only they trade today.
+   rules for orders, also for how much of the volume a strategy gets. Only they trade today.
 
 ## Rules that hold everywhere
 

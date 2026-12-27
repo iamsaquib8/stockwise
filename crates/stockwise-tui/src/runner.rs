@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
-use stockwise_engine::{EngineError, PaperBackplane, SplitCheck, price_jumped};
+use stockwise_engine::{
+    CostModel, EngineError, OpenOrder, OrderSize, PaperBackplane, SplitCheck, price_jumped,
+};
 use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent, OrderType,
     Price, Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
@@ -40,6 +42,8 @@ const DEFAULT_PAPER_CASH: rust_decimal::Decimal =
 const SLEPT_NS: i64 = 5 * 60 * 1_000_000_000;
 /// No session has a break this long.
 const NEW_SESSION_NS: i64 = 4 * 3_600 * 1_000_000_000;
+/// Pause before the volume is read again that an order waits for.
+const VOLUME_PAUSE: Duration = Duration::from_secs(70);
 /// Pause before splits are asked for again when there was no answer.
 const SPLIT_RETRY: Duration = Duration::from_secs(10);
 
@@ -140,6 +144,72 @@ impl Detail {
     }
 }
 
+/// Looks up what the size of the order on the ticket costs.
+struct Sizes {
+    market: Arc<dyn MarketFeed>,
+    task: JoinSet<(InstrumentId, Result<OrderSize, String>)>,
+    asked: Option<InstrumentId>,
+    /// The answers are from this UTC day.
+    day: i64,
+}
+
+impl Sizes {
+    fn new(market: Arc<dyn MarketFeed>) -> Self {
+        Self {
+            market,
+            task: JoinSet::new(),
+            asked: None,
+            day: 0,
+        }
+    }
+
+    /// Ask for the share of the open ticket, and take in what arrived. Returns whether `state` changed.
+    fn pump(&mut self, state: &mut DeskState) -> bool {
+        let day = state.now_ns.div_euclid(86_400 * 1_000_000_000);
+        if std::mem::replace(&mut self.day, day) != day {
+            state.order_sizes.clear();
+        }
+        let mut changed = false;
+        while let Some(done) = self.task.try_join_next() {
+            self.asked = None;
+            if let Ok((id, size)) = done {
+                state.order_sizes.insert(id, size);
+                changed = true;
+            }
+        }
+        if state.order_ticket.is_none() {
+            // The next ticket asks again for one without an answer.
+            state.order_sizes.retain(|_, size| size.is_ok());
+        }
+        if let Some(id) = state.sized_by_ticket()
+            && !state.order_sizes.contains_key(&id)
+            && self.asked.as_ref() != Some(&id)
+        {
+            self.task.abort_all();
+            self.task = JoinSet::new();
+            self.asked = Some(id.clone());
+            let market = Arc::clone(&self.market);
+            self.task.spawn(async move {
+                let size = waiting::order_size(&*market, &id, now_ns()).await;
+                (id, size)
+            });
+            changed = true;
+        }
+        changed
+    }
+
+    /// Why a market order for `symbol` has to wait a moment: nobody could see yet what its size costs.
+    fn refuses(&self, state: &DeskState, symbol: &str) -> Option<String> {
+        let id = state.identified(symbol.parse().ok()?);
+        (!state.order_sizes.contains_key(&id)).then(|| {
+            format!(
+                "No order placed: still reading how much of {} is traded. Try again in a moment.",
+                id.symbol()
+            )
+        })
+    }
+}
+
 /// Fills waiting paper orders. The prices they missed come first and are read in the background;
 /// until then newer quotes are held back, because one could fill an order at a worse price.
 struct WaitingOrders {
@@ -167,6 +237,8 @@ struct WaitingOrders {
     /// Those prices, oldest first.
     kept: Vec<Tick>,
     asked_at: Option<Instant>,
+    /// When the volume was last asked for that orders of `run` wait for, and how often without a break.
+    volume_asked: Option<(Instant, u32)>,
     /// Those that the look now under way can answer for: their price came before it began.
     asked: BTreeSet<InstrumentId>,
     /// The last note in the status line.
@@ -187,6 +259,7 @@ impl WaitingOrders {
             unchecked: BTreeSet::new(),
             kept: Vec::new(),
             asked_at: None,
+            volume_asked: None,
             asked: BTreeSet::new(),
             told: None,
         }
@@ -311,6 +384,22 @@ impl WaitingOrders {
         Ok(true)
     }
 
+    /// Whether to look again how much was traded of the shares whose orders have their price and wait for that.
+    fn volume_is_due(&mut self, state: &DeskState) -> bool {
+        let waits = |o: &OpenOrder| o.by_volume.is_some_and(|by| by.priced.is_some());
+        if !state.waiting_orders.iter().any(waits) {
+            self.volume_asked = None;
+            return false;
+        }
+        let (at, tries) = self.volume_asked.get_or_insert((Instant::now(), 0));
+        // Once a minute at first, and up to four times an hour for one that takes the whole day.
+        let due = at.elapsed() >= VOLUME_PAUSE * (1 << tries.saturating_sub(2).min(4));
+        if due {
+            (*at, *tries) = (Instant::now(), *tries + 1);
+        }
+        due
+    }
+
     /// Why an order for `symbol` cannot be sent now. While the price on screen is from an earlier session, a
     /// share that is held or ordered needs a look first: a new session may have begun with a split, and
     /// its first price is not here yet.
@@ -406,6 +495,12 @@ impl WaitingOrders {
                 Ok(true) => return changed,
                 Ok(false) => self.tell_unknown(paper),
                 Err(e) => return report_waiting(state, paper, Err(e)),
+            }
+            if self.volume_is_due(state) {
+                if let Err(e) = self.catch_up(paper) {
+                    return report_waiting(state, paper, Err(e));
+                }
+                return changed;
             }
             let mut ticks = std::mem::take(&mut self.kept);
             ticks.extend(feeds.take_ticks());
@@ -557,6 +652,7 @@ pub async fn run_desk(
     };
     let mut feeds = DeskFeeds::new(Arc::clone(&market), config);
     let mut detail = Detail::new(Arc::clone(&market), refresh);
+    let mut sizes = Sizes::new(Arc::clone(&market));
     let mut waiting_orders = WaitingOrders::new(market);
     waiting_orders.catch_up(&paper)?;
     let mut order_seq: u64 = 0;
@@ -582,6 +678,7 @@ pub async fn run_desk(
             dirty |= waiting_orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
             state.select(selected.as_ref());
             dirty |= detail.pump(&mut state);
+            dirty |= sizes.pump(&mut state);
         }
         if limits_read.elapsed() >= LIMITS_REFRESH {
             dirty |= read_limits(&mut state, &mut risk);
@@ -613,7 +710,9 @@ pub async fn run_desk(
                     qty,
                     limit,
                 }) => {
-                    if let Some(why) = waiting_orders.refuses(&state, &paper, &symbol) {
+                    let unread = limit.is_none().then(|| sizes.refuses(&state, &symbol));
+                    let refused = waiting_orders.refuses(&state, &paper, &symbol);
+                    if let Some(why) = refused.or(unread.flatten()) {
                         state.status_line.clone_from(&why);
                         set_ticket_error(&mut state, why);
                         continue;
@@ -791,9 +890,16 @@ pub fn handle_submit_order(
     // The quantity was typed with the holdings on screen in view.
     let last = state.known_splits.get(&inst.canonical()).copied();
     paper.expect_split(&inst, last);
-    let costs = state.charges.for_instrument(&inst);
+    let size = state.order_sizes.get(&inst).filter(|_| limit_px.is_none());
+    let costs = CostModel {
+        size: size.and_then(|size| size.as_ref().ok()).cloned(),
+        ..state.charges.for_instrument(&inst)
+    };
     let assumed = costs.assumption().filter(|_| side == Side::Buy);
-    let assumed = assumed.map_or(String::new(), |note| format!(" · {note}"));
+    let mut assumed = assumed.map_or(String::new(), |note| format!(" · {note}"));
+    if let Some(Err(_)) = size {
+        assumed.push_str(" · size not checked, volume not known");
+    }
     match paper.execute_order_with_marks(
         &intent,
         reference_price,
@@ -893,7 +999,6 @@ mod tests {
     use super::*;
     use ratatui::crossterm::event::KeyCode;
     use rust_decimal_macros::dec;
-    use stockwise_engine::CostModel;
 
     #[test]
     fn odd_days_are_named_newest_first() {
@@ -1024,6 +1129,55 @@ mod tests {
         assert_eq!(paper.open_orders().unwrap().len(), 1);
         assert!(
             state.status_line.contains("closed") && state.status_line.contains("next session"),
+            "{}",
+            state.status_line
+        );
+    }
+
+    /// The ticket names the cost of the size before Enter, and the order pays it.
+    #[test]
+    fn a_ticket_says_what_the_size_of_its_order_costs() {
+        let (mut state, mut paper) = quoted("SAP.DE", &["EUR"]);
+        let id: InstrumentId = "SAP.DE".parse().unwrap();
+        let price = state.order_quote(&id).unwrap();
+        state.open_order_ticket();
+        let ticket = state.order_ticket.as_mut().unwrap();
+        (ticket.qty, ticket.limit) = ("10".into(), String::new());
+        assert_eq!(state.size_line().unwrap(), "Reading how much is traded...");
+        let sizes = Sizes::new(Arc::new(KeylessRouter::new().unwrap()));
+        let why = sizes.refuses(&state, "SAP.DE").unwrap();
+        assert!(why.contains("still reading"), "{why}");
+
+        // A day that moved 10% and traded 1,000: 10 shares are 1% of it and pay a tenth of the move.
+        let up = Price::try_new(price.as_decimal() * dec!(1.1)).unwrap();
+        let day = Bar {
+            instrument: id.clone(),
+            open_ts_ns: 0,
+            close_ts_ns: 1,
+            open: price,
+            high: up,
+            low: price,
+            close: up,
+            volume: dec!(1000),
+        };
+        let size = OrderSize::from_bars(&[day]).ok_or_else(String::new);
+        state.order_sizes.insert(id.clone(), size);
+        assert_eq!(sizes.refuses(&state, "SAP.DE"), None);
+        let line = state.size_line().unwrap();
+        assert!(line.ends_with(", 1%"), "{line}");
+        state.order_ticket.as_mut().unwrap().limit = "1".into();
+        assert_eq!(state.size_line(), None, "a limit order pays its limit");
+
+        market(&mut state, &mut paper, "SAP.DE", Side::Buy);
+        let fill = &paper.recent_fills(1).unwrap()[0];
+        // 0.1% is the usual slippage.
+        let paid = fill.fill_price.as_decimal() / price.as_decimal();
+        assert_eq!(paid.round_dp(6), dec!(1.011));
+
+        state.order_sizes.insert(id, Err("no answer".into()));
+        market(&mut state, &mut paper, "SAP.DE", Side::Buy);
+        assert!(
+            state.status_line.contains("size not checked"),
             "{}",
             state.status_line
         );

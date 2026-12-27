@@ -180,7 +180,7 @@ pub struct Order {
     pub qty: Qty,
     /// Worst price to accept; `None` trades at the market.
     pub limit: Option<Price>,
-    /// Charges and slippage.
+    /// Charges and slippage. What the size of a market order costs is looked up when it is sent.
     pub cost_model: CostModel,
 }
 
@@ -199,6 +199,8 @@ pub struct Outcome {
     pub reference_price: Price,
     /// Currency it is booked in.
     pub currency: Currency,
+    /// The charges and slippage of the order, with those for its size.
+    pub cost_model: CostModel,
     /// What the order did, or why it was refused.
     pub verdict: Result<ExecutionEvent, String>,
     /// Fills and cancellations of orders that were already waiting.
@@ -269,6 +271,13 @@ async fn send(
         )
     })?;
     let reference_price = tick.last;
+    let mut cost_model = order.cost_model.clone();
+    if let (None, Some(router)) = (order.limit, &ctx.router) {
+        match waiting::order_size(router, id, now_ns).await {
+            Ok(size) => cost_model.size = Some(size),
+            Err(why) => notes.push(why),
+        }
+    }
     // What the feed says of the currency counts, also where the symbol names one.
     let id = &tick.instrument;
     let mut paper = open(ctx)?;
@@ -364,12 +373,18 @@ async fn send(
                 &intent,
                 reference_price,
                 currency,
-                &order.cost_model,
+                &cost_model,
                 &limits,
                 &quotes.prices,
             )
             .map_err(|e| e.to_string())
     };
+    if let (Some(size), Ok(event)) = (&cost_model.size, &verdict)
+        && !matches!(event, ExecutionEvent::Rejected { .. })
+        && let Some(text) = waiting::size_text(size, reference_price, order.qty, currency)
+    {
+        notes.push(text);
+    }
     if paper.clock_in_doubt() {
         notes.push(waiting::CLOCK_IN_DOUBT.into());
     }
@@ -381,6 +396,7 @@ async fn send(
     Ok(Outcome {
         reference_price,
         currency,
+        cost_model,
         verdict,
         settled,
     })

@@ -75,7 +75,16 @@ async fn each_exchange_is_traded_on_paper_in_its_own_currency() {
         assert_eq!(fill["fee"]["currency"], currency, "{placed}");
         // 10 shares with 0.1% slippage, and 0.25% charges. London adds 0.5% stamp duty.
         let paid = dec_of(&fill["fill_price"]) * dec!(10) + dec_of(&fill["fee"]["amount"]);
-        assert_eq!(paid.round_dp(2), cost, "{symbol}");
+        // What the size of ten shares adds is small, and the preview has named it.
+        assert!(
+            paid.round_dp(2) >= cost && paid < cost * dec!(1.001),
+            "{symbol}: {paid}"
+        );
+        assert_eq!(
+            dec_of(&fill["fill_price"]),
+            dec_of(&preview["costs"]["fill_price"]),
+            "{symbol}"
+        );
         // It could be a fund, which pays none, and nothing here tells.
         let london = matches!(symbol, "LON:VOD" | "VWRL.L" | "CSPX.L");
         assert_eq!(preview["costs"]["note"].is_string(), london, "{preview}");

@@ -50,6 +50,21 @@ pub(crate) fn session_day(instrument: &InstrumentId, ts_ns: i64) -> i64 {
     utc_day_index(ts_ns.saturating_add(offset_secs * 1_000_000_000))
 }
 
+/// The first moment after `ts_ns` that counts for a later [`session_day`].
+pub(crate) fn next_session_day(instrument: &InstrumentId, ts_ns: i64) -> i64 {
+    let day = session_day(instrument, ts_ns);
+    let (mut same, mut later) = (ts_ns, ts_ns.saturating_add(2 * NS_PER_UTC_DAY));
+    while later - same > 1 {
+        let middle = same + (later - same) / 2;
+        if session_day(instrument, middle) == day {
+            same = middle;
+        } else {
+            later = middle;
+        }
+    }
+    later
+}
+
 pub(crate) const fn day_start_ns(day: i64) -> i64 {
     day.saturating_mul(NS_PER_UTC_DAY)
 }

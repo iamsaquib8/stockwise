@@ -134,10 +134,11 @@ today's rules for all years. The 1.5% rate for moving shares into depositary rec
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 
-## Large orders in a backtest
+## Large orders
 
 A large order moves the price against itself, and it cannot get more than the market trades. A backtest
-counts both, unless you choose `--slippage fixed`.
+counts both, unless you choose `--slippage fixed`, and so does `run`. A paper order that you place yourself
+counts only the price: it [always fills whole](paper.md#the-size-of-an-order).
 
 **Price.** A market or stop order pays the slippage in the table above and, on top of it:
 
@@ -235,7 +236,7 @@ as on any other day:
   with the shares as if 30% of the account was invested is compared with 30% held all the time. On random
   prices about 4 in 100 reach 0.95, with or without that rise. It counts one try; trying many settings still finds lucky ones.
   There is no score when nothing traded after the first buy: buying once and holding is no timing,
-  also when the [volume](#large-orders-in-a-backtest) spreads that buy over several days.
+  also when the [volume](#large-orders) spreads that buy over several days.
 - **PBO**: from `--cpcv`. The history is cut into 8 groups, giving 70 train and test splits, with
   purge and embargo gaps. PBO is the share of splits where the best in-sample settings ranked at or
   below the median out of sample. On random prices it is below 50% almost half of the time.

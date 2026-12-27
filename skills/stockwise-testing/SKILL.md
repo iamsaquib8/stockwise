@@ -104,8 +104,9 @@ than the plain backtest alone. Use an earlier `from` for more history.
   much did not fill, say so: the order is large for that share, and a smaller
   size is the honest fix. A basket orders the rest again the next day, so there
   the same shares can be in the list more than once. `--slippage fixed` fills everything at one
-  cost; do not switch to it to make a result look better. Paper trading does not
-  look at volume.
+  cost; do not switch to it to make a result look better. `stockwise run` has the
+  same limit and cost. A paper order placed by hand pays for its size too, but
+  fills whole.
 - Dividends are paid as cash on the ex-date to the shares held over the close
   before, in full and not reinvested; buy and hold gets the same. `dividends` in
   the JSON says how much they added or that none were available: say which when

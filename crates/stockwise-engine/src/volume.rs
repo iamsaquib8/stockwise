@@ -1,18 +1,19 @@
-//! What the size of an order costs in a backtest, and how much of it a bar lets through.
+//! What the size of an order costs, and how much of it a bar lets through. Backtests, `run` and paper
+//! orders all ask here.
 //!
 //! The price of a fill uses only bars that ended before it. The bar that fills an order limits the
 //! quantity, because nobody can trade more than the market did, but never the price.
 
 use crate::costs::CostModel;
 use crate::error::EngineError;
-use crate::sim::FillTiming;
+use crate::sim::{Charged, FillTiming};
 use crate::sizing::{parse_pct, round_down};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use stockwise_types::{Bar, InstrumentId, Price, Qty, Side};
+use stockwise_types::{Bar, InstrumentId, Price, Qty, Side, SplitRatio};
 
 /// Percent of a bar's volume that orders may take when nothing else is asked for.
 pub const DEFAULT_MAX_VOLUME_PCT: Decimal = dec!(10);
@@ -149,27 +150,260 @@ impl VolumeEffects {
     }
 }
 
+/// A finished bar with trading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TradedBar {
+    volume: Decimal,
+    /// The close before it, or its own open when there was none.
+    before: Decimal,
+    close: Decimal,
+}
+
+impl TradedBar {
+    fn squared_move(&self) -> f64 {
+        let price = |price: Decimal| price.to_f64().unwrap_or_default();
+        (price(self.close) / price(self.before) - 1.0).powi(2)
+    }
+}
+
 /// What the finished bars of one instrument say about its trading.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Traded {
-    /// Volume and squared move of the last traded bars.
-    bars: VecDeque<(f64, f64)>,
-    last_close: Option<f64>,
+    /// The last bars with trading.
+    bars: VecDeque<TradedBar>,
+    last_close: Option<Decimal>,
     /// Whether any bar ever had volume. Without one, a volume of zero means "not known".
     known: bool,
     /// The volume of the bar that began last is the usual one, because its own is missing.
+    #[serde(skip)]
     estimated: bool,
 }
 
 impl Traded {
-    fn usual_volume(&self) -> Option<f64> {
-        let sum: f64 = self.bars.iter().map(|(volume, _)| volume).sum();
+    fn mean(&self, of: impl Fn(&TradedBar) -> f64) -> Option<f64> {
+        let sum: f64 = self.bars.iter().map(of).sum();
         (!self.bars.is_empty()).then_some(sum / self.bars.len() as f64)
     }
 
+    fn usual_volume(&self) -> Option<f64> {
+        self.mean(|bar| bar.volume.to_f64().unwrap_or_default())
+    }
+
     fn usual_move(&self) -> Option<f64> {
-        let sum: f64 = self.bars.iter().map(|(_, squared)| squared).sum();
-        (!self.bars.is_empty()).then(|| (sum / self.bars.len() as f64).sqrt())
+        self.mean(TradedBar::squared_move).map(f64::sqrt)
+    }
+
+    /// See [`Volume::begin`].
+    fn begin(&mut self, bar: &mut Bar, max_volume_pct: Decimal) -> bool {
+        self.known |= bar.volume > Decimal::ZERO;
+        self.estimated = false;
+        let mut volume = bar.volume;
+        if self.known && volume.is_zero() {
+            // Without a trade the price cannot move either.
+            if bar.high == bar.low {
+                return false;
+            }
+            self.estimated = true;
+            volume = self
+                .usual_volume()
+                .and_then(Decimal::from_f64)
+                .unwrap_or_default();
+        }
+        bar.volume = allowed(&bar.instrument, volume, max_volume_pct);
+        true
+    }
+
+    /// Learn from a bar that is over.
+    fn end(&mut self, bar: &Bar) {
+        // The first bar has no close before it, so its move counts from its open.
+        let close = bar.close.as_decimal();
+        let before = self.last_close.replace(close);
+        if bar.volume > Decimal::ZERO {
+            self.known = true;
+            self.bars.push_back(TradedBar {
+                volume: bar.volume,
+                before: before.unwrap_or(bar.open.as_decimal()),
+                close,
+            });
+            if self.bars.len() > WINDOW {
+                self.bars.pop_front();
+            }
+        }
+    }
+
+    /// What the size `qty` adds to the slippage, in basis points. `None` when nothing is known.
+    fn impact_bps(&self, qty: Qty) -> Option<Decimal> {
+        let (usual_volume, usual_move) = (self.usual_volume()?, self.usual_move()?);
+        let share = qty.as_decimal().to_f64()? / usual_volume;
+        let impact = (usual_move * share.sqrt()).min(MAX_IMPACT);
+        Some(Decimal::from_f64(impact * 10_000.0)?.round_dp(4))
+    }
+}
+
+/// What orders may take of `volume`, in whole shares.
+fn allowed(instrument: &InstrumentId, volume: Decimal, max_volume_pct: Decimal) -> Decimal {
+    round_down(instrument, volume / Decimal::ONE_HUNDRED * max_volume_pct)
+}
+
+/// Which volume limits an order of `run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LimitedBy {
+    /// That of the whole day, for a strategy on daily bars. Minutes add up to it.
+    Day,
+    /// That of the bar that fills it, whatever its length.
+    Bar,
+}
+
+/// The price a market order got, before slippage, while the volume that limits it is still growing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Priced {
+    pub(crate) price: Price,
+    /// When that price was made.
+    pub(crate) ts_ns: i64,
+    /// When the order got it, which is the time of its fill. A quote can be older.
+    pub(crate) got_ns: i64,
+    /// See [`crate::NewPrice::opened_ns`].
+    pub(crate) opened_ns: Option<i64>,
+    /// What the finished minutes of its day add up to so far, and the open of the last one.
+    volume: Decimal,
+    counted_ns: Option<i64>,
+}
+
+impl Priced {
+    pub(crate) const fn new(price: Price, ts_ns: i64, got_ns: i64, opened_ns: Option<i64>) -> Self {
+        Self {
+            price,
+            ts_ns,
+            got_ns,
+            opened_ns,
+            volume: Decimal::ZERO,
+            counted_ns: None,
+        }
+    }
+
+    /// Add a finished minute. One that was counted before does not count again.
+    pub(crate) fn count(&mut self, minute: &Bar) {
+        if self.counted_ns.is_none_or(|last| minute.open_ts_ns > last) {
+            self.counted_ns = Some(minute.open_ts_ns);
+            self.volume += minute.volume;
+        }
+    }
+}
+
+/// What the size of a paper order costs, and for one of `run` also how much of it a bar lets through:
+/// the rules of [`FillModel::SquareRoot`]. It is saved with the order, so that every program that
+/// finds the order waiting fills it in the same way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderSize {
+    traded: Traded,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit: Option<Limit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) priced: Option<Priced>,
+    /// What other orders took of the volume, and of which day or bar, see [`Self::take`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    taken: Option<(i64, Decimal)>,
+    /// What the order was charged on the day of its last fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) charged: Option<Charged>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Limit {
+    max_volume_pct: Decimal,
+    by: LimitedBy,
+}
+
+impl OrderSize {
+    /// The cost of size as `bars` tell it, which ended before the order is placed, oldest first. `None`
+    /// when they have no volume: then size cannot be judged.
+    #[must_use]
+    pub fn from_bars<'a>(bars: impl IntoIterator<Item = &'a Bar>) -> Option<Self> {
+        let mut size = Self::default();
+        bars.into_iter().for_each(|bar| size.learn(bar));
+        size.is_known().then_some(size)
+    }
+
+    /// Take in the next finished bar.
+    pub fn learn(&mut self, bar: &Bar) {
+        self.traded.end(bar);
+    }
+
+    /// Whether any bar had volume. If not, an order cannot be judged by its size.
+    #[must_use]
+    pub const fn is_known(&self) -> bool {
+        self.traded.known
+    }
+
+    /// Limit the order too, as a backtest does by default.
+    #[must_use]
+    pub const fn limited(mut self, by: LimitedBy) -> Self {
+        self.limit = Some(Limit {
+            max_volume_pct: DEFAULT_MAX_VOLUME_PCT,
+            by,
+        });
+        self
+    }
+
+    pub(crate) fn limited_by(&self) -> Option<LimitedBy> {
+        self.limit.map(|limit| limit.by)
+    }
+
+    /// What the size `qty` adds to the slippage, in basis points.
+    #[must_use]
+    pub fn impact_bps(&self, qty: Qty) -> Decimal {
+        self.traded.impact_bps(qty).unwrap_or_default()
+    }
+
+    /// Begin the bar that decides what the order gets, see [`Volume::begin`].
+    pub(crate) fn begin(&mut self, bar: &mut Bar) -> bool {
+        self.limit
+            .is_none_or(|limit| self.traded.begin(bar, limit.max_volume_pct))
+    }
+
+    /// Learn from that bar, for what is left of the order.
+    pub(crate) fn end(&mut self, bar: &Bar) {
+        self.traded.end(bar);
+        self.priced = None;
+        self.taken = None;
+    }
+
+    /// Note that another order got `qty` of the day or bar `of`. All orders together get no more than the
+    /// limit.
+    pub(crate) fn take(&mut self, of: i64, qty: Decimal) {
+        let before = self.taken_of(of);
+        self.taken = Some((of, before + qty));
+    }
+
+    /// What other orders got of the day or bar `of`.
+    pub(crate) fn taken_of(&self, of: i64) -> Decimal {
+        let taken = self.taken.filter(|(taken_of, _)| *taken_of == of);
+        taken.map_or(Decimal::ZERO, |(_, qty)| qty)
+    }
+
+    /// What orders may take of the volume counted so far.
+    pub(crate) fn allowed_so_far(&self, instrument: &InstrumentId) -> Decimal {
+        match (self.limit, &self.priced) {
+            (Some(limit), Some(priced)) => allowed(instrument, priced.volume, limit.max_volume_pct),
+            _ => Decimal::ZERO,
+        }
+    }
+
+    /// Count in new shares after a split. A price of an old share counts no more. `None` on overflow.
+    pub(crate) fn after_split(&self, ratio: SplitRatio) -> Option<Self> {
+        let mut new = self.clone();
+        (new.priced, new.taken) = (None, None);
+        new.traded.last_close = match new.traded.last_close {
+            Some(close) => Some(ratio.price(close)?),
+            None => None,
+        };
+        for bar in &mut new.traded.bars {
+            bar.volume = ratio.qty(bar.volume)?;
+            bar.before = ratio.price(bar.before)?;
+            bar.close = ratio.price(bar.close)?;
+        }
+        Some(new)
     }
 }
 
@@ -200,46 +434,13 @@ impl Volume {
     /// trades on it.
     pub(crate) fn begin(&mut self, bar: &mut Bar) -> bool {
         let traded = self.traded.entry(bar.instrument.clone()).or_default();
-        traded.known |= bar.volume > Decimal::ZERO;
-        traded.estimated = false;
-        let mut volume = bar.volume;
-        if traded.known && volume.is_zero() {
-            // Without a trade the price cannot move either.
-            if bar.high == bar.low {
-                return false;
-            }
-            traded.estimated = true;
-            volume = traded
-                .usual_volume()
-                .and_then(Decimal::from_f64)
-                .unwrap_or_default();
-        }
-        let share = volume / Decimal::ONE_HUNDRED * self.max_volume_pct;
-        bar.volume = round_down(&bar.instrument, share);
-        true
+        traded.begin(bar, self.max_volume_pct)
     }
 
     /// Learn from a bar that is over.
     pub(crate) fn end(&mut self, bar: &Bar) {
         let traded = self.traded.entry(bar.instrument.clone()).or_default();
-        let (Some(open), Some(close)) = (
-            bar.open.as_decimal().to_f64(),
-            bar.close.as_decimal().to_f64(),
-        ) else {
-            return;
-        };
-        // The first bar has no close before it, so its move counts from its open.
-        let before = traded.last_close.replace(close).unwrap_or(open);
-        let volume = bar.volume.to_f64().filter(|v| *v > 0.0);
-        if let Some(volume) = volume {
-            traded.known = true;
-            traded
-                .bars
-                .push_back((volume, (close / before - 1.0).powi(2)));
-            if traded.bars.len() > WINDOW {
-                traded.bars.pop_front();
-            }
-        }
+        traded.end(bar);
     }
 
     pub(crate) fn is_known(&self, instrument: &InstrumentId) -> bool {
@@ -253,15 +454,10 @@ impl Volume {
         qty: Qty,
         costs: &CostModel,
     ) -> CostModel {
-        let impact_bps = || {
-            let traded = self.traded.get(instrument)?;
-            let (usual_volume, usual_move) = (traded.usual_volume()?, traded.usual_move()?);
-            let share = qty.as_decimal().to_f64()? / usual_volume;
-            let impact = (usual_move * share.sqrt()).min(MAX_IMPACT);
-            Some(Decimal::from_f64(impact * 10_000.0)?.round_dp(4))
-        };
+        let traded = self.traded.get(instrument);
+        let impact_bps = traded.and_then(|traded| traded.impact_bps(qty));
         CostModel {
-            slippage_bps: costs.slippage_bps + impact_bps().unwrap_or_default(),
+            slippage_bps: costs.slippage_bps + impact_bps.unwrap_or_default(),
             ..costs.clone()
         }
     }
