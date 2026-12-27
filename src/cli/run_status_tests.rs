@@ -233,7 +233,7 @@ impl Home {
             risk,
         );
         settings.once = start.once;
-        let mut lines = vec![Line::Start(settings)];
+        let mut lines = vec![Line::Start(Box::new(settings))];
         for (days, traded) in [(start.late, false), (start.traded, true)] {
             for (on, id) in days.iter().flat_map(|d| ids.iter().map(move |id| (d, id))) {
                 let (open_ns, close_ns) = hours_of(id.symbol(), on);
@@ -881,4 +881,74 @@ async fn a_paused_strategy_is_named_and_can_be_up_to_date() {
         .iter()
         .filter(|n| n.to_string().contains("no strategy buys"));
     assert_eq!(told.count(), 1, "{json:#}");
+}
+
+/// The same strategy in two accounts: one is up to date, and the other one is not hidden by it.
+#[tokio::test]
+async fn every_account_has_its_own_state() {
+    let (usual, trend) = (
+        Home::with_account("in-usual"),
+        Home::with_account("in-trend"),
+    );
+    usual.evenings("sma-cross", &["AAPL"], &WEEK);
+    trend.evenings("sma-cross", &["AAPL"], &WEEK[..1]);
+    trend.evenings("rsi-reversion", &["MSFT"], &WEEK[1..]);
+    let accounts = [
+        Account {
+            name: None,
+            path: usual.account(),
+        },
+        Account {
+            name: Some("trend".into()),
+            path: trend.account(),
+        },
+    ];
+    let feed = Feed::at("2026-12-24T23:00:00Z");
+    let before = (usual.files(), trend.files());
+    let ask = async |accounts: &[Account], typed| {
+        let status = status_of_all(&feed, accounts, typed, feed.now_ns).await?;
+        let text = human(&status, feed.now_ns);
+        anyhow::Ok((serde_json::to_value(&status)?, text))
+    };
+    let (json, text) = ask(&accounts, None).await.unwrap();
+    assert_eq!(json["behind"], true, "{json:#}");
+    let states = json["strategies"].as_array().unwrap().iter();
+    let states: Vec<_> = states
+        .map(|s| {
+            (
+                s["account"].as_str().unwrap(),
+                s["strategy"].as_str().unwrap(),
+                s["behind"].as_bool(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("usual", "sma-cross", Some(false)),
+            ("trend", "rsi-reversion", Some(false)),
+            ("trend", "sma-cross", Some(true)),
+        ]
+    );
+    assert!(
+        text.contains("sma-cross (1d) in the usual account: up to date"),
+        "{text}"
+    );
+    assert!(
+        text.contains("sma-cross (1d) in the account trend: BEHIND"),
+        "{text}"
+    );
+
+    // One strategy, one account, and one that no account has.
+    let (json, _) = ask(&accounts, Some("rsi-reversion")).await.unwrap();
+    assert_eq!(json["strategies"].as_array().unwrap().len(), 1, "{json:#}");
+    assert_eq!(json["behind"], false);
+    let (json, _) = ask(&accounts[..1], None).await.unwrap();
+    assert_eq!(json["behind"], false);
+    let why = format!("{:#}", ask(&accounts, Some("breakout")).await.unwrap_err());
+    assert!(
+        why.contains("usual, trend") && why.contains("not traded"),
+        "{why}"
+    );
+    assert!(before == (usual.files(), trend.files()), "it only reads");
 }

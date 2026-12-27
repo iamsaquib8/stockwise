@@ -825,7 +825,14 @@ pub(super) fn listen(names: &[String], webhook: Option<String>) -> Option<Notifi
     let notifier = Notifier::start(Arc::new(move |target| resolve(target, webhook.as_deref())));
     let sender = notifier.sender();
     notice::watch_account(&crate::cli::paper::db_path());
-    notice::listen(Box::new(move |told| sender.send(told, targets.clone())));
+    let account = crate::cli::account::current().name;
+    notice::listen(Box::new(move |told| {
+        let told = match &account {
+            Some(name) if told.kind.is_about_an_account() => told.of_account(name),
+            _ => told,
+        };
+        sender.send(told, targets.clone());
+    }));
     Some(notifier)
 }
 

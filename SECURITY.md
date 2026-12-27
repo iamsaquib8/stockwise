@@ -57,6 +57,14 @@ with you.
   `Host` header, but uses plain HTTP and has no login: any program or user on the
   same machine can connect, read paper positions and place paper orders. It never
   offers the tools that prepare a practice order.
+- **Your real shares and AI apps.** Imported and typed holdings, dated trades and what they earned are private. The MCP
+  server shows them only after you write `real_holdings = true` under `[ai_apps]` in the `config.toml` of your settings
+  folder. Your AI app and the company behind it then see all three. Without that line the tools do not exist, and
+  nothing says whether there is any data. **With the line, an app that is connected with `--read-only` sees them too:**
+  that option limits what an app can change, not what it can see. It never switches them on. They are never offered
+  over HTTP, and `connect` never adds the line. Report any other way for an AI app to see these numbers or to switch this on, and any
+  name, client code, broker, order id or path in an answer, an error or a log. **What this cannot stop:** an AI that can also
+  run programs or change files as your user.
 - **`stockwise connect <CLIENT>`**, which registers StockWise with an AI app. When
   it edits an existing configuration file, it first copies it to a
   `.stockwise.bak` file beside it. For some apps it runs `claude mcp add`, adds a
@@ -80,7 +88,7 @@ with you.
 - Use `--transport http` only on a machine whose users and programs you trust,
   and do not forward the port to a network. Prefer the default `stdio`.
 - An AI app connected to the MCP server can read your paper positions and fills,
-  and may send them to its model provider.
+  and may send them to its model provider. With `real_holdings = true` this is also true of your real shares.
 - Try a strategy with `backtest` and `run --paper` first, and set `[risk]` limits
   in `stockwise.toml`.
 

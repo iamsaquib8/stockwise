@@ -15,6 +15,7 @@ enum Moment {
 fn places(db: &Db) -> Places {
     Places {
         account: db.0.join("paper.db"),
+        others: Vec::new(),
         signals: db.0.join("signals.db"),
         holdings: None,
         settings: None,
@@ -42,7 +43,7 @@ async fn from_a_copy(
     if moment == Moment::Around {
         starts(&mut once, &db, build, &at[n..=n]).await;
     }
-    draft.account(&from).unwrap();
+    draft.accounts(&from).unwrap();
     draft.finish().unwrap();
     // The timer comes again in the same evening, so a day that is lost or decided on twice shows.
     let said = starts(&mut once, &copied, build, &at[n..]).await;
@@ -125,7 +126,7 @@ async fn the_account_first_would_lose_a_day() {
     starts(&mut once, &db, always_in_and_out, &at[..3]).await;
     let from = places(&db);
     let mut draft = Draft::begin(&copied.0, &from).unwrap();
-    draft.account(&from).unwrap();
+    draft.accounts(&from).unwrap();
     starts(&mut once, &db, always_in_and_out, &at[3..4]).await;
     draft.notes(&from).unwrap();
     draft.finish().unwrap();
@@ -143,7 +144,7 @@ fn a_copy_never_has_the_cancelled_orders_without_the_pause() {
     let mut draft = Draft::begin(&copied.0, &from).unwrap();
     draft.notes(&from).unwrap();
     db.pauses().pause("sma", 1).unwrap();
-    draft.account(&from).unwrap();
+    draft.accounts(&from).unwrap();
     draft.finish().unwrap();
     assert!(copied.pauses().look("sma").0.is_some());
 }

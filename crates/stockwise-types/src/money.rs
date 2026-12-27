@@ -344,6 +344,15 @@ impl StartingCash {
         Ok(())
     }
 
+    /// These amounts, and those of `others` for every currency that has none here.
+    #[must_use]
+    pub fn before(&self, others: &Self) -> Self {
+        let mut all = self.0.clone();
+        let missing = |m: &&Money| self.chosen(m.currency).is_none();
+        all.extend(others.0.iter().filter(missing).copied());
+        Self(all)
+    }
+
     /// The amount the user chose for `currency`, if any.
     #[must_use]
     pub fn chosen(&self, currency: Currency) -> Option<Money> {

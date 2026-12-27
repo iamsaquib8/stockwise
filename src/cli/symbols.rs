@@ -781,7 +781,10 @@ mod tests {
             stockwise_types::Side::Buy,
             "KRAKEN:BTC-USD",
             "1",
-            Some("100"),
+            crate::cli::paper::Terms {
+                limit: Some("100"),
+                ..Default::default()
+            },
             true,
             false,
             crate::cli::OutputFormat::Json,
@@ -800,7 +803,10 @@ mod tests {
                 stockwise_types::Side::Buy,
                 "^FTSE",
                 "1",
-                Some("100"),
+                crate::cli::paper::Terms {
+                    limit: Some("100"),
+                    ..Default::default()
+                },
                 dry_run,
                 false,
                 crate::cli::OutputFormat::Json,

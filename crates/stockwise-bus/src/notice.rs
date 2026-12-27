@@ -16,6 +16,8 @@ pub enum Kind {
     /// Refused by a risk limit.
     OrderBlocked,
     DailyLoss,
+    /// A strategy has lost so much since its best day that it buys no more.
+    StrategyStopped,
     KillSwitch,
     ConnectionLost,
     ConnectionBack,
@@ -45,6 +47,7 @@ impl Kind {
             Self::OrderCancelled => "order_cancelled",
             Self::OrderBlocked => "order_blocked",
             Self::DailyLoss => "daily_loss_limit",
+            Self::StrategyStopped => "strategy_stopped",
             Self::KillSwitch => "kill_switch",
             Self::ConnectionLost => "connection_lost",
             Self::ConnectionBack => "connection_back",
@@ -55,6 +58,30 @@ impl Kind {
             Self::SignalsChanged => "signals_changed",
             Self::Alert => "alert",
             Self::Test => "test",
+        }
+    }
+
+    /// Whether it happened in one paper account.
+    #[must_use]
+    pub const fn is_about_an_account(self) -> bool {
+        match self {
+            Self::OrderFilled
+            | Self::OrderPartlyFilled
+            | Self::OrderRefused
+            | Self::OrderCancelled
+            | Self::OrderBlocked
+            | Self::DailyLoss
+            | Self::KillSwitch
+            | Self::RunFailed
+            | Self::RunMissed
+            | Self::StrategyStopped => true,
+            Self::ConnectionLost
+            | Self::ConnectionBack
+            | Self::SymbolLost
+            | Self::SymbolBack
+            | Self::SignalsChanged
+            | Self::Alert
+            | Self::Test => false,
         }
     }
 }
@@ -89,6 +116,13 @@ impl Notice {
     pub fn with(mut self, name: &'static str, value: impl Into<Value>) -> Self {
         self.fields.push((name, value.into()));
         self
+    }
+
+    /// Say which paper account it is about, when that is not the usual one.
+    #[must_use]
+    pub fn of_account(mut self, name: &str) -> Self {
+        self.message = format!("[{name}] {}", self.message);
+        self.with("account", name)
     }
 
     /// The field `name`, if there is one.

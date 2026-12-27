@@ -381,6 +381,8 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
         "off",
         "--max-volume",
         "2%",
+        "--price-limits",
+        "off",
     ];
     // One share under two names is one share.
     let cli = home
@@ -393,11 +395,13 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
         "monte_carlo": 50,
         "dividends": "off",
         "max_volume": "2%",
+        "price_limits": "off",
     });
     let tool = server.backtest(&sma, options).unwrap();
     assert!(tool["cpcv"]["pbo"].is_object(), "{}", tool["cpcv"]);
     assert!(tool["walkforward"]["folds"].is_array());
     assert_same(&cli, &tool);
+    assert_eq!(tool["fill_model"]["price_limits"], false, "{tool}");
 
     for (strategy, symbols, why) in [
         (&sma, "AAPL,INFY.NS", "cannot mix instruments"),
@@ -792,6 +796,55 @@ fn bars_of_other_sizes_give_the_numbers_of_the_command() {
         let tool = server.backtest(&sma, options).unwrap_err();
         assert!(tool.contains(why), "{tool}");
     }
+}
+
+#[test]
+fn a_loss_limit_of_the_settings_or_of_the_file_does_the_same_in_both() {
+    let home = Home::new("loss");
+    let rules = "entry = ['close > 1']\nexit = ['close < 1']\nexit_after_bars = 20\nmax_drawdown_pct = '0.5'\n";
+    let own = home.file("own.toml", &rules.replace("order_qty", ""));
+    std::fs::write(
+        home.0.join("stockwise.toml"),
+        "[risk]\nmax_drawdown_pct = \"0.05\"\n",
+    )
+    .unwrap();
+    let mut server = Server::start(&home);
+    for (strategy, pct) in [("sma-cross", "0.05"), (own.as_str(), "0.05")] {
+        let cli = home.cli(strategy, "AAPL", &["--size", "20%"]).unwrap();
+        let tool = json!({ "symbol": "AAPL", "size": "20%" });
+        let tool = server.backtest(strategy, tool).unwrap();
+        assert_same(&cli, &tool);
+        let limit = &cli["loss_limit"];
+        assert_eq!(limit["max_drawdown_pct"], pct, "{limit}");
+        assert!(
+            limit["reached_on"].is_string() && limit["best_day"].is_string(),
+            "{limit}"
+        );
+        // Beside it is the result without the limit, which is that of the test without the setting.
+        std::fs::rename(home.0.join("stockwise.toml"), home.0.join("off")).unwrap();
+        if strategy == "sma-cross" {
+            let free = home.cli(strategy, "AAPL", &["--size", "20%"]).unwrap();
+            assert!(free.get("loss_limit").is_none());
+            let without = &limit["without_limit"];
+            assert_eq!(
+                without["total_return_pct"],
+                free["result"]["total_return_pct"]
+            );
+            assert_ne!(free["result"]["fills"], cli["result"]["fills"]);
+        }
+        std::fs::rename(home.0.join("off"), home.0.join("stockwise.toml")).unwrap();
+    }
+    let days = ["--from", FROM, "--to", TO, "--size", "20%"];
+    let args = [&["backtest", "sma-cross", "--symbols", "AAPL"], &days[..]].concat();
+    let text = home.command().args(args).output().unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("Loss limit : reached on "), "{text}");
+    assert!(flat.contains("Without the limit the return is "), "{text}");
+    assert!(
+        flat.contains("do not pick the number that fits best"),
+        "{text}"
+    );
 }
 
 #[test]

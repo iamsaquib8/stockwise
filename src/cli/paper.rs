@@ -4,7 +4,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, bail_invalid, bail_rejected};
 use crate::cli::orders::{When, open_order_lines, short_note};
-use crate::cli::{OrderPreview, OutputFormat, csv_escape, listed, output, symbols};
+use crate::cli::{OrderPreview, OutputFormat, account, csv_escape, listed, output, symbols};
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{CostModel, OpenOrder, PaperBackplane, QuoteDate};
+use stockwise_engine::fill::{order_type_of, stop_mistake};
+use stockwise_engine::{
+    CostModel, EngineError, OpenOrder, OrderNote, PaperBackplane, QuoteDate, clean_note,
+};
 use stockwise_mcp::{McpContext, Order, Outcome, ScratchLedger};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
@@ -23,20 +26,15 @@ use stockwise_venues::{
     KeylessRouter, MarketFeed, VenueError, ensure_bookable, ensure_supported, waiting,
 };
 
+/// The database of the paper account in use. Files that belong to all accounts go by [`account::shared`].
 pub(super) fn db_path() -> PathBuf {
-    // A test must never see the account of the person who runs it.
-    #[cfg(test)]
-    return std::env::temp_dir()
-        .join(format!("stockwise-no-account-{}", std::process::id()))
-        .join("paper.db");
-    #[cfg(not(test))]
-    stockwise_types::folders::data_dir().join("paper.db")
+    account::path()
 }
 
 /// The folder of the saved prices. Tests get one beside their account, for the same reason.
 pub(super) fn vault_dir() -> PathBuf {
     #[cfg(test)]
-    return db_path().with_file_name("vault");
+    return account::shared("vault");
     #[cfg(not(test))]
     stockwise_vault::Vault::default_dir()
 }
@@ -306,9 +304,7 @@ async fn preview_own_price(
     if !only_reduces(&paper, id, side, qty)? {
         return Ok(None);
     }
-    let order_type = order
-        .limit
-        .map_or(OrderType::Market, |price| OrderType::Limit { price });
+    let order_type = order.order_type();
     let (now_ns, mut notes) = (WallClock::new().now_ns(), Vec::new());
     let quote = market_price(feed, id, order_type, true, now_ns, &mut notes).await?;
     let (id, quote) =
@@ -365,7 +361,8 @@ pub(super) async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPrev
         Ok(_) => {}
     }
     let (id, qty) = (&order.instrument, order.qty.as_decimal());
-    let price = order.limit.unwrap_or(outcome.reference_price);
+    // A stop trades once the price is there.
+    let price = (order.limit.or(order.stop)).unwrap_or(outcome.reference_price);
     let costs = outcome.cost_model.estimate_order(
         order.side,
         price,
@@ -386,7 +383,11 @@ pub(super) async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPrev
         .into(),
         symbol: id.to_string(),
         qty: qty.to_string(),
-        limit: Some(price.to_string()),
+        limit: match order.stop {
+            Some(_) => order.limit.map(|limit| limit.to_string()),
+            None => Some(price.to_string()),
+        },
+        stop: order.stop.map(|stop| stop.to_string()),
         estimated_notional: Some(notional.to_string()),
         status: "validated".into(),
         dry_run: true,
@@ -414,33 +415,84 @@ pub async fn order(
     side: Side,
     symbol_raw: &str,
     qty_raw: &str,
-    limit_raw: Option<&str>,
+    terms: Terms<'_>,
     dry_run: bool,
     intraday: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let (feed, path) = (KeylessRouter::new()?, db_path());
-    order_on(
-        feed, path, cfg, side, symbol_raw, qty_raw, limit_raw, dry_run, intraday, format,
+    order_at(
+        feed, path, cfg, side, symbol_raw, qty_raw, terms, dry_run, intraday, format,
     )
     .await?;
     Ok(())
 }
 
-/// [`order`] with the prices of `feed` and the account at `path`. Returns what a dry run has printed.
+/// The prices of an order and the note on it, as typed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Terms<'a> {
+    pub limit: Option<&'a str>,
+    pub stop: Option<&'a str>,
+    pub note: Option<&'a str>,
+}
+
+impl Terms<'_> {
+    /// The limit and the stop.
+    fn prices(self) -> Result<[Option<Price>; 2]> {
+        let read = |what: &str, raw: Option<&str>| {
+            raw.map(|raw| -> Result<Price> {
+                let price = Decimal::from_str(raw.trim())
+                    .with_context(|| format!("invalid {what} price `{raw}`"))?;
+                Ok(Price::try_new(price)?)
+            })
+            .transpose()
+        };
+        Ok([read("limit", self.limit)?, read("stop", self.stop)?])
+    }
+}
+
+/// [`order_at`] without a stop and a note.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn order_on(
     feed: KeylessRouter,
     path: PathBuf,
     cfg: &WorkspaceConfig,
     side: Side,
-    symbol_raw: &str,
-    qty_raw: &str,
-    limit_raw: Option<&str>,
+    symbol: &str,
+    qty: &str,
+    limit: Option<&str>,
     dry_run: bool,
     intraday: bool,
     format: OutputFormat,
 ) -> Result<Option<OrderPreview>> {
+    let terms = Terms {
+        limit,
+        ..Terms::default()
+    };
+    order_at(
+        feed, path, cfg, side, symbol, qty, terms, dry_run, intraday, format,
+    )
+    .await
+}
+
+/// [`order`] with the prices of `feed` and the account at `path`. Returns what a dry run has printed.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn order_at(
+    feed: KeylessRouter,
+    path: PathBuf,
+    cfg: &WorkspaceConfig,
+    side: Side,
+    symbol_raw: &str,
+    qty_raw: &str,
+    terms: Terms<'_>,
+    dry_run: bool,
+    intraday: bool,
+    format: OutputFormat,
+) -> Result<Option<OrderPreview>> {
+    if let Err(why) = clean_note(terms.note.unwrap_or_default()) {
+        bail_invalid!("{why}");
+    }
     symbols::refuse_for_order(symbol_raw)?;
     // Nobody is asked: an order takes only what was typed.
     symbols::settle(&[symbol_raw.to_string()], None).await?;
@@ -477,15 +529,8 @@ pub(super) async fn order_on(
     let id = symbols::suggest(&id, identified).await?;
     drop(account);
     symbols::suggest(&id, ensure_bookable(&id, side, qty, &held)).await?;
-    let limit = match limit_raw {
-        Some(raw) => {
-            let p = Decimal::from_str(raw.trim())
-                .with_context(|| format!("invalid limit price `{raw}`"))?;
-            Some(Price::try_new(p)?)
-        }
-        None => None,
-    };
-    let order_type = limit.map_or(OrderType::Market, |price| OrderType::Limit { price });
+    let [limit, stop] = terms.prices()?;
+    let order_type = order_type_of(limit, stop);
     let now_ns = WallClock::new().now_ns();
     if dry_run {
         let ctx = McpContext {
@@ -498,6 +543,7 @@ pub(super) async fn order_on(
             risk_source: None,
             test_log: None,
             allow_short: false,
+            max_drawdown_pct: None,
             router: Some(feed),
         };
         let order = Order {
@@ -506,6 +552,7 @@ pub(super) async fn order_on(
             side,
             qty,
             limit,
+            stop,
             cost_model,
         };
         let preview = match preview(&ctx, &order).await {
@@ -544,6 +591,11 @@ pub(super) async fn order_on(
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
     warn(&notes);
+    if let Some((tick, _)) = &quote
+        && let Some(why) = stop_mistake(order_type, side, tick.last)
+    {
+        bail_rejected!("{why}");
+    }
     settle_first(&feed, &mut paper, &cfg.risk, &id, known_split).await?;
     let held = paper.positions()?;
     ensure_bookable(&id, side, qty, &held)?;
@@ -564,7 +616,12 @@ pub(super) async fn order_on(
         side,
         qty,
         order_type,
-        tif: TimeInForce::Day,
+        // A stop protects a holding for longer than a day.
+        tif: if stop.is_some() {
+            TimeInForce::Gtc
+        } else {
+            TimeInForce::Day
+        },
     };
     let mut notes = Vec::new();
     let event = submit(
@@ -582,13 +639,31 @@ pub(super) async fn order_on(
     if paper.clock_in_doubt() {
         warn(&[waiting::CLOCK_IN_DOUBT.into()]);
     }
-    emit_execution_event(format, &event, true)?;
     let when = match event {
         ExecutionEvent::Filled(_) => Some(When::Filled),
         ExecutionEvent::Accepted { .. } => Some(When::Waiting),
         _ => None,
     };
+    // The order is there by now, so a note that cannot be saved must not look like a failed order.
+    if let (Some(_), Some(note)) = (when, terms.note)
+        && let Err(why) = paper.set_note(intent.client_order_id(), note)
+    {
+        warn(&[format!(
+            "the order was placed, but its note was not saved: {why}"
+        )]);
+    }
+    emit_execution_event(format, &event, true)?;
     let had = held_qty(&held, &id);
+    if let (Some(When::Waiting), Some(stop)) = (when, stop) {
+        let way = match side {
+            Side::Buy => "above",
+            Side::Sell => "below",
+        };
+        eprintln!(
+            "note: the stop waits until {id} trades at or {way} {stop}, also after today. It is checked while \
+             `run` or the desk is on, and with each `order` command"
+        );
+    }
     if let Some(note) = when.and_then(|w| short_note(w, side, qty_dec, had, selling, &id)) {
         eprintln!("{note}");
     }
@@ -627,34 +702,90 @@ pub async fn status(
     let mut paper = open_account(cfg)?;
     refresh(&KeylessRouter::new()?, &mut paper, &cfg.risk).await?;
     let fills = paper.recent_fills_filtered(order_id, 25)?;
+    let notes = paper.order_notes()?;
     let mut waiting = paper.open_orders()?;
     waiting.retain(|o| order_id.is_none_or(|id| o.client_order_id == id));
     match format {
         OutputFormat::Json => {
-            let rows = status_json(&fills, &waiting)?;
+            let rows = status_json(&fills, &waiting, &notes)?;
             println!("{}", serde_json::to_string_pretty(&rows)?);
         }
-        OutputFormat::Csv => print!("{}", status_csv(&fills, &waiting)),
+        OutputFormat::Csv => print!("{}", status_csv(&fills, &waiting, &notes)),
         OutputFormat::Human => {
             if fills.is_empty() && waiting.is_empty() {
                 println!("no paper fills yet ({})", db_path().display());
             }
-            for line in open_order_lines(&waiting) {
-                println!("{line}");
+            for (line, order) in open_order_lines(&waiting).iter().zip(&waiting) {
+                println!("{line}{}", note_lines(&notes, &order.client_order_id));
             }
             for f in &fills {
                 println!(
-                    "{} {:?} {} {} @ {} (fee {} {})",
+                    "{} {:?} {} {} @ {} (fee {} {}){}",
                     f.client_order_id,
                     f.side,
                     f.fill_qty.as_decimal(),
                     f.instrument,
                     f.fill_price,
                     f.fee.amount,
-                    f.fee.currency.code()
+                    f.fee.currency.code(),
+                    note_lines(&notes, &f.client_order_id)
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// What is written down about orders, by their ids.
+type Notes = BTreeMap<String, OrderNote>;
+
+/// The note and the reason of an order, each on a line of its own below it.
+fn note_lines(notes: &Notes, id: &str) -> String {
+    let Some(found) = notes.get(id) else {
+        return String::new();
+    };
+    let line = |what: &str, text: &Option<String>| {
+        text.as_ref()
+            .map_or_else(String::new, |text| format!("\n    {what}: {text}"))
+    };
+    line("note", &found.note) + &line("reason", &found.reason)
+}
+
+/// Execute `stockwise order note`.
+pub(super) fn note(order_id: &str, text: &str, format: OutputFormat) -> Result<()> {
+    note_on(&db_path(), order_id, text, format)
+}
+
+fn note_on(path: &Path, order_id: &str, text: &str, format: OutputFormat) -> Result<()> {
+    if let Err(why) = clean_note(text) {
+        bail_invalid!("{why}");
+    }
+    // Without an account there is no order to write about, and none is made for it.
+    if !path.exists() {
+        bail_invalid!("there is no paper account yet, so there is no order `{order_id}`");
+    }
+    let paper = PaperBackplane::open(path)
+        .with_context(|| format!("failed to open paper ledger at {}", path.display()))?;
+    let saved = match paper.set_note(order_id, text) {
+        Err(EngineError::OrderNotFound(id)) => {
+            bail_invalid!("there is no paper order `{id}`. `stockwise order status` shows the ids")
+        }
+        saved => saved?,
+    };
+    match format {
+        OutputFormat::Json => {
+            let row = serde_json::json!({ "client_order_id": order_id, "note": saved });
+            println!("{}", serde_json::to_string_pretty(&row)?);
+        }
+        OutputFormat::Csv => println!(
+            "client_order_id,note\n{},{}",
+            csv_escape(order_id),
+            csv_escape(saved.as_deref().unwrap_or_default())
+        ),
+        OutputFormat::Human => match saved {
+            Some(note) => println!("Note on {order_id}: {note}"),
+            None => println!("{order_id} has no note now."),
+        },
     }
     Ok(())
 }
@@ -670,7 +801,11 @@ fn order_terms(order_type: OrderType) -> (&'static str, Option<Price>, Option<Pr
 }
 
 /// `order status --json`: the fills, newest first, then the waiting orders, told apart by `status`.
-fn status_json(fills: &[Fill], waiting: &[OpenOrder]) -> Result<Vec<serde_json::Value>> {
+pub(super) fn status_json(
+    fills: &[Fill],
+    waiting: &[OpenOrder],
+    notes: &Notes,
+) -> Result<Vec<serde_json::Value>> {
     let mut rows = Vec::new();
     for f in fills {
         let mut row = serde_json::to_value(f)?;
@@ -693,17 +828,28 @@ fn status_json(fills: &[Fill], waiting: &[OpenOrder]) -> Result<Vec<serde_json::
             "status": "waiting",
         }));
     }
+    for row in &mut rows {
+        let id = row["client_order_id"].as_str().unwrap_or_default();
+        let found = notes.get(id).cloned().unwrap_or_default();
+        row["note"] = found.note.into();
+        row["reason"] = found.reason.into();
+    }
     Ok(rows)
 }
 
 /// `order status --csv`. Waiting orders leave the fill columns empty.
-fn status_csv(fills: &[Fill], waiting: &[OpenOrder]) -> String {
+fn status_csv(fills: &[Fill], waiting: &[OpenOrder], notes: &Notes) -> String {
     let mut out = String::from(
-        "client_order_id,venue_order_id,instrument,side,fill_price,fill_qty,fee,ts_ns,status,qty,order_type,limit_price,trigger_price,placed_ns\n",
+        "client_order_id,venue_order_id,instrument,side,fill_price,fill_qty,fee,ts_ns,status,qty,order_type,limit_price,trigger_price,placed_ns,note,reason\n",
     );
+    let written = |id: &str| {
+        let found = notes.get(id).cloned().unwrap_or_default();
+        [found.note, found.reason].map(|text| csv_escape(&text.unwrap_or_default()))
+    };
     for f in fills {
+        let [note, reason] = written(&f.client_order_id);
         out.push_str(&format!(
-            "{},{},{},{:?},{},{},{},{},filled,,,,,\n",
+            "{},{},{},{:?},{},{},{},{},filled,,,,,,{note},{reason}\n",
             csv_escape(&f.client_order_id),
             csv_escape(&f.venue_order_id),
             csv_escape(&f.instrument.to_string()),
@@ -717,8 +863,9 @@ fn status_csv(fills: &[Fill], waiting: &[OpenOrder]) -> String {
     let cell = |p: Option<Price>| p.map(|p| p.to_string()).unwrap_or_default();
     for o in waiting {
         let (kind, limit, trigger) = order_terms(o.order_type);
+        let [note, reason] = written(&o.client_order_id);
         out.push_str(&format!(
-            "{},,{},{:?},,,,,waiting,{},{kind},{},{},{}\n",
+            "{},,{},{:?},,,,,waiting,{},{kind},{},{},{},{note},{reason}\n",
             csv_escape(&o.client_order_id),
             csv_escape(&o.instrument.to_string()),
             o.side,

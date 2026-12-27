@@ -1,6 +1,7 @@
 //! End-to-end runtime handlers wiring `stockwise-vault`, `stockwise-venues`, and
 //! `stockwise-engine` into the StockWise CLI.
 
+use crate::cli::account;
 use crate::cli::compare::{self, Comparison};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
@@ -22,10 +23,10 @@ use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillTiming, ReplayConfig, TomlStrategySpec,
     benchmark::assess, benchmark::is_crypto, breakdown, calendar::bars_per_year, cold_symbols,
-    lead_bars, monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all,
-    run_replay_after, run_walk_forward, split_warmup,
+    lead_bars, loss_limit_effect, monte_carlo_bootstrap, period_count, resolve_strategy_spec,
+    run_cpcv, run_cpcv_all, run_replay_after, run_walk_forward, split_warmup,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty};
 use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::feeds::massive;
 use stockwise_venues::frames::Known;
@@ -457,7 +458,7 @@ fn bars_of(id: &InstrumentId, events: &[MarketEvent]) -> Vec<Bar> {
 fn load_strategies(
     args: &report::BacktestArgs,
     ids: &[InstrumentId],
-    risk: &RiskLimits,
+    cfg: &WorkspaceConfig,
     frame: TimeFrame,
 ) -> Result<Vec<TomlStrategySpec>> {
     let mut specs: Vec<TomlStrategySpec> = Vec::new();
@@ -471,11 +472,13 @@ fn load_strategies(
                 .with_context(|| format!("cannot use `--size {size}`"))?;
         }
         spec = spec
+            .with_max_drawdown(cfg.max_drawdown_pct)
+            .with_context(|| format!("failed to load strategy `{name}`"))?
             .with_symbols(ids)
             .on_bars(frame.bar_size())
             .for_backtest();
         spec.check_symbols()
-            .and_then(|()| spec.check_limits(risk))
+            .and_then(|()| spec.check_limits(&cfg.risk))
             .and_then(|()| spec.reference_symbols())
             .with_context(|| format!("failed to load strategy `{name}`"))?;
         if specs.iter().any(|s| s.name.trim() == spec.name.trim()) {
@@ -546,7 +549,7 @@ async fn backtest(
     if frame == TimeFrame::M1 {
         eprintln!("warning: annualised ratios (Sharpe, Sortino) assume daily bars, not 1m");
     }
-    let mut specs = load_strategies(args, &ids, &cfg.risk, frame)?;
+    let mut specs = load_strategies(args, &ids, cfg, frame)?;
     // Earlier bars get the indicators ready, so that the first day asked for can already trade. Several
     // strategies start on the day that suits the slowest of them.
     let warmups = specs.iter().map(TomlStrategySpec::warmup_bars);
@@ -802,6 +805,8 @@ fn test_strategy(
     if let Some(why) = args.query.no_dividends() {
         report::explain_no_dividends(&mut assessment, &why);
     }
+    let loss_limit = loss_limit_effect(spec, &result, earlier, events, replay_cfg)
+        .with_context(|| format!("the test of `{name}` without its loss limit failed"))?;
     Ok(BacktestOutput {
         symbol: String::new(),
         symbols_file: args.query.file.as_ref().map(|f| f.name().to_string()),
@@ -817,6 +822,7 @@ fn test_strategy(
         cpcv: cv,
         tested_before: None,
         breakdown: Default::default(),
+        loss_limit,
         assessment,
     })
 }
@@ -983,6 +989,7 @@ pub async fn run_tui(
     add_trades(&mut state);
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let paper_path = paper::db_path();
+    state.account = account::label();
     // Ensure default paper cash is seeded before opening the desk.
     let _ = paper::open_account(cfg)?;
     let risk = super::risk::live(cfg, config);
@@ -1041,10 +1048,11 @@ pub(super) fn desk_state(
 
 /// Launch the 19-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
 ///
-/// `config` is the `--config` file, which is read again for each order.
+/// `config` is the `--config` file, which is read again for each order. `real` is the settings file in use, if
+/// this server may show the user's real shares when that says so.
 pub async fn run_mcp(
     cfg: &WorkspaceConfig,
-    config: Option<&std::path::Path>,
+    (config, real): (Option<&std::path::Path>, Option<std::path::PathBuf>),
     watch: &[String],
     transport: &str,
     port: Option<u16>,
@@ -1072,12 +1080,25 @@ pub async fn run_mcp(
     let mut server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))
         .comparing_runs(std::sync::Arc::new(compare))
         .reading_signals(std::sync::Arc::new(signals))
+        .in_account(account::label())
         .streaming(stockwise_mcp::StreamSettings {
             watch: parse_ids(&default_symbols_or_fallback(watch))?,
             ..Default::default()
         });
-    if cfg.practice_orders.alpaca && transport == "stdio" {
+    // `order confirm` knows of no paper account, so orders for it are prepared in the usual one only.
+    let usual = account::current().name.is_none();
+    if cfg.practice_orders.alpaca && transport == "stdio" && usual {
         server = server.staging();
+    }
+    if let Some(file) = real.filter(|_| cfg.ai_apps.real_holdings) {
+        if WorkspaceConfig::shows_real_holdings(&file) {
+            server = server.showing_real_shares(real_shares(cfg, file));
+        } else {
+            eprintln!(
+                "note: `real_holdings` under `[ai_apps]` counts only in the `config.toml` of your settings folder, \
+                 so it is off here"
+            );
+        }
     }
     if read_only {
         server = server.reading_only();
@@ -1086,6 +1107,20 @@ pub async fn run_mcp(
         "stdio" => stockwise_mcp::serve_stdio(server).await,
         "http" => stockwise_mcp::serve_http(server, port.unwrap_or(8787)).await,
         other => bail_invalid!("unsupported MCP transport `{other}`: expected `stdio` or `http`"),
+    }
+}
+
+/// The user's real shares for an AI app, for as long as `file` allows it.
+fn real_shares(cfg: &WorkspaceConfig, file: std::path::PathBuf) -> stockwise_mcp::RealShares {
+    let (cfg, used) = (cfg.clone(), file.clone());
+    stockwise_mcp::RealShares {
+        allowed: std::sync::Arc::new(move || WorkspaceConfig::shows_real_holdings(&file)),
+        read: std::sync::Arc::new(move |asked| -> stockwise_mcp::Compared {
+            // Holdings can be typed in the settings, so those of now.
+            let now = WorkspaceConfig::load_from_path(&used);
+            let cfg = now.unwrap_or_else(|_| cfg.clone());
+            Box::pin(async move { super::real_for_ai::answer(&cfg, asked).await })
+        }),
     }
 }
 
@@ -1106,6 +1141,7 @@ pub(super) fn mcp_context(
         risk_source: Some(std::sync::Arc::new(move || risk.current())),
         test_log: cfg.test_log.then(tested::log),
         allow_short: false,
+        max_drawdown_pct: cfg.max_drawdown_pct,
         router,
     }
 }

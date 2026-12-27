@@ -158,7 +158,14 @@ async fn see(folder: &Folder, cfg: &WorkspaceConfig, feed: &Feed, now: &str) -> 
     let before = feed.asked.lock().unwrap().len();
     let saved = folder.saved();
     let looked = asked(feed, &saved, Some(&cache), cfg, at(now), || told = true);
-    let (cfg, _, changes) = looked.await.unwrap();
+    let (shown, failure) = looked.await.unwrap();
+    let changes = shown.changes(failure.as_deref());
+    // An AI app gets the shares and not the lines.
+    assert_eq!(shown.split.len(), shown.splits.len());
+    for ((_, corrected), line) in shown.split.iter().zip(&shown.splits) {
+        assert_eq!(*corrected, line.contains(" are shown as "), "{line}");
+    }
+    let cfg = shown.cfg;
     // The user hears of a wait, and only of a wait.
     assert_eq!(told, feed.asked.lock().unwrap().len() > before);
     let lots = cfg.lots.iter();

@@ -46,6 +46,7 @@ fn ctx(dir: &TempDir) -> McpContext {
         risk_source: None,
         test_log: None,
         allow_short: false,
+        max_drawdown_pct: None,
         router: None,
     }
 }

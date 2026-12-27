@@ -483,6 +483,25 @@ async fn the_check_says_what_was_understood_and_opens_nothing() {
     let basket = check(BASKET).await;
     let buys = basket["understood"]["buys"].as_str().unwrap();
     assert!(buys.contains("first trading day of each month"), "{basket}");
+    // A limit on losses is said with what still happens after it.
+    for (text, said) in [
+        (
+            DIP.to_string(),
+            "buys no more once its money is 15% below the highest value at a close, and still sells",
+        ),
+        (
+            self::short(),
+            "sells short no more once its money is 15% below the highest value at a close, and still buys back",
+        ),
+        (
+            BASKET.to_string(),
+            "does not rebalance any more once its money is 15% below the highest value at a close, and keeps its shares",
+        ),
+    ] {
+        let limited = check(&format!("max_drawdown_pct = \"15\"\n{text}")).await;
+        let stops = limited["understood"]["stops"].as_array().unwrap();
+        assert_eq!(stops.last().unwrap(), said);
+    }
     // Either of them is enough.
     let drift = check(&format!("{BASKET}drift = \"5%\"\n")).await;
     let buys = drift["understood"]["buys"].as_str().unwrap();
@@ -490,7 +509,7 @@ async fn the_check_says_what_was_understood_and_opens_nothing() {
     assert!(buys.starts_with(both), "{drift}");
     for (text, never) in [
         (DIP.to_string(), "never goes down"),
-        (short(), "never goes up"),
+        (self::short(), "never goes up"),
     ] {
         let atr = text.replace("trailing_stop_pct = \"8\"", "atr_stop_mult = 2.5");
         let stop = check(&atr).await["understood"]["stops"][0].to_string();

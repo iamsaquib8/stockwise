@@ -2,14 +2,14 @@
 
 use crate::cli::report::{BacktestOutput, Run, short};
 use crate::cli::signals::{csv_line, wrapped};
-use crate::cli::{OutputFormat, paper, symbols};
+use crate::cli::{OutputFormat, account, symbols};
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat};
 use clap::Args;
 use serde_json::{Value, json};
 use stockwise_engine::{
     FillModel, FillTiming, ONLY_THIS_LOG, SavedTests, TestEntry, TestLog, TestResults, TestedAs,
-    TestedBefore, TomlStrategySpec, different, share, tested_before,
+    TestedBefore, TomlStrategySpec, different, price_limit, share, tested_before,
 };
 use stockwise_types::StartingCash;
 use stockwise_venues::backup::NOT_KEPT;
@@ -33,7 +33,7 @@ pub struct TestedArgs {
 
 /// The log of this computer.
 pub(super) fn log() -> TestLog {
-    TestLog::beside(&paper::db_path())
+    TestLog::beside(&account::shared("paper.db"))
 }
 
 /// Note the finished tests `outputs` of `specs` in `log`, and count the earlier ones. The first `cold`
@@ -222,11 +222,14 @@ fn costs(test: &TestEntry) -> String {
     let mut text = format!("{} charges, ", test.charges);
     text.push_str(&match test.fill_model {
         FillModel::Fixed => "fixed slippage".to_string(),
-        FillModel::SquareRoot { max_volume_pct } => format!(
+        FillModel::SquareRoot { max_volume_pct, .. } => format!(
             "square-root slippage, at most {}% of a bar's volume",
             max_volume_pct.normalize()
         ),
     });
+    if price_limits(test) == Some(false) {
+        text.push_str(", fills on days locked at a price limit too");
+    }
     if test.fill_timing == FillTiming::SameClose {
         text.push_str(", fills at the close of the signal");
     }
@@ -244,6 +247,17 @@ fn costs(test: &TestEntry) -> String {
     text
 }
 
+/// Whether orders did not fill while a share was locked at its price limit. `None` when that means nothing: only
+/// shares in India have such limits, and fixed slippage never looks at them.
+fn price_limits(test: &TestEntry) -> Option<bool> {
+    let FillModel::SquareRoot { price_limits, .. } = test.fill_model else {
+        return None;
+    };
+    let mut ids = test.symbols.iter().filter_map(|s| s.parse().ok());
+    ids.any(|id| price_limit::has_limits(&id))
+        .then_some(price_limits)
+}
+
 /// A strategy file can have any name, and a line break in it would look like another command.
 fn one_line(text: &str) -> String {
     text.chars()
@@ -252,7 +266,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// The keys of a test in JSON, which are the columns in CSV.
-const KEYS: [&str; 23] = [
+const KEYS: [&str; 24] = [
     "tested_at",
     "by",
     "strategy",
@@ -268,6 +282,7 @@ const KEYS: [&str; 23] = [
     "fill",
     "slippage_model",
     "max_volume_pct",
+    "price_limits",
     "dividends_counted",
     "currency",
     "initial_cash",
@@ -278,7 +293,7 @@ const KEYS: [&str; 23] = [
     "command",
 ];
 
-fn values(test: &TestEntry) -> [Value; 23] {
+fn values(test: &TestEntry) -> [Value; 24] {
     let made = DateTime::from_timestamp(test.tested_at, 0).unwrap_or_default();
     [
         json!(made.to_rfc3339_opts(SecondsFormat::Secs, true)),
@@ -297,8 +312,9 @@ fn values(test: &TestEntry) -> [Value; 23] {
         json!(test.fill_model.name()),
         match test.fill_model {
             FillModel::Fixed => Value::Null,
-            FillModel::SquareRoot { max_volume_pct } => json!(max_volume_pct.to_string()),
+            FillModel::SquareRoot { max_volume_pct, .. } => json!(max_volume_pct.to_string()),
         },
+        json!(price_limits(test)),
         json!(test.dividends),
         json!(test.currency),
         json!(test.initial_cash),

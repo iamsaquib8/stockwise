@@ -1,7 +1,8 @@
 //! `run --status`: whether each paper strategy is still alive. It reads the paper account and the files that
 //! `run` keeps beside it, asks for prices without saving them, and changes nothing.
 
-use super::error::bail_invalid;
+use super::account::{self, Account};
+use super::error::{CliError, bail_invalid};
 use super::exchange_time::local_date;
 use super::monthly::strategy_of;
 use super::orders::price_terms;
@@ -45,6 +46,9 @@ struct Status {
 /// One strategy with the shares it was last started with.
 #[derive(Debug, Serialize)]
 struct State {
+    /// The paper account, once there are several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     strategy: String,
     symbols: Vec<String>,
     resolution: String,
@@ -495,6 +499,7 @@ fn state(
     let seen_ns = newest.last_ns.min(now_ns);
     let paused_ns = found.paused.get(&settings.name).copied();
     State {
+        account: None,
         strategy: settings.name.clone(),
         symbols: shares.iter().map(|s| s.symbol.clone()).collect(),
         resolution: settings.resolution.clone(),
@@ -608,6 +613,53 @@ async fn status(
     })
 }
 
+/// The state of the strategies in each of `accounts`, one after the other. With `typed`, only accounts that ran that
+/// one are in it.
+async fn status_of_all(
+    feed: &dyn MarketFeed,
+    accounts: &[Account],
+    typed: Option<&str>,
+    now_ns: i64,
+) -> Result<Status> {
+    let mut all = Status {
+        as_of: time(now_ns),
+        behind: None,
+        strategies: Vec::new(),
+        notes: Vec::new(),
+    };
+    let (mut refused, mut found) = (None, false);
+    for account in accounts {
+        let one = match status(feed, &account.path, typed, now_ns).await {
+            Ok(one) => one,
+            // Another account can have it.
+            Err(why) if typed.is_some() && why.is::<CliError>() => {
+                refused.get_or_insert(why);
+                continue;
+            }
+            Err(why) => return Err(why.context(format!("cannot look at {}", account.text()))),
+        };
+        found = true;
+        let named = |mut state: State| {
+            state.account = Some(account.id().to_string());
+            state
+        };
+        all.strategies.extend(one.strategies.into_iter().map(named));
+        let notes = one.notes.into_iter();
+        all.notes
+            .extend(notes.map(|note| format!("{}: {note}", account.text())));
+    }
+    if let Some(refused) = refused.filter(|_| !found) {
+        let ids: Vec<&str> = accounts.iter().map(Account::id).collect();
+        return Err(match accounts {
+            [_] => refused,
+            _ => refused.context(format!("looked in the paper accounts {}", ids.join(", "))),
+        });
+    }
+    let current = all.strategies.iter().filter(|s| !s.replaced);
+    all.behind = any(current.map(|s| s.behind));
+    Ok(all)
+}
+
 /// The last of `days`, and how many came before them.
 fn last_days(days: &[NaiveDate]) -> String {
     let from = days.len().saturating_sub(SHOWN);
@@ -656,7 +708,15 @@ fn human(status: &Status, now_ns: i64) -> String {
             (_, Some(false)) => "up to date".into(),
             (_, None) => "not known whether it is behind".into(),
         };
-        out.push_str(&format!("{} ({}): {head}\n", s.strategy, s.resolution));
+        let account = match s.account.as_deref() {
+            None => String::new(),
+            Some(account::USUAL) => " in the usual account".into(),
+            Some(name) => format!(" in the account {name}"),
+        };
+        out.push_str(&format!(
+            "{} ({}){account}: {head}\n",
+            s.strategy, s.resolution
+        ));
         out.push_str(&format!("  {:<12} {}\n", "symbols", names.join(", ")));
         let (started, seen) = (minute(s.started_ns), minute(s.seen_ns));
         let ran = match (s.mode, s.on_now) {
@@ -724,7 +784,11 @@ pub(super) async fn show(typed: Option<&str>, format: OutputFormat) -> Result<()
     }
     let now_ns = history::now_ns();
     let feed = KeylessRouter::new().context("failed to initialize the price feed")?;
-    let status = status(&feed, &paper::db_path(), typed, now_ns).await?;
+    let status = if account::all()?.len() == 1 {
+        status(&feed, &paper::db_path(), typed, now_ns).await?
+    } else {
+        status_of_all(&feed, &account::shown()?, typed, now_ns).await?
+    };
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&status)?),
         _ => print!("{}", human(&status, now_ns)),

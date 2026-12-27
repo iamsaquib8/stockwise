@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use stockwise_engine::TestLog;
 use stockwise_mcp::server::DispatchError;
-use stockwise_mcp::{McpContext, StockWiseMcpServer, TOOL_NAMES, staged};
+use stockwise_mcp::{McpContext, RealShares, StockWiseMcpServer, TOOL_NAMES, staged};
 use stockwise_types::{Bar, InstrumentId, Price};
 use stockwise_vault::{SegmentKind, Vault};
 
@@ -116,6 +116,22 @@ async fn no_tool_changes_the_account_by_a_byte() {
     call_everything(&server).await;
     assert!(before == account(&dir.0), "paper.db has changed");
     assert!(!dir.0.join("staged").exists());
+
+    // Nor when the user lets the app read their real shares, which gives it three tools more.
+    let real = RealShares {
+        allowed: Arc::new(|| true),
+        read: Arc::new(|_| Box::pin(async { Ok(json!({ "trades": [] })) })),
+    };
+    let server = server.showing_real_shares(real);
+    call_everything(&server).await;
+    for tool in stockwise_mcp::real::TOOL_NAMES {
+        let args = match *tool {
+            "get_real_trades" => json!({ "symbol": "AAPL" }),
+            _ => json!({}),
+        };
+        call(&server, tool, args).await.unwrap();
+    }
+    assert!(before == account(&dir.0), "paper.db has changed");
 
     // The same calls do change it without the option, so this test sees a change.
     call_everything(&StockWiseMcpServer::new(ctx)).await;

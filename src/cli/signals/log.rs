@@ -1,8 +1,8 @@
 //! Saving the signals of a check. The log itself is [`SignalLog`].
 
 use super::{Row, output};
+use crate::cli::account;
 use crate::cli::exchange_time::local_date;
-use crate::cli::paper;
 use std::path::{Path, PathBuf};
 use stockwise_engine::{EngineError, LogEntry, SignalLog, TomlStrategySpec};
 use stockwise_venues::backup::NOT_KEPT;
@@ -15,7 +15,7 @@ const NOT_WRITTEN: &str = "your signal log could not be written";
 
 /// Where the signals are saved.
 pub(in crate::cli) fn log_path() -> PathBuf {
-    paper::db_path().with_file_name("signals.db")
+    account::shared("signals.db")
 }
 
 /// Save every answer among `rows` in the log at `path`, but none that Massive's prices gave: an entry has a
