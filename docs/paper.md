@@ -115,7 +115,7 @@ stockwise folder copy ~/stockwise-copy
 This saves a copy in a new folder, also while `run` or the desk is open. A test over some months is worth one
 now and then.
 
-- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals,
+- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals, which alerts were told,
   imported holdings and trades, reports, your settings, and prices from your own files.
 - **Not in it** are prices that StockWise can download again. Recorded prices and old minute bars are no longer
   available anywhere. The output names them if you have any, and `--recorded` adds them. Strategy files that you wrote and a
