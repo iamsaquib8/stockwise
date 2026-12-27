@@ -4,6 +4,7 @@
 use crate::ToolError;
 use crate::server::{DISCLAIMER, required_str};
 use serde_json::{Map, Value, json};
+use stockwise_engine::calendar::BarSize;
 use stockwise_engine::{
     EngineError, StrategyKind, TomlStrategySpec, Weights, resolve_strategy_spec,
 };
@@ -147,6 +148,8 @@ fn read(text: &str, size: Option<&str>) -> Result<Source, ToolError> {
 /// All that is known of a strategy without symbols and prices, with the `size` of a test in place of its own.
 pub(crate) fn check(spec: &TomlStrategySpec, size: Option<&str>) -> Result<(), EngineError> {
     let mut spec = spec.clone().with_references(Vec::new()).for_backtest();
+    // The size of the bars comes with the test. On the smallest ones a rule can look at all others.
+    spec.bars = BarSize::parse("1m");
     // A size that does not fit is refused with the test, as for a file.
     if let Some(sized) = size.and_then(|size| spec.clone().with_size(size).ok()) {
         spec = sized;
@@ -232,12 +235,14 @@ pub(crate) fn check_strategy(args: &Map<String, Value>) -> Result<Value, ToolErr
     } else {
         ""
     };
+    // A rule for smaller bars than days needs a number that depends on them.
+    let daily = spec.check_symbols().is_ok();
     Ok(json!({
         "valid": true,
         "name": spec.name.trim(),
         "understood": spec.explain(),
         "looks_at": looks_at.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        "bars_before_first_signal": spec.warmup_bars(),
+        "bars_before_first_signal": daily.then(|| spec.warmup_bars()),
         "strategy_text": text,
         "note": format!(
             "Only the text was checked. Nothing was downloaded, tested or saved. Every decision is made \

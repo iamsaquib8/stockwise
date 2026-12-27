@@ -25,6 +25,18 @@ trailing_stop_pct = "8"
 exit_after_bars = 15"#;
 const BASKET: &str = "name = \"basket\"\nkind = \"rebalance\"\nevery = \"month\"\n";
 
+/// Everything that is counted from the price paid, in shares or in weeks.
+const WEEKS: &str = r#"name = "weeks"
+kind = "rules"
+order_qty = "1"
+entry = ["close > sma(3)", "close on 1w > low[1] on 1w"]
+exit = ["close < sma(3) on 1w"]
+stop_loss_pct = "5"
+take_profit_pct = "9"
+wait_after_exit = 2
+max_positions = 2
+rank_by = "return(2) on 1w""#;
+
 /// [`DIP`] turned around.
 fn short() -> String {
     let side = "side = \"short\"\nborrow_rate = \"3%\"";
@@ -94,6 +106,11 @@ async fn a_text_gives_the_result_of_the_same_file() {
             DIP,
             json!({ "symbols": "AAPL,MSFT,JNJ" }),
             json!({ "size": "10%" }),
+        ),
+        (
+            WEEKS,
+            json!({ "symbols": "AAPL,MSFT,JNJ,JPM" }),
+            json!({ "walkforward": true }),
         ),
         (
             BASKET,
@@ -419,6 +436,50 @@ async fn the_check_says_what_was_understood_and_opens_nothing() {
             "stops": ["buys back when a bar closes more than 8% above the lowest close since the short sale"],
         })
     );
+    let weeks = check(WEEKS).await;
+    // Three weeks, the first one that can lack its beginning, and the day after them, or one more for `[1]`.
+    assert_eq!(weeks["bars_before_first_signal"], 21);
+    assert_eq!(
+        weeks["understood"],
+        json!({
+            "buys": "when close > sma(3) AND close on 1w > low[1] on 1w, and `exit` does not hold",
+            "sells": "when close < sma(3) on 1w",
+            "size": "a fixed quantity of 1 for each buy",
+            "stops": [
+                "sells when a bar closes 5% or more below the average price paid",
+                "sells when a bar closes 9% or more above the average price paid",
+            ],
+            "also": [
+                "after a sale it buys nothing of that symbol for the signals of 2 bars",
+                "it holds at most 2 symbols at once; when more give a signal on one bar, the highest return(2) on 1w comes first",
+                "`on 1w` means the last week that is over: from its first to its last session, a week is not known yet and the rule sees the week before",
+            ],
+        })
+    );
+    let turned = "side = \"short\"\nborrow_rate = \"3%\"\nmax_positions = 2";
+    let turned = WEEKS
+        .replace("max_positions = 2", turned)
+        .replace("rank_by = \"return(2) on 1w\"", "");
+    let turned = check(&turned).await;
+    let stops = turned["understood"]["stops"].to_string();
+    assert!(
+        stops.contains(
+            "buys back when a bar closes 5% or more above the average price it was sold at"
+        ),
+        "{stops}"
+    );
+    assert!(
+        stops.contains(
+            "buys back when a bar closes 9% or more below the average price it was sold at"
+        ),
+        "{stops}"
+    );
+    let also = turned["understood"]["also"].to_string();
+    assert!(
+        also.contains("after it bought back it sells nothing short of that symbol"),
+        "{also}"
+    );
+    assert!(also.contains("the order of the symbols decides"), "{also}");
     let basket = check(BASKET).await;
     let buys = basket["understood"]["buys"].as_str().unwrap();
     assert!(buys.contains("first trading day of each month"), "{basket}");
@@ -455,4 +516,19 @@ async fn the_check_says_what_was_understood_and_opens_nothing() {
         }
     }
     assert!(count > 5);
+}
+
+/// The size of the bars is only known with the test.
+#[tokio::test]
+async fn a_text_that_looks_at_hours_is_valid_and_refused_on_days() {
+    let dir = TempDir::new();
+    let server = StockWiseMcpServer::new(with_prices(&dir));
+    let hours = WEEKS.replace("sma(3) on 1w", "sma(3) on 1h");
+    let args = json!({ "strategy": hours });
+    let checked = call(&server, "check_strategy", args).await.unwrap();
+    assert_eq!(checked["bars_before_first_signal"], Value::Null);
+    let args = json!({ "strategy": hours, "symbol": "AAPL" });
+    let why = call(&server, "run_backtest", args).await.unwrap_err();
+    let part = "`sma(3) on 1h` looks at bars that are not larger than the `1d` bars";
+    assert!(why.to_string().contains(part), "{why}");
 }

@@ -338,7 +338,7 @@ impl TomlStrategySpec {
             parts.push(format!("top={top}"));
         }
         let text = self.rule_text();
-        if text != RuleText::default() {
+        if !text.is_empty() {
             parts.push(rules::label(&text).unwrap_or_else(|e| e.to_string()));
         }
         parts.join(" ")

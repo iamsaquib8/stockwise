@@ -4,6 +4,7 @@ mod explain;
 
 pub use explain::Explained;
 
+use crate::calendar::BarSize;
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
@@ -128,6 +129,9 @@ pub struct TomlStrategySpec {
     /// Bars of the other symbols that the rules look at, set by [`Self::with_references`].
     #[serde(skip)]
     pub references: Option<Arc<[Bar]>>,
+    /// The size of the bars it is run on, set by [`Self::on_bars`]. A day until then.
+    #[serde(skip)]
+    pub bars: Option<BarSize>,
     /// Set by [`Self::for_backtest`].
     #[serde(skip)]
     pub may_sell_short: bool,
@@ -177,6 +181,7 @@ impl TomlStrategySpec {
             min_trade: None,
             symbols: Vec::new(),
             references: None,
+            bars: None,
             may_sell_short: false,
         }
     }
@@ -246,6 +251,14 @@ impl TomlStrategySpec {
         self
     }
 
+    /// Run it on bars of this size. The rules count in it how many bars they need, and can look at larger bars
+    /// with `on`.
+    #[must_use]
+    pub const fn on_bars(mut self, size: BarSize) -> Self {
+        self.bars = Some(size);
+        self
+    }
+
     /// The symbols that the rules look at with `of`, which need not be traded.
     pub fn reference_symbols(&self) -> Result<Vec<InstrumentId>, EngineError> {
         let (mut symbols, _) = rules::references(&self.rule_text())?;
@@ -293,8 +306,11 @@ impl TomlStrategySpec {
         Ok(own)
     }
 
-    /// Fail when the strategy sells short and one of its symbols cannot be.
+    /// Fail when the strategy sells short and one of its symbols cannot be, and when its rules look at bars
+    /// that are not larger than those of [`Self::on_bars`].
     pub fn check_symbols(&self) -> Result<(), EngineError> {
+        rules::check_sizes(&self.rule_text())?;
+        rules::check_sizes(&self.rank_text())?;
         if self.short_terms()?.is_none() {
             return Ok(());
         }
@@ -519,6 +535,8 @@ impl TomlStrategySpec {
                 .rank_by
                 .clone()
                 .filter(|_| self.max_positions.is_none()),
+            base: self.bars,
+            symbols: self.symbols.clone(),
         }
     }
 
@@ -538,6 +556,8 @@ impl TomlStrategySpec {
                 .rank_by
                 .clone()
                 .filter(|_| self.max_positions.is_some()),
+            base: self.bars,
+            symbols: self.symbols.clone(),
             ..RuleText::default()
         }
     }
@@ -785,7 +805,7 @@ impl TomlStrategySpec {
             && self.trailing_stop_pct.is_none()
             && self.stop_loss_pct.is_none();
         let rank = match self.rank_text() {
-            none if none == RuleText::default() => 0,
+            none if none.is_empty() => 0,
             text => rules::warmup_bars(&text).unwrap_or(0),
         };
         signal

@@ -1613,6 +1613,7 @@ fn tool_list_strategies() -> Value {
                 "borrow_rate": "string, what borrowing the shares costs in a year, such as \"3%\" (required with side = \"short\"; ask the user for the rate of their broker)",
                 "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
                 "of SYMBOL": "in a condition or rank_by, looks at another symbol that is not traded, such as \"close of ^NSEI > sma(200) of ^NSEI\"; its bar counts once it has ended",
+                "on SIZE": "in a condition or rank_by, looks at larger bars than those of the test, such as \"close on 1w > sma(30) on 1w\" on daily bars; a larger bar counts for the bars that begin after it is over. With another symbol: \"sma(40) on 1w of ^NSEI\"",
                 "every, drift": "when to rebalance: \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
                 "weights, hold_if, top, rank_by, min_trade": "rebalance: target weights and which symbols to hold"
             },
@@ -1736,6 +1737,7 @@ fn load_strategies(
     order_qty: Qty,
     ids: &[InstrumentId],
     limits: Option<&RiskLimits>,
+    frame: TimeFrame,
 ) -> Result<Vec<TomlStrategySpec>, ToolError> {
     let mut specs: Vec<TomlStrategySpec> = Vec::new();
     for source in sources {
@@ -1746,7 +1748,10 @@ fn load_strategies(
             let refused = saying(format!("cannot use `size` {size} for `{strategy}`"));
             spec = spec.with_size(size).map_err(refused)?;
         }
-        spec = spec.with_symbols(ids).for_backtest();
+        spec = spec
+            .with_symbols(ids)
+            .on_bars(frame.bar_size())
+            .for_backtest();
         spec.check_symbols().map_err(failed())?;
         if let Some(limits) = limits {
             spec.check_limits(limits).map_err(failed())?;
@@ -1861,7 +1866,7 @@ async fn tool_run_backtest(
         spec.is_ok_and(|spec| spec.kind == StrategyKind::Rebalance)
     };
     let checked = checked.then(limits).transpose()?;
-    let mut specs = load_strategies(&sources, args, order_qty, &ids, checked.as_ref())?;
+    let mut specs = load_strategies(&sources, args, order_qty, &ids, checked.as_ref(), frame)?;
     let mut looked_at = Vec::new();
     for (spec, strategy) in specs.iter().zip(&names) {
         let symbols = spec
