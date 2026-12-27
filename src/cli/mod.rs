@@ -768,14 +768,12 @@ pub fn list_venues(backend: &dyn SecretBackend, now: DateTime<Utc>) -> Vec<Venue
 }
 
 /// Say in `statuses` which source `watch`, `statusbar` and `dashboard` take their quotes from.
-fn name_quotes(statuses: &mut [VenueStatus], cfg: &WorkspaceConfig) {
-    let chosen = cfg.broker_quotes;
-    let saved = |s: &VenueStatus| s.id == "openalgo" && s.status == "configured";
-    let ready = chosen && cfg.openalgo_url.is_some() && statuses.iter().any(saved);
+fn name_quotes(statuses: &mut [VenueStatus], cfg: &WorkspaceConfig, backend: &dyn SecretBackend) {
+    let ready = broker::is_ready(cfg, backend);
     for status in statuses {
         status.quotes = match status.id {
             "openalgo" if ready => Some("NSE and BSE shares"),
-            "openalgo" if chosen => Some(
+            "openalgo" if cfg.broker_quotes => Some(
                 "nothing yet: it is chosen, and `stockwise venue test openalgo` says what is missing",
             ),
             "keyless_quotes" if ready => Some("everything else, and when openalgo fails"),
@@ -789,7 +787,7 @@ fn name_quotes(statuses: &mut [VenueStatus], cfg: &WorkspaceConfig) {
 fn venues_now(config: Option<&Path>) -> Vec<VenueStatus> {
     let mut statuses = list_venues(&OsKeyring, Utc::now());
     if let Ok(cfg) = load_config(config) {
-        name_quotes(&mut statuses, &cfg);
+        name_quotes(&mut statuses, &cfg, &OsKeyring);
     }
     statuses
 }
@@ -1698,6 +1696,7 @@ mod tests {
             name_quotes(
                 &mut statuses,
                 &WorkspaceConfig::load_from_str(settings).unwrap(),
+                &keyring,
             );
             let text = format_venues_human(&statuses);
             let at = text.find("\nQuotes in use: ").unwrap();
@@ -1709,11 +1708,23 @@ mod tests {
         let on = "quotes = \"openalgo\"\n[brokers.openalgo]\nurl = \"http://127.0.0.1:5000\"";
         let (text, _) = shown("");
         assert_eq!(text, "\nQuotes in use: keyless_quotes for everything\n");
-        // Chosen, but without a key only the free sources answer.
-        let (text, _) = shown(on);
-        assert!(text.contains("keyless_quotes for everything\n"), "{text}");
-        assert!(text.contains("openalgo for nothing yet"), "{text}");
-        keyring.set("venue:openalgo", r#"{"api_key":"k"}"#).unwrap();
+        // Chosen, but only the free sources answer: without a key, with one that was saved for another
+        // address, and without an address.
+        let login = |url: &str| format!(r#"{{"api_key":"k","url":"{url}"}}"#);
+        let not_ready = |settings: &str| {
+            let (text, _) = shown(settings);
+            assert!(text.contains("keyless_quotes for everything\n"), "{text}");
+            assert!(text.contains("openalgo for nothing yet"), "{text}");
+        };
+        not_ready(on);
+        keyring
+            .set("venue:openalgo", &login("https://other.example"))
+            .unwrap();
+        not_ready(on);
+        keyring
+            .set("venue:openalgo", &login("http://127.0.0.1:5000"))
+            .unwrap();
+        not_ready("quotes = \"openalgo\"");
         let (text, json) = shown(on);
         assert!(text.contains("openalgo for NSE and BSE shares\n"), "{text}");
         assert!(text.contains("keyless_quotes for everything else, and when openalgo fails\n"));

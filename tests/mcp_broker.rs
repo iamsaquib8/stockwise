@@ -132,7 +132,12 @@ fn no_tool_and_no_resource_asks_the_broker() {
     let tools = tools.as_array().unwrap();
     assert!(tools.len() > 10);
     for tool in tools {
-        // Every tool, about an Indian share where it takes one. A refusal is an answer too.
+        // It looks into the keyring of the system, which a test must not do. It only says which connectors
+        // have a key.
+        if tool["name"] == "list_venues" {
+            continue;
+        }
+        // Every other tool, about an Indian share where it takes one. A refusal is an answer too.
         let mut arguments = json!({});
         for (name, _) in tool["inputSchema"]["properties"]
             .as_object()
@@ -152,10 +157,7 @@ fn no_tool_and_no_resource_asks_the_broker() {
             "tools/call",
             json!({ "name": tool["name"], "arguments": arguments }),
         );
-        // This one names every connector, and nothing else about it.
-        if tool["name"] != "list_venues" {
-            said += &answer.to_string();
-        }
+        said += &answer.to_string();
     }
     let mut uris: Vec<String> = vec!["stockwise://quote/RELIANCE.NS".into()];
     let listed = ask("resources/list", json!({}));

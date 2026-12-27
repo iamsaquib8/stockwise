@@ -50,6 +50,12 @@ fn server(cfg: &WorkspaceConfig, backend: &dyn SecretBackend) -> Result<OpenAlgo
     })
 }
 
+/// Whether the broker can be asked for quotes: the settings choose it and name its address, and the key
+/// was saved for that address. The server itself is not asked.
+pub(super) fn is_ready(cfg: &WorkspaceConfig, backend: &dyn SecretBackend) -> bool {
+    cfg.broker_quotes && server(cfg, backend).is_ok()
+}
+
 /// The broker's quotes, one for the whole process: a page that asks every few seconds must neither read the
 /// keyring each time nor forget that the server is away.
 fn quotes(cfg: &WorkspaceConfig) -> Arc<BrokerQuotes> {
