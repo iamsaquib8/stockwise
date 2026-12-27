@@ -110,6 +110,7 @@ impl LastDay {
     }
 }
 
+// `loss_limit` is not passed on: a signal says what the rule says today, whatever it lost before.
 impl Strategy for LastDay {
     fn name(&self) -> &str {
         self.inner.name()
