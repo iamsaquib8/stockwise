@@ -169,7 +169,7 @@ pub struct TestEntry {
     pub dividends: bool,
     pub currency: String,
     pub initial_cash: String,
-    /// What came of it. `None` when the prices may not be passed on: such a test still counts.
+    /// What came of it. `None` when nothing made from its prices is kept: such a test still counts.
     #[serde(default)]
     pub results: Option<TestResults>,
     /// The command that tests it again.
@@ -221,8 +221,8 @@ impl TestEntry {
         }
     }
 
-    /// The line without its results, for prices whose terms do not let them be passed on: the return of holding a
-    /// share between two dates is a price change.
+    /// The line without its results, for prices of which nothing is kept outside their own folder. The return of
+    /// holding a share between two dates is the ratio of two prices.
     #[must_use]
     pub fn without_results(mut self) -> Self {
         self.results = None;

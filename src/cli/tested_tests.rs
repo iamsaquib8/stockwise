@@ -79,7 +79,7 @@ fn a_test_without_results_is_listed_and_shows_none() {
     let kept_back = || vec![test("again").without_results()];
     let shown = text(kept_back(), false, true);
     assert!(
-        shown.contains("Result   : not saved, because the source"),
+        shown.contains("Result   : not saved, because of where its prices"),
         "{shown}"
     );
     assert!(

@@ -196,8 +196,7 @@ fn block(test: &TestEntry) -> String {
 
 fn result_text(results: Option<TestResults>) -> String {
     let Some(results) = results else {
-        return "not saved, because the source of the prices does not allow it. It counts as a try"
-            .into();
+        return "not saved, because of where its prices are from. It counts as a try".into();
     };
     let hold = results.hold_pct;
     let hold = hold.map_or(String::new(), |pct| format!(", buy and hold {pct:.2}%"));
