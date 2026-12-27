@@ -413,8 +413,8 @@ fn commands_that_read_the_same_time_all_place_their_order() {
             tif: TimeInForce::Day,
         };
         let (cfg, free, mut notes) = (WorkspaceConfig::default(), CostModel::none(), Vec::new());
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all();
-        let runtime = { runtime }.build().unwrap();
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
         runtime.block_on(async {
             let market = OrderType::Market;
             let price = market_price(&feed, &coin, market, false, now_ns, &mut notes).await;
