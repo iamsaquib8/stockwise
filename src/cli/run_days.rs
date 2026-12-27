@@ -198,6 +198,18 @@ impl Days {
         )
     }
 
+    /// The names by which [`strategy_of`](stockwise_venues::waiting::strategy_of) tells an order of `strategy`: its own, and
+    /// the one with `-stop` when there is such a strategy here too.
+    pub(super) fn names(&self, strategy: &str) -> BTreeSet<String> {
+        let stop = format!("{strategy}-stop");
+        let file = self
+            .file
+            .with_file_name(format!("{}.json", file_name(stop.trim())));
+        let mut names = BTreeSet::from([strategy.to_string()]);
+        names.extend(file.exists().then_some(stop));
+        names
+    }
+
     /// Keep `run --once` away while `run` is on. `None` while one is at work.
     pub(super) fn watch(dir: &Path, strategy: &str, ids: &[InstrumentId]) -> Result<Option<Self>> {
         Ok(Self::hold(dir, strategy, ids, File::try_lock_shared)?.0)

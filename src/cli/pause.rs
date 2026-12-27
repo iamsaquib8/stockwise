@@ -172,14 +172,6 @@ impl Pauses {
     }
 }
 
-/// Whether `run` stored `id` for an order of this strategy: `<name>-<number>`, or `<name>-stop-<number>`.
-pub(super) fn is_order_of(strategy: &str, id: &str) -> bool {
-    let own = waiting::strategy_order_id(id).and_then(|id| id.strip_prefix(strategy));
-    let number = own.and_then(|rest| rest.strip_prefix('-'));
-    let number = number.map(|rest| rest.strip_prefix("stop-").unwrap_or(rest));
-    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// Whether `run` stored `id` for a purchase of this strategy. A stop only sells, so `sma-stop-3` is a purchase of a
 /// strategy called `sma-stop` and none of `sma`.
 pub(super) fn is_purchase_of(strategy: &str, id: &str) -> bool {

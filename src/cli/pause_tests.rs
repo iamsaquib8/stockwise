@@ -91,19 +91,6 @@ fn a_pause_meets_a_time_only_while_it_lasts() {
 }
 
 #[test]
-fn a_name_that_is_the_start_of_another_does_not_match_its_orders() {
-    for (name, id, own) in [
-        ("sma", "run-5-sma-3", true),
-        ("sma", "run-5-sma-stop-3", true),
-        ("sma", "run-5-sma-2-3", false),
-        ("sma-2", "run-5-sma-2-3", true),
-        ("sma", "cli-5", false),
-    ] {
-        assert_eq!(is_order_of(name, id), own, "{name} {id}");
-    }
-}
-
-#[test]
 fn a_purchase_belongs_to_the_strategy_with_the_whole_name() {
     for (name, id, own) in [
         ("sma", "run-5-sma-3", true),
