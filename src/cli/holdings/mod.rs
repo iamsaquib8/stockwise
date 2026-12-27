@@ -7,6 +7,7 @@ mod groww;
 pub(super) mod isin;
 mod table;
 pub(super) mod trades;
+mod zerodha;
 
 use super::config::{ConfigLot, WorkspaceConfig};
 use super::error::bail_invalid;
@@ -35,18 +36,21 @@ const FORMAT: u32 = 1;
 #[serde(rename_all = "lowercase")]
 pub enum Broker {
     Groww,
+    Zerodha,
 }
 
 impl Broker {
     const fn id(self) -> &'static str {
         match self {
             Self::Groww => "groww",
+            Self::Zerodha => "zerodha",
         }
     }
 
     pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Groww => "Groww",
+            Self::Zerodha => "Zerodha",
         }
     }
 
@@ -54,6 +58,7 @@ impl Broker {
     pub(super) const fn price_list(self) -> PriceList {
         match self {
             Self::Groww => PriceList::Groww,
+            Self::Zerodha => PriceList::Zerodha,
         }
     }
 }
@@ -79,7 +84,7 @@ pub enum HoldingsCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Read your dated buys and sells from the order history file of your broker, `.xlsx` or CSV.
+    /// Read your dated buys and sells from the order history or tradebook of your broker, `.xlsx` or CSV.
     ///
     /// Shows a summary and saves only after you agree. A trade that is saved already is not added again.
     /// With imported holdings it also names every share whose number does not follow from the trades.
@@ -269,6 +274,8 @@ struct Found {
     old: Option<Snapshot>,
     /// Shares that are also typed under `[[lots]]`.
     typed: Vec<String>,
+    /// What to know about the file.
+    notes: Vec<String>,
 }
 
 impl Found {
@@ -288,6 +295,7 @@ async fn look(
     let tables = table::read(file)?;
     let read = match broker {
         Broker::Groww => groww::holdings(&tables),
+        Broker::Zerodha => zerodha::holdings(&tables),
     };
     let read = match read {
         Ok(read) => read,
@@ -314,11 +322,15 @@ async fn look(
         bail_invalid!("`--match {isin}=...`: this ISIN is not in the file");
     }
     // Without a cost there is no gain to show, so its symbol is not asked for.
-    let shares: Vec<(&str, &str)> = read
+    let shares: Vec<isin::Share<'_>> = read
         .held
         .iter()
-        .filter(|h| h.average_price.is_some())
-        .map(|h| (h.isin.as_str(), h.name.as_str()))
+        .filter(|h| h.average_price.is_some() && h.unsure.is_none())
+        .map(|h| isin::Share {
+            isin: &h.isin,
+            name: &h.name,
+            symbol: h.symbol.as_deref(),
+        })
         .collect();
     let symbols = isin::resolve(feed, &folder.join(SYMBOLS), &shares, matches).await?;
     let mut new = Snapshot {
@@ -342,8 +354,9 @@ async fn look(
                 isin: held.isin,
                 name: held.name,
                 quantity: held.quantity,
-                reason: symbol
-                    .and_then(Result::err)
+                reason: held
+                    .unsure
+                    .or_else(|| symbol.and_then(Result::err))
                     .unwrap_or_else(|| "the file has no average buy price".into()),
             }),
         }
@@ -355,6 +368,7 @@ async fn look(
     let typed = new.holdings.iter().filter(typed).map(|h| h.symbol.clone());
     Ok(Found {
         typed: typed.collect(),
+        notes: read.notes,
         new,
         old,
     })
@@ -392,6 +406,9 @@ fn preview(found: &Found) -> String {
             new.holdings.len(),
             total.round_dp(2)
         );
+    }
+    for note in &found.notes {
+        out += &format!("\n{note}");
     }
     for l in &new.left_out {
         out += &format!(
@@ -514,6 +531,7 @@ pub(super) async fn run(
                 "holdings": new.holdings,
                 "left_out": new.left_out,
                 "also_typed": found.typed,
+                "notes": found.notes,
                 "changed": found.changed(),
                 "saved": saved,
                 "path": path,
@@ -522,6 +540,9 @@ pub(super) async fn run(
         }
         OutputFormat::Csv => {
             println!("{}", preview_csv(&found.new));
+            for note in &found.notes {
+                eprintln!("note: {note}");
+            }
             if !saved {
                 eprintln!("note: nothing was saved; add `--yes`");
             }
