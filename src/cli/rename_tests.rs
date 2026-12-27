@@ -579,10 +579,25 @@ fn no_run_starts_while_a_share_is_renamed() {
 #[tokio::test]
 async fn trouble_with_the_saved_prices_does_not_hide_that_the_rename_is_done() {
     let world = World::new("vault");
-    std::fs::remove_dir_all(world.vault()).unwrap();
+    let away = world.0.join("away");
+    std::fs::rename(world.vault(), &away).unwrap();
     std::fs::write(world.vault(), b"no folder").unwrap();
-    let found = world.rename(0, ["OLD.NS", "NEW.NS"], true).await.unwrap();
+    let symbols = ["OLD.NS", "NEW.NS"];
+    let found = world.rename(0, symbols, true).await.unwrap();
     assert!(found.renamed);
     let told = |n: &String| n.contains("the rename is done, but the saved prices of OLD.NS");
     assert!(found.notes.iter().any(told), "{found:?}");
+
+    // The same command moves them once that works again.
+    std::fs::remove_file(world.vault()).unwrap();
+    std::fs::rename(&away, world.vault()).unwrap();
+    let found = world.rename(0, symbols, false).await.unwrap();
+    assert!(
+        !found.renamed && found.booked[0].contains("saved prices"),
+        "{found:?}"
+    );
+    assert_eq!(world.saved("OLD.NS"), 20);
+    world.rename(0, symbols, true).await.unwrap();
+    assert_eq!(world.saved("OLD.NS"), 0);
+    assert!(world.rename(0, symbols, true).await.is_err());
 }

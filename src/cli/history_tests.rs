@@ -32,6 +32,8 @@ struct Venue {
     without: Option<(i64, i64)>,
     /// So many answers lack those days, and later ones have them. `None` for all.
     short_answers: Option<usize>,
+    /// What later answers lack instead.
+    then_without: Option<(i64, i64)>,
     /// Days with an open that is twice the high.
     odd: Vec<i64>,
     /// No day has a volume, as for a fund.
@@ -99,7 +101,7 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
     }
     let (p1, p2) = (param("period1"), param("period2"));
     if venue.short_answers == Some(0) {
-        venue.without = None;
+        venue.without = venue.then_without;
     }
     venue.short_answers = venue.short_answers.map(|n| n.saturating_sub(1));
     let days: Vec<i64> = ((p1 / DAY)..=today())
@@ -378,6 +380,39 @@ async fn another_share_is_noticed_after_empty_months_that_were_loaded() {
     }
 }
 
+/// The second answer has nothing at all, or begins in the middle. That proves neither a halt nor another share.
+#[tokio::test]
+async fn a_second_answer_that_proves_nothing_keeps_the_saved_prices() {
+    let day = SegmentKind::Bars1d;
+    for (tag, lacks) in [("empty", (0, today())), ("middle", (0, today() - 200))] {
+        let (venue, router) = stub().await;
+        let v = TempVault::new(&format!("second-{tag}"));
+        let id: InstrumentId = "ACME.NS".parse().unwrap();
+        sync(&router, &v.1, &id, day, days_ago(400), days_ago(300))
+            .await
+            .unwrap();
+        venue.lock().unwrap().without = Some((today() - 299, today() - 51));
+        sync(&router, &v.1, &id, day, days_ago(400), days_ago(100))
+            .await
+            .unwrap();
+        let saved = || v.1.read_bars(&id, day, i64::MIN, i64::MAX).unwrap();
+        let before = saved();
+        assert_eq!(before.len(), 101);
+        {
+            let mut venue = venue.lock().unwrap();
+            venue.short_answers = Some(1);
+            venue.then_without = Some(lacks);
+        }
+        let error = run(&router, &v.1, &id, 400).await.unwrap_err();
+        assert!(
+            error.to_string().contains("do not fit together"),
+            "{tag}: {error:#}"
+        );
+        assert_eq!(saved(), before, "{tag}");
+        assert!(!v.0.join("set-aside").exists(), "{tag}");
+    }
+}
+
 #[tokio::test]
 async fn one_short_answer_does_not_cost_the_saved_prices() {
     let (venue, router) = stub().await;
@@ -395,7 +430,10 @@ async fn one_short_answer_does_not_cost_the_saved_prices() {
         venue.short_answers = Some(1);
     }
     let error = run(&router, &v.1, &id, 400).await.unwrap_err();
-    assert!(error.to_string().contains("not the same"), "{error:#}");
+    assert!(
+        error.to_string().contains("do not fit together"),
+        "{error:#}"
+    );
     assert_eq!(saved(), before);
     assert!(!v.0.join("set-aside").exists());
     // Nothing counts as loaded that is not there, so the next try fills it.

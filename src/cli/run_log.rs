@@ -391,6 +391,12 @@ pub(super) fn note_rename(
     add().with_context(|| format!("cannot write {}", path.display()))
 }
 
+/// Whether [`note_rename`] was called for these two.
+pub(super) fn was_renamed(dir: &Path, old: &InstrumentId, new: &InstrumentId) -> Result<bool> {
+    let all = renames(dir)?;
+    Ok(all.iter().any(|r| r.old == *old && r.new == *new))
+}
+
 fn renames(dir: &Path) -> Result<Vec<Rename>> {
     let path = renames_in(dir);
     match std::fs::read(&path) {

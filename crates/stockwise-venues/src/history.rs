@@ -739,10 +739,13 @@ pub async fn sync(
                     let again = fetch_page(feed, id, kind, since, range.1, report).await?;
                     let first = |bars: &[Bar]| bars.first().map(|b| series_key(kind, b.open_ts_ns));
                     let same = first(&again.bars) == first(&page.bars);
+                    // The first question was not about the last saved day, and the second has it.
+                    let halted = last < asked_from
+                        && first(&again.bars).is_some_and(|day| day <= series_key(kind, last));
                     anyhow::ensure!(
-                        same || last < asked_from,
-                        "the price feed answered twice about {id} and not the same: its prices began on {} at first. \
-                         The saved ones were kept; try again later",
+                        same || halted,
+                        "the price feed answered twice about {id}, and the answers do not fit together: its prices \
+                         began on {} at first. The saved ones were kept; try again later",
                         session_date(id, page.bars[0].open_ts_ns)
                     );
                     if same {

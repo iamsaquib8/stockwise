@@ -243,10 +243,24 @@ async fn rename(
         renamed: false,
     };
     if found.booked.is_empty() {
-        bail_invalid!(
-            "nothing in the paper account or your imported holdings is under {}",
-            found.old
-        );
+        let history = run_log::dir_beside(places.paper);
+        if !run_log::was_renamed(&history, old, new)? || !has_saved(places.vault, old)? {
+            bail_invalid!(
+                "nothing in the paper account or your imported holdings is under {}",
+                found.old
+            );
+        }
+        // The rename is done, and the saved prices could not be moved then.
+        found
+            .booked
+            .push("saved prices: still under the old symbol".into());
+        if agreed(&found)? {
+            found
+                .notes
+                .extend(set_aside(feed, places.vault, [old, new]).await?);
+            found.renamed = true;
+        }
+        return Ok(found);
     }
     let days = run_days::dir_beside(places.paper);
     ensure_no_run(places.paper, [old, new])?;
@@ -311,13 +325,20 @@ async fn rename(
     match set_aside(feed, places.vault, [old, new]).await {
         Ok(note) => found.notes.extend(note),
         Err(e) => found.notes.push(format!(
-            "the rename is done, but the saved prices of {0} could not be moved out of the way: {e:#}. They do no harm \
-             as long as {0} is no other share. If it becomes one, `stockwise vault pull {0}` moves them once the price \
-             feed has only the new one",
+            "the rename is done, but the saved prices of {} could not be moved out of the way: {e:#}. Run the same \
+             command again to move them",
             found.old
         )),
     }
     Ok(found)
+}
+
+fn has_saved(vault: &Path, id: &InstrumentId) -> Result<bool> {
+    if !vault.exists() {
+        return Ok(false);
+    }
+    let (saved, _) = Vault::open(vault)?.read_undamaged(id, SegmentKind::Bars1d)?;
+    Ok(!saved.is_empty())
 }
 
 /// Move the saved prices of `old` out of the way, if the feed has those days under `new`. The old symbol can go
