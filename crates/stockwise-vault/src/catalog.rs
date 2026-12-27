@@ -830,7 +830,6 @@ struct RawSegmentRow {
     updated_at_ns: i64,
 }
 
-/// Name of a series' dividends in the `coverage` table.
 fn delete_series(
     conn: &Connection,
     instrument: &InstrumentId,
@@ -852,6 +851,7 @@ fn delete_series(
     Ok(())
 }
 
+/// Name of a series' dividends in the `coverage` table.
 fn dividend_kind(kind: SegmentKind) -> String {
     format!("{}:dividends", kind.as_str())
 }
