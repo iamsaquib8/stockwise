@@ -169,8 +169,8 @@ sma-cross fast=10 slow=30, checked on 240 days for 40 shares      (made-up numbe
 
 ### Built differently
 
-Added on 27 December 2026 with the pull request for `signal score`. The first two points change what the owner
-approved, and wait for the owner's answer.
+Added on 27 December 2026 with the pull request for `signal score`. The first two points change what was
+approved above. The maintainer accepted both on 27 December 2026.
 
 - **Ordinary days instead of saved checks.** The control group above is every saved check that was not ENTER, of all
   shares together. Built: all days of the same share since its first check on which no ENTER began, and each share weighs
