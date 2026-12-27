@@ -148,3 +148,20 @@ async fn an_order_that_cannot_be_checked_is_rejected_and_an_unknown_share_not_fo
     assert_eq!(why.code, "rejected", "{why}");
     assert!(why.message.contains("risk limits are not known"), "{why}");
 }
+
+/// The rules look at a symbol with fewer weeks than they need.
+#[test]
+fn too_little_history_of_a_symbol_in_the_rules_is_the_input() {
+    let why = stockwise_venues::references::TooFewBars {
+        needed: 20,
+        size: "weekly",
+        symbol: "MSFT".into(),
+        ready: 3,
+    };
+    assert_eq!(stockwise_mcp::error_code(&why), Some("invalid_input"));
+    let text = why.to_string();
+    assert_eq!(
+        text,
+        "the rules need 20 weekly bars of MSFT from before the test, and its prices give 3"
+    );
+}

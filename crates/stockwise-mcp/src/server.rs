@@ -1800,13 +1800,20 @@ async fn tool_run_backtest(
                 MarketEvent::Bar(bar) => Some(bar.open_ts_ns),
                 _ => None,
             });
-            let range = (opens.min(), events.iter().map(MarketEvent::ts_ns).max());
+            let range = (opens.min(), frame.last_of(&events));
+            // The vault does not say whether its first week is whole. One that has a week before it is. What
+            // is from before the test is left out of the comparison.
+            let lead_ns = if frame == TimeFrame::W1 {
+                frame.lead_ns(1)
+            } else {
+                0
+            };
             let mut total = None;
             if let Some(better) =
                 total_return_index(symbol).filter(|_| cfg.dividends.is_total_return())
             {
                 let id = parse_instrument(better)?;
-                total = backtest_bars(ctx, &vault, &id, frame, range, 0, &notes)
+                total = backtest_bars(ctx, &vault, &id, frame, range, lead_ns, &notes)
                     .await
                     .ok()
                     .filter(|bars| covers_window(bars, &events));
@@ -1814,7 +1821,7 @@ async fn tool_run_backtest(
             let id = parse_instrument(symbol)?;
             let bars = match total {
                 Some(bars) => Ok(bars),
-                None => backtest_bars(ctx, &vault, &id, frame, range, 0, &notes).await,
+                None => backtest_bars(ctx, &vault, &id, frame, range, lead_ns, &notes).await,
             };
             match bars {
                 Ok(bars) if bars.is_empty() => Err(format!(

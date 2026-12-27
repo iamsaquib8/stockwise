@@ -553,9 +553,13 @@ async fn a_start_on_friday_evening_trades_no_week_that_had_ended() {
     session.daily = session.bars.clone();
     let short = weeks(&session.bars);
     let want = backtest(quick(), &short);
-    let db = Db::new("no-friday");
-    let said = session.run(&db, quick(), evening, monday).await;
-    assert_eq!(trades(&db.fills(), &short), want[..1], "{said:#?}");
+    // Also when it starts on Saturday morning, before noon in UTC. From then on the week is an old one.
+    let noon = friday.div_euclid(DAY_NS) * DAY_NS + 36 * HOUR_NS;
+    for (from, orders) in [(evening, 1), (noon - 6 * HOUR_NS, 1), (noon + HOUR_NS, 0)] {
+        let db = Db::new(&format!("no-friday-{from}"));
+        let said = session.run(&db, quick(), from, monday).await;
+        assert_eq!(trades(&db.fills(), &short), want[..orders], "{said:#?}");
+    }
 }
 
 /// Friday's official close in Mumbai comes from an auction after 15:30, and is there some time later. The week

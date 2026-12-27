@@ -272,6 +272,7 @@ async fn submit(
         waiting::fetch_marks(feed, &held, currency, now_ns, &mut quotes, notes).await?;
     }
     quotes.date_in(paper);
+    paper.use_free_ids();
     let event = paper.execute_order_with_marks(
         intent,
         reference,

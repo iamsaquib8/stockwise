@@ -59,6 +59,7 @@ unchanged, with a message to update.**
 | `catalog.db` | SQLite's `user_version` | Read as 1, and then numbered |
 | `signals.db` | SQLite's `user_version` | An empty log |
 | `tested.jsonl` | `format` in each line | Left out |
+| `alerts.db` | SQLite's `user_version` | No alert was checked yet |
 | `paper.db` | SQLite's `user_version`, already higher than 1 | [Converted after a copy is saved](paper.md#going-back-to-an-older-version) |
 
 The output does not carry its number. Many commands print a list or one line for each event, where a number has

@@ -310,6 +310,9 @@ async fn holdings_of_the_broker_are_named_and_apart() {
     assert_eq!(json["error"], Value::Null);
     assert_eq!(json["holdings"][1]["quantity"], "8");
     assert_eq!(json["holdings"][1]["source"], "openalgo");
+    // 2 and 8 shares at one price, of what the broker holds alone.
+    assert_eq!(json["holdings"][0]["pct_of_total"], "20");
+    assert!(text.contains("   80.0% "), "{text}");
 
     let refused = Held {
         shares: Err("no".into()),
@@ -327,8 +330,15 @@ fn files_with(folder: &std::path::Path, text: &str) -> Vec<std::path::PathBuf> {
             let name = path.to_string_lossy().contains(text);
             if path.is_dir() {
                 open.push(path);
-            } else if name || String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains(text)
-            {
+                continue;
+            }
+            let content = match std::fs::read(&path) {
+                Ok(content) => content,
+                // Other tests use the folder at the same time.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => panic!("{}: {err}", path.display()),
+            };
+            if name || String::from_utf8_lossy(&content).contains(text) {
                 found.push(path);
             }
         }

@@ -1188,7 +1188,8 @@ impl RunBroker {
             .prices
             .get(instrument)
             .ok_or_else(|| EngineError::MissingReferencePrice(instrument.clone()))?;
-        let costs = self.costs(instrument);
+        // By the day of the decision, as in a backtest. The order may count from the next day on.
+        let costs = self.costs(instrument).at(decided_ns);
         self.paper.set_allow_short(false);
         let answer = self.paper.submit_for_next_price(
             &intent,
@@ -1562,25 +1563,6 @@ fn drop_unsettled(bars: &mut Vec<Bar>, unofficial: Option<Bar>, now_ns: i64) -> 
     None
 }
 
-/// From when on a strategy can decide on `bar`. A `run` that was started before that is in time for it.
-/// A week whose last days had no trading is over with the week, because nobody could know sooner that its
-/// last trading day was the last one.
-fn decidable_ns(frame: TimeFrame, bar: &Bar) -> i64 {
-    let (id, close_ns) = (&bar.instrument, bar.close_ts_ns);
-    match frame {
-        TimeFrame::D1 => hours::close_final_ns(id, bar.open_ts_ns, close_ns),
-        TimeFrame::W1 => {
-            let next_week = frame.key(id, bar.open_ts_ns) + 7;
-            if session_day(id, close_ns) + 1 >= next_week {
-                hours::close_final_ns(id, close_ns - HOUR_NS, close_ns)
-            } else {
-                next_week * DAY_NS
-            }
-        }
-        _ => close_ns,
-    }
-}
-
 /// Bars in the order of time, those that run side by side in one group. As in a backtest, bars that
 /// end together keep the order of the symbols. Around a half day the bars of one day can end hours
 /// apart, and an order that fills at the open of one must not know the close of another.
@@ -1803,7 +1785,7 @@ impl Runner<'_> {
         // A bar that ended while the history was loading is still to be decided on.
         history.retain(|b| match self.settings.decided.get(&b.instrument) {
             Some(open_ns) => b.open_ts_ns <= *open_ns,
-            None => decidable_ns(self.settings.frame, b) <= self.settings.started_ns,
+            None => self.settings.frame.decidable_ns(b) <= self.settings.started_ns,
         });
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
         let mut broker = WarmUp::default();
@@ -2226,7 +2208,7 @@ impl Runner<'_> {
                         // A signal is only worth its order while its bar is the latest.
                         let in_time = match &self.settings.once {
                             Some(once) => once.in_time.contains(&id),
-                            None => decidable_ns(frame, &bar) > self.settings.started_ns,
+                            None => frame.decidable_ns(&bar) > self.settings.started_ns,
                         };
                         let trade = n == newest && in_time;
                         due.push((i, trade, bar));

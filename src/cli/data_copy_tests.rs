@@ -139,6 +139,7 @@ fn full(tag: &str) -> Home {
     let home = Home::new(tag);
     buy(&mut home.paper(), "cli-1");
     drop(stockwise_engine::SignalLog::open(&home.places().signals).unwrap());
+    drop(stockwise_engine::AlertNotes::open(&home.0.join("data/alerts.db")).unwrap());
     let days = Days::claim(&home.0.join("data/run-days"), "sma", &[id("AAPL")]);
     days.unwrap().unwrap().note(&id("AAPL"), 7, None).unwrap();
     home.write("data/run-history/1-1.jsonl", "{}\n");
@@ -199,6 +200,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
             ("run_notes", 3),
             ("paper_account", 1),
             ("saved_signals", 1),
+            ("alert_notes", 1),
             ("holdings", 1),
             ("tested", 1),
             ("reports", 1),
@@ -221,6 +223,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
         .filter(|name| !name.starts_with("vault"))
         .collect();
     let want = [
+        "alerts.db",
         "config.toml",
         "holdings/zerodha.json",
         "paper.db",

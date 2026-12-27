@@ -145,6 +145,49 @@ impl Detail {
     }
 }
 
+/// Finds out whether a share exists that is in no list.
+struct LookUp {
+    market: Arc<dyn MarketFeed>,
+    task: JoinSet<(InstrumentId, Result<Tick, String>)>,
+}
+
+impl LookUp {
+    fn new(market: Arc<dyn MarketFeed>) -> Self {
+        Self {
+            market,
+            task: JoinSet::new(),
+        }
+    }
+
+    /// Only the newest question gets an answer.
+    fn ask(&mut self, id: InstrumentId) {
+        self.task = JoinSet::new();
+        let market = Arc::clone(&self.market);
+        self.task.spawn(async move {
+            let quote = tokio::time::timeout(FETCH_TIMEOUT, market.fetch_quote(&id)).await;
+            let quote = match quote {
+                Ok(Ok(tick)) => Ok(tick),
+                Ok(Err(VenueError::NotFound(_))) => Err("there is no such symbol".into()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("no answer in time".into()),
+            };
+            (id, quote)
+        });
+    }
+
+    /// Take in what arrived. Returns whether `state` changed.
+    fn pump(&mut self, state: &mut DeskState) -> bool {
+        let mut changed = false;
+        while let Some(done) = self.task.try_join_next() {
+            if let Ok((id, quote)) = done {
+                state.looked_up(&id, quote);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 /// Looks up what the size of the order on the ticket costs.
 struct Sizes {
     market: Arc<dyn MarketFeed>,
@@ -702,6 +745,7 @@ pub async fn run_desk(
     let mut feeds = DeskFeeds::new(Arc::clone(&market), config);
     let mut detail = Detail::new(Arc::clone(&market), refresh);
     let mut sizes = Sizes::new(Arc::clone(&market));
+    let mut look_up = LookUp::new(Arc::clone(&market));
     let mut waiting_orders = WaitingOrders::new(market);
     waiting_orders.catch_up(&paper)?;
     let mut order_seq: u64 = 0;
@@ -726,6 +770,7 @@ pub async fn run_desk(
             }
             dirty |= waiting_orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
             state.select(selected.as_ref());
+            dirty |= look_up.pump(&mut state);
             dirty |= detail.pump(&mut state);
             dirty |= sizes.pump(&mut state);
         }
@@ -775,6 +820,7 @@ pub async fn run_desk(
                     feeds.restart();
                     detail.shown = None;
                 }
+                Some(DeskCommand::LookUp(id)) => look_up.ask(id),
                 Some(DeskCommand::KillSwitchToggled(true)) => {
                     let message = "kill switch turned on at the desk: paper orders are refused";
                     notice::send(Notice::new(Kind::KillSwitch, "desk", message));
@@ -1058,6 +1104,79 @@ mod tests {
             odd_days(&[odd(0, true), odd(1, false), odd(2, true)]),
             " left out: 1970-01-03, 1970-01-01  range widened: 1970-01-02 "
         );
+    }
+
+    /// Knows one share.
+    struct OnlySbin;
+
+    #[async_trait::async_trait]
+    impl MarketFeed for OnlySbin {
+        fn id(&self) -> &str {
+            "test"
+        }
+
+        async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+            if id.symbol() != "SBIN.NS" {
+                return Err(VenueError::NotFound(id.to_string()));
+            }
+            Ok(Tick {
+                instrument: id.clone(),
+                ts_ns: 1,
+                last: Price::try_new(dec!(110)).unwrap(),
+                size: Qty::default(),
+                bid: None,
+                ask: None,
+                session: SessionState::Regular,
+            })
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_bars_between(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_typed_symbol_is_added_only_when_a_price_source_knows_it() {
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::INR, 5_000);
+        let mut look_up = LookUp::new(Arc::new(OnlySbin));
+        let press = |state: &mut DeskState, code| {
+            use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+            state.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+        };
+        for (typed, groups, said) in [
+            ("NOSUCH", 0, "NOSUCH was not added: there is no such symbol"),
+            ("SBIN.NS", 1, "SBIN.NS is in the group"),
+        ] {
+            assert!(press(&mut state, KeyCode::Char('/')).is_none());
+            for c in typed.chars() {
+                press(&mut state, KeyCode::Char(c));
+            }
+            let Some(DeskCommand::LookUp(id)) = press(&mut state, KeyCode::Enter) else {
+                panic!("{typed} was not looked up");
+            };
+            look_up.ask(id);
+            while !look_up.pump(&mut state) {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(state.groups.len(), groups);
+            assert!(state.status_line.contains(said), "{}", state.status_line);
+        }
+        assert_eq!(state.selected_instrument().unwrap().symbol(), "SBIN.NS");
     }
 
     #[test]

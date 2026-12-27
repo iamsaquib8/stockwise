@@ -91,6 +91,33 @@ backtest](methodology.md#large-orders), from the volumes of the last 20 days wit
 - Orders that already waited before you updated StockWise fill as they did before. Nothing that was filled
   changes.
 
+## What each trade earned
+
+```bash
+stockwise order trades
+stockwise order trades --strategy sma-cross --from 2027-01-04
+stockwise --csv order trades > trades.csv
+```
+
+One row for each paper trade ever made on the account, from the first buy to the sale after which nothing was held:
+who traded, both days, quantity, average prices, the charges of both sides, and the result after them in money and in
+percent of what the shares cost.
+
+- **A position that you still hold** is a row marked `still open`, without a result. If you sold a part of it, that part
+  has a row of its own with its result. What was bought first is sold first, as in the account.
+- **The results are those of the account.** Those of a share that you hold add up to `realized` in `order positions`.
+- **After a split** the quantities and prices are in the shares of today. The money stays the same.
+- **A short sale** begins with the sale, so `FIRST` is the day you sold and `AVG IN` the price you got.
+- **Who** is the name of the strategy, or `you` for `order`, the desk and an AI app. `shared` marks a trade in which more
+  than one had a part: the account has one position for everybody, so nobody knows whose shares were sold. With
+  `--strategy` such a trade is listed, but it is in no total.
+- **`--from` and `--to`** go by the last day of a trade, because that is when it earned something, and by the first
+  day of one that is still open. Days are those at the exchange.
+- **Each currency has its own total.** They are never added together.
+- **Dividends are not in it**, because the paper account does not book them.
+- **It only reads.** It asks for no price, fills no waiting order and changes nothing, also while `run` is on. An account
+  of an older version is shown without converting it.
+
 ## A test in its own folder
 
 To try a strategy with a clean account, and keep your own account and settings as they are, give the test
@@ -119,7 +146,7 @@ stockwise folder copy ~/stockwise-copy
 This saves a copy in a new folder, also while `run` or the desk is open. A test over some months is worth one
 now and then.
 
-- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals,
+- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals, which alerts were told,
   imported holdings and trades, reports, your settings, and prices from your own files.
 - **Not in it** are prices that StockWise can download again. Recorded prices and old minute bars are no longer
   available anywhere. The output names them if you have any, and `--recorded` adds them. Strategy files that you wrote and a
@@ -238,7 +265,7 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
   late, London and Sydney among them, so the decision comes that much later than in a backtest.
 - **A weekly run** must be on when Friday's closing price comes, soon after the close and in India at 16:00. Its
   orders fill at the next open. When Friday is a holiday, the week counts as over on Saturday at 12:00 UTC, so
-  leave `run` on until then.
+  leave `run` on until then. That is for shares. A week of coins ends with Sunday, on Monday at 00:00 UTC.
 - **It does not start** when the free source has fewer bars of that size than the strategy needs.
 
 ### The closing price in India
@@ -284,6 +311,8 @@ and holidays.
   the prices of all.
 - **For a long list** use [`--file`](commands.md#symbols-from-a-file), with the full path of the file when the
   computer starts it. A changed list is a changed setting for a basket, so it rebalances at once.
+  A sale that is still waiting then is finished first, with its old quantity. That share gets to its new weight at
+  the next rebalance.
 - **When a `run` is on for only some of the symbols**, it fails and decides nothing. Start it without those.
 - It works with daily bars and with shares. Coins trade without a break, so leave `run` on for them.
 
@@ -319,6 +348,7 @@ Name a strategy, as in `stockwise run sma-cross --status`, to see only that one:
   until when a start of `--once` still counts.
 
 There is no list of holidays. A day counts when the share has a price of it, so a holiday is not a missed day.
+In India a day counts [from 16:00 there](#the-closing-price-in-india), when `run` decides on it.
 Without a connection, or when a closing price is late, the output says that it is not known.
 
 A strategy that you stopped on purpose stays in the list as behind. One that you started again without some of its
@@ -457,8 +487,9 @@ kill_switch_armed = false         # true stops new risk
 
 The values above are the defaults. A refused order says why, and `order` exits with code 1.
 
-- Limits are checked when an order is placed. The kill switch and the daily loss are checked again
-  when it fills.
+- Limits are checked when an order is placed, the weight at the last price. The kill switch and the daily loss are
+  checked again when it fills. The weight is not, so a position can end a little above its limit: refusing a buy
+  because the price moved a little would make the limit a matter of luck.
 - Every name of a share is one position: `INFY.NS` and `NSE:INFY`, or `AAPL` and `NASDAQ:AAPL`. The
   same company on another exchange, such as `INFY.BO`, is a different one.
 - Coins count per venue: `BTC-USD`, `COINBASE:BTC-USD` and `BINANCE:BTCUSDT` are three positions, each

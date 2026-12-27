@@ -63,13 +63,22 @@ impl Run {
             }
         }
         if weekly {
+            // Of a week that came too late to trade on, nobody knows that it was on.
+            let late = past.bars.iter().filter(|bar| !bar.traded);
+            let late: BTreeSet<(InstrumentId, NaiveDate)> = late
+                .filter_map(|bar| Some((bar.symbol.parse().ok()?, bar)))
+                .flat_map(|(share, bar): (InstrumentId, _)| {
+                    days_between(bar.open_ns, bar.close_ns).map(move |day| (share.clone(), day))
+                })
+                .collect();
             // The week that is not over yet, as long as it was on.
-            for days in on.values_mut() {
+            for (share, days) in &mut on {
                 let Some(last) = days.last().copied() else {
                     continue;
                 };
                 let week = last.iter_days().skip(1).take(7);
-                days.extend(week.take_while(|day| *day <= day_of(past.last_ns)));
+                let week = week.take_while(|day| *day <= day_of(past.last_ns));
+                days.extend(week.filter(|day| !late.contains(&(share.clone(), *day))));
             }
         }
         Self {
