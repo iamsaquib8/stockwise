@@ -680,7 +680,7 @@ impl TomlStrategySpec {
     }
 
     /// The kind and the settings in effect, without name and size, and their SHA-256 as hex. A
-    /// saved record of a rule belongs to these settings.
+    /// saved record of a rule belongs to these settings. See also [`Self::test_settings`].
     #[must_use]
     pub fn signal_settings(&self) -> (String, String) {
         let mut spec = self.clone();
@@ -748,12 +748,23 @@ impl TomlStrategySpec {
         } else {
             spec.params_label()
         };
-        let settings = format!("{kind} {params}");
-        let hash = Sha256::digest(settings.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        (settings, hash)
+        with_hash(format!("{kind} {params}"))
+    }
+
+    /// [`Self::signal_settings`] for a test on several symbols: another `max_positions` makes another choice of them.
+    #[must_use]
+    pub fn test_settings(&self) -> (String, String) {
+        let settings = self.signal_settings();
+        let Some(max) = self.max_positions else {
+            return settings;
+        };
+        let rank = self.rank_by.as_deref().unwrap_or("none");
+        let rank: Vec<&str> = rank.split_whitespace().collect();
+        with_hash(format!(
+            "{} max_positions={max} rank_by={}",
+            settings.0,
+            rank.join(" ")
+        ))
     }
 
     /// Bars needed before the strategy can emit its first signal.
@@ -1061,6 +1072,15 @@ pub fn resolve_strategy(spec: &str, default_qty: Qty) -> Result<Box<dyn Strategy
     resolve_strategy_spec(spec, default_qty)?.build()
 }
 
+/// `settings` and their SHA-256 as hex.
+fn with_hash(settings: String) -> (String, String) {
+    let hash = Sha256::digest(settings.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    (settings, hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,6 +1124,10 @@ mod tests {
             atr_stop_mult: _,
             atr_period: _,
             exit_after_bars: _,
+            stop_loss_pct: _,
+            take_profit_pct: _,
+            wait_after_exit: _,
+            max_positions: _,
             every: _,
             drift: _,
             weights: _,
@@ -1171,6 +1195,26 @@ mod tests {
                 &format!("{rules}\nexit_after_bars=5"),
             ),
             (
+                "stop_loss_pct",
+                rules,
+                &format!("{rules}\nstop_loss_pct='8'"),
+            ),
+            (
+                "take_profit_pct",
+                rules,
+                &format!("{rules}\ntake_profit_pct='8'"),
+            ),
+            (
+                "stop_loss_pct as a target",
+                &format!("{rules}\nstop_loss_pct='8'"),
+                &format!("{rules}\ntake_profit_pct='8'"),
+            ),
+            (
+                "wait_after_exit",
+                rules,
+                &format!("{rules}\nwait_after_exit=5"),
+            ),
+            (
                 "side",
                 rules,
                 &format!("{rules}\nside='short'\nborrow_rate='3%'"),
@@ -1217,6 +1261,29 @@ mod tests {
             let [one, other] = [one, other].map(|body| settings(&format!("name='t'\n{body}")));
             assert_ne!(one.1, other.1, "`{field}` is not in {}", other.0);
         }
+        // These choose between symbols, so they count in the list of backtests, and not for a signal of one share.
+        for (one, other) in [
+            ("", "max_positions=2"),
+            ("max_positions=2", "max_positions=3"),
+            ("max_positions=2", "max_positions=2\nrank_by='return(126)'"),
+            (
+                "max_positions=2\nrank_by='return(126)'",
+                "max_positions=2\nrank_by='return(63)'",
+            ),
+        ] {
+            for kind in [rules, "kind='breakout'"] {
+                let [one, other] = [one, other].map(|more| {
+                    let text = format!("name='t'\norder_qty='1'\n{kind}\n{more}");
+                    TomlStrategySpec::from_toml(&text).unwrap()
+                });
+                assert_eq!(one.signal_settings(), other.signal_settings());
+                assert_ne!(one.test_settings().1, other.test_settings().1, "{other:?}");
+            }
+        }
+        // Without them there is one kind of settings.
+        let plain =
+            TomlStrategySpec::from_toml(&format!("name='t'\norder_qty='1'\n{rules}")).unwrap();
+        assert_eq!(plain.test_settings(), plain.signal_settings());
         // The same basket in other words.
         let [one, other] = [
             "min_trade='0.5%'\n[weights]\nAAPL='40%'",

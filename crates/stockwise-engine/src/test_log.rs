@@ -156,7 +156,7 @@ pub struct TestEntry {
     pub by: String,
     /// The name of the strategy, which is not part of its settings.
     pub strategy: String,
-    /// The settings in effect and their hash, from [`TomlStrategySpec::signal_settings`].
+    /// The settings in effect and their hash, from [`TomlStrategySpec::test_settings`].
     pub settings: String,
     pub settings_hash: String,
     /// Size of each buy, as in a strategy file.
@@ -199,7 +199,7 @@ impl TestEntry {
         config: &ReplayConfig,
         tested: TestedAs<'_>,
     ) -> Self {
-        let (settings, settings_hash) = spec.signal_settings();
+        let (settings, settings_hash) = spec.test_settings();
         let held = &assessment.buy_and_hold;
         let bought = held.symbol.split(',').count() > held.not_bought.len();
         Self {
