@@ -1,5 +1,6 @@
 //! Pure application state, sorting, exact `Decimal` P&L helpers, and key handling for the TUI desk.
 
+use crate::marks::ChartTrade;
 use crate::search::SearchLine;
 use crate::totals::{FxRates, Totals, comparable_values};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -11,7 +12,7 @@ use std::str::FromStr;
 use stockwise_engine::{OpenOrder, OrderSize, QuoteDate, StartPrice};
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, Qty, RiskLimits,
-    SessionState, Side, SplitRatio, Tick,
+    SessionState, Side, Split, SplitRatio, Tick,
 };
 use stockwise_venues::{SymbolState, SymbolStatus, close_for, route_venue};
 
@@ -512,6 +513,17 @@ pub struct DeskState {
     pub(crate) broker: Option<BrokerGroup>,
     /// Most recent persisted paper fills (newest first).
     pub recent_fills: Vec<Fill>,
+    /// Every trade of the paper account, in the shares that trade now.
+    pub(crate) paper_trades: Vec<ChartTrade>,
+    /// The trades that the user imported, as they were made.
+    pub own_trades: Vec<ChartTrade>,
+    /// The splits of the shares in `own_trades` that were on the chart, or why they are not known.
+    pub(crate) own_splits: BTreeMap<InstrumentId, Result<Vec<Split>, String>>,
+    /// Names of the strategies that traded on the paper account.
+    pub strategies: BTreeSet<String>,
+    /// The chart marks `own_trades`, not those of the paper account.
+    pub own_marks: bool,
+    pub hide_marks: bool,
     /// Active modal order ticket, if opened.
     pub order_ticket: Option<OrderTicket>,
     /// What the size of a market order costs, by share, or why that is not known. The runner looks it up
@@ -567,6 +579,12 @@ impl DeskState {
             holdings_group: None,
             broker: None,
             recent_fills: Vec::new(),
+            paper_trades: Vec::new(),
+            own_trades: Vec::new(),
+            own_splits: BTreeMap::new(),
+            strategies: BTreeSet::new(),
+            own_marks: false,
+            hide_marks: false,
             order_ticket: None,
             order_sizes: BTreeMap::new(),
             fx: FxRates::default(),
@@ -1186,7 +1204,15 @@ impl DeskState {
                 self.status_line = format!("Sorted by {}", self.sort.label());
                 None
             }
+            KeyCode::Char('a') | KeyCode::Char('A') if self.tab == DeskTab::Chart => {
+                self.switch_marks();
+                None
+            }
             KeyCode::Char('a') | KeyCode::Char('A') => self.toggle_account(),
+            KeyCode::Char('m') | KeyCode::Char('M') if self.tab == DeskTab::Chart => {
+                self.toggle_marks();
+                None
+            }
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 self.open_order_ticket();
                 None

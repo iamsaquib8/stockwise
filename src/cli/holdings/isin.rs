@@ -182,25 +182,32 @@ pub(super) async fn resolve(
     failed.map_or(Ok(symbols), Err)
 }
 
-/// Add to the symbols in `path`, read again because another import may have saved some meanwhile. What
-/// Yahoo `answered` never replaces one of them; what the user `chose` does.
+/// Add to the symbols in `path`, while no other import does.
 fn remember(path: &Path, chosen: &[(String, String)], answered: Vec<(&str, String)>) -> Result<()> {
     if answered.is_empty() && chosen.is_empty() {
         return Ok(());
     }
     let folder = path.parent().unwrap_or(path);
-    alone(folder, || {
-        let before: BTreeMap<String, String> = read_json(path)?.unwrap_or_default();
-        let mut known = before.clone();
-        for (isin, symbol) in answered {
-            known.entry(isin.to_string()).or_insert(symbol);
-        }
-        known.extend(chosen.iter().cloned());
-        if known != before {
-            write_json(path, &known).context("cannot remember the symbols")?;
-        }
-        Ok(())
-    })
+    alone(folder, || add(path, chosen, answered))
+}
+
+/// Add to the symbols in `path`, read again because another import may have saved some meanwhile. What
+/// Yahoo `answered` never replaces one of them; what the user `chose` does. The caller works [`alone`].
+pub(super) fn add(
+    path: &Path,
+    chosen: &[(String, String)],
+    answered: Vec<(&str, String)>,
+) -> Result<()> {
+    let before: BTreeMap<String, String> = read_json(path)?.unwrap_or_default();
+    let mut known = before.clone();
+    for (isin, symbol) in answered {
+        known.entry(isin.to_string()).or_insert(symbol);
+    }
+    known.extend(chosen.iter().cloned());
+    if known != before {
+        write_json(path, &known).context("cannot remember the symbols")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
