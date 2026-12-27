@@ -50,7 +50,47 @@ fn account(fills: &[Fill]) -> Account {
         ledger,
         made: fills.to_vec(),
         waiting: BTreeSet::new(),
+        renames: Vec::new(),
     }
+}
+
+#[test]
+fn an_older_run_goes_by_the_symbol_that_its_share_has_now() {
+    let id = |symbol: &str| symbol.parse::<InstrumentId>().unwrap();
+    let rename = |old, new, at_ns| Rename {
+        old: id(old),
+        new: id(new),
+        at_ns,
+    };
+    // Renamed twice, and then another share got the first symbol.
+    let renames = [rename("A.NS", "B.NS", 20), rename("B.NS", "C.NS", 30)];
+    let started = |started_ns, symbol: &str| {
+        let spec = resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+        let spec = spec.with_symbols(&[id(symbol), id("KEPT.NS")]);
+        let risk = WorkspaceConfig::default().risk;
+        let settings = Settings::of(started_ns, "sma-cross", None, None, &spec, "1d", risk);
+        let bar = Seen {
+            symbol: id(symbol).to_string(),
+            open_ns: 1,
+            close_ns: 2,
+            traded: true,
+            orders: vec![Asked {
+                id: "run-1".into(),
+                symbol: id(symbol).to_string(),
+                side: Side::Buy,
+            }],
+        };
+        let mut past = past(settings, vec![Line::Bar(bar)]);
+        past.rename(&renames);
+        let bar = &past.bars[0];
+        assert_eq!(bar.symbol, past.settings.symbols[0]);
+        assert_eq!(bar.orders[0].symbol, bar.symbol);
+        assert_eq!(past.settings.symbols[1], "AUTO:KEPT.NS");
+        bar.symbol.clone()
+    };
+    assert_eq!(started(10, "A.NS"), "AUTO:C.NS");
+    assert_eq!(started(25, "B.NS"), "AUTO:C.NS");
+    assert_eq!(started(40, "A.NS"), "AUTO:A.NS");
 }
 
 fn args(strategy: &str) -> Args {

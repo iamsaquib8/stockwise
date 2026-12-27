@@ -28,6 +28,8 @@ struct Venue {
     session_price: Option<i64>,
     /// Days on which nothing traded, listed with the price of the day before and no volume.
     idle: Vec<i64>,
+    /// The venue has no day of this range, both ends included.
+    without: Option<(i64, i64)>,
     /// Days with an open that is twice the high.
     odd: Vec<i64>,
     /// No day has a volume, as for a fund.
@@ -96,6 +98,7 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
     let (p1, p2) = (param("period1"), param("period2"));
     let days: Vec<i64> = ((p1 / DAY)..=today())
         .filter(|d| (p1..p2).contains(&(d * DAY)))
+        .filter(|d| venue.without.is_none_or(|(a, b)| !(a..=b).contains(d)))
         .collect();
     let list = |f: &dyn Fn(i64) -> i64| {
         let v: Vec<String> = days.iter().map(|&d| f(d).to_string()).collect();
@@ -310,6 +313,31 @@ async fn a_running_session_is_not_saved_and_a_split_replaces_the_series() {
             "every bar is rescaled, not only the tail"
         );
         assert_eq!(old.volume * dec!(4), new.volume, "and so is its volume");
+    }
+}
+
+#[tokio::test]
+async fn a_symbol_that_is_another_share_now_does_not_continue_the_saved_prices() {
+    let (halted, reused) = ((today() - 299, today() - 51), (0, today() - 51));
+    for (tag, without, first_ago) in [("halted", halted, 400), ("reused", reused, 50)] {
+        let (venue, router) = stub().await;
+        let v = TempVault::new(tag);
+        let id: InstrumentId = "ACME.NS".parse().unwrap();
+        let day = SegmentKind::Bars1d;
+        sync(&router, &v.1, &id, day, days_ago(400), days_ago(300))
+            .await
+            .unwrap();
+        venue.lock().unwrap().without = Some(without);
+        let synced = run(&router, &v.1, &id, 400).await.unwrap();
+        assert_eq!(synced.redownloaded, tag == "reused");
+        let (from, to) = (Some(days_ago(400)), Some(now_ns()));
+        let bars = load_bars(&router, &v.1, &id, day, from, to).await.unwrap();
+        assert_eq!(bars[0].open_ts_ns / DAY_NS, today() - first_ago, "{tag}");
+        assert_eq!(bars.len(), if tag == "reused" { 50 } else { 151 }, "{tag}");
+        // Moved, not deleted, and only once.
+        run(&router, &v.1, &id, 400).await.unwrap();
+        let aside = std::fs::read_dir(v.0.join("set-aside")).map_or(0, Iterator::count);
+        assert_eq!(aside, usize::from(tag == "reused"));
     }
 }
 

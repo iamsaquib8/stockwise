@@ -20,7 +20,7 @@ use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, OrderTerms, PaperBackplane,
-    PortfolioLedger, PriceList, ReplayConfig, ReplayResult, Strategy, StrategyContext,
+    PortfolioLedger, PriceList, Rename, ReplayConfig, ReplayResult, Strategy, StrategyContext,
     StrategyKind, TomlStrategySpec, benchmark::display_money, resolve_strategy_spec, run_replay_on,
 };
 use stockwise_mcp::{CompareRun, Notes};
@@ -160,6 +160,8 @@ pub(super) struct Account {
     pub(super) made: Vec<Fill>,
     /// Ids of the orders that wait for a price.
     pub(super) waiting: BTreeSet<String>,
+    /// Shares that got a new symbol, which earlier runs still name by the old one.
+    pub(super) renames: Vec<Rename>,
 }
 
 impl Account {
@@ -175,6 +177,7 @@ impl Account {
                 ledger: paper.ledger().clone(),
                 made,
                 waiting: waiting.map(|o| o.client_order_id).collect(),
+                renames: paper.renames()?,
             };
             if paper.is_current() {
                 return Ok(read);
@@ -248,8 +251,11 @@ async fn comparison(
     let path = paper::db_path();
     // The history first: `run` writes to it only after the account has the fill, so the account has every
     // trade in it.
-    let starts = run_log::read_all(&run_log::dir_beside(&path))?;
+    let mut starts = run_log::read_all(&run_log::dir_beside(&path))?;
     let account = Account::read(&path)?;
+    for start in &mut starts {
+        start.rename(&account.renames);
+    }
     let mut chosen = choose(starts, args, &account)?;
     chosen.notes.extend(charges_note(&chosen, cfg.charges));
     let feed = KeylessRouter::new()?;

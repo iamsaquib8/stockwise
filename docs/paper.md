@@ -158,6 +158,25 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
   looks first.
 - **Today's loss** after a split counts from the price of the day before in new shares, so a split is neither a
   loss nor a gain.
+
+## New symbols
+
+When a company changes its symbol, Yahoo gives no price for the old one any more. The paper account and
+imported holdings still have it. StockWise does not find this out by itself, so name both symbols once:
+
+```bash
+stockwise order rename ZOMATO.NS ETERNAL.NS
+```
+
+- It shows what is booked under the old symbol and changes it after you agree. Quantities, costs, cash and
+  waiting orders stay as they are. A split on the same day is then found and counted as usual.
+- What you imported from a broker is renamed too, and later imports use the new symbol.
+- `compare` finds earlier runs of the share under the new symbol. Stop a `run` that trades it first, and start
+  it again with the new one. The list of saved signals keeps the old symbol for old signals.
+- It is refused when the price feed does not know the new symbol, when the two are in different currencies,
+  or when you traded the new one before you last traded the old one. It cannot tell whether both are the same
+  company. If the price differs a lot, it says so: check that before you agree.
+- Your settings file is not changed. If it has the old symbol, you are told where.
 - **Yahoo may name a split late.** Until it does, the account shows a loss or gain that is none, and the daily
   loss limit can refuse a buy because of it. An order sent before that is not corrected, so on the day of a split
   check the quantity yourself.
@@ -348,7 +367,8 @@ The values above are the defaults. A refused order says why, and `order` exits w
 - Coins count per venue: `BTC-USD`, `COINBASE:BTC-USD` and `BINANCE:BTCUSDT` are three positions, each
   with its own limit. A coin under a stock exchange or broker, such as `NASDAQ:BTC-USD`, is refused.
 - A holding without a price stops orders that add risk in its currency. If its symbol no longer
-  exists, `order sell SYMBOL QTY --limit PRICE` closes it at the price you give. A price more than twice
+  exists, `order sell SYMBOL QTY --limit PRICE` closes it at the price you give. If it has another one now, see
+  [New symbols](#new-symbols). A price more than twice
   what it cost and its last known price is refused (for closing a short, less than half).
 - An order that only reduces a position passes the kill switch, the daily loss limit and
   `max_order_notional`.

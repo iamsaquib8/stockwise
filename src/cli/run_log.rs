@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use stockwise_engine::{
-    DEFAULT_ORDER_QTY, PortfolioLedger, PriceList, TomlStrategySpec, resolve_strategy_spec,
+    DEFAULT_ORDER_QTY, PortfolioLedger, PriceList, Rename, TomlStrategySpec, resolve_strategy_spec,
 };
 use stockwise_types::{InstrumentId, Qty, RiskLimits, Side, private_fs};
 use stockwise_venues::history::now_ns;
@@ -316,6 +316,29 @@ impl Past {
         before.map_or(self.settings.started_ns, |ns| {
             ns.min(self.settings.started_ns)
         })
+    }
+
+    /// Use the symbols of today for the shares that were renamed in the account after this start.
+    pub(super) fn rename(&mut self, renames: &[Rename]) {
+        let since = self.settings.started_ns;
+        let later: Vec<_> = renames.iter().filter(|r| r.at_ns > since).collect();
+        if later.is_empty() {
+            return;
+        }
+        let bars = self.bars.iter_mut().flat_map(|bar| {
+            let asked = bar.orders.iter_mut().map(|o| &mut o.symbol);
+            std::iter::once(&mut bar.symbol).chain(asked)
+        });
+        for symbol in self.settings.symbols.iter_mut().chain(bars) {
+            for rename in &later {
+                if symbol
+                    .parse()
+                    .is_ok_and(|id: InstrumentId| id == rename.old)
+                {
+                    *symbol = rename.new.to_string();
+                }
+            }
+        }
     }
 
     /// Ids of the orders it asked for.

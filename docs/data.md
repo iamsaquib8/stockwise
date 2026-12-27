@@ -42,7 +42,7 @@ directory (`~/.local/share` on Linux, `~/Library/Application Support` on macOS).
 
 - `segments/`: binary `.swv` files, each with a CRC32 checksum.
 - `catalog.db`: a SQLite index of those files.
-- `set-aside/`: files that were damaged, or saved in another currency. StockWise does not read them.
+- `set-aside/`: files that were damaged, saved in another currency, or of a symbol that changed. StockWise does not read them.
 
 ```bash
 stockwise vault pull AAPL --from 2016-01-01
@@ -60,6 +60,16 @@ seconds by default). `export` writes daily bars.
 
 Yahoo lists some Indian holidays as a day with yesterday's price and no volume. For Indian shares such
 days are left out, also when yesterday itself [was left out](#days-with-impossible-prices).
+
+### Renamed shares
+
+Use the new symbol. In every case we tried, Yahoo gives the prices from before the change under it as well,
+adjusted for splits. `backtest`, `signal` and `run` then need nothing else. For what you hold, see
+[New symbols](paper.md#new-symbols).
+
+An old symbol can go to another company later. StockWise notices this for daily prices when the feed has none of
+the days that are saved, and its first one is more than 60 days after them. Then it says so and moves the saved
+prices to `set-aside/`, so that two companies are not mixed. `order rename` moves them at once.
 
 ### Damaged files
 
@@ -150,6 +160,8 @@ date,open,high,low,close,volume
   compares with is still downloaded.
 - **Loading again.** `--replace` uses the new file instead of the old one. Two files are never joined, and an
   interrupted load leaves the old prices.
+- **Renamed share.** Put the days from before and after the change in one file and load it for the new symbol.
+  If there was a split, the prices from before it have to be adjusted in the file.
 - `vault ls --own` and `vault verify --own` list and check them. Dividends are not counted.
 
 ## Official Indian prices

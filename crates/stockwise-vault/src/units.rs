@@ -131,16 +131,31 @@ impl Vault {
         let (Some(saved), Some(now)) = (self.unit(said)?, said.unit()) else {
             return Ok(None);
         };
-        let id = said.canonical();
         // Interrupted between the two steps below, and the feed is back at the old unit.
         let mut files = Vec::new();
-        for meta in self.catalog().list_segments(Some(&id))? {
+        for meta in self.catalog().list_segments(Some(&said.canonical()))? {
             files.push(resolve_segment_path(self.root(), &meta.rel_path)?);
         }
         let moved_before = !files.is_empty() && files.iter().all(|file| !file.exists());
         if saved == now && !moved_before {
             return Ok(None);
         }
+        self.move_listing_aside(&said.canonical(), saved.code())
+    }
+
+    /// Move everything that is saved of `id` out of the way, because the symbol is another share now.
+    /// Returns the folder the files are in from then on; nothing is deleted but the index and the dividends.
+    pub fn set_aside_listing(&self, id: &InstrumentId) -> Result<Option<PathBuf>, VaultError> {
+        let _writer = self.lock_writer()?;
+        self.move_listing_aside(&id.canonical(), "earlier")
+    }
+
+    /// The caller holds the lock for writing. `why` becomes a part of the folder's name.
+    fn move_listing_aside(
+        &self,
+        id: &InstrumentId,
+        why: &str,
+    ) -> Result<Option<PathBuf>, VaultError> {
         let (venue, symbol) = (
             sanitize_path_component(id.venue())?,
             sanitize_path_component(id.symbol())?,
@@ -153,7 +168,7 @@ impl Vault {
         };
         let from = self.root().join("segments").join(venue).join(&symbol);
         let aside = self.root().join("set-aside");
-        let to = aside.join(format!("{symbol}-{}-{}", saved.code(), now_unix_ns()));
+        let to = aside.join(format!("{symbol}-{why}-{}", now_unix_ns()));
         // The files first: when this is interrupted, the unit is still the old one and it can run again.
         let moved = from.exists();
         if moved {
@@ -161,7 +176,7 @@ impl Vault {
                 .map_err(io(format!("create {}", aside.display())))?;
             std::fs::rename(&from, &to).map_err(io(format!("move {}", from.display())))?;
         }
-        self.catalog().forget_listing(&id)?;
+        self.catalog().forget_listing(id)?;
         Ok(moved.then_some(to))
     }
 

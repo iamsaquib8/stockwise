@@ -492,6 +492,19 @@ fn far_apart(saved: &[Bar], fetched: &[Bar]) -> bool {
     })
 }
 
+/// Whether the venue has another share under the symbol now: it was asked from `asked_from` on, so for the
+/// last of the `saved` daily bars too, and the first it has are from months later. A share that was only
+/// halted still has its days from before.
+fn is_another_share(saved: &[Bar], asked_from: i64, fetched: &[Bar]) -> bool {
+    const MONTHS_NS: i64 = 60 * DAY_NS;
+    let Some(first) = fetched.first().map(|b| b.open_ts_ns) else {
+        return false;
+    };
+    let before = saved.partition_point(|b| b.open_ts_ns < first);
+    let last = saved[..before].last().map(|b| b.open_ts_ns);
+    last.is_some_and(|last| last >= asked_from && first - last > MONTHS_NS)
+}
+
 /// Whether saved minute bars are in the units of the venue's `daily` bars. Minutes too old to
 /// download again can only be checked this way. A close must be within its day's range, with
 /// some room for the auction; one odd day is a venue correction. Minutes without a daily bar
@@ -707,6 +720,7 @@ pub async fn sync(
     for (mut start, end) in stretches {
         let repairs = damaged.iter().any(|d| d.touches((start, end)));
         let mut waiting = Vec::new();
+        let (asked_from, mut answered) = (start, false);
         while start <= end {
             let stop = page_end(feed, id, kind, start).min(end);
             let range = (start, stop);
@@ -717,6 +731,24 @@ pub async fn sync(
                 waiting.push((range, Page::Dividends(paid)));
             } else {
                 let mut page = fetch_page(feed, id, kind, range.0, range.1, report).await?;
+                if kind == SegmentKind::Bars1d
+                    && !answered
+                    && is_another_share(&saved_bars, asked_from, &page.bars)
+                    && let Some(aside) = vault.set_aside_listing(id)?
+                {
+                    report.warn(&format!(
+                        "the price feed has nothing of {id} from before {}, although older prices are saved. So the \
+                         symbol is most likely another share now, and the saved prices are not used any more; they are in {}",
+                        session_date(id, page.bars[0].open_ts_ns),
+                        aside.display()
+                    ));
+                    let anew = Box::pin(sync(feed, vault, id, kind, from, to, report)).await?;
+                    return Ok(Synced {
+                        redownloaded: true,
+                        ..anew
+                    });
+                }
+                answered |= !page.bars.is_empty();
                 // Two stretches can reach into the same days.
                 page.odd.retain(|o| !odd.contains(o));
                 odd.extend(&page.odd);

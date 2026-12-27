@@ -940,3 +940,94 @@ fn without_an_answer_a_price_is_compared_with_the_last_one_known() {
     paper.note_split_check(&id, MONDAY + 2).unwrap();
     assert!(paper.unknown_holdings().is_empty());
 }
+
+/// A share that has a new symbol: nothing but the name changes, and a split of that day still counts once.
+#[test]
+fn a_renamed_share_keeps_its_cost_its_orders_and_its_splits() {
+    let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
+    let account = Account::new("renamed");
+    let mut paper = account.open();
+    fund(&mut paper, old);
+    buy(&mut paper, old, "a", dec!(10), dec!(1000), FRIDAY);
+    let limit = ("wait", Side::Buy, dec!(2), Some(dec!(900)));
+    place(&mut paper, old, limit, dec!(1000), FRIDAY + 1);
+    let before = holding(&paper, old);
+
+    assert_eq!(
+        paper.rename(&inst(old), &inst(new), MONDAY).unwrap(),
+        dec!(10)
+    );
+    paper = account.open();
+    assert_eq!(holding(&paper, new), before);
+    assert!(paper.ledger().position(&inst(old)).is_none());
+    assert_eq!(paper.open_orders().unwrap()[0].instrument, inst(new));
+    let content = account.content().join("\n");
+    assert!(!content.contains("OLDNAME"), "{content}");
+    let renames = paper.renames().unwrap();
+    assert_eq!((renames.len(), &renames[0].new), (1, &inst(new)));
+    // The feed names a split of that day under the new symbol only, so it is looked for at once.
+    assert_eq!(paper.split_checks(MONDAY + 1).unwrap().len(), 1);
+    booked(paper.book_split(&split(new, 5, 1), MONDAY + 1).unwrap());
+    let after = holding(&paper, new);
+    assert_eq!(after, (dec!(50), dec!(200), before.2));
+
+    // A second new symbol takes the split along, and it is not booked again.
+    let third = "NSE:THIRD";
+    paper.rename(&inst(new), &inst(third), MONDAY + 2).unwrap();
+    assert_eq!(holding(&paper, third), after);
+    let again = paper.book_split(&split(third, 5, 1), MONDAY + 3).unwrap();
+    assert!(matches!(again, SplitOutcome::Nothing), "{again:?}");
+}
+
+#[test]
+fn a_holding_joins_what_was_bought_under_the_new_symbol() {
+    let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
+    // Split on Monday. The new symbol was bought after that, or before it and corrected.
+    for bought_ns in [MONDAY + 1, MONDAY - 1] {
+        let account = Account::new(&format!("joined-{}", MONDAY - bought_ns));
+        let mut paper = account.open();
+        fund(&mut paper, old);
+        buy(&mut paper, old, "a", dec!(10), dec!(1000), FRIDAY);
+        if bought_ns < MONDAY {
+            buy(&mut paper, new, "b", dec!(1), dec!(1000), bought_ns);
+            booked(paper.book_split(&split(new, 5, 1), MONDAY + 1).unwrap());
+        } else {
+            buy(&mut paper, new, "b", dec!(5), dec!(200), bought_ns);
+        }
+        paper.rename(&inst(old), &inst(new), MONDAY + 2).unwrap();
+        // Finds the split for the first time, or not again.
+        paper.book_split(&split(new, 5, 1), MONDAY + 3).unwrap();
+        let (qty, cost, _) = holding(&paper, new);
+        assert_eq!((qty, cost), (dec!(55), dec!(200)), "{bought_ns}");
+    }
+}
+
+#[test]
+fn two_shares_do_not_become_one() {
+    let account = Account::new("not-one");
+    let mut paper = account.open();
+    fund(&mut paper, "NSE:OLDNAME");
+    fund(&mut paper, "AAPL");
+    buy(&mut paper, "NSE:NEWNAME", "a", dec!(1), dec!(100), FRIDAY);
+    buy(
+        &mut paper,
+        "NSE:OLDNAME",
+        "b",
+        dec!(1),
+        dec!(100),
+        FRIDAY + 1,
+    );
+    buy(&mut paper, "AAPL", "c", dec!(1), dec!(100), FRIDAY + 2);
+    let content = account.content();
+    for (old, new) in [
+        ("NSE:OLDNAME", "NSE:NEWNAME"),
+        ("NSE:OLDNAME", "AAPL"),
+        ("NSE:OLDNAME", "OLDNAME.NS"),
+        ("NSE:OLDNAME", "BTC-USD"),
+    ] {
+        let refused = paper.rename(&inst(old), &inst(new), MONDAY);
+        assert!(refused.is_err(), "{old} {new}");
+    }
+    assert_eq!(account.content(), content);
+    assert!(paper.renames().unwrap().is_empty());
+}

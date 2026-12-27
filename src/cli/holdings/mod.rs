@@ -185,6 +185,63 @@ fn load(folder: &Path, broker: Broker) -> Result<Option<Snapshot>> {
     Ok(snapshot)
 }
 
+/// The symbol `id` as imports save it, or `None` for one that is not from India.
+fn indian(id: &InstrumentId) -> Option<String> {
+    let symbol = id.canonical().symbol().to_string();
+    (symbol.ends_with(".NS") || symbol.ends_with(".BO")).then_some(symbol)
+}
+
+/// Give the imported shares and trades of `old` the symbol `new`, and use it for later imports too. Returns
+/// a line for each broker that has any. Without `save` it only looks.
+pub(super) fn rename(
+    folder: &Path,
+    old: &InstrumentId,
+    new: &InstrumentId,
+    save: bool,
+) -> Result<Vec<String>> {
+    let (Some(old), Some(new)) = (indian(old), indian(new)) else {
+        return Ok(Vec::new());
+    };
+    let (mut lines, mut isins) = (Vec::new(), Vec::new());
+    for &broker in Broker::value_variants() {
+        let mut snapshot = load(folder, broker)?;
+        let shares = snapshot.iter_mut().flat_map(|s| &mut s.holdings);
+        let mut shares: Vec<_> = shares.filter(|h| h.symbol == old).collect();
+        let mut all = trades::saved(folder, broker)?;
+        let mut trades: Vec<_> = all.iter_mut().filter(|t| t.symbol == old).collect();
+        if shares.is_empty() && trades.is_empty() {
+            continue;
+        }
+        let held: Decimal = shares.iter().map(|h| h.quantity).sum();
+        lines.push(format!(
+            "imported from {}: {} held, {} trade(s)",
+            broker.name(),
+            held.normalize(),
+            trades.len()
+        ));
+        isins.extend(shares.iter().map(|h| h.isin.clone()));
+        isins.extend(trades.iter().map(|t| t.isin.clone()));
+        let (any_shares, any_trades) = (!shares.is_empty(), !trades.is_empty());
+        for share in &mut shares {
+            share.symbol.clone_from(&new);
+        }
+        for trade in &mut trades {
+            trade.symbol.clone_from(&new);
+        }
+        if save && any_shares {
+            write_json(&snapshot_path(folder, broker), &snapshot)?;
+        }
+        if save && any_trades {
+            trades::save(folder, broker, &all)?;
+        }
+    }
+    if save && !isins.is_empty() {
+        let chosen: Vec<_> = isins.into_iter().map(|isin| (isin, new.clone())).collect();
+        isin::remember(&folder.join(SYMBOLS), &chosen, Vec::new())?;
+    }
+    Ok(lines)
+}
+
 /// The imported trades of each broker that has any, oldest first.
 pub(super) fn saved_trades(folder: &Path) -> Result<Vec<(Broker, Vec<trades::Trade>)>> {
     let mut all = Vec::new();
@@ -439,7 +496,7 @@ fn preview_csv(new: &Snapshot) -> String {
 }
 
 /// Whether to save: `--yes`, or a yes on the terminal. Anything else means no.
-fn agreed(format: OutputFormat, yes: bool, question: &str) -> Result<bool> {
+pub(super) fn agreed(format: OutputFormat, yes: bool, question: &str) -> Result<bool> {
     let ask = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if yes || format != OutputFormat::Human || !ask {
         return Ok(yes);

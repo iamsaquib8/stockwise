@@ -171,7 +171,11 @@ pub(super) async fn resolve(
 
 /// Add to the symbols in `path`, read again because another import may have saved some meanwhile. What
 /// Yahoo `answered` never replaces one of them; what the user `chose` does.
-fn remember(path: &Path, chosen: &[(String, String)], answered: Vec<(&str, String)>) -> Result<()> {
+pub(super) fn remember(
+    path: &Path,
+    chosen: &[(String, String)],
+    answered: Vec<(&str, String)>,
+) -> Result<()> {
     let before: BTreeMap<String, String> = read_json(path)?.unwrap_or_default();
     let mut known = before.clone();
     for (isin, symbol) in answered {

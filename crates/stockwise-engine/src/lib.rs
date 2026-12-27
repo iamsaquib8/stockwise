@@ -16,6 +16,7 @@ pub mod live;
 pub mod money_weighted;
 pub mod paper;
 mod paper_copy;
+mod paper_rename;
 mod paper_splits;
 mod paper_units;
 pub mod rebalance;
@@ -49,6 +50,7 @@ pub use indicators::{
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
+pub use paper_rename::Rename;
 pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};
 pub use rebalance::{Every, RebalanceStrategy, Weights};
 pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_replay_on};
