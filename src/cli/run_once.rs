@@ -29,7 +29,12 @@ pub(super) enum Claim {
 pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[InstrumentId]) -> String {
     let mut ids: Vec<_> = ids.iter().map(InstrumentId::canonical).collect();
     ids.sort();
-    format!("{:?}", spec.clone().with_symbols(&ids))
+    // The loss limit is no part of what the strategy remembers.
+    let spec = stockwise_engine::TomlStrategySpec {
+        max_drawdown_pct: None,
+        ..spec.clone()
+    };
+    format!("{:?}", spec.with_symbols(&ids))
 }
 
 /// The date of a daily bar at its exchange. Sydney opens on the evening before in UTC.
@@ -296,8 +301,7 @@ impl Once {
         };
         // An order waits for a price from after the day it was decided on, and before the next one opens.
         let mut placed = account.orders_after(*first_ns)?;
-        let names = self.days.names(strategy);
-        placed.retain(|(order, ..)| waiting::strategy_of(order, &names) == Some(strategy));
+        placed.retain(|(order, ..)| self.days.is_order_of(strategy, order));
         // Those that were there when the last decision was noted can have a later time: a close that came late
         // was decided on in the next session.
         let noted = |id: &InstrumentId| {
@@ -361,8 +365,7 @@ fn last_order(
 ) -> Result<Option<String>> {
     let placed = account.orders_after(open_ns - 14 * DAY_NS)?;
     let mut own = placed.into_iter().map(|(id, ..)| id);
-    let names = days.names(strategy);
-    Ok(own.rfind(|id| waiting::strategy_of(id, &names) == Some(strategy)))
+    Ok(own.rfind(|id| days.is_order_of(strategy, id)))
 }
 
 /// Whether the day of a finished bar can still be traded.
@@ -820,6 +823,8 @@ impl Runner<'_> {
 
     /// Say what is left to say at the end. An error when a closing price did not come.
     fn sum_up(&mut self, round: &Round) -> Result<()> {
+        // Nothing more comes, so a share without its close does not hold this up.
+        self.look_at_losses();
         let now_ns = self.clock.now_ns();
         for (id, day) in &round.days {
             if *day == Day::Unclear {
@@ -841,9 +846,8 @@ impl Runner<'_> {
         let name = self.strategy.name();
         let open = self.broker.paper.open_orders()?;
         let once = self.settings.once.as_ref();
-        let names = once.map(|once| once.days.names(name)).unwrap_or_default();
         let own = open.iter().filter(|o| {
-            waiting::strategy_of(&o.client_order_id, &names) == Some(name)
+            once.is_some_and(|once| once.days.is_order_of(name, &o.client_order_id))
                 && self.settings.symbols.contains(&o.instrument)
         });
         let own = own.count();

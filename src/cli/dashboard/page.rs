@@ -72,7 +72,7 @@ pub(super) fn content(view: &View) -> String {
     if let Some(held) = &view.broker {
         out += &broker(held);
     }
-    out += &paper(&view.paper, view.state);
+    out += &paper(view);
     if let Some(tested) = &view.test {
         out += &strategy(tested);
     }
@@ -277,12 +277,25 @@ fn broker(held: &Held) -> String {
     out
 }
 
-fn paper(account: &Account, state: State) -> String {
-    let open = "<section class=\"paper\"><div class=\"wrap\"><h2>Am I within my limits? \
-                <em>Paper money</em></h2>";
-    match account {
+fn paper(view: &View) -> String {
+    let which = view.account.as_ref();
+    let which = which.map(|name| format!(", account {}", esc(name)));
+    let mut open = format!(
+        "<section class=\"paper\"><div class=\"wrap\"><h2>Am I within my limits? <em>Paper money{}</em></h2>",
+        which.unwrap_or_default()
+    );
+    if let Some(other) = view.other_accounts.first() {
+        let _ = write!(
+            open,
+            "<p class=\"small\">Your other paper accounts, which are not in here: {}. To see one: \
+             <code>stockwise dashboard --account {}</code></p>",
+            esc(&view.other_accounts.join(", ")),
+            esc(other)
+        );
+    }
+    match &view.paper {
         // The first run already offers to practise.
-        Account::None if state == State::FirstRun => String::new(),
+        Account::None if view.state == State::FirstRun => String::new(),
         Account::None => format!(
             "{open}<p>You have no paper account yet. <code>stockwise order buy AAPL 5 --dry-run</code> \
              shows what an order would cost.</p></div></section>"

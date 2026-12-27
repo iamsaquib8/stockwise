@@ -42,6 +42,7 @@ fn a_pause_lasts_until_it_is_ended_and_is_remembered() {
         from_ns,
         to_ns: Some(to_ns),
         ended: Vec::new(),
+        limit: None,
     };
     assert_eq!(pauses.of("a").unwrap(), [pause(10, 20), pause(30, 30)]);
     #[cfg(unix)]
@@ -72,11 +73,13 @@ fn a_pause_meets_a_time_only_while_it_lasts() {
         from_ns: 10,
         to_ns: Some(20),
         ended: Vec::new(),
+        limit: None,
     };
     let on = Pause {
         from_ns: 10,
         to_ns: None,
         ended: Vec::new(),
+        limit: None,
     };
     for (from, to, meets) in [
         (1, 9, false),

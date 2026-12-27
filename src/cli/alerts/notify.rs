@@ -88,6 +88,7 @@ fn key(notice: &Notice) -> String {
         | Kind::OrderCancelled
         | Kind::RunFailed
         | Kind::RunMissed
+        | Kind::StrategyStopped
         | Kind::SignalsChanged
         | Kind::Test => format!(
             "{}:{subject}:{}:{}",
@@ -110,6 +111,7 @@ fn urgent(kind: Kind) -> bool {
             | Kind::ConnectionBack
             | Kind::RunFailed
             | Kind::RunMissed
+            | Kind::StrategyStopped
     )
 }
 

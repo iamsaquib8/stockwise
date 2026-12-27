@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
     CostModel, FillModel, FillTiming, LimitedBy, NewPrice, OrderSize, PaperBackplane, ReplayConfig,
-    Strategy, StrategyContext, run_replay_after,
+    ReplayResult, Strategy, StrategyContext, run_replay_after,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
@@ -21,6 +21,7 @@ const DAY_NS: i64 = 24 * 60 * MINUTE_NS;
 /// Monday, 6 January 2025, counted from 1970-01-01.
 const JAN_6: i64 = 20_094;
 const NAMES: [&str; 3] = ["AAPL", "MSFT", "NVDA"];
+const INDIAN: [&str; 3] = ["TINY.NS", "SMALL.NS", "OTHER.BO"];
 /// Minutes of a day in these tests.
 const MINUTES: i64 = 5;
 
@@ -52,6 +53,12 @@ struct Day {
     whole: Bar,
 }
 
+/// The open of a share on a day: 14:30 UTC, or 03:45 in India.
+fn open_of(name: &str, day: i64) -> i64 {
+    let indian = name.ends_with(".NS") || name.ends_with(".BO");
+    open_ns(day) - if indian { 645 * MINUTE_NS } else { 0 }
+}
+
 /// `volumes` are those of the minutes. The rest of the day trades `later`.
 fn day(name: &str, day: i64, open: Decimal, close: Decimal, volumes: &[i64], later: i64) -> Day {
     let bar = |from_ns, len_ns, close, volume: i64| Bar {
@@ -67,10 +74,10 @@ fn day(name: &str, day: i64, open: Decimal, close: Decimal, volumes: &[i64], lat
     let minutes = volumes.iter().zip(0..);
     Day {
         minutes: minutes
-            .map(|(v, n)| bar(open_ns(day) + n * MINUTE_NS, MINUTE_NS, open, *v))
+            .map(|(v, n)| bar(open_of(name, day) + n * MINUTE_NS, MINUTE_NS, open, *v))
             .collect(),
         whole: bar(
-            open_ns(day),
+            open_of(name, day),
             390 * MINUTE_NS,
             close,
             volumes.iter().sum::<i64>() + later,
@@ -161,14 +168,23 @@ struct Setup {
 }
 
 impl Setup {
+    fn currency(&self) -> Currency {
+        let first = &self.days[0][0].whole.instrument;
+        first.infer_currency(Currency::USD)
+    }
+
     fn backtest(&self) -> Vec<Got> {
+        got(&self.tested().fills)
+    }
+
+    fn tested(&self) -> ReplayResult {
         let events = |days: &[Vec<Day>]| -> Vec<_> {
             let bars = days.iter().flatten().map(|d| d.whole.clone());
             bars.map(MarketEvent::Bar).collect()
         };
         let (before, tested) = self.days.split_at(self.first);
         let cfg = ReplayConfig {
-            initial_cash: Money::new(self.cash, Currency::USD),
+            initial_cash: Money::new(self.cash, self.currency()),
             cost_model: self.costs.clone(),
             risk_limits: risk(),
             allow_short: false,
@@ -181,13 +197,13 @@ impl Setup {
             last: self.days[0].last().unwrap().whole.instrument.clone(),
             day: i64::try_from(self.first).unwrap() - 1,
         };
-        let result = run_replay_after(&mut script, &events(before), &events(tested), &cfg).unwrap();
-        got(&result.fills)
+        run_replay_after(&mut script, &events(before), &events(tested), &cfg).unwrap()
     }
 
     fn paper(&self, how: How) -> Vec<Got> {
         let mut paper = PaperBackplane::open_in_memory().unwrap();
-        paper.deposit(Money::new(self.cash, Currency::USD)).unwrap();
+        let currency = self.currency();
+        paper.deposit(Money::new(self.cash, currency)).unwrap();
         let mut sizes: BTreeMap<InstrumentId, OrderSize> = BTreeMap::new();
         let mut marks = BTreeMap::new();
         for (n, shares) in self.days.iter().enumerate() {
@@ -212,7 +228,7 @@ impl Setup {
                     .submit_for_next_price(
                         order,
                         marks[id],
-                        Currency::USD,
+                        currency,
                         &costs,
                         &risk(),
                         &marks,
@@ -415,18 +431,33 @@ impl Random {
     }
 }
 
-fn random_setup(seed: u64) -> Setup {
+/// With shares that are often locked at a price limit when the `names` are Indian.
+fn random_setup(seed: u64, names: [&'static str; 3]) -> Setup {
+    let indian = names == INDIAN;
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut last = [dec!(100); 3];
     let mut days = Vec::new();
     for n in 0..12 {
         let mut shares = Vec::new();
-        for (name, last) in NAMES.iter().zip(&mut last) {
+        for (name, last) in names.iter().zip(&mut last) {
             let near = |random: &mut Random, p: Decimal| {
                 (p * Decimal::from(94 + random.below(13)) / dec!(100)).round_dp(2)
             };
-            let open = near(&mut random, *last);
-            let close = near(&mut random, open);
+            let mut open = near(&mut random, *last);
+            let mut close = near(&mut random, open);
+            if indian && random.below(3) > 0 {
+                let part = [dec!(0.02), dec!(0.05), dec!(0.1), dec!(0.2)][random.below(4) as usize];
+                let paise = *last * dec!(100);
+                open = if random.below(2) == 0 {
+                    (paise * (dec!(1) + part)).floor() / dec!(100)
+                } else {
+                    (paise * (dec!(1) - part)).ceil() / dec!(100)
+                };
+                // Some trade away from the limit later.
+                if random.below(4) > 0 {
+                    close = open;
+                }
+            }
             *last = close;
             // Some days have hardly any trading, and some of it comes after the minutes that are looked at.
             let most = [10, 400, 3_000, 20_000][random.below(4) as usize];
@@ -440,7 +471,7 @@ fn random_setup(seed: u64) -> Setup {
     let (mut plan, mut seen) = (Vec::new(), BTreeSet::new());
     for n in first..11 {
         for _ in 0..random.below(4) {
-            let name = NAMES[random.below(3) as usize];
+            let name = names[random.below(3) as usize];
             let side = if random.below(5) < 3 { Buy } else { Sell };
             // One buy and one sale of a share a day: strategies send no more.
             if seen.insert((n, name, side == Buy)) {
@@ -467,7 +498,7 @@ fn random_orders_get_the_same_in_the_paper_account_as_in_a_backtest() {
     let count = wanted.ok().and_then(|n| n.parse().ok()).unwrap_or(100);
     let (mut fills, mut parts) = (0, 0);
     for seed in 1..=count {
-        let setup = random_setup(seed);
+        let setup = random_setup(seed, NAMES);
         let same = setup.same(&format!("seed {seed}"));
         fills += same.len();
         for (_, order) in &setup.plan {
@@ -480,6 +511,144 @@ fn random_orders_get_the_same_in_the_paper_account_as_in_a_backtest() {
         }
     }
     assert!(fills > 400 && parts > 50, "{fills} fills, {parts} cut");
+}
+
+/// The same with Indian shares, which are often locked at a price limit.
+#[test]
+fn random_orders_wait_on_locked_days_in_the_paper_account_as_in_a_backtest() {
+    let (mut fills, mut locked) = (0, 0);
+    for seed in 1..=100 {
+        let setup = random_setup(seed, INDIAN);
+        fills += setup.same(&format!("seed {seed}")).len();
+        locked += setup.tested().volume.locked.len();
+    }
+    assert!(fills > 200 && locked > 50, "{fills} fills, {locked} locked");
+}
+
+fn tiny(n: i64, open: Decimal, close: Decimal) -> Day {
+    day("TINY.NS", n, open, close, &[2_000; 5], 0)
+}
+
+#[test]
+fn a_sale_waits_until_the_share_leaves_its_lower_limit_and_a_buy_ends_at_the_upper_one() {
+    let then = |_: &str, n| match n {
+        // 100 the day before. Down 5% twice, then away from the limit after the open, at which a sale fills.
+        22 => tiny(n, dec!(95), dec!(95)),
+        23 => tiny(n, dec!(90.25), dec!(90.25)),
+        24 => tiny(n, dec!(85.74), dec!(88)),
+        // Up 5% and locked, and the next day free.
+        25 => tiny(n, dec!(92.4), dec!(92.4)),
+        26 => tiny(n, dec!(93), dec!(93)),
+        _ => quiet("TINY.NS", n),
+    };
+    let setup = Setup {
+        days: moving(&["TINY.NS"], then, 7),
+        first: 20,
+        plan: vec![
+            (20, market("b-1", "TINY.NS", Buy, 10)),
+            (21, market("s-1", "TINY.NS", Sell, 10)),
+            (24, market("b-2", "TINY.NS", Buy, 10)),
+            (25, market("b-3", "TINY.NS", Buy, 10)),
+        ],
+        cash: dec!(100_000),
+        costs: CostModel::none(),
+    };
+    let fills = setup.same("locked");
+    let days: Vec<_> = fills.iter().map(|f| (f.0.as_str(), f.1)).collect();
+    assert_eq!(days, [("b-1", 21), ("b-3", 26), ("s-1", 24)]);
+    let sold = fills[2].4;
+    assert!(sold > dec!(85) && sold < dec!(85.74), "{sold}");
+}
+
+/// While every price of the day is that of the limit, nobody knows whether the day stays locked.
+#[test]
+fn an_order_at_a_limit_is_booked_when_another_price_trades() {
+    let past = moving(&["TINY.NS"], quiet, 0);
+    let size = OrderSize::from_bars(past.iter().map(|d| &d[0].whole)).unwrap();
+    // 100 the day before.
+    let mut today = tiny(21, dec!(105), dec!(105));
+    today.minutes[2].low = px(dec!(104.95));
+    let booked_after = |size: OrderSize, side| {
+        let inr = Currency::INR;
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper.deposit(Money::new(dec!(100_000), inr)).unwrap();
+        let costs = CostModel {
+            size: Some(size),
+            ..CostModel::none()
+        };
+        let none = BTreeMap::new();
+        let placed_ns = open_of("TINY.NS", 21) - MINUTE_NS;
+        paper.set_allow_short(true);
+        let order = market("o", "TINY.NS", side, 10);
+        let last = px(dec!(100));
+        paper
+            .submit_for_next_price(&order, last, inr, &costs, &risk(), &none, placed_ns)
+            .unwrap();
+        let booked = today.minutes.iter().position(|minute| {
+            let now_ns = minute.close_ts_ns;
+            let event = MarketEvent::Bar(minute.clone());
+            let got = paper.on_market(&event, &risk(), &none, now_ns).unwrap();
+            matches!(got[..], [ExecutionEvent::Filled(_)])
+        });
+        (booked, paper.ledger().fills.first().map(|f| f.ts_ns))
+    };
+    let open = open_of("TINY.NS", 21);
+    let by_day = size.clone().limited(LimitedBy::Day);
+    // It has the price and the time of the open.
+    assert_eq!(booked_after(by_day.clone(), Buy), (Some(2), Some(open)));
+    // At the upper limit a sale finds a buyer at once.
+    assert_eq!(booked_after(by_day.clone(), Sell), (Some(0), Some(open)));
+    // An order that an older version placed is booked as that version would.
+    let mut old = serde_json::to_value(&by_day).unwrap();
+    let limit = old["limit"].as_object_mut().unwrap();
+    assert_eq!(limit.remove("price_limits"), Some(true.into()));
+    let old = serde_json::from_value(old).unwrap();
+    assert_eq!(booked_after(old, Buy), (Some(0), Some(open)));
+}
+
+/// A split of ten to one while the share is locked: the limit is counted from the close in new shares.
+#[test]
+fn a_share_that_is_split_while_it_is_locked_stays_locked() {
+    let past = moving(&["TINY.NS"], quiet, 0);
+    let mut size = OrderSize::from_bars(past.iter().map(|d| &d[0].whole)).unwrap();
+    let inr = Currency::INR;
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    paper.deposit(Money::new(dec!(100_000), inr)).unwrap();
+    let none = BTreeMap::new();
+    let place = |paper: &mut PaperBackplane, size: &OrderSize, order: OrderIntent, n| {
+        let costs = CostModel {
+            size: Some(size.clone().limited(LimitedBy::Day)),
+            ..CostModel::none()
+        };
+        let (at, last) = (open_of("TINY.NS", n) - MINUTE_NS, px(dec!(100)));
+        paper
+            .submit_for_next_price(&order, last, inr, &costs, &risk(), &none, at)
+            .unwrap();
+    };
+    let show = |paper: &mut PaperBackplane, day: Day| {
+        let ended_ns = day.whole.close_ts_ns;
+        let event = MarketEvent::Bar(day.whole);
+        paper.on_market(&event, &risk(), &none, ended_ns).unwrap()
+    };
+    place(&mut paper, &size, market("b", "TINY.NS", Buy, 10), 21);
+    assert_eq!(show(&mut paper, quiet("TINY.NS", 21)).len(), 1);
+    size.learn(&quiet("TINY.NS", 21).whole);
+    place(&mut paper, &size, market("s", "TINY.NS", Sell, 10), 22);
+    assert_eq!(show(&mut paper, tiny(22, dec!(90), dec!(90))), []);
+
+    let split = Split {
+        instrument: inst("TINY.NS"),
+        ex_ns: open_of("TINY.NS", 23),
+        ratio: SplitRatio::try_new(dec!(10), dec!(1)),
+    };
+    paper.book_split(&split, split.ex_ns).unwrap();
+    // 9 the day before in new shares.
+    assert_eq!(show(&mut paper, tiny(23, dec!(8.1), dec!(8.1))), []);
+    let sold = show(&mut paper, tiny(24, dec!(8), dec!(8)));
+    let [ExecutionEvent::Filled(fill)] = &sold[..] else {
+        panic!("{sold:?}");
+    };
+    assert_eq!(fill.fill_qty.as_decimal(), dec!(100));
 }
 
 /// An order for less than a tenth of what was traded so far is booked during the day, at the price of the open.

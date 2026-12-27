@@ -4,7 +4,7 @@ use super::error::bail_invalid;
 use super::exchange_time::local_date;
 use super::monthly::strategy_of;
 use super::quotes::utc_time;
-use super::{OutputFormat, csv_escape, paper, run_log, symbols};
+use super::{OutputFormat, account, csv_escape, paper, run_log, symbols};
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -13,8 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use stockwise_engine::benchmark::display_money;
 use stockwise_engine::returns::plain_name;
-use stockwise_engine::{PaperBackplane, RoundTrip, TripState};
+use stockwise_engine::{OrderNote, PaperBackplane, RoundTrip, TripState};
 use stockwise_types::{Currency, InstrumentId, Side};
+
+/// What is written down about orders, by their ids.
+type Notes = BTreeMap<String, OrderNote>;
 
 /// Who traded what no strategy did: `order`, the desk or an AI app.
 const YOU: &str = "you";
@@ -84,6 +87,10 @@ struct Row {
     result: Option<Decimal>,
     result_pct: Option<Decimal>,
     currency: String,
+    /// Notes on its orders, by the ids of the orders.
+    notes: Vec<String>,
+    /// Why a strategy sent them.
+    reasons: Vec<String>,
     #[serde(skip)]
     of: Currency,
 }
@@ -102,6 +109,9 @@ struct Total {
 
 #[derive(Debug, Default, Serialize)]
 struct Trades {
+    /// The paper account, once there are several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     trades: Vec<Row>,
     /// One for each currency.
     totals: Vec<Total>,
@@ -120,7 +130,11 @@ fn average(price: Decimal) -> Decimal {
 }
 
 impl Row {
-    fn of(trip: &RoundTrip, known: &BTreeSet<String>) -> Self {
+    fn of(trip: &RoundTrip, known: &BTreeSet<String>, notes: &Notes) -> Self {
+        let written = |of: fn(&OrderNote) -> Option<&String>| -> Vec<String> {
+            let own = trip.order_ids.iter().filter_map(|id| notes.get(id));
+            own.filter_map(of).cloned().collect()
+        };
         let by: BTreeSet<Option<&str>> = trip
             .order_ids
             .iter()
@@ -160,14 +174,22 @@ impl Row {
             result_pct: pct
                 .map(|p| p.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)),
             currency: trip.currency.code().to_string(),
+            notes: written(|found| found.note.as_ref()),
+            reasons: written(|found| found.reason.as_ref()),
             of: trip.currency,
         }
     }
 }
 
 /// The rows that `filter` lets through. `known` has the names that `run` was started with.
-fn list(trips: &[RoundTrip], known: &BTreeSet<String>, filter: &Filter) -> Result<Trades> {
-    let rows: Vec<(&RoundTrip, Row)> = trips.iter().map(|t| (t, Row::of(t, known))).collect();
+fn list(
+    trips: &[RoundTrip],
+    (known, notes): (&BTreeSet<String>, &Notes),
+    filter: &Filter,
+) -> Result<Trades> {
+    let rows: Vec<(&RoundTrip, Row)> = (trips.iter())
+        .map(|t| (t, Row::of(t, known, notes)))
+        .collect();
     let traded = |row: &Row, name: &str| row.traded_by.iter().any(|by| by == name);
     if let Some(name) = &filter.strategy
         && !rows.iter().any(|(_, row)| traded(row, name))
@@ -277,7 +299,7 @@ fn table(found: &Trades) -> String {
     };
     let widths: Vec<usize> = (0..head.len()).map(width).collect();
     let mut out = String::new();
-    for line in &lines {
+    for (n, line) in lines.iter().enumerate() {
         let cells = line.iter().zip(&widths).enumerate().map(|(n, (cell, w))| {
             // Text to the left, numbers to the right.
             if matches!(n, 0..=3 | 11 | 12) {
@@ -289,6 +311,11 @@ fn table(found: &Trades) -> String {
         let text = cells.collect::<Vec<_>>().join("  ");
         out += text.trim_end();
         out.push('\n');
+        // The first line is the head.
+        let row = n.checked_sub(1).and_then(|n| found.trades.get(n));
+        for note in row.into_iter().flat_map(|row| &row.notes) {
+            out += &format!("    note: {note}\n");
+        }
     }
     for total in &found.totals {
         let money = |amount| display_money(amount, total.of);
@@ -317,7 +344,7 @@ fn table(found: &Trades) -> String {
 fn csv(found: &Trades) -> String {
     let mut out = String::from(
         "symbol,status,side,traded_by,shared,first_day,last_day,first_time,last_time,days_held,quantity,entry_price,\
-         exit_price,entry_value,exit_value,charges,result,result_pct,currency",
+         exit_price,entry_value,exit_value,charges,result,result_pct,currency,notes,reasons",
     );
     let cell = |v: Option<Decimal>| v.map(|v| v.to_string()).unwrap_or_default();
     for row in &found.trades {
@@ -341,6 +368,8 @@ fn csv(found: &Trades) -> String {
             cell(row.result),
             cell(row.result_pct),
             row.currency.clone(),
+            row.notes.join(" | "),
+            row.reasons.join(" | "),
         ];
         out.push('\n');
         out += &cells.map(|c| csv_escape(&c)).join(",");
@@ -357,13 +386,15 @@ fn read(path: &Path, filter: &Filter) -> Result<Option<Trades>> {
     let known = runs
         .into_iter()
         .map(|run| run.settings.name.trim().to_string());
-    list(&paper.round_trips()?, &known.collect(), filter).map(Some)
+    let about = (&known.collect(), &paper.order_notes()?);
+    list(&paper.round_trips()?, about, filter).map(Some)
 }
 
 /// Execute `stockwise order trades`.
 pub(super) fn show(filter: &Filter, format: OutputFormat) -> Result<()> {
     let path = paper::db_path();
-    let found = read(&path, filter)?.unwrap_or_default();
+    let mut found = read(&path, filter)?.unwrap_or_default();
+    found.account = account::label();
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&found)?),
         OutputFormat::Csv => println!("{}", csv(&found)),

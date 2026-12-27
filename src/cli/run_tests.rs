@@ -14,6 +14,8 @@ use stockwise_venues::risk::ReadLimits;
 
 #[path = "run_frames_tests.rs"]
 mod frames;
+#[path = "run_loss_tests.rs"]
+mod losses;
 #[path = "run_pause_tests.rs"]
 mod paused;
 #[path = "same_charges_tests.rs"]
@@ -735,6 +737,7 @@ impl Session1 {
             picks: self.picks,
             references: known.into_iter().collect(),
             pauses: db.pauses(),
+            best_days: BestDays::beside(&db.0.join("paper.db")),
         };
         let mut said = Vec::new();
         let mut report = |r: Report<'_>| {
@@ -803,11 +806,17 @@ async fn daily_bars_trade_as_in_the_backtest() {
     }
 }
 
+// What was told on this thread. The process has one listener for all tests.
+thread_local!(static TOLD: RefCell<Vec<Notice>> = const { RefCell::new(Vec::new()) });
+
+fn listen() {
+    notice::listen(Box::new(|one| TOLD.with_borrow_mut(|told| told.push(one))));
+    TOLD.take();
+}
+
 #[tokio::test(start_paused = true)]
 async fn each_fill_of_a_run_is_told_once_with_the_time_the_account_gives_it() {
-    use stockwise_bus::{Kind, Notice, notice};
-    thread_local!(static TOLD: std::cell::RefCell<Vec<Notice>> = Default::default());
-    notice::listen(Box::new(|one| TOLD.with_borrow_mut(|told| told.push(one))));
+    listen();
     let bars = us_days(30);
     let db = Db::new("alerts");
     notice::watch_account(&db.0.join("paper.db"));

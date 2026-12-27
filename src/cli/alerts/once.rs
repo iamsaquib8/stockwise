@@ -7,7 +7,7 @@ use super::triggers::{self, Data};
 use super::{Alert, Courier, Event, Rule, Track, told, utc};
 use crate::cli::config::AlertSpec;
 use crate::cli::error::bail_invalid;
-use crate::cli::{OutputFormat, csv_escape, paper, symbols};
+use crate::cli::{OutputFormat, account, csv_escape, symbols};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::SecondsFormat;
 use rust_decimal::Decimal;
@@ -24,7 +24,7 @@ const MOST_REFUSED: usize = 3;
 
 /// Where the notes are.
 pub(in crate::cli) fn notes_path() -> PathBuf {
-    paper::db_path().with_file_name("alerts.db")
+    account::shared("alerts.db")
 }
 
 /// What a check found out about one alert.

@@ -11,7 +11,7 @@ use super::broker::{self, Held};
 use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
 use super::statusbar::{self, Row};
-use super::{OutputFormat, holdings, last_test, load_config, paper};
+use super::{OutputFormat, account, holdings, last_test, load_config, paper};
 use anyhow::Result;
 use facts::{Sources, View, view, wanted};
 use std::path::{Path, PathBuf};
@@ -209,6 +209,12 @@ impl App {
             loading,
             now: (self.now)(),
         });
+        view.account = account::label();
+        if let Some(own) = &view.account {
+            let all = account::all().unwrap_or_default();
+            let ids = all.iter().map(|a| a.id().to_string());
+            view.other_accounts = ids.filter(|id| id != own).collect();
+        }
         view.attention
             .extend(last.splits.iter().map(|said| Insight {
                 id: format!("split:{}", said.split(':').next().unwrap_or_default()),
@@ -245,7 +251,7 @@ pub(super) async fn run(
     let url = format!("http://127.0.0.1:{port}/k/{key}/");
     println!("Dashboard: {url}");
     println!("It only reads, and only this computer can open it. Press Ctrl+C to stop.");
-    let door = paper::db_path().with_file_name(format!("dashboard-open-{port}.html"));
+    let door = account::shared(&format!("dashboard-open-{port}.html"));
     if open {
         match server::open_browser(&door, &url) {
             Ok(()) if cfg!(target_os = "linux") => {

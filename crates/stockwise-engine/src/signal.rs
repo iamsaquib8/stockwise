@@ -38,6 +38,10 @@ const MAX_UNFILLED_PCT: Decimal = dec!(10);
 const ALONE: &str = "each share is looked at alone, so `max_positions` is not counted: your rule may have no room \
                      for it";
 
+/// What to know about a rule with `max_drawdown_pct`.
+const UNLIMITED: &str =
+    "`max_drawdown_pct` is not counted here: `run` and `backtest` stop buying after such a loss";
+
 /// What the rule says about one share after its last finished day.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Answer {
@@ -106,6 +110,7 @@ impl LastDay {
     }
 }
 
+// `loss_limit` is not passed on: a signal says what the rule says today, whatever it lost before.
 impl Strategy for LastDay {
     fn name(&self) -> &str {
         self.inner.name()
@@ -326,6 +331,8 @@ pub fn test_share(
     // limit on the number of shares, as each is looked at alone.
     let mut spec = spec.clone().with_size("100%").map_err(|e| e.to_string())?;
     let limited = spec.leave_out_max_positions();
+    // A stop that lasts would hide what the rule says today.
+    let loss_limited = spec.max_drawdown_pct.take().is_some();
     let warmup = spec.warmup_bars();
     let needed = warmup.saturating_add(MIN_BARS_AFTER_WARMUP);
     let Some(first) = bars.first().filter(|_| bars.len() >= needed) else {
@@ -400,6 +407,9 @@ pub fn test_share(
     }));
     if limited {
         assessment.warnings.push(ALONE.into());
+    }
+    if loss_limited {
+        assessment.warnings.push(UNLIMITED.into());
     }
     let (answer, since_ns) = read_answer(&last_day, &result, &tested);
     let waits = last_day.bars_to_wait(&instrument);
@@ -978,5 +988,33 @@ mod tests {
             ..whole
         };
         assert!(!young.is_counted());
+    }
+
+    /// A stop that lasts would answer OUT for years, and nobody would know why.
+    #[test]
+    fn a_limit_on_losses_changes_no_signal_and_is_named() {
+        let plain = TomlStrategySpec::from_toml(
+            "name = 'x'\nkind = 'rules'\norder_qty = '1'\nentry = ['close > sma(3)']\nexit = ['close < sma(3)']",
+        )
+        .unwrap();
+        let limited = TomlStrategySpec {
+            max_drawdown_pct: Some("0.1".into()),
+            ..plain.clone()
+        };
+        for days in 60..80 {
+            let [free, stopped] =
+                [&plain, &limited].map(|spec| share(spec, waves(days), 0).unwrap());
+            assert!(free.result.fills.len() > 3);
+            assert_eq!(free.result.fills, stopped.result.fills);
+            assert_eq!(
+                (&free.answer, free.since_ns),
+                (&stopped.answer, stopped.since_ns)
+            );
+            let said = |share: &ShareSignal| {
+                let warnings = share.assessment.warnings.iter();
+                warnings.filter(|w| w.contains("max_drawdown_pct")).count()
+            };
+            assert_eq!((said(&free), said(&stopped)), (0, 1));
+        }
     }
 }

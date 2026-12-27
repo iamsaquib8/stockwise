@@ -164,6 +164,10 @@ impl World {
         self.0.join("paper.db")
     }
 
+    fn papers(&self) -> Vec<Account> {
+        account::all_in(&self.0).unwrap()
+    }
+
     fn vault(&self) -> PathBuf {
         self.0.join("vault")
     }
@@ -213,7 +217,7 @@ impl World {
         answer: impl FnOnce() -> bool,
     ) -> Result<Found> {
         let places = Places {
-            paper: &self.paper(),
+            papers: &self.papers(),
             holdings: &self.0.join("holdings"),
             vault: &self.vault(),
         };
@@ -399,15 +403,12 @@ async fn a_refusal_changes_nothing_and_a_failure_is_finished_by_the_same_command
     };
     let before = texts();
     assert_eq!(before.len(), 5);
-    let places = Places {
-        paper: &world.paper(),
-        holdings: &world.0.join("holdings"),
-        vault: &world.vault(),
-    };
+    let holdings = world.0.join("holdings");
     let symbols = [&id("OLD.NS"), &id("NEW.NS")];
     let change_all = || {
         let held = Renaming::hold(&dir, symbols, true).unwrap().unwrap();
-        change(&places, &held, symbols, true, now_ns()).map_err(|e| format!("{e:#}"))
+        change(&world.paper(), &holdings, &held, symbols, true, now_ns())
+            .map_err(|e| format!("{e:#}"))
     };
     let held = |symbol: &str| {
         let paper = PaperBackplane::open(&world.paper()).unwrap();
@@ -615,4 +616,97 @@ async fn trouble_with_the_saved_prices_does_not_hide_that_the_rename_is_done() {
     let vault = Vault::open(&world.vault()).unwrap();
     assert!(vault.list_segments(Some(&id("OLD.NS"))).unwrap().is_empty());
     assert!(world.rename(0, symbols, true).await.is_err());
+}
+
+/// A share has its new symbol in every paper account, also in one that nobody has open.
+#[tokio::test]
+async fn a_share_is_renamed_in_every_account() {
+    let world = World::new("accounts");
+    let symbols = ["OLD.NS", "NEW.NS"];
+    let account = |name: &str| world.0.join("accounts").join(name).join("paper.db");
+    let open = |name: &str| {
+        let mut paper = PaperBackplane::open(&account(name)).unwrap();
+        paper
+            .ensure_currency_cash(Money::new(dec!(100000), Currency::INR))
+            .unwrap();
+        paper
+    };
+    order(&mut open("trend"), "OLD.NS", "t", now_ns());
+    drop(open("empty"));
+    let of = |paper: &PaperBackplane| -> Vec<String> {
+        let orders = paper.open_orders().unwrap().into_iter();
+        orders.map(|o| o.instrument.to_string()).collect()
+    };
+
+    // A `run` with it in any account stops all of it, before the question.
+    let before = world.files();
+    let dir = run_days::dir_beside(&account("trend"));
+    let at_work = run_days::Days::claim(&dir, "sma", &[id("OLD.NS")]).unwrap();
+    let asked = || -> bool { panic!("asked although it cannot be done") };
+    let feed = Feed {
+        since_ns: 0,
+        reused: false,
+    };
+    let refused = world.rename_after(&feed, symbols, asked).await.unwrap_err();
+    assert!(refused.to_string().contains("is still on"), "{refused}");
+    drop(at_work);
+    for (path, bytes) in before {
+        let helper = path.extension().is_some_and(|e| e == "db-shm");
+        assert!(helper || std::fs::read(&path).unwrap() == bytes, "{path:?}");
+    }
+
+    let found = world.rename(0, symbols, true).await.unwrap();
+    assert!(found.renamed);
+    assert_eq!(found.booked.len(), 3, "{found:#?}");
+    assert!(
+        found.booked[0].starts_with("paper account: 10 held"),
+        "{found:#?}"
+    );
+    assert!(
+        found.booked[1].starts_with("paper account trend: 0 held"),
+        "{found:#?}"
+    );
+    let usual = PaperBackplane::open(&world.paper()).unwrap();
+    assert!(usual.ledger().position(&id("NEW.NS")).is_some());
+    assert_eq!(of(&open("trend")), ["AUTO:NEW.NS"]);
+    // Earlier starts of `run` are found by the new symbol in each of them.
+    for paper in world.papers() {
+        let history = run_log::dir_beside(&paper.path);
+        assert!(run_log::was_renamed(&history, &id("OLD.NS"), &id("NEW.NS")).unwrap());
+    }
+}
+
+/// When one account cannot be changed, those before it are done and named, and the same command does the rest.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rename_that_fails_in_one_account_is_finished_by_the_same_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new("one-fails");
+    let symbols = ["OLD.NS", "NEW.NS"];
+    let trend = world.0.join("accounts/trend/paper.db");
+    let mut paper = PaperBackplane::open(&trend).unwrap();
+    paper
+        .deposit(Money::new(dec!(100000), Currency::INR))
+        .unwrap();
+    order(&mut paper, "OLD.NS", "t", now_ns());
+    drop(paper);
+    // Something is in the way of its notes.
+    let history = run_log::dir_beside(&trend);
+    std::fs::create_dir_all(&history).unwrap();
+    let note = history.join("renames.log");
+    std::fs::write(&note, "").unwrap();
+    std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let failed = format!("{:#}", world.rename(0, symbols, true).await.unwrap_err());
+    assert!(
+        failed.contains("renamed in the paper accounts usual and not yet in trend"),
+        "{failed}"
+    );
+    std::fs::remove_file(&note).unwrap();
+    let found = world.rename(0, symbols, true).await.unwrap();
+    assert!(found.renamed);
+    let paper = PaperBackplane::open(&trend).unwrap();
+    assert_eq!(paper.open_orders().unwrap()[0].instrument, id("NEW.NS"));
+    let usual = PaperBackplane::open(&world.paper()).unwrap();
+    let held = usual.ledger().position(&id("NEW.NS")).unwrap();
+    assert_eq!(held.net_qty(), dec!(10));
 }

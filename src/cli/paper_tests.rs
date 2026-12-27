@@ -320,7 +320,17 @@ fn status_lists_waiting_orders_after_the_fills() {
         .unwrap();
     let fills = paper.recent_fills(9).unwrap();
     let waiting = paper.open_orders().unwrap();
-    let csv = status_csv(&fills, &waiting);
+    paper.set_note("cli-1", "breakout, \"stop\" at 95").unwrap();
+    paper.set_reason("cli-2", "close > sma(20)").unwrap();
+    let notes = paper.order_notes().unwrap();
+    // The note has a comma and quotes, so it stands apart from the count of the cells.
+    let csv = status_csv(&fills, &waiting, &notes);
+    assert!(
+        csv.contains(",\"breakout, \"\"stop\"\" at 95\",\n"),
+        "{csv}"
+    );
+    assert!(csv.ends_with(",,close > sma(20)\n"), "{csv}");
+    let csv = status_csv(&fills, &waiting, &Notes::new());
     let rows: Vec<Vec<&str>> = csv.lines().map(|l| l.split(',').collect()).collect();
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|r| r.len() == rows[0].len()), "{csv}");
@@ -329,7 +339,12 @@ fn status_lists_waiting_orders_after_the_fills() {
     assert_eq!((rows[2][0], rows[2][status]), ("cli-2", "waiting"));
     assert_eq!(rows[2][status + 3], "97");
 
-    let json = status_json(&fills, &waiting).unwrap();
+    let json = status_json(&fills, &waiting, &notes).unwrap();
+    assert_eq!(json[0]["note"], "breakout, \"stop\" at 95");
+    assert_eq!(json[1]["reason"], "close > sma(20)");
+    assert!(json[1]["note"].is_null());
+    let shown = note_lines(&notes, "cli-1");
+    assert_eq!(shown, "\n    note: breakout, \"stop\" at 95");
     assert_eq!(json[0]["status"], "filled");
     assert_eq!(json[0]["fill_price"], "97.5");
     assert_eq!(json[1]["status"], "waiting");
@@ -671,6 +686,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         risk_source: None,
         test_log: None,
         allow_short: false,
+        max_drawdown_pct: None,
         router: Some(KeylessRouter::from_feeds(
             BinanceFeed::with_base_url(&url).unwrap(),
             CoinbaseFeed::with_base_url(&url).unwrap(),
@@ -684,6 +700,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         side,
         qty: Qty::new(qty),
         limit: limit.map(|p| Price::try_new(p).unwrap()),
+        stop: None,
         cost_model: CostModel::for_instrument(&id),
     };
     // 40 at 1300 is 52% of the account.
@@ -1174,4 +1191,23 @@ fn two_programs_that_create_an_account_give_it_its_cash_once() {
     assert_eq!(paper.cash_balances().unwrap(), cash);
     drop(paper);
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_note_needs_an_account_and_an_order() {
+    let dir = std::env::temp_dir().join(format!("sw-order-note-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("paper.db");
+    let said = |id: &str, text: &str| {
+        let err = note_on(&path, id, text, OutputFormat::Json).unwrap_err();
+        assert!(crate::cli::error::json_error(&err).contains("invalid_input"));
+        err.to_string()
+    };
+    assert!(said("cli-1", "x").contains("no paper account yet"));
+    assert!(!dir.exists(), "no account is made for a note");
+    std::fs::create_dir_all(&dir).unwrap();
+    drop(PaperBackplane::open(&path).unwrap());
+    assert!(said("cli-1", "x").contains("no paper order `cli-1`"));
+    assert!(said("cli-1", &"x".repeat(501)).contains("500 are the most"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

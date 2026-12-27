@@ -359,7 +359,7 @@ fn json_and_csv_have_every_row() {
     assert_eq!(found.totals[0].result, dec!(30));
     let csv = csv(&found);
     let columns: BTreeSet<usize> = csv.lines().map(|l| l.split(',').count()).collect();
-    assert_eq!((csv.lines().count(), columns), (31, BTreeSet::from([19])));
+    assert_eq!((csv.lines().count(), columns), (31, BTreeSet::from([21])));
     let json = serde_json::to_value(&found).unwrap();
     assert_eq!(json["trades"].as_array().unwrap().len(), 30);
     assert_eq!(json["trades"][0]["result"], "1");
@@ -385,4 +385,26 @@ fn reading_changes_nothing_and_makes_no_account() {
     let none = account.0.join("none").join("paper.db");
     assert!(read(&none, &Filter::default()).unwrap().is_none());
     assert!(!none.parent().unwrap().exists());
+}
+
+#[test]
+fn a_trade_shows_the_notes_on_its_orders() {
+    let account = busy("notes");
+    let paper = account.open();
+    paper
+        .set_note("cli-3", "covered, the news were good")
+        .unwrap();
+    paper.set_note("cli-2", "short after the results").unwrap();
+    paper.set_reason("run-1-dip-1", "rsi(14) < 30").unwrap();
+    drop(paper);
+    let found = account.list(&Filter::default());
+    let notes = &found.trades[2].notes;
+    assert_eq!(
+        notes[..],
+        ["short after the results", "covered, the news were good"]
+    );
+    assert_eq!(found.trades[4].reasons, ["rsi(14) < 30"]);
+    assert!(found.trades[0].notes.is_empty());
+    assert!(table(&found).contains("\n    note: short after the results\n"));
+    assert!(csv(&found).contains("\"short after the results | covered, the news were good\""));
 }

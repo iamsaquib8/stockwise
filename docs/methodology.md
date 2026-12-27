@@ -224,6 +224,45 @@ more than the market did, whatever they knew. The strategy hears of its fill onl
 - No bar so far had any, as for currencies: the volume is not known. Orders fill whole at the fixed
   slippage, and the report names the symbols.
 
+## Indian shares at their price limit
+
+Most Indian shares may move at most 2, 5, 10 or 20% a day. When a share is locked at the upper limit there are only
+buyers, and at the lower limit only sellers. So on such a day a buy at the upper limit and a sale at the lower limit do
+not fill, in a backtest and in `run`. The other side fills as usual.
+
+**How such a day is recognised.** The exchanges' lists of limits are not used. A finished daily bar of a share on NSE
+or BSE counts as locked when all of this holds:
+
+1. Open, high, low and close are the same.
+2. Something traded.
+3. The bar before it is of the weekday before, so that no day is missing in between.
+4. The price lies at a limit: less than one price step inside 2, 5, 10 or 20% from the close before, up or down.
+   Because prices adjusted for splits are rounded, 0.01% outside the limit still counts, but never more than half a
+   step.
+
+The price step is that of the exchange on that day, such as 0.01 rupees for a share below 250 on NSE since June 2024.
+We found no source for how the exchanges round a limit to the step, and take it that they round to the inside.
+
+**What happens to the order** is the same as when [the volume is used up](backtesting.md#large-orders): a buy ends, and a
+sale goes on at the next open, for as many days as the share stays locked.
+
+**This rule makes two errors:**
+
+| Error | When | Result |
+|---|---|---|
+| It misses a day | The share traded at other prices before it was locked, the exchange changed the limit or counted it from another price than the close, or a day is missing | The order fills, although perhaps nobody could trade |
+| It names a day wrongly | A share that hardly trades had one price all day, by chance at 2, 5, 10 or 20% | The order does not fill, although it could have |
+
+**When it is not certain,** because the weekday before was a holiday or is missing, the order fills as if there were no
+limit. The report counts these fills.
+
+- **Shares with futures and options** have no fixed limit. StockWise has no list of them. They trade so much that a day
+  with one price does not happen.
+- **Only daily bars** show such a day. On other bar sizes orders fill as before, and the report says so.
+- **Shares of other countries, indices and coins** are not affected. Neither are orders that you place yourself on paper.
+- `--price-limits off` turns the rule off in a backtest. `--slippage fixed` and `--fill close` never use it.
+- [Short sales](backtesting.md#selling-short) need nothing here, because Indian shares cannot be sold short.
+
 ## Selling short
 
 A [short strategy](backtesting.md#selling-short) pays for borrowed shares at the open of each session, before any

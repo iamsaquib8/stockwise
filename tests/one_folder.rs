@@ -24,7 +24,7 @@ fn sources() -> Vec<(String, String)> {
 }
 
 /// A folder chosen anywhere else would not follow the setting, and a test of a strategy would touch
-/// the real data. Use `stockwise_types::folders` instead, or a path beside `paper::db_path()`.
+/// the real data. Use `stockwise_types::folders` instead, or `account::shared`.
 #[test]
 fn no_other_code_chooses_a_folder() {
     const FOLDERS: &str = "crates/stockwise-types/src/folders.rs";
@@ -83,6 +83,21 @@ fn no_other_code_chooses_a_folder() {
 }
 
 /// Somebody who has the setting in their shell must not see tests write there.
+/// What stands beside the paper account in use belongs to that account alone. A file that all accounts share, such as
+/// the saved signals, goes by `account::shared`, or `--account` would hide it.
+#[test]
+fn a_shared_file_is_not_looked_for_beside_the_account_in_use() {
+    let wrong: Vec<String> = sources()
+        .into_iter()
+        .filter(|(_, text)| text.contains(concat!("db_path()", ".with_file_name(")))
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "use account::shared, or a type that takes the account: {wrong:#?}"
+    );
+}
+
 #[test]
 fn tests_that_start_the_program_take_the_setting_away() {
     for (name, text) in sources() {

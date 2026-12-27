@@ -141,7 +141,7 @@ pub(super) fn cache_path(ids: &[InstrumentId]) -> PathBuf {
     let name = cache_name(ids);
     // A test must not write to the cache of the person who runs it.
     #[cfg(test)]
-    return super::paper::db_path().with_file_name("cache").join(name);
+    return super::account::shared("cache").join(name);
     #[cfg(not(test))]
     stockwise_types::folders::cache_dir()
         .map(|d| d.join(&name))
@@ -373,6 +373,19 @@ where
         Some(cache) => Ok((cache.rows, Vec::new())),
         None => refresh(Arc::new(feed()?), ids, path, now).await,
     }
+}
+
+/// Quotes of now, without the saved ones and without saving them. Also whether all of them came.
+pub(super) async fn load_now(
+    feed: impl MarketFeed + 'static,
+    ids: &[InstrumentId],
+    now: i64,
+) -> (Vec<Row>, bool) {
+    let quotes = fetch_all(&Arc::new(feed), ids).await;
+    let whole = quotes.iter().all(Result::is_ok);
+    let rows = ids.iter().zip(quotes);
+    let rows = rows.filter_map(|(id, quote)| Some(Row::shown(id, &quote.ok()?, now)));
+    (rows.collect(), whole)
 }
 
 /// The last saved rows, however old.

@@ -73,6 +73,7 @@ An older version also refuses a settings file with `[paper]`, because it does no
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
   charges from the [cost model](methodology.md#costs). [A large one costs more](#the-size-of-an-order).
 - With `--limit`, it fills at once only if the live price allows it. Otherwise it waits.
+- With `--stop`, it waits until the price is there. See [Stop orders](#stop-orders).
 - **While the market is closed, every order waits** for the first price of the next session, and the
   output says so. A market counts as closed when the last regular price is older than 30 minutes, so a
   share that hardly trades can wait too. In New York and India the usual closing time counts as well.
@@ -89,6 +90,44 @@ An older version also refuses a settings file with `[paper]`, because it does no
 - Selling more than you hold goes short.
 - A buy that the cash in its currency does not pay for, charges included, is refused, unless it only
   closes a short. A waiting buy is cut to what the cash pays for when it fills.
+
+### Stop orders
+
+```bash
+stockwise order sell INFY.NS 10 --stop 1050
+stockwise order sell INFY.NS 10 --stop 1050 --limit 1040
+stockwise order buy INFY.NS 10 --stop 1150
+```
+
+- **A stop to sell** waits until the price is at or below it, and then sells at the market. **A stop to buy** waits until the
+  price is at or above it. The ticket of the desk has a field for it, too.
+- **After a gap it gets the price that is really there.** When a share closes at 1,100 and opens at 1,000, a stop at
+  1,050 sells for about 1,000.
+- **With `--limit`** it sells for no less than the limit, or buys for no more. When the price jumps over the limit, the order
+  goes on waiting at the limit, so it may not protect you.
+- **It waits until you cancel it**, also over days, a restart and a split, which moves the stop with the shares. A
+  `--limit` order without a stop ends with the day.
+- **It fills whole**, like every order that you place yourself, also on a day with little volume. A large one
+  [pays for its size](#the-size-of-an-order). A real order could sell in parts and at worse prices.
+- **It also fills on a day when an Indian share is [locked at its price limit](methodology.md#indian-shares-at-their-price-limit).**
+  A real order would wait then, because nobody buys. Only the orders of `run` wait here.
+- **The kill switch and the daily loss limit** do not hold back a stop that closes a holding or a short. One that adds risk is
+  cancelled if one of them is on when the price is there, also when it has a limit that is not reached yet.
+- **The limits on the size** of an order and of a position are checked when you place it, by the price of the stop. After a
+  gap a buy can cost more than they allow, but never more than the cash. An order that waits for the next open does the same.
+- **Charges and the usual volume** are those of the day on which you placed it, also when it fills weeks later.
+- **Somebody has to look.** The stop is checked while `run` or the desk is on and with each `order` command.
+  - **A program that is on** sells at the first price that it sees at or below the stop. When the price falls fast, that is
+    a little worse than the stop, as at a broker.
+  - **When nothing was on**, as with `run --once`, the next command looks at the prices since. A day that opened beyond the
+    stop gives the price of the open. A day that went through it gives the stop itself, which is slightly better than real
+    trading would be.
+- **It never opens a short position** when it was no larger than your holding: it sells what is left. When nothing is
+  left, it ends once the price is there. Until then it stays, and would sell shares that you buy later, so cancel a stop
+  that you do not need any more.
+- **A stop on the wrong side of the price is refused**, and so are one with `--intraday` and one with a limit that it could
+  not get.
+- Two orders of which one cancels the other do not exist here.
 
 ### The size of an order
 
@@ -107,6 +146,11 @@ backtest](methodology.md#large-orders), from the volumes of the last 20 days wit
   real trading would be.
 - **The rest** of a cut order behaves as in a backtest: that of a buy is cancelled, and a sale goes on at the
   next open until everything is sold.
+- **An Indian share that is [locked at its price limit](methodology.md#indian-shares-at-their-price-limit)** fills no buy at
+  the upper limit and no sale at the lower one, for a strategy on daily bars. As long as every price of the day is that
+  of the limit, the order waits. When another price trades, it is booked at the price of the open. When the day ends
+  locked, a buy is cancelled and a sale goes on at the next open, and the output says so. `run` has no option against
+  this.
 - **For many shares** the volume is asked for five shares at a time, so that new quotes do not wait for it. An order
   keeps the first price that came for it, also when that was looked at some seconds later. When the price
   source does not answer or was asked too often, it is left alone for a minute.
@@ -144,6 +188,24 @@ percent of what the shares cost.
 - **It only reads.** It asks for no price, fills no waiting order and changes nothing, also while `run` is on. An account
   of an older version is shown without converting it.
 
+## Notes on orders
+
+```bash
+stockwise order buy INFY.NS 10 --note "breakout, stop at 1050"
+stockwise order note cli-1700000000000000000 "sold too early"
+```
+
+Write down why you placed a paper order, and read it again when you look at the result. A note can be added or changed at any
+time, also after the order has filled. `order status` shows the ids. The ticket of the desk has a field for it.
+
+- `order status` and `order trades` show the notes, and so do their `--json` and `--csv`.
+- **Orders of `run` have their reason** without anything to type: the condition of the strategy, such as
+  `close < lowest(10)`, or its stop. It stands beside your note and is not replaced by it. Orders from before this version
+  have none.
+- A note is one line of at most 500 characters. Control characters are left out.
+- Notes stay on your computer: no alert has them. An AI app that you connected sees them with the paper orders it asks for.
+- They are in the paper account itself, whose format stays the same. An older StockWise opens it and does not show them.
+
 ## A test in its own folder
 
 To try a strategy with a clean account, and keep your own account and settings as they are, give the test
@@ -163,6 +225,60 @@ To end the test, close the terminal or run `unset STOCKWISE_DATA_DIR`. The folde
 
 **Not apart:** broker keys are in the keyring of your system, which every folder shares.
 
+## An account for each strategy
+
+In one account all strategies and your own orders share the cash, and one position for each share. When two of them
+trade the same share, nobody can say afterwards whose it was. To keep them apart, give a strategy an account of its own:
+
+```bash
+stockwise order account new trend
+stockwise run sma-cross --symbols AAPL,MSFT --account trend
+stockwise order positions --account trend
+```
+
+- **Apart** are cash, holdings, orders, pauses and what `run` notes. **Shared** are saved prices, settings, saved
+  signals and your real holdings, so no price is downloaded twice.
+- **Without `--account`** a command uses the usual account, which stays as it is. Once you have several, commands say
+  which one they show. `--account usual` names it.
+- **Only `order account new` makes an account.** Every other command refuses a name that does not exist and lists those that
+  do. So a typing mistake in a scheduled start cannot trade in a new, empty account. A name has lower case letters,
+  digits, `-` and `_`.
+- **The [risk limits](#risk-limits) count for each account alone.** Three accounts with a daily limit of 5,000 can lose 15,000
+  together. The kill switch under `[risk]` stops all of them.
+- **[`max_drawdown_pct`](#stop-after-a-long-loss)** counts for each strategy in each account, so its best day and its pause in one
+  account do not touch another. Under `[accounts.trend.risk]` it takes the place of the number under `[risk]`, also when it is
+  looser. A strategy file can only make it stricter. A backtest knows no account and uses `[risk]`.
+- **What is there already is not divided.** Holdings and trades never move between accounts. When a strategy still has a
+  position in another account, `run` says so, because it does not decide on that one any more.
+
+An account can have its own [starting cash](#choose-the-starting-cash) and limits in your [settings file](commands.md#configuration).
+Everything else is as for the usual one:
+
+```toml
+[accounts.trend]
+cash = { INR = "200000" }
+
+[accounts.trend.risk]
+max_daily_loss = "2000"
+kill_switch_armed = false     # `true` stops this account only
+```
+
+**The desk, `dashboard`, `watch --portfolio --paper`, `statusbar` and the AI server** show one account: the usual one, or the one you name when
+you start them. The desk has its name at the top, where an order goes to. You choose the account of an AI app
+[in its settings](ai.md#a-paper-account-for-an-ai-app); the app is told the name and cannot reach another account.
+
+**Splits and [new symbols](#new-symbols)** reach every account: a split when an account is next used, and `order rename` in all of them at
+once.
+
+**`run --status` and [`report`](commands.md#report)** show all accounts, each by its name and never added together, or only the one you name.
+Two strategies that trade the same share in two accounts are both counted. [`compare`](#compare-run-with-its-backtest) needs
+the name when a strategy ran in more than one. With `--json` the name is in `account`, once there are several.
+
+The accounts are in `accounts/` beside `paper.db`, a folder for each. `stockwise folder` lists them, and
+[a copy of your data](#a-copy-of-your-data) has all of them. To remove one, stop its `run` and delete its folder.
+StockWise versions from before this do not know `--account`, refuse it, and also refuse a settings file with `[accounts]`. They go
+on with the usual account.
+
 ## A copy of your data
 
 ```bash
@@ -172,7 +288,7 @@ stockwise folder copy ~/stockwise-copy
 This saves a copy in a new folder, also while `run` or the desk is open. A test over some months is worth one
 now and then.
 
-- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals, which alerts were told,
+- **In it** are all paper accounts, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals, which alerts were told,
   imported holdings and trades, reports, your settings, and prices from your own files.
 - **Not in it** are prices that StockWise can download again. Recorded prices and old minute bars are no longer
   available anywhere. The output names them if you have any, and `--recorded` adds them. Strategy files that you wrote and a
@@ -257,7 +373,7 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
 - **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
   on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
 - **An order that finds the split is not sent,** and neither is one that was typed before another program, such
-  as `run` or the desk, had corrected the account. Its quantity may be for old shares: check what you hold now
+  as `run` or the desk, had corrected the account. Its quantity and prices may be for old shares: check what you hold now
   and send it again.
 - **The average cost** can be off by a tiny rounding after a split that leaves fractions of a share, such as
   899.999973 instead of 900. Cash and the number of shares are not touched by that.
@@ -526,6 +642,31 @@ rebalances when its next bar has ended, if that was due in the meantime.
 `paused.json` beside `paper.db`. While it cannot be read, no strategy buys anything, because nobody knows
 which ones are paused. Waiting purchases are kept, and can fill once it can be read again.
 
+### Stop after a long loss
+
+```toml
+[risk]
+max_drawdown_pct = "15"
+```
+
+Once the money of a strategy is 15% below its best day, `run` and `run --once` [pause](#pause-a-strategy) it: it
+buys nothing and still sells. The limit can also be in the [strategy file](backtesting.md#a-limit-on-losses); the smaller
+number counts. There is no limit unless you set one.
+
+- **Each strategy has its own money here:** what the account had before its first trade, with what its own trades have
+  made since, open positions at their price. Another strategy or an order of yours does not count. The paper account
+  books no dividends, so a backtest can be a little ahead.
+- **It is looked at when a bar has closed** for all of its symbols. Purchases that wait then are cancelled. With several
+  symbols on bars shorter than a day, or coins, one can fill before the last symbol has its close.
+- **You get one message**, on the screen and at the targets under `notify`.
+- **It stays paused until you type `stockwise resume`.** Then the best day begins anew, so it can lose 15% again.
+- **It survives restarts.** The best day is in `best-days.json` beside `paper.db`. When that file cannot be read, a
+  strategy with a limit buys nothing until it can.
+- **A split that Yahoo names late can look like a loss** and pause the strategy. Check what you hold, then `resume`.
+- **A changed number counts from the next start of `run`.** The other limits are read again before each order.
+
+It is one more limit. The kill switch, the daily loss and the order limits are as before.
+
 ### Compare `run` with its backtest
 
 ```bash
@@ -547,7 +688,8 @@ the paper account.
   bar that has not ended yet is left out.
 - **The backtest** uses the default options of `backtest`: dividends, which paper trading does not have, and the
   volume limit, which a `run` before version 0.9.0 did not have. The notes say when one of them made a
-  difference. The strategy file and the risk limits are those of the last start; a limit that you changed while
+  difference. An order that filled on only one side because a share was locked at its price limit has that as its
+  reason. The strategy file and the risk limits are those of the last start; a limit that you changed while
   `run` was on is not known.
 - **The return** counts only what `run` traded itself. Both begin with what the account was worth at the first
   start, holdings at cost. Trades by hand or by another strategy change what `run` can do, and are counted
@@ -572,6 +714,7 @@ max_order_notional = "100000"     # largest value of one order
 max_position_weight_pct = "25"    # largest share of the account in one instrument
 max_daily_loss = "5000"           # stop adding risk after losing this much today (UTC)
 kill_switch_armed = false         # true stops new risk
+# max_drawdown_pct = "15"         # stop a strategy that lost this much since its best day
 ```
 
 The values above are the defaults. A refused order says why, and `order` exits with code 1.

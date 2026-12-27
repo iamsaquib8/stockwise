@@ -1,5 +1,6 @@
 //! Declarative `stockwise.toml` configuration loader and strict safety guards.
 
+use super::account;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use stockwise_engine::{FormatVersion, PriceList, SETTINGS_FILE_FORMAT, newer_format};
+use stockwise_engine::{
+    FormatVersion, PriceList, SETTINGS_FILE_FORMAT, newer_format, parse_max_drawdown,
+};
 use stockwise_types::{
     Currency, InstrumentId, Lot, Money, Price, Qty, RiskLimits, StartingCash, TypesError,
 };
@@ -166,6 +169,10 @@ pub enum ConfigError {
     #[error("refresh_ms must be strictly positive, got {0}")]
     InvalidRefreshMs(u64),
 
+    /// `[accounts.NAME]` with a name that no account can have.
+    #[error("invalid [accounts]: {0}")]
+    InvalidAccount(String),
+
     /// Risk limit validation failure from `stockwise-types`.
     #[error("invalid risk configuration: {0}")]
     InvalidRiskLimit(#[from] TypesError),
@@ -273,6 +280,12 @@ pub struct WorkspaceConfig {
     pub risk: RiskLimits,
     /// `[paper] cash`: what each currency of a new paper account, and a backtest, begins with.
     pub starting_cash: StartingCash,
+    /// `[risk] max_drawdown_pct`: how far each strategy may fall below its best day before it buys no more. A
+    /// strategy file can only make it stricter.
+    pub max_drawdown_pct: Option<Decimal>,
+    /// `[accounts.NAME]`: what paper accounts of their own have instead of `risk` and `starting_cash`, by name.
+    /// See [`Self::in_account`].
+    pub accounts: BTreeMap<String, AccountSettings>,
     /// Price alerts for `watch --stream`, declared via `[[alerts]]`.
     pub alerts: Vec<AlertSpec>,
     /// Where `notify = ["webhook"]` posts to, unless the environment says otherwise.
@@ -289,8 +302,19 @@ pub struct WorkspaceConfig {
     pub broker_holdings: bool,
     /// Whether AI apps may prepare orders for the user's Alpaca practice account.
     pub practice_orders: PracticeOrders,
+    /// What AI apps may read. Use [`Self::shows_real_holdings`].
+    pub ai_apps: AiApps,
     /// Whether finished backtests are noted in the log that later ones count.
     pub test_log: bool,
+}
+
+/// `[ai_apps]`: what an AI app may read beside the paper account.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiApps {
+    /// The user's real holdings, dated trades and what they earned.
+    #[serde(default)]
+    pub real_holdings: bool,
 }
 
 /// `[practice_orders]`: practice accounts that a person can send a prepared order to. None has real
@@ -344,7 +368,9 @@ impl Default for WorkspaceConfig {
             broker_quotes: false,
             broker_holdings: false,
             practice_orders: PracticeOrders::default(),
+            ai_apps: AiApps::default(),
             test_log: true,
+            max_drawdown_pct: None,
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -352,8 +378,20 @@ impl Default for WorkspaceConfig {
                 kill_switch_armed: false,
             },
             starting_cash: StartingCash::default(),
+            accounts: BTreeMap::new(),
         }
     }
+}
+
+/// The settings of one paper account, those that it shares with the others included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccountSettings {
+    /// `[accounts.NAME.risk]` over `[risk]`. The kill switch of `[risk]` is in it too.
+    pub risk: RiskLimits,
+    /// `[accounts.NAME.risk] max_drawdown_pct`, else that of `[risk]`.
+    pub max_drawdown_pct: Option<Decimal>,
+    /// `[accounts.NAME] cash` over `[paper] cash`.
+    pub starting_cash: StartingCash,
 }
 
 impl TryFrom<RawWorkspaceConfig> for WorkspaceConfig {
@@ -500,46 +538,36 @@ impl WorkspaceConfig {
             });
         }
 
+        let max_drawdown_pct = match raw.risk.as_ref().and_then(|r| r.max_drawdown_pct.as_ref()) {
+            None => None,
+            Some(raw) => Some(loss_limit(raw, "risk.max_drawdown_pct")?),
+        };
         let risk = match raw.risk {
             None => defaults.risk,
-            Some(r) => {
-                let max_order_notional = match r.max_order_notional {
-                    None => defaults.risk.max_order_notional,
-                    Some(v) => parse_exact_decimal("risk.max_order_notional", &v)?,
-                };
-                let max_position_weight_pct = match r.max_position_weight_pct {
-                    None => defaults.risk.max_position_weight_pct,
-                    Some(v) => parse_exact_decimal("risk.max_position_weight_pct", &v)?,
-                };
-                let max_daily_loss = match r.max_daily_loss {
-                    None => defaults.risk.max_daily_loss,
-                    Some(v) => parse_exact_decimal("risk.max_daily_loss", &v)?,
-                };
-                RiskLimits {
-                    max_order_notional,
-                    max_position_weight_pct,
-                    max_daily_loss,
-                    kill_switch_armed: r
-                        .kill_switch_armed
-                        .unwrap_or(defaults.risk.kill_switch_armed),
-                }
-            }
+            Some(r) => r.over(defaults.risk, "risk")?,
         };
         risk.validate()?;
+        let starting_cash = cash_from(raw.paper.unwrap_or_default().cash, "paper.cash")?;
 
-        let mut starting_cash = StartingCash::default();
-        for (code, amount) in raw.paper.unwrap_or_default().cash {
-            let field = format!("paper.cash.{code}");
-            let currency =
-                code.parse::<Currency>()
-                    .map_err(|source| ConfigError::InvalidCurrency {
-                        raw: code.clone(),
-                        source,
-                    })?;
-            let amount = parse_exact_decimal(&field, &amount)?;
-            starting_cash
-                .choose(Money::new(amount, currency))
-                .map_err(|raw| ConfigError::InvalidDecimal { field, raw })?;
+        let mut accounts = BTreeMap::new();
+        for (name, own) in raw.accounts {
+            account::check_setting(&name).map_err(ConfigError::InvalidAccount)?;
+            let own_loss = own.risk.as_ref().and_then(|r| r.max_drawdown_pct.as_ref());
+            let own_loss = own_loss
+                .map(|raw| loss_limit(raw, &format!("accounts.{name}.risk.max_drawdown_pct")))
+                .transpose()?;
+            let limits = match own.risk {
+                None => risk,
+                Some(r) => r.over(risk, &format!("accounts.{name}.risk"))?,
+            };
+            limits.validate()?;
+            let cash = cash_from(own.cash, &format!("accounts.{name}.cash"))?;
+            let settings = AccountSettings {
+                risk: limits,
+                max_drawdown_pct: own_loss.or(max_drawdown_pct),
+                starting_cash: cash.before(&starting_cash),
+            };
+            accounts.insert(name, settings);
         }
 
         Ok(Self {
@@ -553,6 +581,7 @@ impl WorkspaceConfig {
             lots,
             risk,
             starting_cash,
+            accounts,
             alerts: raw.alerts,
             webhook: raw.alert_webhook,
             notify: raw.notify,
@@ -560,7 +589,9 @@ impl WorkspaceConfig {
             broker_holdings: openalgo.as_ref().is_some_and(|o| o.holdings),
             openalgo_url: openalgo.map(|o| o.url),
             practice_orders: raw.practice_orders,
+            ai_apps: raw.ai_apps,
             test_log: raw.test_log.unwrap_or(defaults.test_log),
+            max_drawdown_pct,
         })
     }
 
@@ -576,9 +607,40 @@ impl WorkspaceConfig {
     /// only the one in the user's config folder counts, because a file in the folder a command runs
     /// in, or one named by `--config`, may have come from somebody else.
     pub(super) fn account_webhook(&self, used: Option<&Path>) -> Option<String> {
+        self.alert_webhook().filter(|_| Self::is_own(used))
+    }
+
+    /// Whether `used` is the settings file in the user's config folder.
+    fn is_own(used: Option<&Path>) -> bool {
         let own = Self::default_config_paths().into_iter().nth(1);
-        let is_own = used.is_some_and(|used| own.is_some_and(|own| used == own));
-        self.alert_webhook().filter(|_| is_own)
+        used.is_some_and(|used| own.is_some_and(|own| used == own))
+    }
+
+    /// Whether AI apps may read the user's real shares by `used`, the settings file in use, as it is now. As
+    /// for [`Self::account_webhook`], only the file in the user's config folder counts. No when it cannot be
+    /// read.
+    pub(super) fn shows_real_holdings(used: &Path) -> bool {
+        Self::is_own(Some(used))
+            && Self::load_from_path(used).is_ok_and(|cfg| cfg.ai_apps.real_holdings)
+    }
+
+    /// The settings as the paper account `name` has them. `None` is the usual one, and one without settings of its own
+    /// has the same.
+    #[must_use]
+    pub fn in_account(mut self, name: Option<&str>) -> Self {
+        if let Some(own) = name.and_then(|name| self.accounts.get(name)) {
+            self.risk = own.risk;
+            self.max_drawdown_pct = own.max_drawdown_pct;
+            self.starting_cash = own.starting_cash.clone();
+        }
+        self
+    }
+
+    /// What the paper account `name` begins with.
+    #[must_use]
+    pub fn starting_cash_of(&self, name: Option<&str>) -> &StartingCash {
+        let own = name.and_then(|name| self.accounts.get(name));
+        own.map_or(&self.starting_cash, |own| &own.starting_cash)
     }
 
     /// Read and validate configuration from an explicit file path.
@@ -593,7 +655,7 @@ impl WorkspaceConfig {
         // A test must never read the settings of the person who runs it.
         #[cfg(test)]
         return ["stockwise.toml", "config.toml"]
-            .map(|name| crate::cli::paper::db_path().with_file_name(name))
+            .map(account::shared)
             .to_vec();
         #[cfg(not(test))]
         {
@@ -684,6 +746,8 @@ struct RawWorkspaceConfig {
     risk: Option<RawRiskLimits>,
     paper: Option<RawPaper>,
     #[serde(default)]
+    accounts: BTreeMap<String, RawAccount>,
+    #[serde(default)]
     alerts: Vec<AlertSpec>,
     alert_webhook: Option<WebhookUrl>,
     #[serde(default)]
@@ -691,6 +755,8 @@ struct RawWorkspaceConfig {
     brokers: Option<RawBrokers>,
     #[serde(default)]
     practice_orders: PracticeOrders,
+    #[serde(default)]
+    ai_apps: AiApps,
     test_log: Option<bool>,
 }
 
@@ -743,10 +809,73 @@ struct RawPaper {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawAccount {
+    #[serde(default)]
+    cash: BTreeMap<String, ExactDecimalInput>,
+    risk: Option<RawRiskLimits>,
+}
+
+/// The limit on losses that `field` has.
+fn loss_limit(raw: &ExactDecimalInput, field: &str) -> Result<Decimal, ConfigError> {
+    let pct = parse_exact_decimal(field, raw)?;
+    parse_max_drawdown(&pct.to_string()).map_err(|_| ConfigError::InvalidDecimal {
+        field: field.into(),
+        raw: "it must be above 0 and below 100".into(),
+    })
+}
+
+/// The amounts under `field`, by the code of their currency.
+fn cash_from(
+    amounts: BTreeMap<String, ExactDecimalInput>,
+    field: &str,
+) -> Result<StartingCash, ConfigError> {
+    let mut cash = StartingCash::default();
+    for (code, amount) in amounts {
+        let field = format!("{field}.{code}");
+        let currency = code
+            .parse::<Currency>()
+            .map_err(|source| ConfigError::InvalidCurrency {
+                raw: code.clone(),
+                source,
+            })?;
+        let amount = parse_exact_decimal(&field, &amount)?;
+        cash.choose(Money::new(amount, currency))
+            .map_err(|raw| ConfigError::InvalidDecimal { field, raw })?;
+    }
+    Ok(cash)
+}
+
+impl RawRiskLimits {
+    /// These limits, and those of `base` where nothing is said. A kill switch that is on in `base` stays on.
+    fn over(self, base: RiskLimits, field: &str) -> Result<RiskLimits, ConfigError> {
+        let amount = |own: Option<ExactDecimalInput>, name: &str, base: Decimal| match own {
+            None => Ok(base),
+            Some(own) => parse_exact_decimal(&format!("{field}.{name}"), &own),
+        };
+        Ok(RiskLimits {
+            max_order_notional: amount(
+                self.max_order_notional,
+                "max_order_notional",
+                base.max_order_notional,
+            )?,
+            max_position_weight_pct: amount(
+                self.max_position_weight_pct,
+                "max_position_weight_pct",
+                base.max_position_weight_pct,
+            )?,
+            max_daily_loss: amount(self.max_daily_loss, "max_daily_loss", base.max_daily_loss)?,
+            kill_switch_armed: base.kill_switch_armed || self.kill_switch_armed.unwrap_or(false),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawRiskLimits {
     max_order_notional: Option<ExactDecimalInput>,
     max_position_weight_pct: Option<ExactDecimalInput>,
     max_daily_loss: Option<ExactDecimalInput>,
+    max_drawdown_pct: Option<ExactDecimalInput>,
     kill_switch_armed: Option<bool>,
 }
 
@@ -784,6 +913,30 @@ mod tests {
     }
 
     #[test]
+    fn a_loss_limit_is_a_number_between_0_and_100_and_off_unless_set() {
+        let read = |text: &str| WorkspaceConfig::load_from_str(text).map(|c| c.max_drawdown_pct);
+        assert_eq!(read("").unwrap(), None);
+        assert_eq!(read("[risk]\nkill_switch_armed = false").unwrap(), None);
+        assert_eq!(
+            read("[risk]\nmax_drawdown_pct = \"12.5\"").unwrap(),
+            Some(dec!(12.5))
+        );
+        assert_eq!(
+            read("[risk]\nmax_drawdown_pct = 15").unwrap(),
+            Some(dec!(15))
+        );
+        for bad in ["\"0\"", "\"100\"", "-5", "\"15%\"", "1.5"] {
+            assert!(
+                read(&format!("[risk]\nmax_drawdown_pct = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        // The other limits are as without it.
+        let with = WorkspaceConfig::load_from_str("[risk]\nmax_drawdown_pct = \"15\"").unwrap();
+        assert_eq!(with.risk, WorkspaceConfig::default().risk);
+    }
+
+    #[test]
     fn practice_orders_are_off_unless_turned_on_and_know_no_other_account() {
         let on =
             |text: &str| WorkspaceConfig::load_from_str(text).map(|c| c.practice_orders.alpaca);
@@ -800,6 +953,32 @@ mod tests {
         ] {
             assert!(on(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn real_holdings_are_shown_to_ai_apps_only_by_a_line_in_the_users_own_file() {
+        let on = |text: &str| WorkspaceConfig::load_from_str(text).map(|c| c.ai_apps.real_holdings);
+        assert!(!WorkspaceConfig::default().ai_apps.real_holdings);
+        for off in ["", "[ai_apps]", "[ai_apps]\nreal_holdings = false"] {
+            assert!(!on(off).unwrap(), "{off}");
+        }
+        for bad in [
+            "[ai_apps]\nreal_holdings = \"yes\"",
+            "[ai_apps]\nholdings = true",
+        ] {
+            assert!(on(bad).is_err(), "{bad}");
+        }
+        let text = "[ai_apps]\nreal_holdings = true";
+        assert!(on(text).unwrap());
+        let folder = std::env::temp_dir().join(format!("sw-ai-apps-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let other = folder.join("config.toml");
+        std::fs::write(&other, text).unwrap();
+        assert!(
+            !WorkspaceConfig::shows_real_holdings(&other),
+            "from somebody else"
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -1157,6 +1336,91 @@ max_daily_loss = "500.00"
         assert!(err.is_err());
         let err_unknown = serde_json::from_str::<WorkspaceConfig>(r#"{"unknown_key":123}"#);
         assert!(err_unknown.is_err());
+    }
+
+    #[test]
+    fn an_account_has_the_common_settings_and_its_own_over_them() {
+        let text = r#"
+            [paper]
+            cash = { INR = "500000", USD = "10000" }
+            [risk]
+            max_daily_loss = "900"
+            max_drawdown_pct = "15"
+            [accounts.trend]
+            cash = { INR = "200000" }
+            [accounts.trend.risk]
+            max_daily_loss = "300"
+            max_drawdown_pct = "8"
+            [accounts.value]
+        "#;
+        let cfg = WorkspaceConfig::load_from_str(text).unwrap();
+        let usual = cfg.clone().in_account(None);
+        assert_eq!(usual, cfg);
+        assert_eq!(cfg.clone().in_account(Some("other")), cfg);
+        assert_eq!(cfg.risk.max_daily_loss, dec!(900));
+        let trend = cfg.clone().in_account(Some("trend"));
+        assert_eq!(trend.risk.max_daily_loss, dec!(300));
+        assert_eq!(
+            trend.risk.max_order_notional,
+            WorkspaceConfig::default().risk.max_order_notional
+        );
+        assert_eq!(trend.starting_cash.of(Currency::INR).amount, dec!(200000));
+        assert_eq!(trend.starting_cash.of(Currency::USD).amount, dec!(10000));
+        assert_eq!(
+            cfg.starting_cash_of(Some("trend")).of(Currency::INR).amount,
+            dec!(200000)
+        );
+        let value = cfg.clone().in_account(Some("value"));
+        assert_eq!(value.risk, cfg.risk);
+        let losses = [&cfg, &trend, &value].map(|cfg| cfg.max_drawdown_pct);
+        assert_eq!(losses, [Some(dec!(15)), Some(dec!(8)), Some(dec!(15))]);
+        let wrong = "[accounts.trend.risk]\nmax_drawdown_pct = \"100\"";
+        assert!(WorkspaceConfig::load_from_str(wrong).is_err());
+        assert_eq!(value.starting_cash.of(Currency::INR).amount, dec!(500000));
+    }
+
+    #[test]
+    fn the_common_kill_switch_stops_every_account_and_its_own_only_one() {
+        let armed = |common: bool, own: bool| {
+            let text = format!(
+                "[risk]\nkill_switch_armed = {common}\n[accounts.a.risk]\nkill_switch_armed = {own}\n[accounts.b]\n"
+            );
+            let cfg = WorkspaceConfig::load_from_str(&text).unwrap();
+            [None, Some("a"), Some("b")]
+                .map(|name| cfg.clone().in_account(name).risk.kill_switch_armed)
+        };
+        assert_eq!(armed(false, false), [false; 3]);
+        assert_eq!(armed(false, true), [false, true, false]);
+        assert_eq!(armed(true, false), [true; 3]);
+    }
+
+    #[test]
+    fn wrong_settings_of_an_account_are_refused_by_name() {
+        for (text, why) in [
+            ("[accounts.Trend]", "Trend"),
+            (
+                "[accounts.usual]\ncash = { INR = \"1\" }",
+                "[risk] and [paper]",
+            ),
+            (
+                "[accounts.a]\ncash = { INR = \"0\" }",
+                "accounts.a.cash.INR",
+            ),
+            (
+                "[accounts.a.risk]\nmax_daily_loss = \"x\"",
+                "accounts.a.risk.max_daily_loss",
+            ),
+            (
+                "[accounts.a.risk]\nmax_position_weight_pct = \"-1\"",
+                "risk",
+            ),
+            ("[accounts.a]\nmoney = 1", "money"),
+        ] {
+            let err = WorkspaceConfig::load_from_str(text)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(why), "{text}: {err}");
+        }
     }
 
     #[test]

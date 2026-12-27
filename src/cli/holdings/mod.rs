@@ -10,7 +10,9 @@ mod table;
 pub(super) mod trades;
 mod zerodha;
 
-pub(super) use splits::{imported, imported_so_far};
+#[cfg(test)]
+pub(super) use splits::ImportDay;
+pub(super) use splits::{Shown, imported, imported_for_ai, imported_so_far};
 
 use super::config::{ConfigLot, WorkspaceConfig};
 use super::error::bail_invalid;
@@ -146,7 +148,7 @@ struct Snapshot {
 pub(super) fn folder() -> Result<PathBuf> {
     // A test must never see the holdings of the person who runs it.
     #[cfg(test)]
-    return Ok(super::paper::db_path().with_file_name("holdings"));
+    return Ok(super::account::shared("holdings"));
     #[cfg(not(test))]
     stockwise_types::folders::settings_dir()
         .map(|dir| dir.join("holdings"))

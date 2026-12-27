@@ -18,10 +18,11 @@ use stockwise_engine::benchmark::{
     total_return_index,
 };
 use stockwise_engine::{
-    Breakdown, CpcvReport, CpcvTrial, FillModel, FillTiming, MonteCarloSummary, ReplayConfig,
-    ReplayResult, StrategyKind, TestCommand, TestedBefore, TomlStrategySpec, WalkForwardReport,
+    Breakdown, CpcvReport, CpcvTrial, FillModel, FillTiming, LockedOrder, LossLimitEffect,
+    MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind, TestCommand, TestedBefore,
+    TomlStrategySpec, VolumeEffects, WalkForwardReport, price_limit,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, StartingCash};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Side, StartingCash};
 use stockwise_vault::Vault;
 use stockwise_venues::history::{day_of, session_date, unofficial_text};
 use stockwise_venues::{Instead, MarketFeed, TimeFrame, quote_currency_known, route_venue};
@@ -109,6 +110,9 @@ pub struct BacktestOutput {
     pub tested_before: Option<TestedBefore>,
     /// Months, shares and falls.
     pub breakdown: Breakdown,
+    /// What `max_drawdown_pct` did. `None` without such a limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss_limit: Option<LossLimitEffect>,
     #[serde(flatten)]
     pub assessment: Assessment,
 }
@@ -310,6 +314,8 @@ impl Run {
             references: self.spec.references.clone(),
             may_sell_short: self.spec.may_sell_short,
             bars: self.spec.bars,
+            // It can be from the settings file.
+            max_drawdown_pct: self.spec.max_drawdown_pct.clone(),
             ..spec.with_symbols(&self.ids)
         })
     }
@@ -369,6 +375,7 @@ fn spec_toml(spec: &TomlStrategySpec) -> String {
         ("order_qty", &spec.order_qty),
         ("size", &spec.size),
         ("risk_per_trade", &spec.risk_per_trade),
+        ("max_drawdown_pct", &spec.max_drawdown_pct),
     ] {
         if let Some(value) = value {
             out.push_str(&format!("{key} = {}\n", text(value)));
@@ -546,7 +553,7 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-pub(super) const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct,strategies_compared,highest_sharpe_dsr,source,last_bar,settings_tested_before,all_tries_dsr";
+pub(super) const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct,strategies_compared,highest_sharpe_dsr,source,last_bar,settings_tested_before,all_tries_dsr,max_drawdown_limit_pct,limit_reached_on,return_without_limit_pct";
 
 /// One summary row, then one row per cross-validated parameter set.
 fn csv(report: &BacktestOutput) -> String {
@@ -583,6 +590,7 @@ pub(super) fn csv_row(
     let mc = report.monte_carlo.as_ref();
     let bought = a.buy_and_hold.symbol.split(',').count() > a.buy_and_hold.not_bought.len();
     let held = bought.then_some(&a.buy_and_hold);
+    let limit = report.loss_limit.as_ref();
     let cells = [
         csv_escape(&report.symbol),
         csv_escape(&r.strategy),
@@ -641,7 +649,7 @@ pub(super) fn csv_row(
         r.fill_model.name().to_string(),
         match r.fill_model {
             FillModel::Fixed => String::new(),
-            FillModel::SquareRoot { max_volume_pct } => max_volume_pct.to_string(),
+            FillModel::SquareRoot { max_volume_pct, .. } => max_volume_pct.to_string(),
         },
         r.volume.cut.len().to_string(),
         r.volume
@@ -654,6 +662,11 @@ pub(super) fn csv_row(
         report.last_bar.clone(),
         before.map(|b| b.settings.to_string()).unwrap_or_default(),
         ratio(before.and_then(|b| b.deflated_sharpe)),
+        limit
+            .map(|l| l.max_drawdown_pct.to_string())
+            .unwrap_or_default(),
+        limit.and_then(|l| l.reached_on.clone()).unwrap_or_default(),
+        ratio(limit.map(|l| l.without_limit.total_return_pct)),
     ];
     cells.join(",")
 }
@@ -670,7 +683,7 @@ pub(super) fn trial_csv_row(symbol: &str, strategy: &str, trial: &CpcvTrial) -> 
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(27),
+        ",".repeat(30),
     )
 }
 
@@ -764,7 +777,7 @@ pub(super) fn slippage_text(output: &BacktestOutput, run: &Run) -> String {
     let least = run.config.cost_model.slippage_bps / rust_decimal::Decimal::ONE_HUNDRED;
     match output.result.fill_model {
         FillModel::Fixed => format!("fixed: {least}% for any size; every order fills whole"),
-        FillModel::SquareRoot { max_volume_pct } => format!(
+        FillModel::SquareRoot { max_volume_pct, .. } => format!(
             "square-root: {least}% and more for larger orders, which get at most {}% of a bar's volume",
             max_volume_pct.normalize()
         ),
@@ -775,7 +788,7 @@ pub(super) fn slippage_text(output: &BacktestOutput, run: &Run) -> String {
 pub(super) fn volume_notes(output: &BacktestOutput, run: &Run) -> Vec<String> {
     let r = &output.result;
     let mut out = Vec::new();
-    if let (FillModel::SquareRoot { max_volume_pct }, Some(unfilled)) =
+    if let (FillModel::SquareRoot { max_volume_pct, .. }, Some(unfilled)) =
         (r.fill_model, r.volume.unfilled_pct())
     {
         let rest = match unfilled {
@@ -805,6 +818,28 @@ pub(super) fn volume_notes(output: &BacktestOutput, run: &Run) -> Vec<String> {
             r.volume.held_up
         ));
     }
+    out.extend(locked_text(&r.volume));
+    if matches!(
+        r.fill_model,
+        FillModel::SquareRoot {
+            price_limits: true,
+            ..
+        }
+    ) && run.frame.name() != "1d"
+        && run.ids.iter().any(price_limit::has_limits)
+    {
+        out.push(
+            "Whether an Indian share was locked at its price limit is only known on daily bars."
+                .into(),
+        );
+    }
+    if r.volume.unsure_limits > 0 {
+        out.push(format!(
+            "{} fill(s) were on a day on which the Indian share had one price only, after a holiday or a missing day. \
+             It may have been locked at its price limit, and then nobody could have traded.",
+            r.volume.unsure_limits
+        ));
+    }
     if r.volume.estimated > 0 {
         out.push(format!(
             "{} fill(s) were on bars without a volume, so the usual volume was taken.",
@@ -819,6 +854,40 @@ pub(super) fn volume_notes(output: &BacktestOutput, run: &Run) -> Vec<String> {
         ));
     }
     out
+}
+
+/// Which orders met a day on which an Indian share was locked at its price limit.
+fn locked_text(volume: &VolumeEffects) -> Option<String> {
+    const SHOWN: usize = 5;
+    let locked = &volume.locked;
+    if locked.is_empty() {
+        return None;
+    }
+    let one = |order: &LockedOrder| {
+        let (what, limit) = match order.side {
+            Side::Buy => ("buy", "upper"),
+            Side::Sell => ("sale", "lower"),
+        };
+        let days = match order.days {
+            1 => String::new(),
+            n => format!(", {n} days"),
+        };
+        format!(
+            "{what} of {} on {} ({limit} limit{days})",
+            short(&order.instrument.to_string()),
+            session_date(&order.instrument, order.since_ns)
+        )
+    };
+    let mut names: Vec<_> = locked.iter().take(SHOWN).map(one).collect();
+    if locked.len() > SHOWN {
+        names.push(format!("and {} more", locked.len() - SHOWN));
+    }
+    Some(format!(
+        "{} order(s) met a day on which the share was locked at its price limit, so nobody took the other side: {}. A \
+         buy ends then, and a sale goes on.",
+        locked.len(),
+        names.join(", ")
+    ))
 }
 
 /// What the borrowed shares of a strategy that sells short cost.
@@ -836,6 +905,20 @@ pub(super) fn short_text(output: &BacktestOutput) -> Option<String> {
         n => text.push_str(&format!("; {n} position(s) had to be closed")),
     }
     Some(text)
+}
+
+/// What `max_drawdown_pct` did, and the result without it.
+pub(super) fn loss_limit_text(limit: &LossLimitEffect) -> String {
+    let pct = limit.max_drawdown_pct;
+    let without = &limit.without_limit;
+    match (&limit.reached_on, &limit.best_day, limit.lost_pct) {
+        (Some(on), Some(best), Some(lost)) => format!(
+            "reached on {on}: {lost}% below the best day, {best}, with `max_drawdown_pct` at {pct}. Nothing was bought \
+             after that. Without the limit the return is {:.2}% and the largest drawdown {:.2}%. {}",
+            without.total_return_pct, without.max_drawdown_pct, limit.note
+        ),
+        _ => format!("`max_drawdown_pct` is {pct} and was not reached, so it changed nothing."),
+    }
 }
 
 /// Closed trades and what is still held.
@@ -962,6 +1045,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
                 &format!("{} because {}. {hint}", refused.count, refused.reason),
             ));
         }
+    }
+    if let Some(limit) = &report.loss_limit {
+        out.push_str(&row("Loss limit", &loss_limit_text(limit)));
     }
     if !r.open_orders.is_empty() {
         out.push_str(&row(
@@ -1091,6 +1177,9 @@ pub(super) fn cpcv_text(c: &CpcvReport) -> String {
             "    {:<38} {:>8.2}% {:>8.2} {:>6}\n",
             t.params, t.total_return_pct, t.sharpe, t.fills
         ));
+    }
+    if let Some(note) = &c.note {
+        out.push_str(&format!("    Note: {note}\n"));
     }
     out.push_str(
             "    * Leaves out days on which some settings were still getting ready, so it can differ from the Sharpe above\n",

@@ -12,6 +12,7 @@ full reference.
 | `-w, --watch <LIST>` | Comma-separated symbols, such as `-w AAPL,BTC-USD` |
 | `--config <FILE>` | Use this [`stockwise.toml`](#configuration) |
 | `--data-dir <FOLDER>` | Save everything in [this folder](#one-folder-for-everything) |
+| `--account <NAME>` | Use this [paper account](paper.md#an-account-for-each-strategy) instead of the usual one, in commands that use one |
 | `--json` | JSON output |
 | `--csv` | CSV output (not together with `--json`) |
 | `--output-version <N>` | For scripts, with `--json` or `--csv`: fail unless the output has [version](stability.md#version-numbers) `N`, today `1` |
@@ -244,6 +245,7 @@ notify = ["desktop", "slack"]
 
 - a paper order filled, partly filled, refused or cancelled
 - an order blocked by a risk limit, and the daily loss limit reached
+- a strategy that `run` paused, because it [lost too much](paper.md#stop-after-a-long-loss) since its best day
 - the kill switch turned on, while `run` or the desk is open
 - a start of `run --once` that failed, or that came too late for a day (a missed day is not told to
   PagerDuty)
@@ -357,7 +359,9 @@ gets a verdict: ahead of the index, behind it, or too early to tell. The rules a
 - **When prices cannot be loaded** for your shares or for the strategies, the other side is still reported.
 - **A month is over** once its last day has ended in UTC, so that the market in New York has closed too.
 - `--json` prints the same, and saves and opens nothing.
-- It only reads the paper account and your imported trades.
+- **With [several paper accounts](paper.md#an-account-for-each-strategy)** each strategy is reported for each account, and they are never
+  added together. `--account <NAME>` leaves out the others and saves a page of its own, such as `2026-11-trend.html`.
+- It only reads the paper accounts and your imported trades.
 
 ## statusbar
 
@@ -521,6 +525,7 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--fill` | `next-open` (default) or `close` |
 | `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
 | `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
+| `--price-limits` | `on` (default): no fill for a buy at the upper [price limit of an Indian share](methodology.md#indian-shares-at-their-price-limit) or a sale at the lower one. `off`: they fill |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
 | `--source` | `nse` or `bse`: the exchange's own files, without dividends |
 | `--own-prices` | Prices you loaded with `vault import`, without dividends. Downloaded ones are not used |
@@ -803,6 +808,9 @@ strategies with each other, give them all to [`backtest`](backtesting.md#compare
 
 `--json` prints everything. `--csv` has one row per trade that only one of them made.
 
+When the strategy ran in [several paper accounts](paper.md#an-account-for-each-strategy), name one with `--account`. Their results are
+never joined.
+
 ## order
 
 Paper orders on your computer, `order check` for an order from Kite CLI, and `order confirm` for your
@@ -810,14 +818,16 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 
 | Command | Options |
 |---|---|
-| `stockwise order buy <SYMBOL> <QTY>` | `--limit <PRICE>`, `--dry-run`, `--intraday` (NSE/BSE) |
+| `stockwise order buy <SYMBOL> <QTY>` | `--limit <PRICE>`, [`--stop <PRICE>`](paper.md#stop-orders), [`--note <TEXT>`](paper.md#notes-on-orders), `--dry-run`, `--intraday` (NSE/BSE) |
 | `stockwise order sell <SYMBOL> <QTY>` | same as buy |
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
+| `stockwise order note <ORDER_ID> <TEXT>` | Writes a [note](paper.md#notes-on-orders) on an order, or changes it. `""` takes it away |
 | `stockwise order trades` | `--strategy <NAME>`, `--symbols <LIST>`, `--from <DAY>`, `--to <DAY>`. Every paper trade and what it earned. See [Paper trades](paper.md#what-each-trade-earned) |
 | `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
 | `stockwise order rename <OLD> <NEW>` | Moves a share to its new symbol, after you agree. `--yes` does not ask. See [New symbols](paper.md#new-symbols) |
+| `stockwise order account new <NAME>` | Makes a paper account of its own, for `--account`. See [An account for each strategy](paper.md#an-account-for-each-strategy) |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
 | `stockwise order confirm [ID]` | Shows an order that an AI app prepared and sends it to your [Alpaca practice account](brokers.md#your-alpaca-practice-account) after you type a code. Without an ID it lists the waiting ones |
 
@@ -868,7 +878,7 @@ stockwise mcp --read-only
 ```
 
 The MCP server. `--transport` is `stdio` (default) or `http`. With `--read-only` it has no tool that changes the paper
-account or prepares an order. See [MCP and AI hosts](ai.md).
+account or prepares an order. That limits what an app can change, not [what it can see](ai.md#your-real-shares). See [MCP and AI hosts](ai.md).
 
 ## connect
 
@@ -924,7 +934,7 @@ stockwise folder
 ```
 
 Shows where the paper account, saved prices, [saved signals](#saved-signals), imported holdings, settings and cache are, and whether a setting chose the place.
-The settings line has the file in use, or `none`.
+The settings line has the file in use, or `none`. If you made [more paper accounts](paper.md#an-account-for-each-strategy), they are listed too.
 
 ### Copy your data
 
@@ -946,7 +956,7 @@ stockwise folder
 ```
 
 - **What goes there:** `paper.db`, `signals.db` (saved signals), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
-  shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `cache/`, and everything else that StockWise
+  shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `best-days.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
 - **It needs a full path.** An empty value, a path such as `data` or `~/data` in quotes, or a folder that cannot
@@ -1007,9 +1017,15 @@ max_order_notional = "100000"
 max_position_weight_pct = "25"
 max_daily_loss = "5000"
 kill_switch_armed = false
+# max_drawdown_pct = "15"     # pause a strategy that lost this much since its best day
 
 [paper]                       # what a new paper account and a backtest begin with; else 100000
 cash = { INR = "500000", USD = "10000" }
+
+# [accounts.trend]            # only for the paper account `trend`; the rest is as above
+# cash = { INR = "200000" }
+# [accounts.trend.risk]
+# max_daily_loss = "2000"
 
 # [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
 # url = "http://127.0.0.1:5000"
@@ -1017,6 +1033,10 @@ cash = { INR = "500000", USD = "10000" }
 
 [practice_orders]             # off unless you add it
 alpaca = true                 # AI apps may prepare orders for your Alpaca practice account
+
+[ai_apps]                     # off unless you add it; counts only in the config.toml of your settings folder
+real_holdings = false         # true: your AI app, and the company behind it, see your real holdings, your dated
+                              # trades and what your shares earned, also with --read-only
 ```
 
 Write money and quantities as strings or whole numbers, not decimals such as `1.5`.

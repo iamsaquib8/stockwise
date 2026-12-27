@@ -50,6 +50,7 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `wait_after_exit` | all but baskets | After a sale, ignore the buy signals of this many bars, such as `5` |
 | `max_positions`, `rank_by` | all but baskets | Hold [at most so many shares](#how-many-shares-at-once) at once, such as `8` |
 | `side`, `borrow_rate` | all but baskets | `side = "short"` [sells short](#selling-short), at this cost for a year |
+| `max_drawdown_pct` | all | Buy no more once the strategy's money is this many percent [below its best day](#a-limit-on-losses) |
 
 With both stops, the tighter one wins. `exit_after_bars` counts the finished bars of that symbol, from the
 one the shares were bought on, and sells at the next open. Whichever exit comes first sells everything. If
@@ -291,6 +292,30 @@ equal-weight basket needs at least four symbols. Put a long list in a text file 
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.
 
+### A limit on losses
+
+`max_drawdown_pct = "15"` in a strategy file, or under `[risk]` in the settings for all strategies, stops a strategy
+that has lost too much: once its money is 15% below its highest value at a close, **it buys no more**. If both
+are set, the smaller number counts. `max_daily_loss` looks at one day only, so a small loss every day never reaches
+it.
+
+- **Open positions count at their price**, not only closed trades.
+- **Sales go on**, also stops and other exits. Purchases that were decided on at that close are cancelled.
+- **A basket does not rebalance any more** and keeps its shares.
+- **A strategy that [sells short](#selling-short)** opens no more short positions and still buys back.
+- **It stays stopped** for the rest of the test. `run` does the same until you [let it go
+  on](paper.md#stop-after-a-long-loss).
+
+The report names the day, and shows the return without the limit beside it. Look at both. A limit that helped in the
+past was not chosen for the future, so do not pick the number that fits best. After a fall, a stopped
+strategy also misses a recovery.
+
+It measures the whole money of the test, not only the part that is invested: a strategy that buys for 10% of the
+account cannot lose 15% of it.
+
+`signal check` does not use the limit and says so: it answers what the rule says today. `--cpcv` compares the parameter
+sets without it, because one that stops early trades in no later period.
+
 ### Bar sizes
 
 ```bash
@@ -353,11 +378,16 @@ stockwise backtest sma-cross --symbols AAPL --size 25% --slippage fixed
 - **A basket** tries the rest of a buy again the next day. It spends the money from a long sell as it
   comes. A new rebalance replaces a sell that has not finished, or not even begun, with one for the
   quantity that is right by then.
+- **An Indian share that is locked at its price limit** fills no buy at the upper limit and no sale at the lower one. The
+  buy ends and the sale goes on, as above, also that of a stop loss or a target. With `max_positions`, a share that
+  cannot be sold keeps its place. The report names these orders. StockWise finds such days [from the daily
+  prices alone](methodology.md#indian-shares-at-their-price-limit), so it misses some. `--price-limits off` fills
+  the orders, as older versions did.
 - **Statistics** count all parts of an order as one trade. Each part pays its own charges. With minute bars
   that is too much, because a broker charges some of them once a day.
 
 `Slippage` in the report names the model. `Volume` says how many orders wanted more than they got, how much
-of that was cancelled or is still open, and which symbols have no known volume. A basket orders the rest
+of that was cancelled or is still open, which orders met a price limit, and which symbols have no known volume. A basket orders the rest
 again, so there the same shares can count more than once. `volume` in the JSON lists the orders.
 
 ## The report
@@ -446,7 +476,7 @@ you tested before on the same symbols and an overlapping period. It also gives t
 these tries. `stockwise tested` [shows the list](commands.md#tested).
 
 - **The same settings again count once.** Other rules, another size or another bar size make another try. Other
-  costs, dividends or a new name do not.
+  costs, another volume limit, `--price-limits`, dividends or a new name do not.
 - **The symbols have to be the same ones.** A test on `AAPL` does not count for one on `AAPL,MSFT`.
 - **A test with [prices of Massive](data.md#a-second-source-for-daily-us-prices)** is in the list without its results, because nothing with these prices is
   kept outside their own folder. It still counts as a try, but not for how much the results of the tries differ.

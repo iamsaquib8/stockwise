@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stockwise_bus::hours::session_day;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
+use stockwise_engine::fill::{order_type_of, stop_mistake};
 use stockwise_engine::{
     CostModel, EngineError, OpenOrder, OrderSize, PaperBackplane, SplitCheck, price_jumped,
 };
@@ -875,6 +876,8 @@ pub async fn run_desk(
                     side,
                     qty,
                     limit,
+                    stop,
+                    note,
                 }) => {
                     let unread = limit.is_none().then(|| sizes.refuses(&state, &symbol));
                     let refused = waiting_orders.refuses(&state, &paper, &symbol);
@@ -885,7 +888,14 @@ pub async fn run_desk(
                     }
                     order_seq = order_seq.saturating_add(1);
                     submit_with_live_limits(
-                        &mut state, &mut paper, &mut risk, symbol, side, qty, limit, order_seq,
+                        &mut state,
+                        &mut paper,
+                        &mut risk,
+                        symbol,
+                        side,
+                        qty,
+                        TicketTerms { limit, stop, note },
+                        order_seq,
                     );
                 }
                 Some(DeskCommand::RefreshNow) => {
@@ -949,7 +959,7 @@ fn sync_paper_state(state: &mut DeskState, paper: &mut PaperBackplane) -> Result
     Ok(())
 }
 
-/// [`handle_submit_order`] within the limits as they are now.
+/// [`submit_order`] within the limits as they are now.
 #[allow(clippy::too_many_arguments)]
 fn submit_with_live_limits(
     state: &mut DeskState,
@@ -958,12 +968,12 @@ fn submit_with_live_limits(
     symbol: String,
     side: Side,
     qty: rust_decimal::Decimal,
-    limit: Option<rust_decimal::Decimal>,
+    terms: TicketTerms,
     order_seq: u64,
 ) {
     read_limits(state, risk);
     let limits = with_key(state, risk.gate());
-    handle_submit_order(state, paper, &limits, symbol, side, qty, limit, order_seq);
+    submit_order(state, paper, &limits, symbol, side, qty, terms, order_seq);
     if let Some(why) = risk.unknown().filter(|_| !state.kill_switch_armed)
         && state.status_line.starts_with(REJECTED)
     {
@@ -972,9 +982,7 @@ fn submit_with_live_limits(
     }
 }
 
-const REJECTED: &str = "ORDER REJECTED: ";
-
-/// Send the order of a filled-in ticket to the paper account.
+/// Send an order without a stop and a note to the paper account, as the ticket of the desk does.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_submit_order(
     state: &mut DeskState,
@@ -986,6 +994,44 @@ pub fn handle_submit_order(
     limit: Option<rust_decimal::Decimal>,
     order_seq: u64,
 ) {
+    let terms = TicketTerms {
+        limit,
+        ..TicketTerms::default()
+    };
+    submit_order(
+        state,
+        paper,
+        risk_limits,
+        symbol,
+        side,
+        qty,
+        terms,
+        order_seq,
+    );
+}
+
+/// What a ticket says besides the share, the side and the quantity.
+#[derive(Debug, Default)]
+struct TicketTerms {
+    limit: Option<rust_decimal::Decimal>,
+    stop: Option<rust_decimal::Decimal>,
+    note: Option<String>,
+}
+
+const REJECTED: &str = "ORDER REJECTED: ";
+
+/// Send the order of a filled-in ticket to the paper account.
+#[allow(clippy::too_many_arguments)]
+fn submit_order(
+    state: &mut DeskState,
+    paper: &mut PaperBackplane,
+    risk_limits: &RiskLimits,
+    symbol: String,
+    side: Side,
+    qty: rust_decimal::Decimal,
+    TicketTerms { limit, stop, note }: TicketTerms,
+    order_seq: u64,
+) {
     let inst: InstrumentId = match symbol.parse() {
         Ok(id) => state.identified(id),
         Err(e) => {
@@ -993,16 +1039,20 @@ pub fn handle_submit_order(
             return;
         }
     };
-    let limit_px = match limit {
-        Some(raw) => match Price::try_new(raw) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                set_ticket_error(state, format!("Invalid limit price: {e}"));
-                return;
-            }
-        },
-        None => None,
+    let read = |what: &str, raw: Option<rust_decimal::Decimal>| {
+        raw.map(Price::try_new)
+            .transpose()
+            .map_err(|e| format!("Invalid {what} price: {e}"))
     };
+    let prices = read("limit", limit).and_then(|limit| Ok((limit, read("stop", stop)?)));
+    let (limit_px, stop_px) = match prices {
+        Ok(prices) => prices,
+        Err(e) => {
+            set_ticket_error(state, e);
+            return;
+        }
+    };
+    let order_type = order_type_of(limit_px, stop_px);
 
     let quantity = Qty::new(qty);
     let held = paper.positions().map_err(|e| e.to_string());
@@ -1029,6 +1079,12 @@ pub fn handle_submit_order(
         }
     };
 
+    if let Some(why) = stop_mistake(order_type, side, reference_price) {
+        state.status_line.clone_from(&why);
+        set_ticket_error(state, why);
+        return;
+    }
+
     // An order that is refused for its currency must not leave cash in it behind.
     let seeded = paper.currency_conflict(&inst).and_then(|why| match why {
         Some(_) => Ok(false),
@@ -1048,9 +1104,9 @@ pub fn handle_submit_order(
 
     let ts_ns = WallClock::new().now_ns();
     let client_order_id = format!("tui-{ts_ns}-{order_seq}");
-    let (order_type, tif) = match limit_px {
-        Some(price) => (OrderType::Limit { price }, TimeInForce::Gtc),
-        None => (OrderType::Market, TimeInForce::Ioc),
+    let tif = match order_type {
+        OrderType::Market => TimeInForce::Ioc,
+        _ => TimeInForce::Gtc,
     };
     let intent = OrderIntent::Submit {
         client_order_id,
@@ -1080,14 +1136,21 @@ pub fn handle_submit_order(
     if let Some(Err(_)) = size {
         assumed.push_str(" · size not checked, volume not known");
     }
-    match paper.execute_order_with_marks(
+    let answer = paper.execute_order_with_marks(
         &intent,
         reference_price,
         currency,
         &costs,
         risk_limits,
         &marks,
-    ) {
+    );
+    if let (Ok(ExecutionEvent::Filled(_) | ExecutionEvent::Accepted { .. }), Some(note)) =
+        (&answer, note)
+        && let Err(why) = paper.set_note(intent.client_order_id(), &note)
+    {
+        assumed.push_str(&format!(" · note not saved: {why}"));
+    }
+    match answer {
         Ok(ExecutionEvent::Filled(fill)) => {
             state.status_line = format!(
                 "PAPER FILLED: {} {} {} @ {}{assumed}",
@@ -1097,7 +1160,17 @@ pub fn handle_submit_order(
             let _ = sync_paper_state(state, paper);
         }
         Ok(ExecutionEvent::Accepted { venue_order_id, .. }) => {
-            state.status_line = if trades {
+            state.status_line = if let Some(stop) = stop_px {
+                let then = match limit_px {
+                    Some(limit) => {
+                        format!(
+                            "waits for the stop of {stop}, then for {limit} or better, so it may not fill"
+                        )
+                    }
+                    None => format!("trades once the price is at the stop of {stop}"),
+                };
+                format!("WAITING: {venue_order_id} {then}{assumed}")
+            } else if trades {
                 format!(
                     "WAITING: {venue_order_id} is off the price of {reference_price}; it fills once the price reaches it{assumed}"
                 )
@@ -1113,8 +1186,11 @@ pub fn handle_submit_order(
             // Another program can have changed the account, which may be the reason.
             let _ = sync_paper_state(state, paper);
             state.status_line = format!("{REJECTED}{reason}");
-            let split = state.order_ticket.as_ref().is_some_and(|t| t.unread_split);
-            let go_on = if split { ". Enter to go on" } else { "" };
+            let split = state.order_ticket.as_ref().filter(|t| t.unread_split);
+            let go_on = split.map_or(String::new(), |ticket| match ticket.old_prices() {
+                prices if prices.is_empty() => ". Enter to go on".into(),
+                prices => format!(". Check{prices} too. Enter to go on"),
+            });
             set_ticket_error(state, format!("Rejected: {reason}{go_on}"));
         }
         Ok(ExecutionEvent::Cancelled { client_order_id }) => {
@@ -1617,6 +1693,40 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_with_a_limit_is_not_said_to_trade_at_the_stop() {
+        for (limit, said) in [
+            (None, "trades once the price is at the stop of 90"),
+            (
+                Some(dec!(80)),
+                "waits for the stop of 90, then for 80 or better, so it may not fill",
+            ),
+        ] {
+            let (mut state, mut paper) = quoted("NVDA", &["USD"]);
+            let terms = TicketTerms {
+                limit,
+                stop: Some(dec!(90)),
+                note: None,
+            };
+            let nvda = "NVDA".to_string();
+            submit_order(
+                &mut state,
+                &mut paper,
+                &LIMITS,
+                nvda,
+                Side::Sell,
+                dec!(1),
+                terms,
+                1,
+            );
+            let line = &state.status_line;
+            assert!(
+                line.starts_with("WAITING: ") && line.contains(said),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn a_waiting_order_is_quoted_and_fills_on_a_later_price() {
         let (mut state, mut paper) = quoted("NVDA", &["USD"]);
         let (qty, limit) = (dec!(1), Some(dec!(90)));
@@ -2028,7 +2138,8 @@ mod tests {
         command.book_split(&split, state.now_ns).unwrap();
 
         state.open_order_ticket();
-        state.order_ticket.as_mut().unwrap().qty = "10".into();
+        let ticket = state.order_ticket.as_mut().unwrap();
+        (ticket.qty, ticket.limit, ticket.stop) = ("10".into(), "80".into(), "90".into());
         let mut sell = |state: &mut DeskState, qty| {
             let symbol = "AAPL".to_string();
             handle_submit_order(state, &mut paper, &LIMITS, symbol, Side::Sell, qty, None, 1);
@@ -2040,7 +2151,11 @@ mod tests {
             state.status_line
         );
         let error = state.order_ticket.as_ref().unwrap().error.clone();
-        assert!(error.unwrap().contains("you hold 1"));
+        let error = error.unwrap();
+        assert!(error.contains("you hold 1"));
+        // Its prices are for an old share, too.
+        let prices = "Check the limit of 80 and the stop of 90 too. Enter to go on";
+        assert!(error.ends_with(prices), "{error}");
         // Enter once more, before anybody has read that, sends nothing, and neither does what was typed.
         let press = |state: &mut DeskState, code| {
             state.handle_key(ratatui::crossterm::event::KeyEvent::from(code))
@@ -2356,6 +2471,26 @@ mod tests {
     }
 
     #[test]
+    fn the_note_of_the_ticket_is_saved_with_the_order_and_not_with_a_refused_one() {
+        let (mut state, mut paper) = quoted("NVDA", &["USD"]);
+        for (qty, seq) in [(dec!(1), 1), (dec!(1_000_000), 2)] {
+            let terms = TicketTerms {
+                note: Some("breakout".into()),
+                ..TicketTerms::default()
+            };
+            let (symbol, side) = ("NVDA".into(), Side::Buy);
+            submit_order(
+                &mut state, &mut paper, &LIMITS, symbol, side, qty, terms, seq,
+            );
+        }
+        let notes = paper.order_notes().unwrap();
+        let fills = paper.recent_fills(9).unwrap();
+        assert_eq!((fills.len(), notes.len()), (1, 1), "{}", state.status_line);
+        let note = &notes[&fills[0].client_order_id];
+        assert_eq!(note.note.as_deref(), Some("breakout"));
+    }
+
+    #[test]
     fn the_settings_file_and_the_key_both_halt_a_running_desk() {
         use std::sync::Mutex;
         let file = Arc::new(Mutex::new(Ok(LIMITS)));
@@ -2371,7 +2506,7 @@ mod tests {
                 "NVDA".into(),
                 side,
                 qty,
-                None,
+                TicketTerms::default(),
                 1,
             );
             paper.recent_fills(99).unwrap().len() > before
@@ -2572,7 +2707,7 @@ mod tests {
                     "NVDA".into(),
                     Side::Buy,
                     dec!(1),
-                    None,
+                    TicketTerms::default(),
                     1,
                 );
                 let said = &state.status_line;

@@ -67,6 +67,11 @@ pub(super) struct View {
     pub changes: Changes,
     pub attention: Vec<Insight>,
     pub paper: Account,
+    /// The name of the paper account, when there are several, and those of the others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_accounts: Vec<String>,
     pub test: Option<Tested>,
     pub next: Vec<Next>,
     /// What the broker holds, apart from everything else here.
@@ -251,6 +256,8 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         fact,
     });
     View {
+        account: None,
+        other_accounts: Vec::new(),
         state,
         prices_at,
         checked: clock(from.now, from.now),
