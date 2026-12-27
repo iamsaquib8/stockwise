@@ -359,7 +359,7 @@ pub(super) async fn check(
                 spec,
                 &share.id,
                 share.bars,
-                from_ns,
+                prices::start_of_day(&share.id, from_ns),
                 share.dividends,
                 index,
                 charges,

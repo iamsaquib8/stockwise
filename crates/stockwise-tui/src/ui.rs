@@ -59,7 +59,8 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
     draw_footer(frame, chunks[3]);
 
     if let Some(ticket) = &state.order_ticket {
-        draw_order_ticket_modal(frame, area, ticket, state.halted_by().is_some());
+        let size = state.size_line();
+        draw_order_ticket_modal(frame, area, ticket, size, state.halted_by().is_some());
     }
 }
 
@@ -141,7 +142,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 
     let muted = Style::default().fg(TEXT_MUTED);
     let account = Span::styled(
-        format!(" {}", state.account().label()),
+        format!(" {}", state.holder()),
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     );
     let group = Span::styled(
@@ -279,6 +280,9 @@ fn total_lines(state: &DeskState, width: u16) -> Vec<Line<'static>> {
                     ],
                 ),
             ];
+            if state.at_broker() {
+                parts.pop();
+            }
             if let Some(source) = source {
                 parts.push((1, vec![Span::styled(format!("  ({source})"), muted)]));
             }
@@ -1280,6 +1284,7 @@ fn draw_order_ticket_modal(
     frame: &mut Frame<'_>,
     area: Rect,
     ticket: &OrderTicket,
+    size: Option<String>,
     kill_switch_armed: bool,
 ) {
     let w = 54_u16
@@ -1364,6 +1369,11 @@ fn draw_order_ticket_modal(
         lines.push(Line::from(Span::styled(
             format!("  {}", truncate(status, w.saturating_sub(4) as usize)),
             Style::default().fg(WARN),
+        )));
+    } else if let Some(size) = size {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", truncate(&size, w.saturating_sub(4) as usize)),
+            Style::default().fg(TEXT_MUTED),
         )));
     } else {
         lines.push(Line::from(""));

@@ -1,7 +1,7 @@
 //! SQLite WAL catalog indexing instruments and `.swv` segment metadata.
 
 use crate::{SegmentKind, VaultError};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -143,7 +143,8 @@ impl Catalog {
     }
 
     fn init(mut conn: Connection, vault_root: Option<&Path>) -> Result<Self, VaultError> {
-        conn.execute_batch(SCHEMA_SQL)
+        let busy = |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+        private_fs::set_up_sqlite(busy, || conn.execute_batch(SCHEMA_SQL))
             .map_err(|err| sqlite_err("initialize catalog schema".to_string(), err))?;
         Self::migrate_segment_scales(&mut conn, vault_root)?;
         Ok(Self {
@@ -830,7 +831,6 @@ struct RawSegmentRow {
     updated_at_ns: i64,
 }
 
-/// Name of a series' dividends in the `coverage` table.
 fn delete_series(
     conn: &Connection,
     instrument: &InstrumentId,
@@ -852,6 +852,7 @@ fn delete_series(
     Ok(())
 }
 
+/// Name of a series' dividends in the `coverage` table.
 fn dividend_kind(kind: SegmentKind) -> String {
     format!("{}:dividends", kind.as_str())
 }
@@ -1319,6 +1320,27 @@ mod tests {
         assert_eq!((rows[2].price_scale, rows[2].qty_scale), (5, 6));
         assert_eq!((rows[3].price_scale, rows[3].qty_scale), (5, 6));
         drop(cat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn programs_that_create_the_same_catalog_wait_for_each_other() {
+        let name = format!("stockwise-vault-first-open-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        for round in 0..5 {
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("catalog.db");
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        start.wait();
+                        let opened = Catalog::open(&path);
+                        assert!(opened.is_ok(), "round {round}: {opened:?}");
+                    });
+                }
+            });
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

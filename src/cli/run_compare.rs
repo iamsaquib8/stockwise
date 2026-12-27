@@ -858,8 +858,12 @@ impl Pair<'_> {
             return match self.noted.ended.get(&asked.id) {
                 Some(Some(reason)) => Some(format!("the backtest refused it: {reason}")),
                 _ if cut.iter().any(|c| c.client_order_id == asked.id) => Some(
-                    "too little was traded for the volume limit of a backtest, which `run` does not have"
-                        .into(),
+                    if started_by(self.starts, &d.id).is_some_and(|p| p.settings.by_volume) {
+                        "too little was traded for the volume limit of the backtest".into()
+                    } else {
+                        "too little was traded for the volume limit of a backtest, which `run` did not have then"
+                            .into()
+                    },
                 ),
                 _ => None,
             };
@@ -1237,8 +1241,13 @@ impl Test<'_> {
         if !backtest.volume.cut.is_empty() {
             notes.push(format!(
                 "{} order(s) of the backtest got less than they wanted, because it fills only a part of a bar's \
-                 volume. `run` has no such limit.",
-                backtest.volume.cut.len()
+                 volume. `run` {}.",
+                backtest.volume.cut.len(),
+                match self.chosen.starts.iter().filter(|p| p.settings.by_volume).count() {
+                    0 => "had no such limit in the version that ran then",
+                    n if n == self.chosen.starts.len() => "has the same limit",
+                    _ => "has the same limit since an update, and its first starts had none",
+                }
             ));
         }
         let enough = by_run.len().min(by_test.len()) >= ENOUGH_TRADES;
@@ -1264,6 +1273,14 @@ impl Test<'_> {
             too_few_trades: too_few,
         }))
     }
+}
+
+/// The start of `run` that sent the order `id`, which is named after the time it loaded its prices.
+fn started_by<'a>(starts: &'a [Past], id: &str) -> Option<&'a Past> {
+    let (time, _) = id.strip_prefix("run-")?.split_once('-')?;
+    let loaded_ns: i64 = time.parse().ok()?;
+    let before = starts.iter().filter(|p| p.settings.started_ns <= loaded_ns);
+    before.max_by_key(|p| p.settings.started_ns)
 }
 
 /// The orders of `run` in `ids`, with the bars they were decided on.

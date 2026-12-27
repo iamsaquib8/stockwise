@@ -67,14 +67,20 @@ pub(super) fn open_order_lines(orders: &[OpenOrder]) -> Vec<String> {
     orders
         .iter()
         .map(|o| {
+            // How long it lasts says nothing about an order that already has its price.
+            let state = match o.by_volume.and_then(|by| by.priced) {
+                Some((price, _)) => {
+                    format!("has the price {price}, is booked once enough was traded for it")
+                }
+                None => format!("waiting, {:?}", o.tif),
+            };
             format!(
-                "{} {:?} {} {} {} (waiting, {:?})",
+                "{} {:?} {} {} {} ({state})",
                 o.client_order_id,
                 o.side,
                 o.qty.as_decimal(),
                 o.instrument,
                 price_terms(o.order_type),
-                o.tif
             )
         })
         .collect()
@@ -129,6 +135,7 @@ mod tests {
             },
             tif: TimeInForce::Day,
             placed_ns: 0,
+            by_volume: None,
         };
         assert_eq!(
             open_order_lines(&[order]),

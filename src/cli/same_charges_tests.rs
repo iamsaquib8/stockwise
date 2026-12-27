@@ -318,7 +318,11 @@ impl Desk {
     /// `stockwise run`, stopped once while its first order waits for the next session.
     async fn by_run(&self) -> Paid {
         let db = Db::new(&format!("{:?}-same-charges", self.cfg.charges));
-        let days = days();
+        let mut days = days();
+        // Without a volume nothing is added for the size, as with the quotes of the local venue.
+        for day in &mut days {
+            day.volume = Decimal::ZERO;
+        }
         let session = Session1 {
             charges: self.cfg.charges,
             ..Session1::daily(&days)

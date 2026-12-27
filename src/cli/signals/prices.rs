@@ -15,8 +15,10 @@ use stockwise_engine::benchmark::{index_name, is_crypto, market_index};
 use stockwise_engine::{CostModel, DividendSet, lead_bars};
 use stockwise_types::{Bar, InstrumentId, MarketEvent, exchange_suffix};
 use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::history::{Note, Reporter, load_with_lead, saved_dividends, warmup_lead_ns};
-use stockwise_venues::{MarketFeed, VenueError, route_venue};
+use stockwise_venues::history::{
+    Note, Reporter, load_with_lead, range_of, saved_dividends, warmup_lead_ns,
+};
+use stockwise_venues::{MarketFeed, VenueError, route_venue, sources, venue_label};
 
 pub(super) const KIND: SegmentKind = SegmentKind::Bars1d;
 /// When the newest price of a market is older than this many days, none of its shares has an answer.
@@ -84,45 +86,20 @@ impl ForSignal {
 /// Why the prices of `id` could not be downloaded, in a few words. The raw reply of a price source says
 /// nothing to the user.
 pub(super) fn plain_error(id: &InstrumentId, error: &anyhow::Error) -> String {
-    let source = match route_venue(id) {
-        "binance" => "Binance",
-        "coinbase" => "Coinbase",
-        _ => "Yahoo Finance",
-    };
     let Some(error) = venue_error(error) else {
         // A sentence of StockWise itself.
         return format!("{error:#}").replace("AUTO:", "");
     };
-    match error {
-        VenueError::NotFound(_) => format!(
-            "{source} does not know this symbol{}",
-            symbols::not_found_hint(id, error)
-        ),
-        VenueError::Http(raw) => match http_status(raw) {
-            Some(status) => format!("{source} answered with an error (HTTP {status})"),
-            None => format!("the request to {source} failed"),
-        },
-        VenueError::Parse(_) => format!("the answer of {source} could not be read"),
-        VenueError::Timeout(_) => format!("{source} did not answer in time"),
-        VenueError::Disconnected(_) => format!("{source} could not be reached"),
-        VenueError::RateLimited { .. } => {
-            format!("{source} got too many requests; try again later")
-        }
-        VenueError::Rejected { .. } => format!("{source} refused the request"),
-        // Written by StockWise, such as for an unknown exchange prefix.
-        other => other.to_string().replace("AUTO:", ""),
+    let why = sources::plain(venue_label(route_venue(id)), error);
+    if matches!(error, VenueError::NotFound(_)) {
+        return format!("{why}{}", symbols::not_found_hint(id, error));
     }
+    why
 }
 
 /// What a price source answered, if that is why something failed.
 fn venue_error(error: &anyhow::Error) -> Option<&VenueError> {
     error.chain().find_map(|e| e.downcast_ref())
-}
-
-/// The status in `yahoo: HTTP 502 <reply>`.
-fn http_status(raw: &str) -> Option<u16> {
-    let (_, rest) = raw.split_once(": HTTP ")?;
-    rest.split_whitespace().next()?.parse().ok()
 }
 
 /// Whether the session of `bar` is over and its close can be used. Coins have no closing auction.
@@ -196,6 +173,12 @@ pub(super) async fn load(
     Prices { shares, indices }
 }
 
+/// When the day that begins at midnight UTC, `from_ns`, begins for `id`: in summer Sydney opens the evening
+/// before.
+pub(super) fn start_of_day(id: &InstrumentId, from_ns: i64) -> i64 {
+    range_of(id, (Some(from_ns), None)).0.unwrap_or(from_ns)
+}
+
 async fn load_share(
     feed: &dyn MarketFeed,
     vault: &Vault,
@@ -206,7 +189,8 @@ async fn load_share(
 ) -> Result<Loaded, String> {
     bhavcopy::refuse_raw(id).map_err(|e| e.to_string())?;
     let lead_ns = warmup_lead_ns(lead_bars(warmup), KIND);
-    let range = (Some(from_ns), Some(now_ns));
+    let start_ns = start_of_day(id, from_ns);
+    let range = (Some(start_ns), Some(now_ns));
     let mut bars = load_with_lead(feed, vault, id, KIND, range, lead_ns, &report)
         .await
         .map_err(|e| match plain_error(id, &e) {
@@ -219,7 +203,7 @@ async fn load_share(
     }
     // A long list takes minutes, and a session that ends meanwhile would be there for some shares only.
     bars.retain(|bar| is_finished(bar, now_ns));
-    let tested = &bars[bars.partition_point(|bar| bar.open_ts_ns < from_ns)..];
+    let tested = &bars[bars.partition_point(|bar| bar.open_ts_ns < start_ns)..];
     let Some(first) = tested.first() else {
         let from = DateTime::from_timestamp_nanos(from_ns).date_naive();
         return Err(format!("no daily prices since {}", day_text(from)));
@@ -260,7 +244,8 @@ async fn load_indices(
         let key = (symbol, share.dividends.is_total_return());
         let (ids, events) = periods.entry(key).or_default();
         ids.push(share.id.clone());
-        let first = share.bars.iter().find(|bar| bar.open_ts_ns >= from_ns);
+        let start_ns = start_of_day(&share.id, from_ns);
+        let first = share.bars.iter().find(|bar| bar.open_ts_ns >= start_ns);
         let ends = first.into_iter().chain(share.bars.last());
         events.extend(ends.cloned().map(MarketEvent::Bar));
     }
