@@ -506,7 +506,6 @@ impl PriorExtremeState {
 struct OptionalSma {
     period: usize,
     window: VecDeque<Option<f64>>,
-    sum: f64,
     missing: usize,
 }
 
@@ -515,7 +514,6 @@ impl OptionalSma {
         Self {
             period,
             window: VecDeque::with_capacity(period),
-            sum: 0.0,
             missing: 0,
         }
     }
@@ -527,19 +525,17 @@ impl OptionalSma {
         let value = value.filter(|v| v.is_finite());
         if self.window.len() == self.period
             && let Some(oldest) = self.window.pop_front()
+            && oldest.is_none()
         {
-            match oldest {
-                Some(v) => self.sum -= v,
-                None => self.missing -= 1,
-            }
+            self.missing -= 1;
         }
-        match value {
-            Some(v) => self.sum += v,
-            None => self.missing += 1,
+        if value.is_none() {
+            self.missing += 1;
         }
         self.window.push_back(value);
         if self.window.len() == self.period && self.missing == 0 {
-            let avg = self.sum / self.period as f64;
+            let sum: f64 = self.window.iter().flatten().sum();
+            let avg = sum / self.period as f64;
             avg.is_finite().then_some(avg)
         } else {
             None
@@ -895,5 +891,23 @@ mod tests {
         assert_eq!(StochasticState::new(0, 1, 1).update(12.0, 10.0, 11.0), None);
         assert_eq!(StochasticState::new(1, 0, 1).update(12.0, 10.0, 11.0), None);
         assert_eq!(StochasticState::new(1, 1, 0).update(12.0, 10.0, 11.0), None);
+    }
+
+    #[test]
+    fn stochastic_k_is_exact_zero_after_three_low_closes() {
+        let mut state = StochasticState::new(14, 3, 1);
+        for i in 0..50_u32 {
+            let base = 100.0 + f64::from((i * 37 + 13) % 101) / 4.0;
+            state.update(
+                base + 1.25,
+                base - 0.75,
+                base + f64::from((i + 1) % 5) / 4.0 - 0.5,
+            );
+        }
+        let mut last = None;
+        for low in [80.0, 79.0, 78.0] {
+            last = state.update(90.0, low, low);
+        }
+        assert_eq!(last.unwrap().k, 0.0);
     }
 }
