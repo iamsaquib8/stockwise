@@ -806,3 +806,78 @@ fn every_currency_has_its_own_limits_and_one_stop_switch() {
         ["The paper account has no money left in USD."]
     );
 }
+
+/// Symbol and percent, rounded, of every bar.
+fn parts(c: &Changes) -> Vec<(&str, Option<Decimal>)> {
+    let bars = c.groups.iter().flat_map(|g| &g.bars);
+    bars.map(|b| (b.symbol.as_str(), b.pct_of_total.map(|p| round(p, 2))))
+        .collect()
+}
+
+#[test]
+fn each_holding_has_its_part_of_the_total_in_the_main_currency() {
+    let c = changes(&four(), Currency::INR, &dollars(), None);
+    // 125,545.26 + 476,225.82 + 123,500 + 50,660 = 775,931.08 rupees.
+    assert_eq!(
+        parts(&c),
+        [
+            ("NVDA", Some(dec!(16.18))),
+            ("TCS.NS", Some(dec!(6.53))),
+            ("AAPL", Some(dec!(61.37))),
+            ("RELIANCE.NS", Some(dec!(15.92))),
+        ]
+    );
+    assert_eq!(c.percents, "The percents are parts of all your holdings.");
+    // The warning says the same number.
+    let found = attention(&four(), Currency::INR, &dollars(), &[], &[]);
+    assert_eq!(found[0].id, "large AAPL");
+    for (symbol, pct) in parts(&c) {
+        let text = format!("{symbol} {}", share_text(pct.unwrap(), 1));
+        assert!(
+            found[0].detail.contains(&text),
+            "{text}: {}",
+            found[0].detail
+        );
+    }
+}
+
+#[test]
+fn a_holding_that_cannot_be_counted_has_no_part_and_is_named() {
+    // Without a rate for the dollar the others are parts of what is in rupees.
+    let c = changes(&four(), Currency::INR, &[], None);
+    let rupees = [("RELIANCE.NS", dec!(70.91)), ("TCS.NS", dec!(29.09))];
+    for (symbol, pct) in parts(&c) {
+        let want = rupees.iter().find(|(s, _)| *s == symbol).map(|(_, p)| *p);
+        assert_eq!(pct, want, "{symbol}");
+    }
+    assert_eq!(
+        c.percents,
+        "The percents are parts of all your holdings without NVDA and AAPL."
+    );
+
+    let mut facts = four();
+    facts[3].price = Err(Unpriced::NoPrice);
+    let c = changes(&facts, Currency::INR, &dollars(), None);
+    assert!(parts(&c).contains(&("AAPL", None)));
+    assert!(c.percents.ends_with(" without AAPL."), "{}", c.percents);
+}
+
+#[test]
+fn a_short_position_does_not_change_the_parts_of_the_others() {
+    let a = usd("A", dec!(3), dec!(100), dec!(100));
+    let b = usd("B", dec!(1), dec!(100), dec!(100));
+    let short = usd("S", dec!(-2), dec!(100), dec!(100));
+    let c = changes(&[a, b, short], Currency::USD, &[], None);
+    let mut found = parts(&c);
+    found.sort_unstable();
+    let want = [("A", Some(dec!(75))), ("B", Some(dec!(25))), ("S", None)];
+    assert_eq!(found, want);
+    assert_eq!(
+        c.percents,
+        "The percents are parts of all your holdings. A short position is no part of them."
+    );
+    assert_eq!(parts_of_whole(&[None, Some(dec!(-1))]), [None, None]);
+    // Too much to add up is no percent and no crash.
+    let huge = Some(Decimal::MAX);
+    assert_eq!(parts_of_whole(&[huge, huge]), [None, None]);
+}
