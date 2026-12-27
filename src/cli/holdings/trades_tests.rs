@@ -166,6 +166,7 @@ fn every_difference_from_the_holdings_is_named() {
         trade("2026-01-05", Side::Buy, dec!(5), "GONE.NS"),
         trade("2026-01-05", Side::Buy, dec!(5), "UNSURE.NS"),
         trade("2026-04-01", Side::Buy, dec!(9), "SAME.NS"),
+        trade("2026-01-05", Side::Buy, dec!(30), "TWICE.NS"),
     ];
     let mut splits: Splits = trades
         .iter()
@@ -179,6 +180,9 @@ fn every_difference_from_the_holdings_is_named() {
         ("LESS.NS", dec!(4)),
         ("UNSURE.NS", dec!(5)),
         ("IPO.NS", dec!(3)),
+        // Two rows of one symbol, as after a rename.
+        ("TWICE.NS", dec!(10)),
+        ("TWICE.NS", dec!(20)),
     ]);
     let found = compare(&trades, &splits, &holdings, on("2026-12-26"));
     let found: Vec<_> = found

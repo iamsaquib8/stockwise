@@ -19,6 +19,7 @@ pub mod live;
 pub mod money_weighted;
 pub mod paper;
 mod paper_copy;
+mod paper_rename;
 mod paper_splits;
 pub mod paper_trades;
 mod paper_units;
