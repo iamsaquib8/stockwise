@@ -82,7 +82,8 @@ among other things they say this:
 - **Do not train AI models with them.**
 
 For the same reason a signal that Massive's prices gave is not saved in your [signal log](commands.md#saved-signals), and
-such a backtest is not kept for the dashboard. The output says so.
+such a backtest is not kept for the dashboard, also when only its rules look at a symbol with these prices. The [list of
+your backtests](commands.md#tested) has it without its results. The output says so.
 
 ## The vault
 

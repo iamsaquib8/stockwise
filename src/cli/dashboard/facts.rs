@@ -5,7 +5,7 @@ use crate::cli::broker::Held;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::exchange_time::local_date;
 use crate::cli::portfolio::{self, MAX_SILENCE_SECS};
-use crate::cli::report::{shell_quote, short};
+use crate::cli::report::short;
 use crate::cli::statusbar::{Row, change_pct, source_notes};
 use chrono::{DateTime, Local, NaiveDate};
 use rust_decimal::Decimal;
@@ -16,6 +16,7 @@ use stockwise_engine::insights::{
     self, Changes, Day, HoldingFact, IndexMove, Insight, PriceFact, Rate, RateGap, TestFact,
     Trouble, Unpriced, Verdict, movement,
 };
+use stockwise_engine::shell_quote;
 use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Position, Price, fmt_age};
 
 const NS_PER_SEC: i64 = 1_000_000_000;

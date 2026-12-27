@@ -18,6 +18,7 @@ in any release, and the changelog will say so.
 | `.swv` files and their index `catalog.db` (vault) | A newer StockWise reads files written since 1.0, converting them if needed | A new format gets a new [number](#version-numbers). Older versions need not read it |
 | `paper.db` (paper ledger) | A newer StockWise opens a ledger written since 1.0, converting it if needed | The tables inside. Use `order` commands, not SQL |
 | `signals.db` (saved signals) | A newer StockWise opens a log written since 1.0, converting it if needed. A saved signal never changes | The tables inside. Use `signal list`, not SQL |
+| `tested.jsonl` (your backtests) | A newer StockWise reads a list written since 1.0 | The keys inside. Use `tested --json`. A line that cannot be read is left out, with a warning |
 | TOML strategy files | A file that works keeps loading and means the same | New optional settings. An older StockWise refuses a file that uses them |
 | `stockwise.toml` | Same as strategy files | Same as strategy files |
 | MCP (`stockwise mcp`) | Tool and resource names, their arguments, and existing result fields | New tools, resources, arguments and fields; descriptions and error text, but not the error `code`; the bundled agent skills |
@@ -57,6 +58,7 @@ unchanged, with a message to update.**
 | `.swv` files | The first four bytes, `SWV1` | Not a price file |
 | `catalog.db` | SQLite's `user_version` | Read as 1, and then numbered |
 | `signals.db` | SQLite's `user_version` | An empty log |
+| `tested.jsonl` | `format` in each line | Left out |
 | `alerts.db` | SQLite's `user_version` | No alert was checked yet |
 | `paper.db` | SQLite's `user_version`, already higher than 1 | [Converted after a copy is saved](paper.md#going-back-to-an-older-version) |
 

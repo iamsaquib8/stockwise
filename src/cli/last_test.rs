@@ -17,9 +17,9 @@ pub(super) fn path() -> PathBuf {
 }
 
 /// Keep `output` for later. A backtest must not fail because of this, so a problem is a warning. One with
-/// prices of Massive is not kept: its curves can give them away.
-pub(super) fn save(path: &Path, output: &BacktestOutput, run: &Run, now: i64) {
-    if !output.instead.is_empty() {
+/// prices of Massive, also of a symbol that only its rules look at, is not for keeping: `keep` is false.
+pub(super) fn save(path: &Path, output: &BacktestOutput, keep: bool, run: &Run, now: i64) {
+    if !keep {
         eprintln!("note: this backtest is not kept for the dashboard, {NOT_KEPT}");
         return;
     }
