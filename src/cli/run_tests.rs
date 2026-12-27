@@ -1134,7 +1134,9 @@ async fn an_indian_day_without_trading_is_no_bar() {
     // An order waits over the holiday, a holding is counted over it, and the first bar comes after it.
     for first in [friday, friday - 1, friday + 1] {
         let db = Db::new(&format!("idle-{first}"));
-        let (from, to) = (after(&bars, first - 1), after(&bars, bars.len() - 1));
+        // Half an hour after normal trading the day before is over.
+        let from = after(&bars, first - 1) + 30 * MINUTE_NS;
+        let to = after(&bars, bars.len() - 1);
         let said = session.run(&db, three_bars(), from, to).await;
         let want = backtest_from(three_bars(), &bars, first);
         assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
