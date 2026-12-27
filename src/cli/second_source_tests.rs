@@ -149,9 +149,13 @@ async fn a_symbol_that_only_the_rules_look_at_names_massive_too() {
     assert_eq!(ready.instead.len(), 1);
     assert_eq!(ready.instead[0].source, "massive");
     assert!(ready.warnings.contains(&ready.instead[0].text()));
+    // So the backtest goes neither to the dashboard nor, with its results, into the list of tests.
+    assert!(!ready.may_be_kept(&[]));
+    let traded = ready.instead;
     let alone = text.replace("close of KO", "close");
     let ready = load(toml::from_str(&alone).unwrap()).await.unwrap();
     assert!(ready.instead.is_empty() && ready.warnings.is_empty());
+    assert!(ready.may_be_kept(&[]) && !ready.may_be_kept(&traded));
 }
 
 #[tokio::test]

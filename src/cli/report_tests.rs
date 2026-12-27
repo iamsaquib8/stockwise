@@ -695,7 +695,7 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
     let folder = std::env::temp_dir().join(format!("sw-kept-{}", std::process::id()));
     let path = folder.join("last-backtest.json");
-    save(&path, &output, &run, 5);
+    save(&path, &output, true, &run, 5);
     let kept = read(&path).unwrap();
     assert_eq!(kept.symbols, ["AAPL"]);
     assert_eq!(kept.tested_at, 5);
@@ -719,19 +719,10 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     assert_eq!(kept.note, None);
 
     // One with prices of Massive neither replaces it nor makes a file.
-    let mut other = output.clone();
-    other.instead = vec![Instead {
-        symbol: "AUTO:AAPL".into(),
-        source: "massive".into(),
-        instead_of: "yahoo".into(),
-        reason: String::new(),
-        last_day: String::new(),
-        starts: None,
-    }];
-    save(&path, &other, &run, 6);
+    save(&path, &output, false, &run, 6);
     assert_eq!(read(&path).unwrap().tested_at, 5);
     let fresh = folder.join("fresh.json");
-    save(&fresh, &other, &run, 6);
+    save(&fresh, &output, false, &run, 6);
     assert!(!fresh.exists());
 
     let missing = |symbol: &str| MissingDays {
@@ -745,7 +736,7 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
         "AUTO:INFY.NS: too small for one share".into(),
     ];
     warned.assessment.no_trades_reason = Some("AUTO:TCS.NS: nothing bought".into());
-    save(&path, &warned, &run, 5);
+    save(&path, &warned, true, &run, 5);
     let kept = read(&path).unwrap();
     assert_eq!(kept.no_trades.as_deref(), Some("TCS.NS: nothing bought"));
     let note = kept.note.unwrap();
@@ -761,7 +752,7 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     // A folder in the way: the backtest goes on, and nothing half-written is left.
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    save(&path, &output, &run, 6);
+    save(&path, &output, true, &run, 6);
     assert_eq!(read(&path), None);
     let _ = std::fs::remove_dir_all(&folder);
 }

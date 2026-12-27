@@ -632,9 +632,8 @@ async fn backtest(
         let loaded = references::load(spec.clone(), &router, &vault, frame, &events)
             .await
             .with_context(|| format!("failed to load strategy `{name}`"))?;
+        kept.push(loaded.may_be_kept(&instead));
         *spec = loaded.spec;
-        // Nothing with prices of the second source is kept.
-        kept.push(instead.is_empty() && loaded.instead.is_empty());
         for bar in loaded.unofficial {
             // Several strategies can look at the same symbol.
             if !unofficial_closes.contains(&bar) {
@@ -713,7 +712,7 @@ async fn backtest(
     let mut output = outputs.swap_remove(0);
     output.tested_before = before;
     report::emit(&output, &run, format)?;
-    last_test::save(&last_test::path(), &output, &run, now);
+    last_test::save(&last_test::path(), &output, kept[0], &run, now);
     Ok(())
 }
 
