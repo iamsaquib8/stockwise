@@ -1,1 +1,0 @@
-- A paper buy no longer spends the money of a sale that filled at the same open, when the sale was booked late.

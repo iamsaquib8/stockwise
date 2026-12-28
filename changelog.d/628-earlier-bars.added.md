@@ -1,1 +1,0 @@
-- `backtest` and `alert` rules support earlier bar values such as `close[3]` and `sma(20)[1]` (written `close[1] of ^NSEI` with another symbol), and the Stochastic oscillator `stoch_k(n, k)` and `stoch_d(n, k, d)` ([#628](https://github.com/iamsaquib8/stockwise/issues/628)).

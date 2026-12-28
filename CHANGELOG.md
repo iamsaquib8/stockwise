@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - Unreleased
+
 StockWise is now a different program: it watches, backtests and paper-trades shares in your terminal.
 
 **Before you update from 0.8.2**
@@ -25,19 +27,24 @@ StockWise is now a different program: it watches, backtests and paper-trades sha
 
 - **See live prices** of US and Indian shares: `stockwise watch AAPL RELIANCE.NS`, or `stockwise` for the live desk.
 - **Test an idea against doing nothing:** `stockwise backtest sma-cross --symbols AAPL --size 25% --report aapl.html`
-  compares it with buy and hold and the S&P 500, counts dividends, charges and what a large order costs, and saves one
-  page to share. Several strategies fit in one test, and `--cpcv` says how much of the result can be luck.
-- **Write your own rules or a basket** in a small file. Rules can look at the market index.
-- **Trade it on paper:** `stockwise run`, or `run --once` once a day, sees the same finished bars as the backtest.
-  Risk limits check every order, and `compare` shows how far the run has drifted from its backtest.
-- **Bring your real shares:** `holdings trades` and `holdings import` read the files that Groww and Zerodha let you download,
-  and `holdings returns` shows what the shares earned after charges, next to the same money in a Nifty 50 fund.
+  compares it with buy and hold and the S&P 500, counts dividends, charges and what a large order costs, and saves one page.
+- **Check a good result for luck:** `--cpcv` tries nearby settings, and `tested` remembers what you tried before.
+- **Write your own rules or a basket** in a small file, with stops, targets and a limit on losses.
+- **Choose the size of the bars,** from 5 minutes to a week.
+- **Test selling short,** in backtests only and not for Indian shares.
+- **Trade it on paper:** `stockwise run`, or `run --once` once a day. Risk limits check every order.
+- **Keep each paper strategy's money apart** with `run --account NAME`.
+- **See whether a paper strategy still runs** with `run --status`, and how far it is from its backtest with `compare`.
+- **Place your own paper orders,** also with a stop price and a note.
+- **Bring your real shares:** `holdings import` and `holdings trades` read files from Groww, Zerodha or your own CSV file.
+- **See what your shares earned** after charges, next to the same money in a Nifty 50 fund: `holdings returns`.
 - **Look at one page:** `dashboard` for today, `report` for the month. Only your computer can open them.
-- **Follow your own rule:** `signal check` says what it says about each share today, and `signal score` how earlier
-  answers turned out.
-- **Let your AI app use it** with `stockwise connect`: it can test and trade on paper. It can never send a real order.
+- **Follow your own rule:** `signal check` says what it says about each share today, and can send you a message when it changes.
+- **See how earlier signals turned out** with `signal score`.
+- **Let your AI app use it** with `stockwise connect`: it can test ideas and trade on paper. It can never send a real order.
+- **Keep a copy** of everything with `folder copy`.
 
-No account, no API key, no telemetry. StockWise places no real orders.
+It needs no account and no API key, and sends no telemetry. No command trades with real money.
 
 **If you built 0.9 from source before this release**
 
@@ -47,14 +54,805 @@ No account, no API key, no telemetry. StockWise places no real orders.
 - **Many backtest results change.** Orders fill at the next open, a buy cannot borrow cash, averages are ready on the first
   day, dividends count, and large orders cost more and may not fill whole.
 - Prices of London shares are in pounds, no longer in pence. Type limits, alerts and costs in pounds too.
+- `run` may decide differently than before: it knows holidays, waits until 16:00 for the close of Indian shares, and does not fill
+  a buy in a share locked at its upper price limit.
 
 **Good to know**
 
 - Prices come from free, unofficial feeds. They can be late, wrong or unavailable.
-- Never tried with a real account: the broker connectors, orders in an Alpaca practice account (off by default) and quotes from
-  an OpenAlgo server. `order check` was tried with example previews only, not with the real Kite CLI.
+- Tried only against imitations, never with a real account: the broker connectors, orders in an Alpaca practice account (off by
+  default), quotes from an OpenAlgo server, and `order check` with the real Kite CLI.
+- Daily US prices from Massive, with your own key, were not tried with a real key either. You need your own account there, and its
+  terms apply.
+- Paper accounts do not count dividends. Backtests do.
 - The daily files of NSE and BSE are off in this version while we check the exchanges' terms.
+- An AI app sees your real holdings only if you allow it in the settings. The company behind the app then sees them too.
 - StockWise is educational software, not financial advice. A good backtest does not predict what comes next.
+- All known limits are on [one page](https://github.com/iamsaquib8/stockwise/blob/main/docs/backtesting.md#current-limits).
+
+### Added
+- Release archives, `.deb`/`.rpm` packages, Claude Desktop extensions and the container image include
+  the licence notices of the bundled Rust crates; releases attach a CycloneDX SBOM per platform and
+  attest the `ghcr.io` image ([#174](https://github.com/iamsaquib8/stockwise/issues/174)).
+- `stockwise mcp`: a tool that fails also answers with a `code` and a `message`, as `--json` errors do. `error` is
+  still there ([#195](https://github.com/iamsaquib8/stockwise/issues/195)).
+- `--output-version 1` with `--json` or `--csv` stops a script before the command starts once the output has
+  changed in a way it cannot read ([#195](https://github.com/iamsaquib8/stockwise/issues/195)).
+- Docs: a proposed stability policy says what you will be able to rely on from 1.0
+  ([#195](https://github.com/iamsaquib8/stockwise/issues/195)).
+- `backtest`, `run` and every other command refuse files that a newer StockWise wrote, with a clear message, and never
+  replace them. Strategy files and `stockwise.toml` may say `format_version = 1`
+  ([#195](https://github.com/iamsaquib8/stockwise/issues/195)).
+- `scripts/download-stats.py launch add` records a launch post, and `summary`
+  shows each counter's change in the week before and after it
+  ([#204](https://github.com/iamsaquib8/stockwise/issues/204)).
+- `quotes = "openalgo"` in the settings makes `watch`, `statusbar` and `dashboard` ask your own OpenAlgo server first for NSE and
+  BSE prices. When it fails they say why and use the free source; `venue status` shows which is in use
+  ([#253](https://github.com/iamsaquib8/stockwise/issues/253)).
+- `stockwise-mcp` ships an evaluation of MCP tool use: about 40 cases and an `mcp_eval`
+  example that scores a local Ollama model on tool choice, numbers, overfitting, live resources and
+  refusing advice ([#255](https://github.com/iamsaquib8/stockwise/issues/255)).
+- `watch --portfolio`, `dashboard` and the desk can show the holdings that your OpenAlgo server reports, apart from your own
+  and never saved. You turn this on in the settings, and AI apps do not see them
+  ([#270](https://github.com/iamsaquib8/stockwise/issues/270)).
+- `venue test openalgo` reads from your own OpenAlgo server, for Indian brokers without a connector
+  here. It sends no orders and is not tested against a real server
+  ([#270](https://github.com/iamsaquib8/stockwise/issues/270)).
+- `order rename OLD NEW` moves a share with a new symbol in the paper account and in imported holdings, where it had no
+  price any more; quantities, costs and waiting orders stay ([#278](https://github.com/iamsaquib8/stockwise/issues/278)).
+- `watch` and `statusbar` show the last good price with its age when the price source fails. Orders,
+  `run` and the risk checks never use it ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- `watch`, `statusbar` and `backtest` say where their prices are from and how recent they are, also
+  with `--json` and `--csv` ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- `backtest` and `signal check` can take daily US prices from Massive when Yahoo fails, with your own Massive account and
+  key, and say so. Not tried with a real key yet ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- `--json` commands that fail print `{"error": {"code", "message"}}` on stderr, and `watch` warns on
+  stderr about symbols it could not price in every output format
+  ([#381](https://github.com/iamsaquib8/stockwise/issues/381)).
+- `order`, `run`, the desk, the AI server and `backtest` use Zerodha's price list for NSE and BSE with
+  `charges = "zerodha"` in `stockwise.toml`, so a trade costs the same in all of them. A waiting order keeps
+  the charges it was placed with ([#382](https://github.com/iamsaquib8/stockwise/issues/382)).
+- `order buy|sell --intraday` prices an Indian order with intraday instead of delivery charges, in
+  the preview and in the paper fill; the MCP `preview_order` and `place_paper_order` tools take
+  `intraday` too. Orders that would wait for a price are refused with it
+  ([#382](https://github.com/iamsaquib8/stockwise/issues/382)).
+- `venue status` and `venue ls` say whether a saved Zerodha, Angel One, Upstox, Dhan or Fyers login
+  is active, about to expire, expired or unknown, with the time in IST. JSON and CSV gain `login`
+  and `login_expires_at` ([#382](https://github.com/iamsaquib8/stockwise/issues/382)).
+- `order check` reads an order preview from Zerodha's Kite CLI and shows Zerodha's charges, the
+  breakeven price, a limit that looks mistyped, and whether the order keeps to your risk limits. It
+  sends nothing and needs no login ([#382](https://github.com/iamsaquib8/stockwise/issues/382)).
+- `order buy|sell --dry-run` shows the expected fill, slippage, itemised charges and breakeven
+  price, and the MCP `preview_order` tool returns the same under `costs`
+  ([#382](https://github.com/iamsaquib8/stockwise/issues/382)).
+- Buying shares in London counts the UK stamp duty of 0.5% in `order`, `run`, the desk, the AI server
+  and `backtest`. ETFs, AIM shares and some others pay none, which the symbol does not tell, so the
+  output says what it counted ([#382](https://github.com/iamsaquib8/stockwise/issues/382)).
+- `stockwise dashboard` opens a private, read-only page in your browser: how your holdings did today,
+  which of them did it, what needs attention, whether the paper account is within its limits,
+  and whether your last backtest beat holding. `--json` prints the same once
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `stockwise tui` shows prices as they stream in where a venue has a live feed and polls the rest.
+  Every row says whether its price is live, polled, late or failing, or that the market is closed
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `run_backtest` of the AI server uses the same volume limit and size costs as `backtest`, with
+  `slippage` and `max_volume` as arguments and `fill_model` and `volume` in the result
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `watch --stream` and `vault record` now stream shares, ETFs and indices from Yahoo Finance's
+  unofficial public WebSocket, without a key, and poll whenever it cannot answer
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `backtest` fills at most 10% of a bar's volume (`--max-volume` changes the share), and the report says how much
+  of the orders was cut and why. No order fills any more on a day when nothing traded, except with
+  `--slippage fixed` ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `watch --stream` now gets Binance and Coinbase prices over a live WebSocket connection instead of
+  asking for them on a timer. If the connection fails it warns once, polls instead and keeps trying
+  to reconnect ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `order` refuses a share when the price feed names another currency than it was booked in, and
+  changes nothing already booked. `order currency` accepts the new one once you hold none, and sets the
+  saved prices of that share aside ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `order`, `run` and `backtest` now work with London, Paris, Amsterdam, Brussels, Stockholm, Swiss,
+  Singapore, Johannesburg and Tel Aviv listings. The currency comes from the price feed and is saved
+  with the share; without one the order is refused. `run` leaves out Tel Aviv
+  ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `order`, `run` and `backtest` now know the quote currency of listings on Xetra, Frankfurt, Milan,
+  Madrid, Vienna, Copenhagen, Helsinki, Oslo, Toronto, Sydney, New Zealand, Hong Kong, Tokyo, mainland
+  China, Korea, Taiwan, Brazil and Mexico, so those can be paper traded. They use a new `generic-bps`
+  cost model: an assumed 0.25% each way plus 0.1% slippage
+  ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `backtest` can test a basket: a strategy file with `kind = "rebalance"` holds several symbols at target
+  weights and restores them every week, month, quarter or year, or when a weight drifts. It can filter
+  symbols and keep the strongest ones, for example by the new `return(126)`. Two examples are in
+  `examples/strategies/` ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` takes several strategies, such as `backtest sma-cross breakout ./my.toml`, and tests them side by
+  side on the same prices and costs. The checks for luck count all of them
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest --cpcv` now works: it tries nearby settings of the strategy, cross-validates picking the
+  best one, and reports how often that choice fails out of sample (PBO) and the deflated Sharpe ratio
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` counts dividends of shares: cash on the ex-date for what was held,
+  before tax, for the strategy and for buy and hold alike. A line says how much of
+  the return they are, and `--dividends off` leaves them out
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` and `run`: `exit_after_bars = 10` in a strategy file sells a position after it was held for
+  10 bars, whatever the price
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` adds `--from`, `--to` and `--resolution 1m|1d`, tops up stale bars before running,
+  works offline from the vault and re-downloads a series after a split ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `vault pull` downloads the whole range a venue has, page by page, resumes an interrupted
+  run, fetches only what is missing and says when the data starts later than asked ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` compares the result with buy and hold and with the S&P 500 or Nifty 50, shows how much
+  cash was invested, and says why orders were refused or no trade was made
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest --report FILE.html` saves one self-contained page with charts, trades, settings and the
+  limits of the data ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- MCP `run_backtest` returns the comparison with buy and hold and a saved index, and the reasons for
+  refused orders ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `mcp`: `run_backtest` tests strategy files whose rules look at another symbol, and `list_strategies`
+  describes them and `exit_after_bars`
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest --size 25%` buys a share of the account with any strategy, and `--size 10` a fixed quantity.
+  Strategy files take `size = "25%"`, or `risk_per_trade = "1%"` to size from the distance to the stop
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` and `run`: rules can look at another symbol, such as `close of ^NSEI > sma(200) of ^NSEI`. A bar
+  of the other symbol counts only once it has ended, also across time zones
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `run` trades baskets (`kind = "rebalance"`) and takes `--size`, like `backtest`. A basket is brought to its target
+  weights on the next trading day after every start.
+- `backtest` tests strategies that sell short: `side = "short"` with `borrow_rate` in a strategy file. It counts the
+  cost of borrowing, dividends owed and the security a broker asks for. `run` and Indian shares are refused
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest`, `run`, `compare` and the MCP tools take `--resolution 5m`, `15m`, `30m`, `1h` and `1w`, built from the
+  saved minutes and days. With too little history for a size they say so and do not test on less
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` says whether a strategy's timing beat holding the same average
+  amount; this replaces PSR in the text report, and JSON and CSV gain
+  `timing_confidence` ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- Strategy files accept `trailing_stop_pct`, and `atr_stop_mult` with `atr_period`: any strategy can
+  now sell a long position when the close falls too far below its highest close since entry
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `statusbar --portfolio` and `watch --portfolio` show what your `[[lots]]` are
+  worth and today's change, with other currencies converted at a current rate;
+  `--paper` shows the paper account instead
+  ([#408](https://github.com/iamsaquib8/stockwise/issues/408)).
+- `statusbar --format tmux|waybar|sketchybar|starship` shows each symbol's change
+  since the previous close (crypto: over 24 hours); `--pct-only` hides prices
+  ([#408](https://github.com/iamsaquib8/stockwise/issues/408)).
+- Strategy files can hold your own rules: `kind = "rules"` with `entry`, `exit` and `filter` conditions
+  such as `close > sma(200)` or `sma(20) crosses above sma(50)`. Three examples are in
+  `examples/strategies/` ([#480](https://github.com/iamsaquib8/stockwise/issues/480)).
+- `stockwise alert` and the `notify` setting: messages about paper orders, risk limits and lost feeds, and
+  spread, order-book and indicator alerts, to desktop, webhook, Slack, Discord, Telegram and
+  PagerDuty ([#482](https://github.com/iamsaquib8/stockwise/issues/482)).
+- `watch --stream` can tell you when a price crosses a level: `--alert "AAPL > 350"` or
+  `[[alerts]]` in `stockwise.toml`, on screen and, if asked, by desktop notification (macOS and
+  Linux) or a webhook that Slack and Discord accept.
+- `mcp`: `run_backtest` takes `cpcv: true` and returns the same overfitting report as
+  `backtest --cpcv` ([#484](https://github.com/iamsaquib8/stockwise/issues/484)).
+- `mcp`: AI apps can subscribe to live prices, order books, running strategies and the risk limits, and
+  are told when a price is late or a symbol has no order book
+  ([#485](https://github.com/iamsaquib8/stockwise/issues/485)).
+- `mcp`: read-only resources `stockwise://risk/state` and `stockwise://paper/positions` show
+  the risk limits, kill switch, paper cash and positions ([#485](https://github.com/iamsaquib8/stockwise/issues/485)).
+- `order confirm`: an AI app can prepare an order for your Alpaca practice account, and you send it by typing a
+  code in your terminal. Off by default, and no real money
+  ([#485](https://github.com/iamsaquib8/stockwise/issues/485)).
+- `run`, `order` and the desk correct paper positions and waiting orders for a split, bonus issue or reverse
+  split, once and at the same total cost. An order that does not come to whole shares is cancelled. Without a
+  clear ratio nothing changes, and you are told. While a price that jumped can be a split
+  that is not confirmed yet, buys in that currency wait ([#511](https://github.com/iamsaquib8/stockwise/issues/511)).
+- `mcp`: `run_backtest` tests several `symbols` in one account and `rebalance` strategy files, with the
+  numbers of `stockwise backtest`
+  ([#512](https://github.com/iamsaquib8/stockwise/issues/512)).
+- `compare` shows how far a paper `run` has drifted from its backtest: both results side by side, and the trades
+  only one of them made, with the reason where it is known. It works for runs started from this version on
+  ([#513](https://github.com/iamsaquib8/stockwise/issues/513)).
+- `vault import` loads daily or one-minute bars from your own CSV file, and `backtest --own-prices` tests
+  on them. They are kept apart from downloaded prices, and bad rows are refused with their line number
+  ([#514](https://github.com/iamsaquib8/stockwise/issues/514)).
+- `signal check` shows what a rule you choose says about each share today (enter, hold, exit or out),
+  next to how that rule did on the share over 5 years against holding it and the index, after costs
+  ([#527](https://github.com/iamsaquib8/stockwise/issues/527)).
+- `signal check` saves every answer when it is made, and `signal list` shows the saved signals. A later
+  change of your strategy file or of a price does not change them, and no command changes or deletes one
+  ([#527](https://github.com/iamsaquib8/stockwise/issues/527)).
+- `signal score` shows how your saved signals turned out after 20 trading days, next to ordinary days of the
+  same shares, and says when there are too few to judge or when the difference does not pay the costs
+  ([#527](https://github.com/iamsaquib8/stockwise/issues/527)).
+- `mcp`: `run_backtest` compares several strategies in one call (`compare_with`) and takes a `size` such as
+  `20%`, with the numbers of `stockwise backtest`
+  ([#538](https://github.com/iamsaquib8/stockwise/pull/538)).
+- `mcp`: the new tool `compare_paper_run` shows how far a paper `run` has drifted from its backtest, with the
+  numbers of `stockwise compare`
+  ([#539](https://github.com/iamsaquib8/stockwise/pull/539)).
+- `watch` accepts company names with spaces, such as `"State Bank of India"`, and suggests up to three
+  matches for a symbol or name it does not know. `order` still never guesses
+  ([#54](https://github.com/iamsaquib8/stockwise/issues/54)).
+- `stockwise` completes symbols, strategies, venues and AI apps with Tab: add `source <(COMPLETE=zsh stockwise)`
+  to `~/.zshrc` (or `COMPLETE=bash` in `~/.bashrc`) once `stockwise --version` shows this release
+  ([#54](https://github.com/iamsaquib8/stockwise/issues/54)).
+- `backtest`, `run`, `vault pull` and `order` suggest up to three matches for a name they do not know, as
+  `watch` does. In a terminal, `watch`, `backtest` and `vault pull` let you pick one from a numbered list;
+  `order` and `run` never do ([#54](https://github.com/iamsaquib8/stockwise/issues/54)).
+- `watch`, `backtest` and `vault` accept a few company names such as `INFOSYS` or `BITCOIN` and
+  show the ticker used; unclear names get a "did you mean" hint, and `order` never guesses
+  ([#54](https://github.com/iamsaquib8/stockwise/issues/54)).
+- `holdings import` reads your real shares from the file Groww lets you download, `.xlsx` or CSV, and shows
+  them before it saves anything. The desk, `watch --portfolio`, `statusbar` and `dashboard` count them
+  ([#546](https://github.com/iamsaquib8/stockwise/issues/546)).
+- `holdings trades` reads your dated buys and sells from Groww's order history file, adds none twice, and
+  names every share whose number does not follow from them, after splits and bonus issues
+  ([#547](https://github.com/iamsaquib8/stockwise/issues/547)).
+- `run --once` trades a paper strategy without staying open: started once between each close and the next open,
+  it decides on the finished day, places the orders for that open and ends. It names days it missed. The docs show
+  how to start it with launchd, systemd or cron ([#548](https://github.com/iamsaquib8/stockwise/issues/548)).
+- `holdings returns` shows what your imported trades earned after charges, next to the same money in a real
+  Nifty 50 index fund on the same days, and the dividends you received
+  ([#549](https://github.com/iamsaquib8/stockwise/issues/549)).
+- `report` writes one private page about a month: your real shares, each paper strategy and the index, after
+  charges, with a verdict for each and everything that is missing or not certain
+  ([#550](https://github.com/iamsaquib8/stockwise/issues/550)).
+- `folder` shows where the paper account, saved prices, imported holdings and settings are ([#557](https://github.com/iamsaquib8/stockwise/issues/557)).
+- `STOCKWISE_DATA_DIR`, or `--data-dir`, puts everything StockWise saves into one folder: the paper account, prices,
+  imported holdings, settings and cache. `connect` passes it on to AI apps, and a folder that cannot be written is an error
+  ([#557](https://github.com/iamsaquib8/stockwise/issues/557)).
+- Before a new version changes the format of the paper account, it saves a complete copy beside it and
+  names it once. Without a copy the account is not changed. `docs/paper.md` says how to go back to it
+  ([#558](https://github.com/iamsaquib8/stockwise/issues/558)).
+- `order`, `run` and `backtest` count Groww's charges for NSE and BSE with `charges = "groww"` in
+  `stockwise.toml`. `holdings returns` uses them when Groww's file names no charges
+  ([#559](https://github.com/iamsaquib8/stockwise/issues/559)).
+- `backtest`, `run`, `vault pull` and `signal check` read their symbols from a text file with `--file`, and
+  name the line of a symbol that is unknown or there twice
+  ([#560](https://github.com/iamsaquib8/stockwise/issues/560)).
+- `run` says at once what it loads and then how far it is, and `backtest` counts the symbols while it
+  downloads their prices ([#561](https://github.com/iamsaquib8/stockwise/issues/561)).
+- `backtest` on several symbols says that the list was chosen today, and why that makes the result look
+  better than it was ([#562](https://github.com/iamsaquib8/stockwise/issues/562)).
+- `holdings trades` and `holdings import` also read the tradebook and the holdings file from Zerodha's Console, `.xlsx`
+  or CSV. `holdings returns` estimates their charges with Zerodha's price list and counts trades at both brokers
+  ([#591](https://github.com/iamsaquib8/stockwise/issues/591)).
+- `vault check` looks at the saved daily prices, or your own with `--own`, and names missing days, jumps like
+  those of a split, days without volume and prices that end early
+  ([#592](https://github.com/iamsaquib8/stockwise/issues/592)).
+- `run --status` shows whether each paper strategy is still alive: when it last ran, the day it last decided on,
+  whether it is behind, the days it missed and its waiting orders. It changes nothing
+  ([#593](https://github.com/iamsaquib8/stockwise/issues/593)).
+- `folder copy <NEW FOLDER>` saves a copy of the paper account, the notes of `run`, saved signals, imported holdings,
+  reports, settings and your own prices, also while StockWise runs. `--data-dir` opens the copy
+  ([#594](https://github.com/iamsaquib8/stockwise/issues/594)).
+- `signal check --tell-changes` sends one message to your `notify` targets when your rule changed to ENTER or
+  EXIT, or has no answer. The same day is never told twice, and a message that failed is sent at the next start
+  ([#595](https://github.com/iamsaquib8/stockwise/issues/595)).
+- `backtest --cash 500000` and `[paper] cash = { INR = "500000" }` in your settings choose the starting cash of a
+  backtest and of a new paper account, instead of 100,000 for each currency. An account that has begun
+  keeps its cash ([#606](https://github.com/iamsaquib8/stockwise/issues/606)).
+- `order trades` lists every paper trade with its days, average prices, charges, result and who made it, a strategy or
+  you. `--strategy`, `--symbols`, `--from` and `--to` narrow the list, and `--csv` has all rows for a spreadsheet
+  ([#607](https://github.com/iamsaquib8/stockwise/issues/607)).
+- `alert check` checks every `[[alerts]]` of your settings once, sends what is new and ends, so that cron, launchd or
+  systemd can do it on a schedule. The same alert is told again only after its condition was clearly false, and a
+  message that did not go out is sent by the next check ([#608](https://github.com/iamsaquib8/stockwise/issues/608)).
+- `backtest --report` shows the return of each month, the result of each share and the five deepest falls with their
+  length. `--json` has them under `breakdown` ([#609](https://github.com/iamsaquib8/stockwise/issues/609)).
+- `tui`: `/` finds a share by typing a part of its symbol, in every group. An exact symbol that is in no list is
+  looked up and stays until you close the desk ([#610](https://github.com/iamsaquib8/stockwise/issues/610)).
+- `holdings import --broker csv` and `holdings trades --broker csv` read shares and dated trades
+  from any broker in a documented CSV format, and `holdings returns` counts them alone or next to
+  Groww and Zerodha ([#611](https://github.com/iamsaquib8/stockwise/issues/611)).
+- `mcp`: an AI app can test a rule that you describe in the chat, without a file. `run_backtest` takes the text of a strategy file,
+  and the new tool `check_strategy` says in plain words what it does
+  ([#612](https://github.com/iamsaquib8/stockwise/issues/612)).
+- `mcp`: an AI app can ask `get_bars` and `vault_export` for certain days with `from` and `to`, and `get_bars` for a summary of
+  a long period ([#613](https://github.com/iamsaquib8/stockwise/issues/613)).
+- `mcp`: an AI app can ask what your rule says about your shares today, and how your saved signals turned out, with
+  `check_signals` and `get_saved_signals` ([#614](https://github.com/iamsaquib8/stockwise/issues/614)).
+- `mcp`: if you allow it in your settings file, an AI app can read your real holdings, your dated trades and what they earned, also
+  one connected with `--read-only`. It is off by default, because the company behind the app then sees these numbers
+  ([#615](https://github.com/iamsaquib8/stockwise/issues/615)).
+- `backtest` says how many other settings you tested before on the same symbols, and counts them in the check for
+  luck. `tested` lists your backtests, also those of AI apps. `test_log = false` turns it off
+  ([#616](https://github.com/iamsaquib8/stockwise/issues/616)).
+- `find_symbol` lets MCP apps search Yahoo Finance for a company name and
+  unknown-symbol tool errors now list up to three matching symbols
+  ([#617](https://github.com/iamsaquib8/stockwise/issues/617)).
+- `connect --read-only` and `mcp --read-only` let an AI app look at everything and test strategies, without a tool that
+  changes the paper account or prepares an order. `connect` says so when such an app gets all tools again
+  ([#619](https://github.com/iamsaquib8/stockwise/issues/619)).
+- `signal check` and the desk now know built-in trading holidays and weekend sessions for NSE and
+  BSE (2026–2027) and NYSE (2027, also used for plain US symbols such as `AAPL`), plus days added
+  with `[[holidays]]` in `stockwise.toml`, and show the next holiday on the desk (part of
+  [#620](https://github.com/iamsaquib8/stockwise/issues/620)).
+- `run`, `run --once` and `run --status` know the holidays and weekend sessions of NSE, BSE and NYSE and your own in
+  `[[holidays]]`: they do not wait on a holiday, and trade a listed session. A regular price wins over the list
+  ([#620](https://github.com/iamsaquib8/stockwise/issues/620)).
+- Notes on paper orders: `order buy` and `order sell` take `--note <TEXT>`, the desk's ticket has a field for it, and
+  `order note` adds or changes one, also after the order has filled. Orders of `run` keep the condition that caused them.
+  `order status` and `order trades` show both ([#621](https://github.com/iamsaquib8/stockwise/issues/621)).
+- `watch --portfolio` and `dashboard` show how much of the total each holding is, in percent. `--json` and `--csv` have it
+  as `pct_of_total` ([#623](https://github.com/iamsaquib8/stockwise/issues/623)).
+- `tui`: the chart marks your buys and sells, first those of the paper account, with `a` those you imported. The line
+  below names the newest one and who made it. `m` switches the marks off
+  ([#624](https://github.com/iamsaquib8/stockwise/issues/624)).
+- `holdings returns --from` measures a chosen period starting from the closing price of the trading day before, with the same starting money in the index fund and a line for gain on money put in ([#625](https://github.com/iamsaquib8/stockwise/issues/625)).
+- `watch --portfolio`, `statusbar --portfolio`, `dashboard` and the desk apply splits and bonus issues to imported
+  shares whose file is older, and say so. Shares without a date and unclear ratios are named and stay as they are
+  ([#626](https://github.com/iamsaquib8/stockwise/issues/626)).
+- `backtest`, `run` and `signal check` know `stop_loss_pct = "8"` and `take_profit_pct = "20"` in a strategy file: sell at
+  this loss or gain, counted from the price paid ([#627](https://github.com/iamsaquib8/stockwise/issues/627)).
+- `backtest` and `alert` rules support earlier bar values such as `close[3]` and `sma(20)[1]` (written `close[1] of ^NSEI` with another symbol), and the Stochastic oscillator `stoch_k(n, k)` and `stoch_d(n, k, d)` ([#628](https://github.com/iamsaquib8/stockwise/issues/628)).
+- `backtest`, `run` and `signal check` know `wait_after_exit = 5` in a strategy file: after a sale, a rule ignores the buy
+  signals of that share for five bars ([#629](https://github.com/iamsaquib8/stockwise/issues/629)).
+- `backtest` and `run` know `max_positions = 8` in a strategy file: a rule holds at most so many shares, and `rank_by`
+  chooses when more give a signal on one day ([#630](https://github.com/iamsaquib8/stockwise/issues/630)).
+- `pause` stops one paper strategy from buying, while its sales and stops go on; `resume` lets it buy again. The
+  pause is kept over restarts, and `compare` and `report` name it
+  ([#631](https://github.com/iamsaquib8/stockwise/issues/631)).
+- `run` stops buying when a strategy has lost too much since its best day: `max_drawdown_pct = "15"` in a strategy
+  file or under `[risk]`. Sales go on, and you decide when it goes on. `backtest` does the same and shows the
+  result without the limit ([#632](https://github.com/iamsaquib8/stockwise/issues/632)).
+- `run --account NAME` keeps a strategy's money apart: an account of its own with its cash, holdings, orders and limits.
+  `order account new NAME` makes one, and your present account stays as it is
+  ([#633](https://github.com/iamsaquib8/stockwise/issues/633)).
+- `backtest` says in the saved page and in `--json` why each position was closed, what each reason led to, and how far each
+  position went up and down before. `compare` names the condition behind a trade
+  ([#634](https://github.com/iamsaquib8/stockwise/issues/634)).
+- A rule on daily bars can look at weekly values: `close on 1w > sma(30) on 1w`, also of another symbol. A week counts
+  from the first session after it, so no rule knows the future ([#635](https://github.com/iamsaquib8/stockwise/issues/635)).
+- `backtest --report` draws the buys and sells on the price of each traded share
+  ([#636](https://github.com/iamsaquib8/stockwise/issues/636)).
+- `order buy` and `order sell` take `--stop <PRICE>`: the paper order waits until the price is there, over days, restarts
+  and splits, and fills at the real price after a gap. With `--limit` it is a stop order with a limit. The desk's ticket
+  has a field for it ([#637](https://github.com/iamsaquib8/stockwise/issues/637)).
+
+### Changed
+- Building StockWise needs Rust 1.89 or newer, no longer 1.97. A written rule says when that
+  number may rise ([#176](https://github.com/iamsaquib8/stockwise/issues/176)).
+- `mcp` registry listing (`server.json`) describes the trading engine at the
+  current version, and releases can publish it to the official MCP registry
+  ([#194](https://github.com/iamsaquib8/stockwise/issues/194)).
+- `venue --help` says that the connections to brokers are experimental ([#195](https://github.com/iamsaquib8/stockwise/issues/195)).
+- `stockwise mcp`: an AI app is told to ask how many shares you want instead of choosing a number, and which tool gives
+  the bid and ask, the order book and the number of saved records
+  ([#255](https://github.com/iamsaquib8/stockwise/issues/255)).
+- Each AI server tool now says first whether it only reads, changes local data or places a paper order, and carries matching safety hints.
+- `stockwise` is now a trading engine: the finance, tax, mutual fund and IPO
+  features of 0.8 were removed. [0.8.2](https://github.com/iamsaquib8/stockwise/releases/tag/v0.8.2)
+  remains available ([#262](https://github.com/iamsaquib8/stockwise/issues/262)).
+- Prices from the daily files of NSE and BSE are off in this version while we check the exchanges' terms.
+  Indian shares work with Yahoo's prices ([#278](https://github.com/iamsaquib8/stockwise/issues/278)).
+- `--help` for every command is in plain words and ends with an example; the mention of WASM
+  modules, which do not load, is gone ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- `order --dry-run` and `venue test` no longer print internal development labels. The preview status
+  is now `validated`, and `venue test --json` and `--csv` no longer have a `phase` field
+  ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- A `sell` of more than you hold now says plainly that it opens or adds to a short position,
+  and `--dry-run` says so before you send it
+  ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- `watch` shows the change since the previous close (24 hours for crypto) and the currency.
+  `--json` and `--csv` gain `currency`, `prev_close` and `change_pct`; the table drops the spread
+  column, which stays in both ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- A symbol that fails while others succeed now appears in `watch --json` and `--csv` with an
+  `error` and empty prices ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- `order buy`, `order sell`, `order cancel` and `run` with `--csv` now print one column per field under a single header, instead of one column of internal debug text.
+  ([#381](https://github.com/iamsaquib8/stockwise/issues/381)).
+- `tui` Exec tab says "Trading: allowed" or "Trading: halted by you (!)" instead of
+  "DISARMED (ACTIVE)", and shows the three risk limits
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- The desk's yellow badge now reads `PAPER ORDERS`: it says where orders go, also while the desk shows
+  your own holdings ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `vault record` now saves every streamed Binance and Coinbase tick instead of one quote a second,
+  writes every few seconds so a crash or Ctrl+C loses at most the last batch, skips unchanged
+  quotes and ends with a per-symbol summary
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `backtest` makes orders cost more the larger they are for the share, so results can change:
+  hardly for a few shares of a large company, clearly for small shares and large accounts. The report
+  names the model. `--slippage fixed` gives the old numbers ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- Common Indian share names (the Nifty 50) and index names such as `TCS`, `NIFTY`, `SENSEX` or
+  `SPX` now reach the right instrument. US tickers that are easy to confuse, such as `BTC` or `ETH`,
+  are kept and named in a one-line hint. `order` still never guesses
+  ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- The paper account moves to format 6 the first time this version writes it, with all holdings and
+  orders kept. Older versions then refuse to open it, because they would sell a London share at 100
+  times its price ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- Prices of London shares quoted in pence are now in pounds everywhere: Vodafone at 126.7 pence is
+  1.267 GBP. **Type `--limit`, alert levels and `unit_cost` in pounds as well.** Saved prices are kept
+  and converted. South African cents and Israeli agorot work the same way
+  ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `backtest` rounds money in its text output. `--json` and `--csv` keep the exact values and gain new
+  fields at the end ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order` and `run` refuse to buy a broker name that leaves the exchange open, such as `IBKR:AAPL` or
+  `ZERODHA:INFY`, and say what to write instead (`AAPL`, `INFY.NS`). A position that has such a name
+  can still be closed ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest`, `run` and `order buy` no longer spend cash the account does not
+  have, charges included, so results of tests that overspent change
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `max_daily_loss` counts only today's losses, from the start of the UTC day. A share that fell weeks
+  ago no longer blocks every new order, an old gain no longer hides a loss made today, and selling
+  at an old loss does not count as today's. US and Indian shares start the day at the venue's
+  previous close. Where the start is not known, as for crypto and live orders, a loss still counts
+  from the cost ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- README and guides describe the current trading engine, with real example output
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- An order that only reduces a position may now exceed `max_order_notional`, so a stop can close a position
+  that has outgrown the limit. New entries, orders that would reverse the position, and a second exit for
+  units already being sold are still blocked ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` fills orders at the next bar's open, so results differ from earlier versions. They used the
+  close that gave the signal, a price nobody could still trade; `--fill close` gives the old numbers,
+  except where `max_order_notional` or the position limit now refuses an order because of its real price:
+  slippage included, and the market's price for a sell limit below it or a buy stop below it
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` compares US shares with the S&P 500 with dividends (`^SP500TR`), and
+  the name of every index says whether dividends are in it
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order` and the other commands join holdings of one share that `paper.db` kept under several
+  names, without changing cash or fills. Older versions of stockwise cannot open the file after that
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `run` trades what `backtest` tested: the strategy sees the same finished bars (`--resolution 1d`,
+  the default, or `1m`), starts with its history loaded and fills on live quotes. Before, every polled
+  quote counted as a bar. It also takes `--symbols`, prints one line per bar, and after a restart
+  carries on without trading the bars it missed ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `run` and `backtest` no longer wait for Yahoo's official close of the last US day, which can come 10 hours late. Until
+  Yahoo lists the next session they use its last price of that day, say so and do not save it. A `run` that has decided
+  on that price keeps it until you restart it ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` and every `--walkforward` fold have their averages ready on the
+  first day; without `--from`, the first saved bars are used for that, so many
+  results change ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `connect`: the installed agent skill now explains how to check a backtest for overfitting and
+  lookahead ([#486](https://github.com/iamsaquib8/stockwise/issues/486)).
+- `connect`: the agent skill is now a short `stockwise` skill plus `stockwise-research`, `stockwise-testing`
+  and `stockwise-paper-trading`, so an AI app loads only what the task needs
+  ([#486](https://github.com/iamsaquib8/stockwise/issues/486)).
+- `order buy`, `order sell`, the desk and the AI server no longer fill a paper order at an old price while
+  the market is closed. The order waits for the next session, and the output says so
+  ([#510](https://github.com/iamsaquib8/stockwise/issues/510)).
+- `order buy` and `order sell` without `--limit`, the desk and the AI tools count what the size of a paper order
+  costs, and say it before the order is sent ([#510](https://github.com/iamsaquib8/stockwise/issues/510)).
+- `run` gets at most 10% of the volume for an order and pays more for a larger one, like a backtest, so that a
+  test on paper and its backtest agree. What is left of a buy is cancelled, and a sale goes on at the next open
+  ([#510](https://github.com/iamsaquib8/stockwise/issues/510)).
+- `run`, `order` and the desk move the paper account to format 7 the first time they write it, with all
+  holdings and orders kept. Older versions then refuse to open it. Stop `run` and close the desk before you
+  update: one still running keeps the old number of shares after a split ([#511](https://github.com/iamsaquib8/stockwise/issues/511)).
+- `STOCKWISE_HOME` from 0.8.2 does nothing any more, and each command now says so. The Docker image sets
+  `STOCKWISE_DATA_DIR` instead ([#557](https://github.com/iamsaquib8/stockwise/issues/557)).
+- `mcp`: `vault_export` returned all records in one answer. Now it returns 200, or up to 5,000 if the app asks for them, and
+  says in `cut` how many are left and how to get them ([#613](https://github.com/iamsaquib8/stockwise/issues/613)).
+- `order`, `run`, `backtest`, `holdings returns` and `order check` count BSE's lower charge for orders from 1 January
+  2027 on, with the price lists of Zerodha and Groww: 0.003% and no longer 0.00375% of each trade. Earlier orders keep
+  the old one ([#618](https://github.com/iamsaquib8/stockwise/issues/618)).
+- `backtest` and `run` can give other results for Indian shares than before. On daily bars, a buy no longer fills on a
+  day when the share was locked at its upper price limit, nor a sale at the lower one. The report names these orders.
+  `backtest --price-limits off` gives the old results
+  ([#622](https://github.com/iamsaquib8/stockwise/issues/622)).
+- `stockwise` without configured symbols now starts with US and Indian shares, the S&P 500 and the
+  Nifty 50, and one crypto pair, instead of leading with crypto.
+- `mcp` uses version 3.17 of the MCP library. Over HTTP, an app that connects again gets only the updates
+  it has missed, and a long backtest does not end the session of the app that waits for it
+  ([#573](https://github.com/iamsaquib8/stockwise/pull/573)).
+- The roadmap now covers the trading engine, lists what is not built yet, and drops the tax and
+  personal-finance plan.
+
+### Deprecated
+- `run --headless` never had an effect and now prints a warning. Leave it out: it will be removed in 1.0
+  ([#195](https://github.com/iamsaquib8/stockwise/issues/195)).
+
+### Fixed
+- Package recipes (Homebrew, AUR, nixpkgs, Termux, Scoop, winget, Docker Hub) and the install
+  guide no longer use commands or files that are gone, such as man pages, shell completions,
+  `doctor`, `quote`, `update` and PyPI ([#233](https://github.com/iamsaquib8/stockwise/issues/233)).
+- `mcp` Claude Desktop extension lists all tools the server has (MCP orders
+  are paper only), and releases attach a `.mcpb` bundle per desktop platform
+  ([#242](https://github.com/iamsaquib8/stockwise/issues/242)).
+- Two corrected minute bars no longer look like a split, which deleted all saved minutes older than
+  29 days ([#278](https://github.com/iamsaquib8/stockwise/issues/278)).
+- `vault pull`, `backtest` and `run` download a damaged or deleted price file again instead of failing
+  for that symbol. The damaged file is kept in `set-aside/`, and `vault record` carries on beside it
+  ([#278](https://github.com/iamsaquib8/stockwise/issues/278)).
+- `backtest` and `run` leave out daily bars of days on which an Indian share did not trade: Yahoo lists
+  them with the price of the day before and no volume ([#278](https://github.com/iamsaquib8/stockwise/issues/278)).
+- `vault pull`, `backtest`, `run` and `signal` no longer continue saved daily prices with those of another company that
+  has the symbol now; the earlier ones move to `set-aside/` ([#278](https://github.com/iamsaquib8/stockwise/issues/278)).
+- `backtest` no longer counts the last session before a weekend twice for shares of Sydney and
+  Auckland ([#278](https://github.com/iamsaquib8/stockwise/issues/278)).
+- Piping output into a command that stops early, such as `head`, now ends quietly instead of
+  crashing with "Broken pipe" ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- `watch --stream` now stops with a failing exit code when none of the symbols exists, and
+  also when you stop it before any quote arrived
+  ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- A symbol that does not exist now gets one plain sentence with a suggestion instead of the
+  data provider's raw reply ([#338](https://github.com/iamsaquib8/stockwise/issues/338)).
+- `order positions --csv` now includes cash balances, in new `currency` and `cash` columns on rows of their own.
+  ([#381](https://github.com/iamsaquib8/stockwise/issues/381)).
+- `vault export` now follows `--json` and `--csv`, and refuses a flag that contradicts `--format`.
+  ([#381](https://github.com/iamsaquib8/stockwise/issues/381)).
+- `venue`: the Angel One, Dhan and Upstox connectors send the broker's own instrument id, from the list
+  each broker publishes daily, and `.BO` shares go to the BSE. Without today's list and one exact match
+  no order is sent ([#382](https://github.com/iamsaquib8/stockwise/issues/382)).
+- `venue`: the Angel One, Dhan and Upstox connectors use a downloaded instrument list even when it cannot be
+  saved to disk, and refuse a share when a second one with the same ticker has no id in that list
+  ([#382](https://github.com/iamsaquib8/stockwise/issues/382)).
+- `stockwise tui` no longer adds dollars to rupees: each row names its currency, totals are kept
+  per currency, and one converted total appears only while the exchange rate is current
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `tui` no longer adds paper positions to your declared holdings. It shows one account at a time
+  (`[[lots]]` if declared, else paper), names it, and `a` switches between them
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `stockwise tui` books orders in the listing's own currency and charges the same estimated costs as
+  `stockwise order`; shares outside the US and India used to be charged nothing
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `tui` no longer cuts digits off numbers on narrow terminals: it leaves out whole columns, and
+  shortens a value that still does not fit (`-27.34K`) or shows `…`
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `statusbar` prints a symbol once when two watchlist groups contain it
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `stockwise tui` no longer fills a limit order at its own limit when there is no current price;
+  the ticket says why nothing was ordered
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `vault record`, `backtest` and MCP pulls running at the same time no longer lose each other's
+  saved data ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- On the desk's chart, each volume bar now stands under its own candle
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383)).
+- `order` books crypto pairs in the currency they are quoted in, so `BTC-EUR` is in euros and
+  `BINANCE:ETHBTC` in bitcoin, and refuses pairs and indexes (`^FTSE`) when the symbol does not settle
+  the currency ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `run`, `tui` and the MCP order tools handle a share whose feed names another currency better: a
+  refused order leaves no cash in the new currency, a basket does not trade its other shares on that
+  price, and desk totals leave the share out ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `backtest` and `vault` no longer save or read prices in the wrong unit when two commands run at
+  once, or when the feed renames pence to pounds and only one day is saved
+  ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `watch` and the other live-quote commands now refuse an unknown `VENUE:` prefix instead of
+  ignoring it, and map prefixes such as `LON:`, `XETRA:`, `TSX:`, `ASX:` and `HKEX:` to the
+  matching Yahoo ticker ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `backtest` no longer fails on a share or fund because one day in Yahoo's history opens or closes
+  slightly outside its own high and low, as for the London fund `CSPX.L`. Up to 1% the range is widened
+  ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `watch --portfolio` asks for the yuan rate of Hong Kong counters such as `80700.HK` and no longer
+  crashes on a very large `[[lots]]` cost, and `currency = "GBX:2"` is refused like `GBX`
+  ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `order`, `run`, the TUI ticket and MCP order tools now refuse instruments whose quote currency
+  is unknown instead of booking them in your configured currency;
+  an existing position can still be closed ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- `order` books US shares in dollars whatever `currency` your config sets; before, `currency = "INR"`
+  booked a $200 share as 200 rupees. A paper holding from then can be sold in its old currency and
+  bought again in dollars ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
+- A backtest whose buy signals were all too small for one share no longer says there was no buy signal. The table, JSON, CSV, HTML and the AI server now carry the strategy's warnings.
+- `backtest` and `run`: a basket whose buys were refused or cancelled tries them again on the next
+  finished day, and no longer stays in cash until the next period
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` and `run`: a basket sell that is still waiting on a rebalance date, because nothing traded,
+  gets the quantity that is right on that date. It used to sell the old quantity
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `run` started moments before a market closes still decides on that day. Before, a close that came while it
+  was loading prices counted as already seen ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- Paper trading refuses to open a coin position under a stock exchange or broker, such as `NASDAQ:BTC-USD`, where it had
+  a limit of its own, and says what to write ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest`: a size in percent buys fractions of BTC-EUR and other coins outside the dollar, as it does
+  for BTC-USD
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `connect` registers the AI server with the settings file in use, so the server keeps to its kill switch and risk limits wherever the AI app starts it ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order`: a limit order for a share in Australia or New Zealand lasts for the whole session, which runs
+  through midnight UTC
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- The desk's change column no longer uses the close of an earlier session just after the open ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- The desk keeps the cursor on the selected share when a fill or a new price sorts the list again ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `tui` closes a position even when another holding in that currency has no price
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- The desk accepts the first order in a new currency: it starts with 100,000 of paper cash, as `order` does ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order buy --dry-run` and `order sell --dry-run` run every check of the real order on a copy of the paper account and
+  give the same reason when it would be refused; like the real order they need a current price
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order sell --dry-run --limit PRICE` accepts closing a holding whose symbol is gone, as the real order does ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- A waiting exit larger than `max_order_notional` can no longer open a position when the one it was
+  placed for has shrunk: it now closes what is left and the rest is cancelled. The same goes for a
+  waiting order stopped by the short selling, kill switch or daily loss rule. An entry accepted within
+  the limits still fills if the price jumps before it does, however far
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order`: a waiting exit never opens a short position after you have sold some or all of the holding.
+  It closes what is left, and the rest is refused with the reason. The same goes for orders of `run`
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order sell` and `run` close a position even when another holding has no price, and `order sell
+  --dry-run` no longer refuses a large exit that the real order accepts
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `run` lets two exits of the same share together fill at most 10% of a bar's volume also while the risk limits cannot
+  be read. Before, each of them got the 10%. This changes paper fills on daily bars too
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` and `run` of several shares with a size in percent no longer buy too little when the trading days of the
+  shares end at different times, such as around a US half day: a buy that had filled was still counted as money to be
+  spent. Results of such backtests can change ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order sell --limit` closes a holding whose symbol no longer exists, at the price you give. Until
+  then orders that add risk in its currency are refused, and the message names the holding
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` and `run`: US shares downloaded on a half day no longer get a history in which every day ends three
+  hours early ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` counts and names the orders that the daily loss limit cancels when they are due to fill
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `vault pull` and `backtest` find prices that were saved under another name of the same share
+  and do not download them again ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `vault pull` and `backtest` no longer save the bar that is still forming as if it were final ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `run` says when the closing price of a day is late or missing instead of waiting or going on in
+  silence, and `backtest --to` asks again for a recent day that had no closing price yet
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- The AI server downloads price history the same way the commands do: by date range, finished bars only, noticing splits and refreshing stale bars.
+- The AI server's index comparison now includes the first day, so it gives the same numbers as `stockwise backtest`.
+- `get_bars` of the AI server uses saved bars only while they are the latest and otherwise asks the venue; if that fails, it says how old the saved ones are ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- The AI server's `list_strategies` now describes rules, baskets, position sizes and stops, with an example of each kind that works.
+- The AI server's paper orders use the same engine as the commands: waiting limit orders fill and are listed, a second currency works, previews give the same answer as placing, and a missing price no longer blocks an exit. A paper order needs a current quote.
+- `get_quote` of the AI server gives the currency (`GBp` is pence, for London shares), the time and age of the price, and whether the market is open ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- The AI server fills waiting orders that reduce a position also while the settings file cannot be read ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `run` on daily bars never fills an order at a price from the day it was decided on. Before a US half day, after the
+  computer had slept over the close, it could fill at once at the old closing price
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `max_order_notional` and the position limit now use the price an order will really get. A sell limit
+  far below the market or a buy stop below it was measured at its own price and could trade many times
+  the limit. An order that fills at once is also checked with spread and slippage, so an entry sized
+  exactly to the limit can now be refused ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order`: day orders that an older version left unfilled end with the update, and do not fill weeks later
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- Paper trading joins the prices of one share again when an older version that was still open wrote them under another name ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- A limit order placed in the desk now waits and fills once the price reaches it. The desk, the `order` commands, `run`
+  and the MCP tools all check waiting orders the same way, starting with the prices since the order was placed.
+- `backtest`: a bar no longer fills an order placed after that bar opened, a stop-limit no longer
+  fills before its trigger, `Day` orders now end, and waiting orders fill in the order placed
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order`, `run`, the desk and the AI tools treat every name of a share as one position: `AAPL`,
+  `NASDAQ:AAPL` and `YAHOO:AAPL`, or `INFY.NS` and `NSE:INFY`. Limits, exits and the daily loss
+  count it once ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- Paper trading: a waiting market, `Ioc` or `Fok` order is now cancelled when another holding has no
+  price, instead of filling at some later price, and a stop-limit that has triggered stays triggered
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` with several symbols measures the largest fall once per day, so
+  opposite moves on one day no longer look like a fall
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` with several symbols fills an order at the open without knowing how another symbol
+  closes later that day. With the default order timing, symbols with equal claims now go in the order given, not by name
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- An order with numbers too large to calculate gives an error instead of crashing the backtest or paper
+  trade ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order` refuses to close a holding without a market price at more than twice its cost and last known price, or a short at
+  less than half, and no longer keeps your own price as one the market showed ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- Paper trading: cash and positions are now read together, so a trade made at the same moment by another
+  `stockwise` can no longer show in one and not in the other
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- Paper trading uses the backtest's rules for orders: waiting orders count towards the position
+  limit, unfilled `Ioc` and `Fok` orders are cancelled, and a `paper.db` from a newer version is refused
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- With short selling off, a sell that fills at once can no longer open a short because a buy of the same
+  symbol is still waiting ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- Paper trading: a forgotten `Day` order whose day is over no longer blocks a real exit while the kill
+  switch is armed or the daily loss limit is hit. If a waiting order does cover the position, the refusal
+  names it ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `backtest` and `run` refuse a strategy file with a setting that its kind does not use, such as `period` for a
+  breakout, and name the right key ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order` closes a holding at your own price only when Yahoo or Coinbase itself says that the symbol is gone; a 404
+  from a proxy no longer counts ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `order buy --limit` that waits now fills: `run` watches every open order, and each `order` command
+  first checks the 1-minute prices since it was placed (daily ones where minutes no longer reach).
+  `order status` lists waiting orders too ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- While the settings file cannot be read, a waiting order that adds risk is no longer ended because an exit waits beside
+  it: only orders that reduce a position meet new prices, the others meet the prices they missed later ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `watch --stream` no longer shows the change from the wrong day's close just after the market opens.
+- `backtest` counts 52 bars a year, not 252, for the Sharpe and Sortino ratios when your own prices have one day a week
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `statusbar` keeps the last good quote, marked stale, when a fetch fails, and
+  errors instead of printing an empty result when it has nothing to show
+  ([#408](https://github.com/iamsaquib8/stockwise/issues/408)).
+- `mcp`: `get_paper_fills` no longer creates a paper account when there is none; `ledger_exists` says
+  whether there is one ([#486](https://github.com/iamsaquib8/stockwise/issues/486)).
+- `run` gives too little cash to the same orders as a backtest: the buy placed first gets it, whichever
+  price comes first, and money from a sale counts from the next bar
+  ([#510](https://github.com/iamsaquib8/stockwise/issues/510)).
+- `mcp`: an old price stays marked `late` while its feed starts again, and an app gets an update when an
+  order book becomes late or recovers
+  ([#516](https://github.com/iamsaquib8/stockwise/issues/516)).
+- `mcp`: over HTTP, a quiet subscription no longer ends after 5 minutes, and a confirmed subscription no
+  longer fails because another app took its place
+  ([#516](https://github.com/iamsaquib8/stockwise/issues/516)).
+- `mcp`: the last order shown for a running strategy is always its own, never a manual order or one of
+  another run. A strategy that has just stopped no longer stays in the list
+  ([#516](https://github.com/iamsaquib8/stockwise/issues/516)).
+- `watch`, `order`, `run` and the MCP tools try once more when a connection to Yahoo stalls, instead of
+  failing with "request timed out" ([#54](https://github.com/iamsaquib8/stockwise/issues/54)).
+- `vault pull`, `backtest` and `run` work for shares with prices above 100,000, such as `ELCIDIN.BO`. Their prices could
+  not be saved before ([#540](https://github.com/iamsaquib8/stockwise/issues/540)).
+- `vault pull`, `backtest` and `run` no longer refuse a whole share because of one day with an impossible open or
+  close, as for Vodafone, Barclays and Shell. They leave that day out and name it. If the price is at most 1% outside
+  the day's range, they widen the range and say so ([#541](https://github.com/iamsaquib8/stockwise/issues/541)).
+- `connect claude-code` replaces an earlier entry instead of failing, so it can change the settings file or the
+  folder ([#557](https://github.com/iamsaquib8/stockwise/issues/557)).
+- `backtest` charges an order that fills over several bars of one day once, not once for each bar. This
+  changes results on minute bars with Indian charges
+  ([#559](https://github.com/iamsaquib8/stockwise/issues/559)).
+- `run`, `order` and the desk: two programs that open a copy of a paper account at the same moment, such as one from
+  before a format change, both work. One of them could end with "database is locked"
+  ([#594](https://github.com/iamsaquib8/stockwise/issues/594)).
+- `run`, `signal check` and `backtest` use the closing price of an Indian share only from 16:00 Indian time on. Before,
+  they could take a price from before the end of the closing auction for the official close
+  ([#605](https://github.com/iamsaquib8/stockwise/issues/605)).
+- `preview_order` and `order --dry-run` no longer write to `paper.db` when a program that used it had crashed
+  ([#619](https://github.com/iamsaquib8/stockwise/issues/619)).
+- `run --once` no longer skips a day because another strategy, whose name is the same with `-stop` at the end, has
+  an order in that share ([#631](https://github.com/iamsaquib8/stockwise/issues/631)).
+- `run --once` no longer skips a day because another strategy, whose name is the same without `-stop` at the end, has a
+  stop in that share ([#632](https://github.com/iamsaquib8/stockwise/issues/632)).
+- `order buy` and `order sell`: of several commands at the same moment, one could be refused with "an order with this
+  id already exists". Each now gets an id of its own ([#649](https://github.com/iamsaquib8/stockwise/issues/649)).
+- `compare` could give an order of `run` the quantity of another one, when an earlier order had filled in several parts.
+  The return and the average prices were wrong then; the paper account was right.
+- `dashboard` no longer stops on a holding of impossible size, and shows a price change of less than a penny. When the
+  list of saved prices is damaged, the error says what to do.
+- `stockwise tui` lists every watched symbol from the first moment and fills in prices as they
+  arrive; the watchlist used to stay empty. It also shows your configured groups and the holdings
+  from `[[lots]]`, and says so when there is no terminal instead of crashing.
+- The example strategy files load again; `bb`, `macd`, `mr`, `vwap` and `trend_pullback`, which the
+  engine cannot express, are removed. The agent skill and the dev container match the current commands.
+- `holdings import` and `holdings trades` refuse a file or a trade from the future. Trades made on BSE belong to the
+  share that the holdings name, also when the trades were imported first. An unknown segment in a Zerodha file is no
+  longer printed when it could be an account number.
+- `holdings import` and `holdings trades`: of several imports at the same moment, only the last one was kept,
+  although all said that they had saved. Now one waits for the other, or says that nothing was saved.
+- `mcp`: an AI app is told of gaps in the saved prices and of damaged price files, as the commands do. Until
+  now these warnings went only to the log of the server
+  ([#574](https://github.com/iamsaquib8/stockwise/pull/574)).
+- MCP `place_paper_order` no longer fails when you hold another position in the same currency. It and
+  `preview_order` value other holdings at their current price, so losses on them count towards the
+  daily-loss limit.
+- `mcp`: `run_backtest` with `walkforward` no longer sends the value of the account for each day of each
+  window, which made the answer too long for some AI apps
+  ([#574](https://github.com/iamsaquib8/stockwise/pull/574)).
+- The Windows Claude Desktop extension points at `stockwise.exe`, the binary it actually contains.
+- `backtest` on several symbols computed Sharpe, Sortino, PSR and the Monte Carlo bands from one
+  return per symbol per day instead of one per day, which pulled the ratios towards zero.
+- A paper buy no longer spends the money of a sale that filled at the same open, when the sale was booked late.
+- Paper orders placed after an order that filled in many parts all got the same `paper-` number. Each new order has a
+  number of its own again.
+- `holdings returns` works for a month that begins with nothing, and `--json` leaves the total charges empty when they
+  are not known.
+- `run --once`: a basket did not try again to buy what the volume of a day had left over, and lost count of an order
+  that needs several days. It now makes the same orders as a `run` that stays on. `run` names the share of each
+  order of a basket.
+- Paper account: two programs that opened a new account at the same moment could each add the starting cash,
+  so that it began with 200,000 instead of 100,000. It is added once now.
+
+### Security
+- `install.sh` stops and installs nothing when the release's `.sha256` file
+  can't be fetched (`STOCKWISE_SKIP_CHECKSUM=1` overrides it), runs only once
+  the whole script has downloaded, and checks the build provenance with `gh`
+  when it is signed in. Release files now carry GitHub build provenance
+  attestations ([#130](https://github.com/iamsaquib8/stockwise/issues/130)).
+- Dependencies: rustls, rustls-webpki, webpki-roots, url, cookie and ctutils move
+  to releases that fix 12 RustSec advisories (TLS handshake checks, certificate
+  name constraints, distrusted roots); `cargo deny` now checks advisories,
+  licenses and sources on dependency changes and every week
+  ([#172](https://github.com/iamsaquib8/stockwise/issues/172)).
+- `paper.db`, the vault's `catalog.db` and `.swv` files and the `statusbar` cache
+  are readable only by you (0600, in 0700 folders) on Linux and macOS; files that
+  0.9.0 development builds left readable are tightened when next opened
+  ([#279](https://github.com/iamsaquib8/stockwise/issues/279)).
+- Every command removes terminal control characters from what it prints, so text
+  from a venue cannot rewrite the screen or write the clipboard
+  ([#279](https://github.com/iamsaquib8/stockwise/issues/279)).
+- Broker and data requests no longer follow redirects, so credential headers
+  and order bodies cannot be sent to another host
+  ([#298](https://github.com/iamsaquib8/stockwise/issues/298)).
+- `--csv` output writes a text cell that a spreadsheet would run as a formula (starting
+  with `=`, `+`, `-` or `@`) with a leading `'`; numbers are left alone
+  ([#298](https://github.com/iamsaquib8/stockwise/issues/298)).
+- `run`, the desk and the AI server never take a half-saved settings file for one with looser limits: a stricter limit
+  works at once, a looser one after the file has not changed for a second, and a removed one only after a restart ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- A running `run` and an open desk follow the kill switch and the limits in the settings file at once. If the
+  file cannot be read, only orders that reduce a position pass. The desk shows whether its `!` key, the file
+  or both halt trading, and `run_backtest` of the AI server uses the current limits ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- A running AI server reads the kill switch and the risk limits in the settings file again for each paper order and preview; if the file cannot be read, only orders that reduce a position are accepted ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `run_backtest` of the AI server reads only `.toml` strategy files, also behind links, and says where one is wrong without quoting it ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- The AI server refuses a tool call with an argument it does not know or a value of the wrong type, and names the ones it takes, so a limit order is never placed without its limit. Prices and quantities are strings, such as `"50.25"` ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `run_backtest` of the AI server no longer shows the name of an unknown setting in a file that is no strategy ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- A kill switch turned on while StockWise is fetching prices also stops the waiting orders those prices would fill,
+  and a waiting exit closes what is left of a position while the settings file cannot be read
+  ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
+- `venue login alpaca` refuses keys that begin with `AK`, as those of accounts with real money are said to do,
+  and the address of such accounts is gone from the code. `run --live`, which never traded, is refused at once
+  ([#485](https://github.com/iamsaquib8/stockwise/issues/485)).
 
 ## [0.8.2] - 2026-11-22
 
@@ -2006,7 +2804,8 @@ Initial development. Not published. Highlights that landed during this phase:
 - Multi-timeframe and braille terminal charts; `-p/--period` flag on chart commands.
 - `deep` command — full report on a single stock in one shot.
 
-[Unreleased]: https://github.com/iamsaquib8/stockwise/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/iamsaquib8/stockwise/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/iamsaquib8/stockwise/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/iamsaquib8/stockwise/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/iamsaquib8/stockwise/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/iamsaquib8/stockwise/compare/v0.7.0...v0.8.0

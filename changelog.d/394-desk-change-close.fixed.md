@@ -1,1 +1,0 @@
-- The desk's change column no longer uses the close of an earlier session just after the open ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

@@ -1,1 +1,0 @@
-- `run_backtest` of the AI server reads only `.toml` strategy files, also behind links, and says where one is wrong without quoting it ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
