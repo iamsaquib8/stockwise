@@ -118,3 +118,106 @@ async fn all_alike(
         .map(|l| l.side == Side::Buy)
         .collect()
 }
+
+/// Republic Day 2026-01-26 is never treated as a locked day (missing bar or Yahoo's zero-volume idle bar), and
+/// the waiting buy fills on Tuesday 2026-01-27 even if Tuesday has one price +5% above Friday's close.
+#[tokio::test(start_paused = true)]
+async fn a_holiday_is_not_a_locked_day_in_run_run_once_or_backtest() {
+    let mut opens: Vec<i64> = (0..18)
+        .filter(|d| d % 7 < 5 && *d != 7)
+        .map(|d| at("2026-01-19T03:45:00Z") + d * DAY_NS)
+        .collect();
+    opens.sort();
+    let mut bars = walk(RELIANCE, 9, opens.into_iter(), 25 * HOUR_NS / 4);
+    let fri = bars
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2026-01-23")
+        .unwrap();
+    let tue = bars
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2026-01-27")
+        .unwrap();
+    for bar in &mut bars {
+        let day = bar_time(SegmentKind::Bars1d, bar.open_ts_ns);
+        let p = if day == "2026-01-27" {
+            dec!(105)
+        } else {
+            dec!(100)
+        };
+        [bar.open, bar.high, bar.low, bar.close] = [px(p); 4];
+        bar.volume = dec!(1000000);
+    }
+
+    // A Yahoo-style zero-volume idle bar on Republic Day is neither locked nor kept by `leave_out_idle`.
+    let hol_open = at("2026-01-26T03:45:00Z");
+    let idle_bar = Bar {
+        open_ts_ns: hol_open,
+        close_ts_ns: hol_open + 25 * HOUR_NS / 4 - 1,
+        open: px(dec!(100)),
+        high: px(dec!(100)),
+        low: px(dec!(100)),
+        close: px(dec!(100)),
+        volume: Decimal::ZERO,
+        ..bars[fri].clone()
+    };
+    let fri_day = stockwise_bus::hours::session_day(&bars[fri].instrument, bars[fri].open_ts_ns);
+    assert_eq!(
+        stockwise_engine::price_limit::LimitDay::of(Some((dec!(100), fri_day)), &idle_bar),
+        stockwise_engine::price_limit::LimitDay::Free
+    );
+    let mut with_idle = bars.clone();
+    with_idle.insert(tue, idle_bar);
+    leave_out_idle(
+        &inst(RELIANCE),
+        SegmentKind::Bars1d,
+        &[],
+        &[],
+        &mut with_idle,
+    );
+    assert!(
+        with_idle
+            .iter()
+            .all(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) != "2026-01-26")
+    );
+
+    let events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+    let cfg = ReplayConfig {
+        initial_cash: Money::new(dec!(100000), Currency::INR),
+        cost_model: CostModel::for_instrument(&inst(RELIANCE)),
+        risk_limits: limits(),
+        allow_short: false,
+        fill_timing: FillTiming::NextOpen,
+        fill_model: stockwise_engine::FillModel::default(),
+        dividends: Default::default(),
+    };
+    let (earlier, tested) = events.split_at(fri);
+    let tested = run_replay_after(in_and_out().as_mut(), earlier, tested, &cfg).unwrap();
+    assert!(tested.volume.locked.is_empty());
+    let want = trades(&tested.fills, &bars);
+    assert!(
+        want.iter()
+            .any(|(open, side, ..)| *side == Side::Buy && *open == bars[tue].open_ts_ns),
+        "{want:?}"
+    );
+
+    let evening = |n: usize| bars[n].close_ts_ns + 40 * MINUTE_NS;
+    let mut on = session(&bars, false);
+    let tag = "limits-holiday";
+    let (from, to) = (bars[fri].close_ts_ns - MINUTE_NS, evening(bars.len() - 1));
+    let stayed = stayed_on(tag, &mut on, in_and_out, from, to).await;
+    assert_eq!(stayed, want);
+
+    let db = Db::new("once-limits-holiday");
+    let mut once = session(&bars, false);
+    let mut nights: Vec<_> = (fri..bars.len()).map(evening).collect();
+    nights.push(at("2026-01-26T10:40:00Z"));
+    nights.sort();
+    let said = starts(&mut once, &db, in_and_out, &nights).await;
+    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+    assert!(
+        !said
+            .iter()
+            .any(|s| s.contains("upper limit") || s.contains("lower limit")),
+        "{said:#?}"
+    );
+}

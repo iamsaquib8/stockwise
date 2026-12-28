@@ -1431,3 +1431,259 @@ async fn the_notes_of_a_start_say_whose_order_it_is() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn run_once_on_a_known_holiday_names_it_decides_on_the_day_before_and_keeps_waiting_orders() {
+    let days = us_bars_from("NYSE:IBM", "2027-06-21", 15, &["2027-07-05"]);
+    let fri = days
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-02")
+        .unwrap();
+    let db = Db::new("once-known-holiday");
+    let mut once = session(&days, false);
+    let build: Build = || {
+        from_file(
+            "name='each'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']\nexit_after_bars=1",
+            &["NYSE:IBM"],
+        )
+    };
+    let earlier: Vec<_> = (5..fri).map(|n| after(&days, n)).collect();
+    starts(&mut once, &db, build, &earlier).await;
+    // Start during Monday 2027-07-05's usual hours (Independence Day observed): no "is not clear",
+    // decides on Friday 2027-07-02, names the holiday, and keeps the waiting order open.
+    let mon_noon = at("2027-07-05T16:00:00Z");
+    let said = starts(&mut once, &db, build, &[mon_noon]).await;
+    assert_eq!(count(&said, "is not clear"), 0, "{said:#?}");
+    assert_eq!(
+        count(
+            &said,
+            "is closed on 2027-07-05 (Independence Day (observed))"
+        ),
+        1,
+        "{said:#?}"
+    );
+    assert_eq!(count(&said, "2027-07-02 NYSE:IBM close"), 1, "{said:#?}");
+    let orders = db.open().open_orders().unwrap();
+    assert_eq!(orders.len(), 1, "{said:#?}");
+    // Second start Monday evening: nothing new, waiting order is still open and not lost.
+    let said = starts(&mut once, &db, build, &[at("2027-07-05T21:30:00Z")]).await;
+    assert_eq!(count(&said, "nothing to decide"), 1, "{said:#?}");
+    assert_eq!(
+        count(
+            &said,
+            "is closed on 2027-07-05 (Independence Day (observed))"
+        ),
+        1,
+        "{said:#?}"
+    );
+    assert_eq!(db.open().open_orders().unwrap(), orders);
+    // Start after Tuesday 2027-07-06 fills at Tuesday's open.
+    starts(&mut once, &db, build, &[after(&days, fri + 1)]).await;
+    assert!(
+        db.fills()
+            .iter()
+            .any(|f| f.ts_ns == days[fri + 1].open_ts_ns),
+        "{:?}",
+        db.fills()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_once_matches_run_and_backtest_across_a_holiday_and_a_weekend_session() {
+    // 1. Holiday: NYSE:IBM across 2027-07-05.
+    let ibm = us_bars_from("NYSE:IBM", "2027-06-21", 15, &["2027-07-05"]);
+    let build_ibm: Build = || {
+        from_file(
+            "name='each'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']\nexit_after_bars=1",
+            &["NYSE:IBM"],
+        )
+    };
+    let want = backtest_from(build_ibm(), &ibm, 6);
+    let mut on = session(&ibm, false);
+    let stayed = stayed_on(
+        "ibm-hol",
+        &mut on,
+        build_ibm,
+        after(&ibm, 5),
+        after(&ibm, 14),
+    )
+    .await;
+    let db = Db::new("once-ibm-hol");
+    let mut once = session(&ibm, false);
+    let at_times: Vec<_> = (6..=14).map(|n| after(&ibm, n)).collect();
+    starts(&mut once, &db, build_ibm, &at_times).await;
+    assert_eq!(stayed, want);
+    assert_eq!(trades(&db.fills(), &ibm), want);
+
+    // 2. Weekend session: INFY.NS across Budget Sunday 2026-02-01.
+    let mut opens: Vec<i64> = (0..18)
+        .filter(|d| d % 7 < 5 && *d != 7)
+        .map(|d| at("2026-01-19T03:45:00Z") + d * DAY_NS)
+        .collect();
+    opens.push(at("2026-02-01T03:45:00Z"));
+    opens.sort();
+    let infy = walk("INFY.NS", 9, opens.into_iter(), 25 * HOUR_NS / 4);
+    let build_infy: Build = || {
+        from_file(
+            "name='each'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']\nexit_after_bars=1",
+            &["INFY.NS"],
+        )
+    };
+    let budget = infy
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2026-02-01")
+        .unwrap();
+    let want = backtest_from(build_infy(), &infy, budget - 2);
+    let mut on = session(&infy, false);
+    let from = infy[budget - 3].close_ts_ns + 40 * MINUTE_NS;
+    let to = infy[infy.len() - 1].close_ts_ns + 45 * MINUTE_NS;
+    let stayed = stayed_on("infy-sun", &mut on, build_infy, from, to).await;
+    let db = Db::new("once-infy-sun");
+    let mut once = session(&infy, false);
+    let at_times: Vec<_> = (budget - 2..infy.len())
+        .map(|n| infy[n].close_ts_ns + 40 * MINUTE_NS)
+        .collect();
+    starts(&mut once, &db, build_infy, &at_times).await;
+    assert_eq!(stayed, want);
+    assert_eq!(trades(&db.fills(), &infy), want);
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_once_lets_a_regular_price_win_over_a_listed_holiday() {
+    let days = us_bars_from("NYSE:IBM", "2027-06-21", 15, &[]);
+    let mon = days
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-05")
+        .unwrap();
+    let build: Build = || {
+        from_file(
+            "name='each'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']\nexit_after_bars=1",
+            &["NYSE:IBM"],
+        )
+    };
+    // During Monday 2027-07-05 with an unfinished session quote, Friday counts as missed (Over).
+    let db = Db::new("once-price-wins-midday");
+    let mut once = session(&days, false);
+    let earlier: Vec<_> = (5..mon - 1).map(|n| after(&days, n)).collect();
+    starts(&mut once, &db, build, &earlier).await;
+    let said = starts(&mut once, &db, build, &[at("2027-07-05T16:00:00Z")]).await;
+    assert_eq!(count(&said, "missed 2027-07-02"), 1, "{said:#?}");
+    assert_eq!(count(&said, "is closed on 2027-07-05"), 0, "{said:#?}");
+    // After close on Monday 2027-07-05, Monday's bar IS decided on.
+    let said = starts(&mut once, &db, build, &[after(&days, mon)]).await;
+    assert_eq!(count(&said, "2027-07-05 NYSE:IBM close"), 1, "{said:#?}");
+    assert_eq!(count(&said, "is closed on 2027-07-05"), 0, "{said:#?}");
+}
+
+/// Monday 2027-07-05 is in the list as a holiday, and here its market is open.
+#[tokio::test(start_paused = true)]
+async fn run_once_does_not_take_a_failed_answer_for_a_holiday() {
+    let days = us_bars_from("NYSE:IBM", "2027-06-21", 15, &[]);
+    let mon = days
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-05")
+        .unwrap();
+    let build: Build = || {
+        from_file(
+            "name='each'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']\nexit_after_bars=1",
+            &["NYSE:IBM"],
+        )
+    };
+    // On Monday evening, with Friday decided on, one of the requests fails.
+    for nth in 0..5 {
+        let db = Db::new(&format!("once-failed-request-{nth}"));
+        let mut once = session(&days, false);
+        let earlier: Vec<_> = (5..mon).map(|n| after(&days, n)).collect();
+        starts(&mut once, &db, build, &earlier).await;
+        once.refuses = Some(Refusal {
+            id: inst("NYSE:IBM"),
+            after_ns: 0,
+            times: vec![nth],
+            asked: Arc::default(),
+        });
+        let said = starts(&mut once, &db, build, &[after(&days, mon)]).await;
+        let decided = count(&said, "2027-07-05 NYSE:IBM close");
+        assert_eq!(decided, 1, "{nth}: {said:#?}");
+        assert_eq!(count(&said, "is closed on"), 0, "{nth}: {said:#?}");
+    }
+    // Friday is still to be decided on. The question about Monday fails for a while, and a quote answers it.
+    for first in 4..7 {
+        let db = Db::new(&format!("once-quote-answers-{first}"));
+        let mut once = session(&days, false);
+        let earlier: Vec<_> = (5..mon - 1).map(|n| after(&days, n)).collect();
+        starts(&mut once, &db, build, &earlier).await;
+        once.refuses = Some(Refusal {
+            id: inst("NYSE:IBM"),
+            after_ns: 0,
+            times: (first..20).step_by(3).collect(),
+            asked: Arc::default(),
+        });
+        let said = starts(&mut once, &db, build, &[after(&days, mon)]).await;
+        let decided = count(&said, "2027-07-05 NYSE:IBM close");
+        assert_eq!(decided, 1, "{first}: {said:#?}");
+    }
+    // While Monday's market is open, Friday is too late. Without a quote of Monday nobody knows that.
+    for (tag, minutes, late) in [("none", 150, None), ("late", 10, Some(20 * MINUTE_NS))] {
+        let db = Db::new(&format!("once-open-holiday-{tag}"));
+        let mut once = session(&days, false);
+        let earlier: Vec<_> = (5..mon - 1).map(|n| after(&days, n)).collect();
+        starts(&mut once, &db, build, &earlier).await;
+        let before = db.open().open_orders().unwrap();
+        once.no_quotes = late.is_none();
+        once.slow = late.map(|by| (inst("NYSE:IBM"), by));
+        let now = days[mon].open_ts_ns + minutes * MINUTE_NS;
+        let said = starts(&mut once, &db, build, &[now]).await;
+        assert_eq!(count(&said, "is not clear"), 1, "{tag}: {said:#?}");
+        assert_eq!(count(&said, "is closed on"), 0, "{tag}: {said:#?}");
+        assert_eq!(
+            count(&said, "2027-07-02 NYSE:IBM close"),
+            0,
+            "{tag}: {said:#?}"
+        );
+        let new = db.open().open_orders().unwrap();
+        assert!(new.iter().all(|o| before.contains(o)), "{tag}: {said:#?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_once_after_2027_notes_list_ended_once_and_respects_user_holidays() {
+    use stockwise_bus::holidays::{ExtraDay, HolidayScope};
+    let ibm = us_bars_from("NYSE:IBM", "2028-01-03", 10, &[]);
+    let db = Db::new("once-ended-2028");
+    let mut once = session(&ibm, false);
+    let said = starts(&mut once, &db, sma, &[after(&ibm, 6)]).await;
+    assert_eq!(
+        count(&said, "NYSE holiday list ended after 2027"),
+        1,
+        "{said:#?}"
+    );
+
+    let nq = us_bars_from("NASDAQ:AAPL", "2027-04-05", 12, &["2027-04-14"]);
+    let tue = nq
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-04-13")
+        .unwrap();
+    let db = Db::new("once-user-holiday");
+    let mut once = session(&nq, false);
+    once.holidays = ExtraDays::new(vec![ExtraDay {
+        scope: HolidayScope::Nasdaq,
+        date: NaiveDate::from_ymd_opt(2027, 4, 14).unwrap(),
+        name: "User Holiday".into(),
+        session: None,
+    }]);
+    let build: Build = || {
+        from_file(
+            "name='each'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']",
+            &["NASDAQ:AAPL"],
+        )
+    };
+    let earlier: Vec<_> = (5..tue).map(|n| after(&nq, n)).collect();
+    starts(&mut once, &db, build, &earlier).await;
+    let said = starts(&mut once, &db, build, &[at("2027-04-14T16:00:00Z")]).await;
+    assert_eq!(count(&said, "is not clear"), 0, "{said:#?}");
+    assert_eq!(
+        count(&said, "is closed on 2027-04-14 (User Holiday)"),
+        1,
+        "{said:#?}"
+    );
+}

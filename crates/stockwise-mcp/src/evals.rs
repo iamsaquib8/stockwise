@@ -4,6 +4,7 @@
 //! Cases live in `evals/cases.json`. The model is sent the server's real tool
 //! schemas, but every tool result is canned: no tool is ever executed.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -16,7 +17,8 @@ use serde_json::{Map, Value, json};
 use stockwise_engine::TomlStrategySpec;
 use stockwise_types::{Currency, InstrumentId, RiskLimits};
 
-use crate::{DISCLAIMER, McpContext, StockWiseMcpServer, all_tools};
+use crate::tool_error::error_answer;
+use crate::{McpContext, StockWiseMcpServer, all_tools};
 use rmcp::ServerHandler;
 
 /// The cases shipped with the crate.
@@ -78,7 +80,7 @@ pub struct Case {
     pub id: String,
     question: String,
     results: Map<String, Value>,
-    errors: Map<String, Value>,
+    errors: BTreeMap<String, CannedError>,
     /// Live resources the app has read, by URI. The model gets them with the question.
     resources: Map<String, Value>,
     calls: Vec<Call>,
@@ -91,6 +93,14 @@ pub struct Case {
     declines: bool,
     /// Fail on a price or decimal figure found in neither the question nor the canned data.
     no_new_figures: bool,
+}
+
+/// Why a tool gave no result, in the words of the server.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CannedError {
+    code: String,
+    message: String,
 }
 
 /// One tool call: expected (from a case) or observed (from a model).
@@ -250,11 +260,11 @@ fn settings(text: &str) -> Result<[Option<String>; 5]> {
 /// Everything a model was told for this case.
 fn case_figures(case: &Case) -> Vec<Decimal> {
     numbers_in(&format!(
-        "{} {} {} {}",
+        "{} {} {} {:?}",
         case.question,
         Value::Object(case.resources.clone()),
         Value::Object(case.results.clone()),
-        Value::Object(case.errors.clone())
+        case.errors
     ))
 }
 
@@ -458,6 +468,29 @@ impl Ollama {
         })
     }
 
+    /// The exact version of the model and of Ollama, to write down with a score.
+    pub async fn version(&self) -> Result<String> {
+        let ask = async |path: &str| -> Result<Value> {
+            let reply = self.client.get(self.chat_url.join(path)?).send().await?;
+            Ok(serde_json::from_str(
+                &reply.error_for_status()?.text().await?,
+            )?)
+        };
+        let models = ask("/api/tags").await?;
+        let named = |m: &&Value| {
+            let name = m["name"].as_str().unwrap_or_default();
+            name == self.model || name.strip_suffix(":latest") == Some(&self.model)
+        };
+        let digest = models["models"]
+            .as_array()
+            .and_then(|all| all.iter().find(named))
+            .and_then(|m| m["digest"].as_str()?.get(..12))
+            .with_context(|| format!("Ollama does not have the model `{}`", self.model))?;
+        let ollama = ask("/api/version").await?;
+        let ollama = ollama["version"].as_str().unwrap_or("unknown");
+        Ok(format!("{} {digest}, Ollama {ollama}", self.model))
+    }
+
     /// Hold the conversation for one case, answering tool calls with its canned results.
     pub async fn run_case(&self, case: &Case) -> Result<Transcript> {
         let mut messages = vec![
@@ -510,12 +543,10 @@ impl Ollama {
                     .cloned()
                     .unwrap_or_default();
                 let result = case.results.get(&name).cloned().unwrap_or_else(|| {
-                    let error = case
-                        .errors
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or_else(|| json!("no data is available for this request"));
-                    json!({ "error": error, "disclaimer": DISCLAIMER })
+                    match case.errors.get(&name) {
+                        Some(why) => error_answer(&why.code, &why.message),
+                        None => error_answer("error", "no data is available for this request"),
+                    }
                 });
                 messages.push(
                     json!({ "role": "tool", "tool_name": name, "content": result.to_string() }),

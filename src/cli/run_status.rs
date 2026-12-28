@@ -10,11 +10,14 @@ use super::pause::Pauses;
 use super::run_log::{self, Past};
 use super::{OutputFormat, history, paper, run_days};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Weekday};
+use chrono::{DateTime, NaiveDate, SecondsFormat};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use stockwise_bus::holidays::{
+    DayStatus, ExtraDays, closed_holiday, day_status, list_ended_notes, session_window_ns,
+};
 use stockwise_bus::hours;
 use stockwise_engine::returns::plain_name;
 use stockwise_engine::{DEFAULT_ORDER_QTY, OpenOrder, PaperBackplane, resolve_strategy_spec};
@@ -110,6 +113,8 @@ struct Finished {
     days: BTreeMap<NaiveDate, i64>,
     /// Why there may be a newer one.
     doubt: Option<String>,
+    /// A listed holiday with a regular price after the newest of these days: its market opened.
+    opened: Option<NaiveDate>,
 }
 
 /// What is on the disk.
@@ -128,6 +133,16 @@ struct Group<'a> {
     newest: &'a Past,
     shares: BTreeSet<InstrumentId>,
     replaced: bool,
+}
+
+impl Group<'_> {
+    /// `share` as it was typed. A calendar knows `NASDAQ:AAPL`, whose one name is `AUTO:AAPL`.
+    fn typed(&self, share: &InstrumentId) -> InstrumentId {
+        let symbols = self.newest.settings.symbols.iter();
+        let mut ids = symbols.filter_map(|s| s.parse::<InstrumentId>().ok());
+        ids.find(|id| id.canonical() == *share)
+            .unwrap_or_else(|| share.clone())
+    }
 }
 
 fn time(ns: i64) -> String {
@@ -246,43 +261,68 @@ impl Found {
     }
 }
 
-/// Day and end of the newest session that should be over, if it was no holiday.
-fn newest_session(id: &InstrumentId, now_ns: i64) -> Option<(NaiveDate, i64)> {
+/// Day and end of the newest session that should be over, skipping known holidays.
+fn newest_session(id: &InstrumentId, now_ns: i64, extra: &ExtraDays) -> Option<(NaiveDate, i64)> {
     let today = i64::from(local_date(id, now_ns).to_epoch_days());
-    (0..10).find_map(|back| {
-        let (day, _, end) = session(id, today - back)?;
+    (0..14).find_map(|back| {
+        let (day, _, end) = session(id, today - back, extra, false)?;
         (end <= now_ns).then_some((day, end))
     })
 }
 
 /// Day, open and end of a day counted from 1970-01-01. It ends when `run` can decide on it, in India some time
-/// after normal trading. `None` on a weekend and when the hours are not known.
-fn session(id: &InstrumentId, day: i64) -> Option<(NaiveDate, i64, i64)> {
+/// after normal trading. `None` on a known holiday (unless a regular price proved it open), on a weekend
+/// without a listed special session, or when the hours are not known.
+fn session(
+    id: &InstrumentId,
+    day: i64,
+    extra: &ExtraDays,
+    opened: bool,
+) -> Option<(NaiveDate, i64, i64)> {
     let date = NaiveDate::from_epoch_days(i32::try_from(day).ok()?)?;
     if id.is_crypto_pair() {
         return Some((date, day * DAY_NS, (day + 1) * DAY_NS));
     }
-    if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
-        return None;
-    }
-    let session = hours::session_ns(id, day)?;
-    let end_ns = hours::close_final_ns(id, session.start, session.end);
-    Some((date, session.start, end_ns))
+    let (open, close) = match day_status(id, date, extra) {
+        DayStatus::SpecialSession { .. } => match session_window_ns(id, date, extra) {
+            Some(window) => (window.start, window.end),
+            None => {
+                let regular = hours::session_ns(id, day)?;
+                (regular.start, regular.end)
+            }
+        },
+        DayStatus::Holiday { .. } if !opened => return None,
+        DayStatus::Weekend => return None,
+        DayStatus::Regular | DayStatus::Holiday { .. } => {
+            let regular = hours::session_ns(id, day)?;
+            (regular.start, regular.end)
+        }
+    };
+    let end_ns = hours::close_final_ns(id, open, close);
+    Some((date, open, end_ns))
 }
 
-/// The open of the first session after `day`, if no holiday comes in between.
-fn open_after(id: &InstrumentId, day: NaiveDate) -> Option<i64> {
+/// The open of the first expected session after `day`, skipping known holidays but `opened`.
+fn open_after(
+    id: &InstrumentId,
+    day: NaiveDate,
+    extra: &ExtraDays,
+    opened: Option<NaiveDate>,
+) -> Option<i64> {
     let day = i64::from(day.to_epoch_days());
-    (day + 1..day + 9).find_map(|day| Some(session(id, day)?.1))
+    let opened = opened.map(|day| i64::from(day.to_epoch_days()));
+    (day + 1..day + 14).find_map(|day| Some(session(id, day, extra, opened == Some(day))?.1))
 }
 
-/// Which days of `id` are over. There is no list of holidays: a day counts when there is a price of it. Without a
-/// closing price of the day that should be the newest, the last quote says whether its market opened.
+/// Which days of `id` are over. Known holidays are skipped unless a regular price exists for them;
+/// a price always wins over the list. Without a closing price of the day that should be the newest,
+/// the last quote says whether its market opened.
 async fn finished(
     feed: &dyn MarketFeed,
     id: &InstrumentId,
     from_ns: i64,
     now_ns: i64,
+    extra: &ExtraDays,
 ) -> Result<Finished, VenueError> {
     let answer = feed.fetch_history(id, "1d", from_ns, now_ns).await?;
     let mut bars = answer.bars;
@@ -295,44 +335,72 @@ async fn finished(
     leave_out_idle(id, SegmentKind::Bars1d, &[], &answer.odd, &mut bars);
     let mut days: BTreeMap<NaiveDate, i64> = bars.iter().map(day).collect();
     let mut doubt = None;
-    match newest_session(id, now_ns) {
-        None => doubt = Some("the trading hours of its exchange are not known".to_string()),
-        // Listed without any trading, as Yahoo does with some Indian holidays.
-        Some((newest, _)) if listed.contains(&newest) => {}
-        Some((newest, _)) if days.keys().next_back().is_none_or(|day| *day < newest) => {
+    let mut opened = None;
+    if let Some((newest, _)) = newest_session(id, now_ns, extra) {
+        let lacks =
+            !listed.contains(&newest) && days.keys().next_back().is_none_or(|d| *d < newest);
+        // A listed holiday since then whose market can have opened after all: a regular price wins over the list.
+        let today = i64::from(local_date(id, now_ns).to_epoch_days());
+        let held = |date: NaiveDate| {
+            closed_holiday(id, date, extra)?;
+            let day = i64::from(date.to_epoch_days());
+            let (_, open, end) = session(id, day, extra, true)?;
+            (date > newest && open <= now_ns && !listed.contains(&date)).then_some(end)
+        };
+        let after = i64::from(newest.to_epoch_days()) + 1;
+        let holiday = (after..=today)
+            .filter_map(|day| NaiveDate::from_epoch_days(i32::try_from(day).ok()?))
+            .any(|date| held(date).is_some());
+        if lacks || holiday {
             match feed.fetch_quote(id).await {
                 Ok(tick) if tick.session == SessionState::Regular => {
                     let traded = local_date(id, tick.ts_ns);
-                    let session = session(id, i64::from(traded.to_epoch_days()));
-                    if let Some((_, _, end)) = session.filter(|_| traded <= newest) {
+                    if let Some(end) = held(traded) {
+                        opened = Some(traded);
+                        if end <= now_ns {
+                            days.entry(traded).or_insert(end);
+                        }
+                    }
+                    let session = session(id, i64::from(traded.to_epoch_days()), extra, true);
+                    if let Some((_, _, end)) = session.filter(|_| lacks && traded <= newest) {
                         days.entry(traded).or_insert(end);
                     }
                 }
-                Ok(_) => doubt = Some(format!("there is no closing price for {newest}")),
-                Err(e) => doubt = Some(format!("there is no closing price for {newest}: {e}")),
+                Ok(_) if lacks => doubt = Some(format!("there is no closing price for {newest}")),
+                Err(e) if lacks => {
+                    doubt = Some(format!("there is no closing price for {newest}: {e}"));
+                }
+                // The list counts.
+                Ok(_) | Err(_) => {}
             }
         }
-        Some(_) => {}
+    } else {
+        doubt = Some("the trading hours of its exchange are not known".to_string());
     }
-    Ok(Finished { days, doubt })
+    Ok(Finished {
+        days,
+        doubt,
+        opened,
+    })
 }
 
 /// [`finished`] for each share, from the time it is wanted from. Without a connection the first failure is the
 /// answer for all.
 async fn all_finished(
     feed: &dyn MarketFeed,
-    wanted: BTreeMap<InstrumentId, i64>,
+    wanted: BTreeMap<String, (InstrumentId, i64)>,
     now_ns: i64,
-) -> BTreeMap<InstrumentId, Finished> {
+    extra: &ExtraDays,
+) -> BTreeMap<String, Finished> {
     let mut loading = history::Loading::new("prices", wanted.len());
     let mut down: Option<String> = None;
     let mut all = BTreeMap::new();
-    for (id, from_ns) in wanted {
+    for (typed, (id, from_ns)) in wanted {
         let answer = if let Some(why) = &down {
             Err(why.clone())
         } else {
             let place = loading.next(&id);
-            let answer = finished(feed, &id, from_ns, now_ns).await;
+            let answer = finished(feed, &id, from_ns, now_ns, extra).await;
             drop(place);
             answer.map_err(|e| {
                 let why = format!("no prices: {e}");
@@ -349,7 +417,7 @@ async fn all_finished(
             doubt: Some(why),
             ..Finished::default()
         });
-        all.insert(id, known);
+        all.insert(typed, known);
     }
     all
 }
@@ -361,6 +429,7 @@ fn share(
     saved: Option<&run_days::Share>,
     market: &Finished,
     now_ns: i64,
+    extra: &ExtraDays,
 ) -> Share {
     let daily = |p: &Past| p.settings.resolution == "1d";
     let mut decided = BTreeSet::new();
@@ -370,7 +439,7 @@ fn share(
             let Ok(of) = bar.symbol.parse::<InstrumentId>() else {
                 continue;
             };
-            if of.canonical() != *id {
+            if of.canonical() != id.canonical() {
                 continue;
             }
             let day = local_date(id, bar.open_ns);
@@ -435,7 +504,8 @@ fn share(
         missed.extend(over);
         let past = starts.last();
         if past.is_some_and(|p| p.settings.once) {
-            let until = open_after(id, *newest).filter(|open_ns| now_ns < *open_ns);
+            let until =
+                open_after(id, *newest, extra, market.opened).filter(|open_ns| now_ns < *open_ns);
             start_before_ns = until.filter(|_| !missed.contains(newest));
         } else if !past.is_some_and(|p| is_on(p, now_ns)) {
             // A `run` that is started now waits for the next day.
@@ -448,7 +518,7 @@ fn share(
         Some(true)
     };
     Share {
-        symbol: id.to_string(),
+        symbol: id.canonical().to_string(),
         name: plain_name(id),
         last_decided_day: last,
         newest_finished_day: market.days.keys().next_back().copied(),
@@ -470,9 +540,10 @@ fn any(behind: impl Iterator<Item = Option<bool>> + Clone) -> Option<bool> {
 fn state(
     found: &Found,
     group: &Group<'_>,
-    market: &BTreeMap<InstrumentId, Finished>,
+    market: &BTreeMap<String, Finished>,
     waiting: Vec<Waiting>,
     now_ns: i64,
+    extra: &ExtraDays,
 ) -> State {
     let newest = group.newest;
     let settings = &newest.settings;
@@ -489,9 +560,12 @@ fn state(
     let shares = group.shares.iter().map(|id| {
         let starts: Vec<&Past> = found.with(newest, id).collect();
         let saved = saved.and_then(|s| s.shares.get(&run_days::key(id)));
-        let known = market.get(id).filter(|_| !weekly && !group.replaced);
+        let typed = group.typed(id);
+        let known = market
+            .get(&typed.to_string())
+            .filter(|_| !weekly && !group.replaced);
         let market = known.unwrap_or(&nothing);
-        share(id, &starts, saved, market, now_ns)
+        share(&typed, &starts, saved, market, now_ns, extra)
     });
     let shares: Vec<Share> = shares.collect();
     let missed: BTreeSet<NaiveDate> = shares.iter().flat_map(|s| s.missed_days.clone()).collect();
@@ -565,6 +639,7 @@ async fn status(
     account: &Path,
     typed: Option<&str>,
     now_ns: i64,
+    extra: &ExtraDays,
 ) -> Result<Status> {
     let mut found = Found::read(account)?;
     if let Some(typed) = typed.map(str::trim) {
@@ -586,7 +661,8 @@ async fn status(
         }
     }
     let groups = found.groups(now_ns);
-    let mut wanted: BTreeMap<InstrumentId, i64> = BTreeMap::new();
+    // By the text: `NASDAQ:AAPL` and `AAPL` are equal and have two calendars.
+    let mut wanted: BTreeMap<String, (InstrumentId, i64)> = BTreeMap::new();
     for group in groups.iter().filter(|g| !g.replaced) {
         if group.newest.settings.resolution.ends_with('w') {
             continue;
@@ -594,16 +670,23 @@ async fn status(
         for id in &group.shares {
             let first = found.with(group.newest, id).next();
             let from_ns = first.map_or(now_ns, |p| p.settings.started_ns) - LEAD_NS;
-            let wanted = wanted.entry(id.clone()).or_insert(from_ns);
-            *wanted = from_ns.min(*wanted);
+            let typed = group.typed(id);
+            let wanted = wanted.entry(typed.to_string()).or_insert((typed, from_ns));
+            wanted.1 = from_ns.min(wanted.1);
         }
     }
-    let market = all_finished(feed, wanted, now_ns).await;
+    let market = all_finished(feed, wanted, now_ns, extra).await;
     let waiting = waiting(&found, &groups);
     let states = groups.iter().zip(waiting);
     let strategies: Vec<State> = states
-        .map(|(group, waiting)| state(&found, group, &market, waiting, now_ns))
+        .map(|(group, waiting)| state(&found, group, &market, waiting, now_ns, extra))
         .collect();
+    let active_ids: Vec<InstrumentId> = groups
+        .iter()
+        .filter(|g| !g.replaced)
+        .flat_map(|g| g.shares.iter().map(|id| g.typed(id)))
+        .collect();
+    found.notes.extend(list_ended_notes(&active_ids, now_ns));
     let current = strategies.iter().filter(|s| !s.replaced);
     Ok(Status {
         as_of: time(now_ns),
@@ -620,6 +703,7 @@ async fn status_of_all(
     accounts: &[Account],
     typed: Option<&str>,
     now_ns: i64,
+    extra: &ExtraDays,
 ) -> Result<Status> {
     let mut all = Status {
         as_of: time(now_ns),
@@ -629,7 +713,7 @@ async fn status_of_all(
     };
     let (mut refused, mut found) = (None, false);
     for account in accounts {
-        let one = match status(feed, &account.path, typed, now_ns).await {
+        let one = match status(feed, &account.path, typed, now_ns, extra).await {
             Ok(one) => one,
             // Another account can have it.
             Err(why) if typed.is_some() && why.is::<CliError>() => {
@@ -778,16 +862,20 @@ fn human(status: &Status, now_ns: i64) -> String {
 }
 
 /// `stockwise run --status`.
-pub(super) async fn show(typed: Option<&str>, format: OutputFormat) -> Result<()> {
+pub(super) async fn show(
+    typed: Option<&str>,
+    format: OutputFormat,
+    extra: &ExtraDays,
+) -> Result<()> {
     if format == OutputFormat::Csv {
         bail_invalid!("`run --status` has no CSV output; use `--json`");
     }
     let now_ns = history::now_ns();
     let feed = KeylessRouter::new().context("failed to initialize the price feed")?;
     let status = if account::all()?.len() == 1 {
-        status(&feed, &paper::db_path(), typed, now_ns).await?
+        status(&feed, &paper::db_path(), typed, now_ns, extra).await?
     } else {
-        status_of_all(&feed, &account::shown()?, typed, now_ns).await?
+        status_of_all(&feed, &account::shown()?, typed, now_ns, extra).await?
     };
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&status)?),

@@ -17,7 +17,7 @@ use crate::staged::Store;
 use crate::strategy_text::Source;
 use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
 use crate::tested::Finished;
-use crate::tool_error::{plain, saying, whole};
+use crate::tool_error::{error_answer, plain, saying, whole};
 use anyhow::{Context, Result};
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
@@ -709,15 +709,8 @@ impl ServerHandler for StockWiseMcpServer {
             Err(DispatchError::UnknownTool) => {
                 Err(ErrorData::method_not_found::<CallToolRequestMethod>())
             }
-            // `error` is what apps read before there was a `code`.
-            Err(DispatchError::Tool(ToolError { code, message })) => {
-                Ok(CallToolResult::structured_error(json!({
-                    "error": message,
-                    "code": code,
-                    "message": message,
-                    "disclaimer": DISCLAIMER,
-                }))
-                .into())
+            Err(DispatchError::Tool(why)) => {
+                Ok(CallToolResult::structured_error(error_answer(why.code, &why.message)).into())
             }
         }
     }
@@ -808,7 +801,7 @@ pub fn all_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "get_quote",
-            "Only reads: fetches the last price and any bid/ask spread. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
+            "Only reads: fetches the last price and, where the source has them, the best bid, best ask and spread, also of coins. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier (e.g. AAPL, BTCUSDT, BINANCE:BTCUSDT, RELIANCE.NS)." }
@@ -836,7 +829,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "get_orderbook",
-            "Only reads: fetches a live L2 order book snapshot (bids, asks, spread, mid). Informational market data only.",
+            "Only reads: fetches the live order book of a coin: how much is on offer at each price level. For the price or the bid/ask spread alone use get_quote. Informational market data only.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier." },
@@ -858,7 +851,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "vault_list",
-            "Only reads: lists the .swv segments stored in the local market-data vault.",
+            "Only reads: lists the .swv segments stored in the local market-data vault, with the number of records (`record_count`) and the dates of each. For how much is saved use this, not vault_export.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Optional instrument filter." }
@@ -1023,7 +1016,7 @@ pub fn all_tools() -> Vec<Tool> {
                 json!({
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
                     "symbol": { "type": "string", "description": "Instrument identifier." },
-                    "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
+                    "qty": { "type": "string", "description": "Exact positive decimal order quantity, as the user said it. If they did not say how many, ask them first and never choose a number yourself." },
                     "limit": { "type": "string", "description": "Optional exact positive decimal limit price, in the currency of the quote (pounds, not pence)." },
                     "intraday": { "type": "boolean", "description": "Use intraday instead of delivery charges. Indian symbols only, and only for orders that fill at once. Default: false." }
                 }),
@@ -1033,12 +1026,12 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "place_paper_order",
-            "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order.",
+            "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits: `Accepted` in `event` means that it is open and not filled yet, so say so. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order.",
             schema_obj(
                 json!({
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
                     "symbol": { "type": "string", "description": "Instrument identifier." },
-                    "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
+                    "qty": { "type": "string", "description": "Exact positive decimal order quantity, as the user said it. If they did not say how many, ask them first and never choose a number yourself." },
                     "limit": { "type": "string", "description": "Optional exact positive decimal limit price, in the currency of the quote (pounds, not pence); a resting order if not marketable." },
                     "client_order_id": { "type": "string", "description": "Optional unique client order identifier." },
                     "intraday": { "type": "boolean", "description": "Use intraday instead of delivery charges. Indian symbols only, and only for orders that fill at once. Default: false." }

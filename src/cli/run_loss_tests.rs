@@ -346,3 +346,150 @@ async fn a_loss_that_cannot_be_checked_is_said_once() {
     assert!(db.fills().len() > 2, "{said:#?}");
     assert_eq!(db.pauses().of("three").unwrap(), []);
 }
+
+/// Across a known holiday `max_drawdown_pct` changes no best day and pauses nothing; on a listed weekend session
+/// (Budget Sunday 2026-02-01) it updates the best day and pauses just like on any other day.
+#[tokio::test(start_paused = true)]
+async fn a_holiday_changes_no_best_day_and_a_weekend_session_counts() {
+    let best_json = |db: &Db| std::fs::read_to_string(db.0.join("best-days.json")).unwrap();
+    let best_date = |db: &Db, id: &InstrumentId, code: &str| {
+        let value: serde_json::Value = serde_json::from_str(&best_json(db)).unwrap();
+        let at_ns = value["strategies"]["three"][code]["best"]["at_ns"]
+            .as_i64()
+            .unwrap();
+        local_date(id, at_ns)
+    };
+    let decided_date = |db: &Db, id: &InstrumentId| {
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(db.0.join("run-days/three.json")).unwrap(),
+        )
+        .unwrap();
+        let shares = value["shares"].as_object().unwrap();
+        let ns = shares
+            .values()
+            .map(|s| s["decided_ns"].as_i64().unwrap())
+            .max()
+            .unwrap();
+        local_date(id, ns)
+    };
+
+    // 1. Holiday (2027-07-05, Independence Day observed): unchanged best day, no pause, no holiday day recorded.
+    let ibm = us_bars_from("NYSE:IBM", "2027-06-21", 15, &["2027-07-05"]);
+    let ibm_id = inst("NYSE:IBM");
+    let fri = ibm
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-02")
+        .unwrap();
+    for once in [false, true] {
+        let db = Db::new(&format!("loss-holiday-{once}"));
+        let mut session = Session1::daily(&ibm);
+        session.once = once;
+        let build = holding_of(9, Some("50"));
+        if once {
+            for day in 5..=fri {
+                let evening = after(&ibm, day) + HOUR_NS;
+                session.run(&db, build(), evening, evening + HOUR_NS).await;
+            }
+        } else {
+            session
+                .run(&db, build(), after(&ibm, 4), after(&ibm, fri))
+                .await;
+        }
+        let before = best_json(&db);
+        let said = if once {
+            let mon_noon = at("2027-07-05T16:00:00Z");
+            session
+                .run(&db, build(), mon_noon, mon_noon + HOUR_NS)
+                .await
+        } else {
+            session
+                .run(&db, build(), after(&ibm, fri), at("2027-07-06T12:00:00Z"))
+                .await
+        };
+        assert_eq!(best_json(&db), before, "once={once}: {said:#?}");
+        assert!(db.pauses().of("three").unwrap().is_empty(), "once={once}");
+        assert!(told(&said).is_empty(), "once={once}: {said:#?}");
+        if once {
+            assert_eq!(
+                decided_date(&db, &ibm_id),
+                NaiveDate::from_ymd_opt(2027, 7, 2).unwrap()
+            );
+        }
+    }
+
+    // 2. Listed weekend session (Budget Sunday 2026-02-01): updates best day on a high and pauses on a drop.
+    let mut opens: Vec<i64> = (0..18)
+        .filter(|d| d % 7 < 5 && *d != 7) // skip Republic Day 2026-01-26
+        .map(|d| at("2026-01-19T03:45:00Z") + d * DAY_NS)
+        .collect();
+    opens.push(at("2026-02-01T03:45:00Z"));
+    opens.sort();
+    let infy_id = inst("INFY.NS");
+    let budget_date = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
+    let make_bars = |sunday_price: Decimal| {
+        let mut bars = walk("INFY.NS", 9, opens.clone().into_iter(), 25 * HOUR_NS / 4);
+        for bar in &mut bars {
+            let date = local_date(&infy_id, bar.open_ts_ns);
+            let p = if date == budget_date {
+                sunday_price
+            } else {
+                dec!(100)
+            };
+            bar.open = px(p);
+            bar.high = px(p);
+            bar.low = px(p);
+            bar.close = px(p);
+        }
+        bars
+    };
+
+    // High on Budget Sunday updates best_at_ns to 2026-02-01.
+    let india_after = |bars: &[Bar], n: usize| bars[n].close_ts_ns + 40 * MINUTE_NS;
+    let hold_from = |limit: &str| {
+        let text = format!(
+            "name = \"three\"\nkind = \"rules\"\norder_qty = \"50\"\nmax_drawdown_pct = \"{limit}\"\n\
+             entry = [\"close > 1\"]\nexit = [\"close < 1\"]\n"
+        );
+        move || {
+            let spec: TomlStrategySpec = toml::from_str(&text).unwrap();
+            spec.build().unwrap()
+        }
+    };
+    let high_bars = make_bars(dec!(120));
+    let budget = high_bars
+        .iter()
+        .position(|b| local_date(&infy_id, b.open_ts_ns) == budget_date)
+        .unwrap();
+    let db_high = Db::new("loss-budget-high");
+    let high_session = Session1::daily(&high_bars);
+    let build = hold_from("50");
+    high_session
+        .run(
+            &db_high,
+            build(),
+            india_after(&high_bars, 4),
+            india_after(&high_bars, budget),
+        )
+        .await;
+    assert_eq!(best_date(&db_high, &infy_id, "INR"), budget_date);
+    assert!(db_high.pauses().of("three").unwrap().is_empty());
+
+    // Drop on Budget Sunday pauses the strategy on 2026-02-01.
+    let drop_bars = make_bars(dec!(60));
+    let db_drop = Db::new("loss-budget-drop");
+    let mut drop_session = Session1::daily(&drop_bars);
+    drop_session.once = true;
+    let build = hold_from("0.5");
+    let mut said = Vec::new();
+    for day in 5..=budget {
+        let evening = india_after(&drop_bars, day) + HOUR_NS;
+        said.extend(
+            drop_session
+                .run(&db_drop, build(), evening, evening + HOUR_NS)
+                .await,
+        );
+    }
+    assert_eq!(told(&said).len(), 1, "{said:#?}");
+    assert_eq!(db_drop.pauses().of("three").unwrap().len(), 1);
+    assert_eq!(decided_date(&db_drop, &infy_id), budget_date);
+}

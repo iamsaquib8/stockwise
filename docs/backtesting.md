@@ -565,8 +565,9 @@ differences between `run` and a backtest did to your own strategy, use
   are no prices of the days between. `run` counts the last day only, so it can place an order that the backtest refuses.
 - **On weekly bars, a week of [another symbol](#rules-that-look-at-another-symbol) that ends before a holiday can count
   later in `run`.** That is so when the other symbol's exchange closes later than that of the share, such as New York and
-  Mumbai. A backtest uses that week. `run` decides on Friday with the week before, because it does not
-  know holidays and the other exchange could still open.
+  Mumbai. A backtest uses that week. `run` does too when the holiday is
+  [in its list](paper.md#run). When it is not, `run` decides on Friday with the week before, because the other
+  exchange could still open.
 - **After an early close the last hour of a backtest is dated to its usual end.** Its prices are right, and its
   orders fill at the next open as always.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
