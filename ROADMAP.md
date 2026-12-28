@@ -48,7 +48,8 @@ Effort: S under a day, M a few days, L a week or more.
   again where the source still has them ([#278](https://github.com/iamsaquib8/stockwise/issues/278))
 - ✅ Backtests on your own prices from a CSV file ([#514](https://github.com/iamsaquib8/stockwise/issues/514)). Why: The way out when a source breaks
 - ✅ Official NSE and BSE daily prices, adjusted for splits and bonuses, also after a share got a new symbol
-  ([#278](https://github.com/iamsaquib8/stockwise/issues/278)). Why: Libraries for this break often ([jugaad-data #81](https://github.com/jugaad-py/jugaad-data/issues/81))
+  ([#278](https://github.com/iamsaquib8/stockwise/issues/278)). A split that no list of NSE has is
+  [reported and not adjusted](docs/data.md#official-indian-prices). Why: Libraries for this break often ([jugaad-data #81](https://github.com/jugaad-py/jugaad-data/issues/81))
 - ✅ Backtests with next-open fills, exact decimals, costs, refused orders explained, and walk-forward,
   Monte Carlo and CPCV ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: Look-ahead and short history are the top trust questions
 - ✅ Large orders cost more in a backtest and fill only a part of the volume, and the report says what did
@@ -61,10 +62,10 @@ Effort: S under a day, M a few days, L a week or more.
   does not sell short ([#394](https://github.com/iamsaquib8/stockwise/issues/394))
 - ✅ Rules on daily bars that also look at weekly values, at earlier bars, and at a stop and a target; a wait after a sale
   and a largest number of shares ([#627](https://github.com/iamsaquib8/stockwise/issues/627), [#628](https://github.com/iamsaquib8/stockwise/issues/628), [#629](https://github.com/iamsaquib8/stockwise/issues/629), [#630](https://github.com/iamsaquib8/stockwise/issues/630), [#635](https://github.com/iamsaquib8/stockwise/issues/635))
-- ✅ What you tested before: `tested` lists every backtest, so that one good result among many is seen as that
+- ✅ What you tested before: `tested` lists your backtests, so that one good result among many is seen as that
   ([#616](https://github.com/iamsaquib8/stockwise/issues/616))
-- ✅ `signal check`: what your own rule says about each share today, next to its record. Every signal is saved, and
-  `signal score` compares them with ordinary days ([#527](https://github.com/iamsaquib8/stockwise/issues/527)). Why: Rating tools do not show whether they were right
+- ✅ `signal check`: what your own rule says about each share today, next to its record. Signals are saved, but not those
+  from Massive prices, with `--from` or with `--no-log`. `signal score` compares them with ordinary days ([#527](https://github.com/iamsaquib8/stockwise/issues/527)). Why: Rating tools do not show whether they were right
 - ✅ A comparison with buy and hold and the S&P 500 or Nifty 50, and a one-page report. Why: Asked for in [NautilusTrader](https://github.com/nautechsystems/nautilus_trader/issues/4229) and [TradingAgents](https://github.com/TauricResearch/TradingAgents/issues/628). The report: Reporting is the top request in [bt](https://github.com/pmorissette/bt/issues/235)
 - ✅ Dividends in backtests, as cash on the ex-date ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: [vectorbt #243](https://github.com/polakowo/vectorbt/issues/243), [Lean #10284](https://github.com/QuantConnect/Lean/issues/10284)
 - ✅ Your own rules in one file, position sizes, and baskets with rebalancing
@@ -114,8 +115,9 @@ What does not work yet is on one page:
 
 ## 0.9: install it, trust it, show it
 
-[Milestone](https://github.com/iamsaquib8/stockwise/milestone/2), the current work. Everything first planned for 0.10
-is in 0.9 too, so nothing is planned for a 0.10 yet. What is left needs the maintainer's accounts or the release itself.
+[Milestone](https://github.com/iamsaquib8/stockwise/milestone/2), the current work. The features first planned for 0.10
+are in 0.9 too. One part is still open: paper accounts do not count dividends yet, only backtests do. What else is left
+needs the maintainer's accounts or the release itself.
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
@@ -133,7 +135,7 @@ is in 0.9 too, so nothing is planned for a 0.10 yet. What is left needs the main
 
 Done when: a clean machine goes from install to a shared report in five minutes using only the
 README, a person can import a Groww file and see what the shares earned next to the Nifty 50, and can backtest and
-forward-test a rebalanced basket of US or Indian shares without writing code.
+forward-test a rebalanced basket of US or Indian shares without writing code, with dividends in the backtest.
 
 ## 1.0: stable, and launched
 
