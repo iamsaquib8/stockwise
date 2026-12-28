@@ -1,5 +1,7 @@
 use super::prices::{ForSignal, Loaded, Prices, load, plain_error, progress};
-use super::{Request, Row, SignalCommand, check as check_rule, opened_since, output, request};
+use super::{
+    Request, Row, SignalCommand, check_with_holidays as check_rule, opened_since, output, request,
+};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, json_error};
 use crate::cli::history::{DAY_NS, day_of};
@@ -725,10 +727,12 @@ async fn rows_paying(
     let ids: Vec<InstrumentId> = symbols.iter().map(|s| s.parse().unwrap()).collect();
     let spec = rule(rule_text);
     let clock = || feed.now_ns;
+    let extra = stockwise_bus::holidays::ExtraDays::default();
     check_rule(
         feed,
         &vault.1,
         (&spec, charges),
+        &extra,
         &ids,
         midnight(FROM),
         feed.now_ns,
@@ -747,6 +751,27 @@ fn asked(cfg: &WorkspaceConfig, line: &[&str]) -> anyhow::Result<Request> {
         panic!("{line:?}");
     };
     request(cfg, args, at(NOW))
+}
+
+/// A limit under `[risk]` is no more used for a signal than one in the file, and the answer names it the same way.
+#[test]
+fn a_limit_on_losses_of_the_settings_reaches_the_answer() {
+    let cfg = WorkspaceConfig {
+        max_drawdown_pct: Some(dec!(15)),
+        ..WorkspaceConfig::default()
+    };
+    let spec = asked(&cfg, &["sma-cross", "--symbols", "AAPL"])
+        .unwrap()
+        .spec;
+    let plain = asked(
+        &WorkspaceConfig::default(),
+        &["sma-cross", "--symbols", "AAPL"],
+    )
+    .unwrap()
+    .spec;
+    assert_eq!(spec.max_drawdown_pct.as_deref(), Some("15"));
+    // The saved record of the rule stays the same one.
+    assert_eq!(spec.signal_settings(), plain.signal_settings());
 }
 
 fn refusal(cfg: &WorkspaceConfig, line: &[&str]) -> String {
@@ -866,6 +891,7 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
             unofficial: false,
             instead: None,
             opened_since: None,
+            holiday: None,
             saved: None,
         }
     };
@@ -1230,7 +1256,18 @@ async fn an_armed_kill_switch_changes_nothing() {
         let asked = asked(&cfg, &["sma-cross", "--group", "india"]).unwrap();
         let (spec, ids) = ((&asked.spec, cfg.charges), &asked.ids);
         let (from_ns, clock) = (midnight(FROM), || feed.now_ns);
-        let rows = check_rule(&feed, &vault.1, spec, ids, from_ns, feed.now_ns, &clock).await;
+        let extra = stockwise_bus::holidays::ExtraDays::default();
+        let rows = check_rule(
+            &feed,
+            &vault.1,
+            spec,
+            &extra,
+            ids,
+            from_ns,
+            feed.now_ns,
+            &clock,
+        )
+        .await;
         shown.push(output::human(&rows, spec.0, midnight(FROM)));
     }
     assert!(shown[0].contains("ENTER") && shown[0].contains("HOLD"));
@@ -1503,6 +1540,7 @@ async fn orders_that_the_volume_cut_are_told_everywhere() {
         unofficial: false,
         instead: None,
         opened_since: None,
+        holiday: None,
         saved: None,
     };
     let json = output::json(&[row], &rule(RULE), 0);
@@ -1699,10 +1737,12 @@ async fn the_open_can_go_by_while_the_prices_load() {
     let ids = ["INFY.NS".parse().unwrap()];
     let (spec, from_ns) = (rule(RULE), midnight(FROM));
     let clock = || at("2026-03-06T03:46:00Z");
+    let extra = stockwise_bus::holidays::ExtraDays::default();
     let rows = check_rule(
         &feed,
         &vault.1,
         (&spec, PriceList::Usual),
+        &extra,
         &ids,
         from_ns,
         feed.now_ns,
@@ -1710,6 +1750,169 @@ async fn the_open_can_go_by_while_the_prices_load() {
     )
     .await;
     assert_eq!(rows[0].opened_since, Some(true));
+}
+
+#[test]
+fn holiday_and_weekend_sessions_are_not_misread_by_opened_since() {
+    let opened = |symbol: &str, last: &str, now: &str| {
+        let id: InstrumentId = symbol.parse().unwrap();
+        opened_since(&id, &bar(&id, midnight(last), dec!(100)), at(now))
+    };
+    // Monday 26 Jan 2026 is Republic Day on NSE: market has NOT opened at 11:00 IST (05:30 UTC).
+    assert_eq!(
+        Some(false),
+        opened("INFY.NS", "2026-01-23", "2026-01-26T05:30:00Z")
+    );
+    // Thursday 15 Jan 2026 was added late as an election holiday on NSE.
+    assert_eq!(
+        Some(false),
+        opened("INFY.NS", "2026-01-14", "2026-01-15T05:30:00Z")
+    );
+    // Sunday 1 Feb 2026 was the Union Budget live session (09:15–15:30 IST = 03:45–10:00 UTC).
+    assert_eq!(
+        Some(false),
+        opened("INFY.NS", "2026-01-30", "2026-02-01T03:44:00Z")
+    );
+    assert_eq!(
+        Some(true),
+        opened("INFY.NS", "2026-01-30", "2026-02-01T03:45:00Z")
+    );
+    // Sunday 8 Nov 2026 was Diwali Muhurat Trading (14:20–15:30 IST = 08:50–10:00 UTC).
+    assert_eq!(
+        Some(false),
+        opened("INFY.NS", "2026-11-06", "2026-11-08T05:00:00Z")
+    );
+    assert_eq!(
+        Some(true),
+        opened("INFY.NS", "2026-11-06", "2026-11-08T08:50:00Z")
+    );
+    // Friday 29 Oct 2027 has Muhurat Trading with timings TBA: do not guess open time.
+    assert_eq!(
+        None,
+        opened("INFY.NS", "2027-10-28", "2027-10-29T05:00:00Z")
+    );
+    // Monday 5 Jul 2027 is Independence Day (observed) on NYSE.
+    assert_eq!(
+        Some(false),
+        opened("NYSE:IBM", "2027-07-02", "2027-07-05T15:00:00Z")
+    );
+    // Price on a holiday wins over the list: with a bar on 26 Jan, next open is Tue 27 Jan.
+    assert_eq!(
+        Some(false),
+        opened("INFY.NS", "2026-01-26", "2026-01-26T05:30:00Z")
+    );
+    assert_eq!(
+        Some(true),
+        opened("INFY.NS", "2026-01-26", "2026-01-27T04:00:00Z")
+    );
+}
+
+#[tokio::test]
+async fn signal_check_names_a_known_holiday_and_does_not_warn_opened_since() {
+    let vault = TempVault::new("holiday-name");
+    let bars = [
+        ending("INFY.NS", "2026-01-23", &rising(0)),
+        ending("^NSEI", "2026-01-23", &[]),
+    ];
+    // Monday 26 Jan 2026, 11:00 IST (05:30 UTC) — Republic Day.
+    let feed = Feed::new("2026-01-26T05:30:00Z", &bars);
+    let checked = rows(&feed, &vault, RULE, &["INFY.NS"]).await;
+    assert_eq!(checked[0].opened_since, Some(false));
+    assert_eq!(checked[0].holiday.as_deref(), Some("Republic Day"));
+    let text = output::human(&checked, &rule(RULE), midnight(FROM));
+    assert!(
+        text.contains("market closed today for Republic Day"),
+        "{text}"
+    );
+    assert!(!text.contains("the market has opened since"), "{text}");
+}
+
+#[tokio::test]
+async fn unfinished_bar_on_a_listed_holiday_wins_and_marks_opened_since() {
+    let vault = TempVault::new("unfinished-holiday");
+    let infy_id: InstrumentId = "INFY.NS".parse().unwrap();
+    let nifty_id: InstrumentId = "^NSEI".parse().unwrap();
+    let mut infy = ending("INFY.NS", "2026-01-23", &rising(0));
+    infy.push(bar(&infy_id, midnight("2026-01-26"), dec!(111)));
+    let mut nifty = ending("^NSEI", "2026-01-23", &[]);
+    nifty.push(bar(&nifty_id, midnight("2026-01-26"), dec!(101)));
+    // The feed already has an unfinished regular bar for Mon 26 Jan 2026 (Republic Day in the list),
+    // while `signal check` runs mid-session at 11:00 IST (05:30 UTC).
+    let feed = Feed::new("2026-01-26T12:00:00Z", &[infy, nifty]);
+    let mid_session = at("2026-01-26T05:30:00Z");
+    let clock = || mid_session;
+    let spec = rule(RULE);
+    let ids = [infy_id];
+    let checked = super::check_with_holidays(
+        &feed,
+        &vault.1,
+        (&spec, PriceList::Usual),
+        &stockwise_bus::holidays::ExtraDays::default(),
+        &ids,
+        midnight(FROM),
+        mid_session,
+        &clock,
+    )
+    .await;
+    // The signal still evaluates only finished days (Fri 23 Jan).
+    let signal = checked[0].signal.as_ref().unwrap();
+    assert_eq!(day_of(signal.last_bar.open_ts_ns), "2026-01-23");
+    // Yet the unfinished bar of 26 Jan proves the market traded today.
+    assert_eq!(checked[0].holiday, None);
+    assert_eq!(checked[0].opened_since, Some(true));
+    let text = output::human(&checked, &spec, midnight(FROM));
+    assert!(!text.contains("market closed today for"), "{text}");
+    assert!(text.contains("the market has opened since"), "{text}");
+}
+
+#[tokio::test]
+async fn massive_bar_on_a_listed_holiday_wins_over_the_list() {
+    use stockwise_bus::holidays::{ExtraDay, ExtraDays, HolidayScope, exchange_date};
+
+    let now_ns = crate::cli::history::now_ns();
+    let dir = TempVault::new("massive-holiday");
+    let router = with_massive(&dir.0).await;
+    let aapl: InstrumentId = "AAPL".parse().unwrap();
+    let from_ns = now_ns - 365 * DAY_NS;
+    let prices = load(
+        &router,
+        &dir.1,
+        std::slice::from_ref(&aapl),
+        WARMUP,
+        from_ns,
+        now_ns,
+    )
+    .await;
+    let loaded = prices.shares[0].1.as_ref().unwrap();
+    let last_date = exchange_date(&aapl, loaded.bars.last().unwrap().open_ts_ns);
+    let extra = ExtraDays::new(vec![ExtraDay {
+        scope: HolidayScope::Us,
+        date: last_date,
+        name: "Mistaken holiday".into(),
+        session: None,
+    }]);
+    let spec = rule(RULE);
+    let last_close_plus_hour = loaded.bars.last().unwrap().close_ts_ns + HOUR_NS;
+    // Pretend the check ran while that day's bar was still unfinished (5 min after close).
+    let mid_settle = loaded.bars.last().unwrap().close_ts_ns + 5 * 60 * 1_000_000_000;
+    let clock = || mid_settle;
+    let checked = super::check_with_holidays(
+        &router,
+        &dir.1,
+        (&spec, PriceList::Usual),
+        &extra,
+        &[aapl],
+        from_ns,
+        mid_settle,
+        &clock,
+    )
+    .await;
+    assert!(last_close_plus_hour > mid_settle);
+    assert_eq!(checked[0].instead.as_ref().unwrap().source, "massive");
+    let signal = checked[0].signal.as_ref().unwrap();
+    assert!(exchange_date(&signal.instrument, signal.last_bar.open_ts_ns) < last_date);
+    assert_eq!(checked[0].holiday, None);
+    assert_eq!(checked[0].opened_since, Some(true));
 }
 
 /// What `load` says about AAPL since `from` when Yahoo cannot be reached and Massive has another price

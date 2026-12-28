@@ -1376,14 +1376,22 @@ impl SimBroker {
     /// what became of the orders that wait.
     pub(crate) fn stop_buying(&mut self, limit: LossLimit) -> Vec<ExecutionEvent> {
         self.stopped = Some(limit);
-        let mut out = Vec::new();
-        for order in std::mem::take(&mut self.waiting) {
-            let OpenOrder {
-                instrument, side, ..
-            } = &order.order;
-            let held = self.held(instrument);
-            let closes = !held.is_zero() && held.is_sign_negative() == (*side == Side::Buy);
-            if closes || (*side == Side::Sell && !self.allow_short) {
+        let (mut out, mut left) = (Vec::new(), BTreeMap::new());
+        for mut order in std::mem::take(&mut self.waiting) {
+            let side = order.order.side;
+            if side == Side::Sell && !self.allow_short {
+                self.waiting.push(order);
+                continue;
+            }
+            // What several orders together can still close. The rest of the last one would open a new position.
+            let instrument = order.order.instrument.clone();
+            let held = self.held(&instrument);
+            let left = left.entry(instrument).or_insert(held);
+            let closes = !left.is_zero() && left.is_sign_negative() == (side == Side::Buy);
+            if closes {
+                let qty = order.order.qty.as_decimal().min(left.abs());
+                *left += side.sign() * qty;
+                order.order.qty = Qty::new(qty);
                 self.waiting.push(order);
             } else {
                 out.push(ExecutionEvent::Cancelled {

@@ -1,5 +1,7 @@
 //! Errors with a `code`, the same ones in the answers of the AI server and in `--json` output.
 
+use crate::DISCLAIMER;
+use serde_json::{Value, json};
 use std::error::Error;
 use stockwise_engine::EngineError;
 use stockwise_types::{TypesError, folders::FolderError};
@@ -68,6 +70,16 @@ impl ToolError {
             ..self
         }
     }
+}
+
+/// What an AI app gets. `error` is what apps read before there was a `code`.
+pub(crate) fn error_answer(code: &str, message: &str) -> Value {
+    json!({
+        "error": message,
+        "code": code,
+        "message": message,
+        "disclaimer": DISCLAIMER,
+    })
 }
 
 /// The error alone, with the code of its cause.

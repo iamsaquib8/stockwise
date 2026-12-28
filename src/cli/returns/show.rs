@@ -5,6 +5,7 @@ use chrono::{Datelike, NaiveDate};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use stockwise_engine::PriceList;
 use stockwise_engine::benchmark::display_money;
 use stockwise_engine::money_weighted::Yearly;
 use stockwise_engine::returns::{Returns, plain_name};
@@ -108,11 +109,31 @@ pub(in crate::cli) fn unsure(report: &Report) -> Vec<String> {
     if !r.is_unknown() {
         notes.extend(yearly_note("your shares", &r.yearly));
     }
-    if r.charges_estimated > 0 {
+    let broker_estimated = r.charges_estimated.saturating_sub(report.csv_estimated);
+    if broker_estimated > 0 {
         notes.push(format!(
-            "The file has no charges for {} of {} trades. They are an estimate from your broker's price list \
+            "The file has no charges for {broker_estimated} of {} trades. They are an estimate from your broker's price list \
              for delivery, not what it took.",
-            r.charges_estimated, r.trades
+            r.trades
+        ));
+    }
+    if report.csv_estimated > 0 {
+        let list = match report.settings_list {
+            Some(PriceList::Groww) => "Groww",
+            Some(PriceList::Zerodha) => "Zerodha",
+            _ => "configured",
+        };
+        notes.push(format!(
+            "The CSV file has no charges for {} of {} trades. They are an estimate from the {list} price list \
+             named in your settings (for delivery), not what your broker took.",
+            report.csv_estimated, r.trades
+        ));
+    }
+    if r.charges_unknown > 0 {
+        notes.push(format!(
+            "The CSV file has no charges for {} of {} trades, and no price list is named in your settings, \
+             so those charges are not known and are left out of the profit.",
+            r.charges_unknown, r.trades
         ));
     }
     if let Some(index) = r.index.as_ref().filter(|i| i.yearly != r.yearly) {
@@ -153,6 +174,25 @@ pub(in crate::cli) fn about(report: &Report) -> Vec<String> {
         notes.push(
             "Dividends count on the ex-date, before tax, for the shares held the day before. The money comes later.".into(),
         );
+    }
+    if let Some(from) = r.period_from {
+        if !r.is_unknown()
+            && let Some(opening) = r.opening_value.filter(|v| *v > Decimal::ZERO)
+            && let Some(before) = from.pred_opt()
+        {
+            notes.push(format!(
+                "What you held on {} is counted in Put in as {}, at the closing price on or before {}.",
+                long_day(from),
+                money(opening),
+                long_day(before)
+            ));
+        }
+        if !r.is_unknown() && r.paid_in > Decimal::ZERO {
+            notes.push(
+                "Of money put in is profit as a share of all money put in, while the yearly return is per year and weighs money by how long it stayed in."
+                    .into(),
+            );
+        }
     }
     notes.push(
         "Only trades in your broker's file count. Shares that came or left without a trade are not seen: a gift, a \
@@ -201,9 +241,24 @@ pub(super) fn text(report: &Report) -> String {
         index.map(|i| money(i.value)),
     );
     row("Profit", own(r.profit), index.map(|i| money(i.profit)));
+    if r.period_from.is_some() && (r.is_unknown() || r.paid_in > Decimal::ZERO) {
+        let pct = |mut p: Decimal| {
+            p.rescale(1);
+            format!("{p}%")
+        };
+        let own_gain = r.gain_percent().map_or_else(|| NOT_KNOWN.to_string(), pct);
+        row("Of money put in", own_gain, r.index_gain_percent().map(pct));
+    }
     let fund_yearly = index.map(|i| yearly(&i.yearly));
     row("Yearly return", own_yearly, fund_yearly);
-    row("Charges", own(r.charges), None);
+    let charges = if r.is_unknown() || (r.charges_unknown == r.trades && r.trades > 0) {
+        NOT_KNOWN.to_string()
+    } else if r.charges_unknown > 0 {
+        format!("{} (+ {} unknown)", money(r.charges), r.charges_unknown)
+    } else {
+        money(r.charges)
+    };
+    row("Charges", charges, None);
     out.push('\n');
     if let Some(so_far) = so_far(r, "your shares", "the index fund", Currency::INR) {
         out += &format!("{so_far}\n");
@@ -279,7 +334,20 @@ pub(in crate::cli) fn json(report: &Report) -> Value {
         })
         .collect();
     let own = |amount| (!r.is_unknown()).then(|| exact(amount));
-    json!({
+    let total = if r.charges_unknown == r.trades && r.trades > 0 {
+        None
+    } else {
+        own(r.charges)
+    };
+    let mut charges = json!({
+        "total": total,
+        "trades": r.trades,
+        "estimated_trades": r.charges_estimated,
+    });
+    if r.charges_unknown > 0 {
+        charges["unknown_trades"] = json!(r.charges_unknown);
+    }
+    let mut out = json!({
         "money": "real",
         "currency": "INR",
         "from": r.first_day,
@@ -291,11 +359,7 @@ pub(in crate::cli) fn json(report: &Report) -> Value {
         "value": own(r.value),
         "profit": own(r.profit),
         "yearly": r.yearly,
-        "charges": {
-            "total": own(r.charges),
-            "trades": r.trades,
-            "estimated_trades": r.charges_estimated,
-        },
+        "charges": charges,
         "index": r.index.as_ref().map(|i| json!({
             "symbol": FUND,
             "name": FUND_NAME,
@@ -311,5 +375,22 @@ pub(in crate::cli) fn json(report: &Report) -> Value {
         "shares": shares,
         "left_out": r.left_out,
         "notes": notes(report),
-    })
+    });
+    if r.period_from.is_some() {
+        let pct = |mut p: Decimal| {
+            p.rescale(1);
+            p.to_string()
+        };
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("opening_value".into(), json!(r.opening_value.and_then(own)));
+            obj.insert("gain_percent".into(), json!(r.gain_percent().map(pct)));
+        }
+        if let Some(index) = out.get_mut("index").and_then(Value::as_object_mut) {
+            index.insert(
+                "gain_percent".into(),
+                json!(r.index_gain_percent().map(pct)),
+            );
+        }
+    }
+    out
 }

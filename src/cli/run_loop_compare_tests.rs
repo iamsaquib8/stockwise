@@ -1319,7 +1319,7 @@ async fn trades_after_a_loss_limit_that_the_user_ended_have_a_reason() {
     let ended = after(&bars, 15);
     assert!(db.pauses().resume("three", ended).unwrap());
     let second = start(&db, &session, HOLDS, ended, after(&bars, 18)).await;
-    let out = compared(&db, vec![first, second], &bars);
+    let out = compared(&db, vec![first.clone(), second.clone()], &bars);
     let market = &out["markets"][0];
     assert!(market["in_both"].as_u64().unwrap() >= 2, "{out:#}");
     let only = list(market, "only_run");
@@ -1329,4 +1329,15 @@ async fn trades_after_a_loss_limit_that_the_user_ended_have_a_reason() {
         reason.contains("reached max_drawdown_pct before"),
         "{reason}"
     );
+    // Another limit in the settings of one start is said.
+    let said = |out: &Value| {
+        out["notes"]
+            .to_string()
+            .contains("`max_drawdown_pct` changed")
+    };
+    assert!(!said(&out), "{out:#}");
+    let mut before = first;
+    before.settings.max_drawdown_pct = Some(dec!(0.1));
+    let out = compared(&db, vec![before, second], &bars);
+    assert!(said(&out), "{out:#}");
 }

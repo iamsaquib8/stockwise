@@ -16,8 +16,9 @@ These are free public feeds. They can be delayed, rate limited, wrong or unavail
 
 `watch --stream` and the desk stream US shares and ETFs from Yahoo's unofficial feed (about 2 seconds
 behind, often about one price a second) and crypto from Binance and Coinbase. Everything else is
-polled, and indices are in effect polled. The desk marks each row live, polled, stale, failing or
-closed. No live price means no order.
+polled, and indices are in effect polled. The desk marks each row live, polled, stale, failing,
+closed or holiday, and shows the next known holiday for the markets on your list (plain US symbols
+such as `AAPL` use the NYSE list, and a price from today always wins). No live price means no order.
 
 `watch`, `statusbar` and `backtest` name the source and the time of their prices. With `--json` they are
 `source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, `massive` for the [second source](#a-second-source-for-daily-us-prices), or `own` for your own file) and
@@ -155,8 +156,8 @@ stockwise vault check --file my-list.txt --csv
 It needs no connection and changes nothing. Without a symbol it checks everything that is saved, and with `--own`
 the prices from your own files. For each symbol you see the first and last day, the number of days, and:
 
-- **Days without a price** on which another saved symbol of the same market traded. StockWise has no
-  calendar of holidays, so with nothing to compare with it only counts the weekdays without a price. Two
+- **Days without a price** on which another saved symbol of the same market traded. This check does
+  not use the list of holidays, so with nothing to compare with it only counts the weekdays without a price. Two
   shares that miss the same day hide it from each other, so it says how many were compared. NSE and BSE
   count as one market, and so do the US exchanges, each with its indices. Coins trade every day. Your own prices are
   compared with downloaded ones too.

@@ -1277,7 +1277,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             strategy,
             status: true,
             ..
-        }) => run_status::show(strategy.as_deref(), format).await,
+        }) => run_status::show(strategy.as_deref(), format, &cfg.holidays).await,
         Some(Command::Run {
             strategy,
             symbols,
@@ -1445,7 +1445,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
         },
         Some(Command::Report { month, no_open }) => {
-            monthly::run(month.as_deref(), !no_open, format).await
+            monthly::run(month.as_deref(), !no_open, &cfg, format).await
         }
         Some(Command::Dashboard { port, no_open }) => {
             dashboard::run(cli.config.as_deref(), cfg, *port, !no_open, format).await

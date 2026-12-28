@@ -121,10 +121,25 @@ cargo run -p stockwise-mcp --example mcp_eval -- --model <name>
 ```
 
 Run it when a pull request changes what a model reads: the name, description or arguments of a tool
-in `crates/stockwise-mcp/src/server.rs`, or the server's instructions. Run it on `main` and on your
-branch with the same model, and put both scores in the pull request with the model's name and the
-date. Explain a lower score. Small models miss many questions, so compare the two scores and
-do not aim for full marks. The command ends with an error unless every question passes.
+in `crates/stockwise-mcp/src/server.rs`, or the server's instructions. It takes about half an hour with a
+4B model on a recent Mac; `--case <id>` asks one question while you work.
+
+1. Run it on `main` and on your branch, with the same model and the same version of Ollama. The last line
+   of the output names both. Close other programs that use the GPU, and ask nothing else at the same time.
+2. Put a table like this in the pull request:
+
+   | | Commit | Questions | Checks | Failed questions |
+   |---|---|---|---|---|
+   | Before | `1a2b3c4` | 30/45 | 220/250 | `quote-spread`, ... |
+   | After | `5d6e7f8` | 31/45 | 223/250 | ... |
+
+   Add the last line of the output, which has the exact model, and the date.
+3. Explain each question that passed before and fails now.
+4. If your model is the one in [`evals/scores.md`](crates/stockwise-mcp/evals/scores.md), add a line with the
+   new score there.
+
+Small models miss many questions, so compare the two scores and do not aim for full marks. Never make a
+question easier to raise a score. The command ends with an error unless every question passes.
 
 A new tool needs a question: a test fails without one. A question must never reward trading
 advice. CI checks the questions and the grading, but asks no model.

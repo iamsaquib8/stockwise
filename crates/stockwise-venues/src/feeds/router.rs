@@ -4,7 +4,7 @@ use crate::backup::Backup;
 use crate::broker_quotes::{BrokerQuotes, Quoted};
 use crate::brokers::openalgo;
 use crate::feeds::listing::{self, Listing};
-use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed, massive};
+use crate::feeds::{BinanceFeed, CoinbaseFeed, SearchMatch, YahooFeed, massive};
 use crate::traits::{History, MarketFeed, OddBar, VenueError};
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -179,6 +179,11 @@ impl KeylessRouter {
     pub async fn fetch_listing(&self, instrument: &InstrumentId) -> Result<Listing, VenueError> {
         ensure_supported(instrument)?;
         listing::fetch(self.yahoo.base_url(), instrument).await
+    }
+
+    /// Search Yahoo Finance for listed instruments matching `query`.
+    pub async fn search_symbols(&self, query: &str) -> Result<Vec<SearchMatch>, VenueError> {
+        self.yahoo.search_matches(query).await
     }
 
     fn select(&self, instrument: &InstrumentId) -> Result<&dyn MarketFeed, VenueError> {

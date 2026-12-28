@@ -206,3 +206,99 @@ fn dated_trades_are_saved_once_next_to_the_holdings() {
         "{compared}"
     );
 }
+
+#[test]
+fn csv_holdings_and_trades_import_offline_and_never_double_equal_rows() {
+    let home = Home::new("csv");
+    let holdings_path = home.saved().with_file_name("csv.json");
+    let trades_path = home.saved().with_file_name("csv-trades.json");
+
+    // Unknown/personal columns are refused with line number and save nothing.
+    std::fs::write(
+        home.0.join("work/bad.csv"),
+        "name,client_code,symbol,quantity,average_price\nA PERSON,ZZ9999,TCS.NS,1,100\n",
+    )
+    .unwrap();
+    let bad = home.run(&["holdings", "import", "bad.csv", "--broker", "csv", "--yes"]);
+    let bad_out = text(&bad);
+    assert!(!bad.status.success(), "{bad_out}");
+    assert!(
+        bad_out.contains("row 1") && !bad_out.contains("PERSON") && !bad_out.contains("ZZ9999"),
+        "{bad_out}"
+    );
+    assert!(!holdings_path.exists());
+
+    // Valid holdings CSV with qualified symbols imports cleanly offline.
+    std::fs::write(
+        home.0.join("work/own-holdings.csv"),
+        "\u{feff}symbol,quantity,average_price\r\nTCS.NS,10,\"1,234.50\"\r\n",
+    )
+    .unwrap();
+    let import_args = ["holdings", "import", "own-holdings.csv", "--broker", "csv"];
+    let preview = text(&home.run(&import_args));
+    assert!(
+        preview.contains("Nothing was saved") && preview.contains("TCS.NS"),
+        "{preview}"
+    );
+    assert!(!holdings_path.exists());
+    let saved = text(&home.run(&[&import_args[..], &["--yes"]].concat()));
+    assert!(
+        saved.contains("Saved in ") && holdings_path.exists(),
+        "{saved}"
+    );
+
+    // Valid trades CSV with two equal rows without id, mixed with an explicit id, and no charges.
+    let trades_csv = "date,side,quantity,price,symbol,charges,id\r\n\
+                      2026-03-16,buy,5,100.00,TCS.NS,,\r\n\
+                      2026-03-16,buy,5,100.00,TCS.NS,,\r\n\
+                      2026-03-16,buy,5,100.00,TCS.NS,12.50,EXT-1\r\n";
+    std::fs::write(home.0.join("work/own-trades.csv"), trades_csv).unwrap();
+    let trade_args = ["holdings", "trades", "own-trades.csv", "--broker", "csv"];
+    let preview = text(&home.run(&trade_args));
+    assert!(preview.contains("not known for 2 of 3 trades"), "{preview}");
+    assert!(preview.contains("only if `charges` is set"), "{preview}");
+    assert!(
+        preview.contains("Nothing was saved") && !trades_path.exists(),
+        "{preview}"
+    );
+
+    let yes_json = [&trade_args[..], &["--yes", "--json"]].concat();
+    let first: Value = serde_json::from_slice(&home.run(&yes_json).stdout).unwrap();
+    assert_eq!(
+        (&first["added"], &first["saved"]),
+        (&3.into(), &true.into())
+    );
+    let saved_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&trades_path).unwrap()).unwrap();
+    assert_eq!(saved_json["trades"].as_array().unwrap().len(), 3);
+
+    // Re-importing the exact same file adds nothing twice.
+    let second: Value = serde_json::from_slice(&home.run(&yes_json).stdout).unwrap();
+    assert_eq!(second["added"], 0);
+    let saved_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&trades_path).unwrap()).unwrap();
+    assert_eq!(saved_json["trades"].as_array().unwrap().len(), 3);
+
+    // Bad trade date refuses the whole file and does not modify saved trades.
+    std::fs::write(
+        home.0.join("work/bad-trades.csv"),
+        "date,side,quantity,price,symbol\n03/04/2026,buy,1,100,TCS.NS\n",
+    )
+    .unwrap();
+    let bad = home.run(&[
+        "holdings",
+        "trades",
+        "bad-trades.csv",
+        "--broker",
+        "csv",
+        "--yes",
+    ]);
+    let bad_out = text(&bad);
+    assert!(
+        !bad.status.success() && bad_out.contains("row 2") && bad_out.contains("YYYY-MM-DD"),
+        "{bad_out}"
+    );
+    let saved_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&trades_path).unwrap()).unwrap();
+    assert_eq!(saved_json["trades"].as_array().unwrap().len(), 3);
+}

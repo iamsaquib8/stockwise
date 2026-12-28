@@ -215,7 +215,7 @@ def write_llms_txt() -> None:
         "",
         "- A bare ticker is a US listing; use `RELIANCE.NS` for India and `BTC-USD` for crypto.",
         "- Add `--json` for machine-readable output.",
-        "- `run --live` does not trade yet. Never present output as financial advice.",
+        "- `run --live` is refused: no command trades with real money. Never present output as financial advice.",
         "",
         "## Docs",
         "",

@@ -15,6 +15,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use stockwise_bus::holidays::{ExtraDays, is_trading_day};
 use stockwise_bus::hours::{Hours, close_final_ns, day_start_ns, session_day};
 use stockwise_engine::LimitedBy;
 use stockwise_engine::calendar::{BarSize, trading_day, week_start};
@@ -246,6 +247,17 @@ impl TimeFrame {
     /// The finished bars of this size in `bars`, which are saved ones of `id` in the order of time.
     /// Those are returned as they are when no size has to be built.
     pub fn build(self, bars: Vec<Bar>, known: Known) -> Result<Vec<Bar>, String> {
+        self.build_with(bars, known, &ExtraDays::default())
+    }
+
+    /// Like [`Self::build`], using user-added `holidays` when deciding whether a week whose last
+    /// weekday is closed has already ended.
+    pub fn build_with(
+        self,
+        bars: Vec<Bar>,
+        known: Known,
+        holidays: &ExtraDays,
+    ) -> Result<Vec<Bar>, String> {
         let Some(id) = bars.first().map(|b| b.instrument.clone()) else {
             return Ok(bars);
         };
@@ -275,7 +287,8 @@ impl TimeFrame {
         let count = groups.len();
         let whole = |(n, (start, end, group)): (usize, (i64, i64, Vec<Bar>))| {
             let begun = n > 0 || self.is_whole_from_start(&id, start, &group[0], known.from);
-            let over = n + 1 < count || self.is_over(&id, end, &group[group.len() - 1], known);
+            let over =
+                n + 1 < count || self.is_over(&id, end, &group[group.len() - 1], known, holidays);
             (begun && over).then(|| self.join(start, end, group))?
         };
         Ok(groups.into_iter().enumerate().filter_map(whole).collect())
@@ -303,10 +316,17 @@ impl TimeFrame {
     }
 
     /// Whether the last bar has ended and nothing of it can still come.
-    fn is_over(self, id: &InstrumentId, end: i64, last: &Bar, known: Known) -> bool {
+    fn is_over(
+        self,
+        id: &InstrumentId,
+        end: i64,
+        last: &Bar,
+        known: Known,
+        holidays: &ExtraDays,
+    ) -> bool {
         if self == Self::W1 {
-            // Without a bar of its last day that may be a holiday, or late, or a day nobody asked for.
-            return trading_day(id, last.open_ts_ns) >= end / DAY_NS - 1
+            // Without a bar of its last known trading day that may be an unlisted holiday, late, or unasked.
+            return trading_day(id, last.open_ts_ns) >= last_week_day(id, end, holidays)
                 || (last_moment(id, end) <= known.to && settled_ns(id, end) <= known.now);
         }
         end - 1 <= known.to
@@ -315,16 +335,21 @@ impl TimeFrame {
     }
 
     /// From when on a strategy can decide on the finished `bar`: once its close can be the official one. A week
-    /// whose last days had no trading is over later, because nobody could know sooner that its last trading day
-    /// was the last one.
+    /// whose last days had no trading is over later, unless those days are known holidays.
     #[must_use]
     pub fn decidable_ns(self, bar: &Bar) -> i64 {
+        self.decidable_ns_with(bar, &ExtraDays::default())
+    }
+
+    /// Like [`Self::decidable_ns`], using user-added `holidays` for weekly bars.
+    #[must_use]
+    pub fn decidable_ns_with(self, bar: &Bar, holidays: &ExtraDays) -> i64 {
         let (id, close_ns) = (&bar.instrument, bar.close_ts_ns);
         match self {
             Self::D1 => close_final_ns(id, bar.open_ts_ns, close_ns),
             Self::W1 => {
                 let end = (self.key(id, bar.open_ts_ns) + 7) * DAY_NS;
-                if session_day(id, close_ns) >= end / DAY_NS - 1 {
+                if session_day(id, close_ns) >= last_week_day(id, end, holidays) {
                     // By the open of its last day, which a week does not say.
                     close_final_ns(id, close_ns - HOUR_NS, close_ns)
                 } else {
@@ -488,6 +513,22 @@ impl TimeFrame {
         }
         Ok(())
     }
+}
+
+/// Last expected trading day of a week ending before `end` (UTC midnight), skipping known holidays.
+fn last_week_day(id: &InstrumentId, end: i64, holidays: &ExtraDays) -> i64 {
+    let nominal = end / DAY_NS - 1;
+    if id.is_crypto_pair() {
+        return nominal;
+    }
+    let first = end / DAY_NS - 7;
+    (first..=nominal)
+        .rev()
+        .find(|&day| {
+            NaiveDate::from_epoch_days(i32::try_from(day).unwrap_or_default())
+                .is_some_and(|date| is_trading_day(id, date, holidays))
+        })
+        .unwrap_or(nominal)
 }
 
 /// When a week that ends before `end`, a midnight in UTC, is over without a bar of its last day. By noon on
@@ -1192,5 +1233,87 @@ mod tests {
         // Saved sizes are tested as before.
         assert_eq!(TimeFrame::D1.check_history(id, &hours, Some(0), 99), Ok(()));
         assert!(TimeFrame::W1.check_history(id, &[], None, 0).is_err());
+    }
+
+    #[test]
+    fn a_week_whose_friday_is_a_known_holiday_ends_on_thursday() {
+        use stockwise_bus::holidays::{ExtraDay, HolidayScope};
+        // Good Friday 2027-03-26 is a verified NYSE holiday: the week ends after Thursday close.
+        let ibm_opens = [
+            "2027-03-22T13:30:00Z",
+            "2027-03-23T13:30:00Z",
+            "2027-03-24T13:30:00Z",
+            "2027-03-25T13:30:00Z",
+        ];
+        let ibm_bars = days("NYSE:IBM", &ibm_opens);
+        let thu_close = ibm_bars[3].close_ts_ns;
+        let built = TimeFrame::W1
+            .build(
+                ibm_bars.clone(),
+                Known {
+                    from: Some(at("2027-03-22T00:00:00Z")),
+                    to: i64::MAX,
+                    now: thu_close + 60 * 1_000_000_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].close_ts_ns, thu_close);
+        assert_eq!(TimeFrame::W1.decidable_ns(&built[0]), thu_close);
+
+        // User-added Friday holiday on explicit NASDAQ: ends on Thursday with `build_with`,
+        // while `build` without user holidays still waits until Saturday 12:00 UTC.
+        let nq_opens = [
+            "2027-04-12T13:30:00Z",
+            "2027-04-13T13:30:00Z",
+            "2027-04-14T13:30:00Z",
+            "2027-04-15T13:30:00Z",
+        ];
+        let nq_bars = days("NASDAQ:AAPL", &nq_opens);
+        let nq_close = nq_bars[3].close_ts_ns;
+        let extra = ExtraDays::new(vec![ExtraDay {
+            scope: HolidayScope::Nasdaq,
+            date: NaiveDate::from_ymd_opt(2027, 4, 16).unwrap(),
+            name: "User Friday".into(),
+            session: None,
+        }]);
+        let nq_known = Known {
+            from: Some(at("2027-04-12T00:00:00Z")),
+            to: i64::MAX,
+            now: nq_close + 60 * 1_000_000_000,
+        };
+        assert!(
+            TimeFrame::W1
+                .build(nq_bars.clone(), nq_known)
+                .unwrap()
+                .is_empty()
+        );
+        let nq_built = TimeFrame::W1.build_with(nq_bars, nq_known, &extra).unwrap();
+        assert_eq!(nq_built.len(), 1);
+        assert_eq!(
+            TimeFrame::W1.decidable_ns_with(&nq_built[0], &extra),
+            nq_close
+        );
+
+        // Crypto is unaffected even with a user-added US Sunday holiday.
+        let btc_opens = ["2027-04-17T00:00:00Z"];
+        let btc_bars = days("BTC-USD", &btc_opens);
+        let btc_extra = ExtraDays::new(vec![ExtraDay {
+            scope: HolidayScope::Us,
+            date: NaiveDate::from_ymd_opt(2027, 4, 18).unwrap(),
+            name: "Ignored for crypto".into(),
+            session: None,
+        }]);
+        let btc_known = Known {
+            from: Some(at("2027-04-12T00:00:00Z")),
+            to: i64::MAX,
+            now: at("2027-04-18T12:00:00Z"),
+        };
+        assert!(
+            TimeFrame::W1
+                .build_with(btc_bars, btc_known, &btc_extra)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

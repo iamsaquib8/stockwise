@@ -23,6 +23,7 @@ fn offered() -> Vec<(&'static str, Value)> {
         ("get_quote", json!({ "symbol": "AAPL" })),
         ("get_bars", json!({ "symbol": "AAPL" })),
         ("get_orderbook", json!({ "symbol": "BTCUSDT" })),
+        ("find_symbol", json!({ "query": "Example" })),
         ("list_venues", json!({})),
         ("vault_list", json!({})),
         ("vault_pull", json!({ "symbol": "AAPL" })),

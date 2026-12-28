@@ -68,7 +68,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 |---|---|---|
 | Watch prices | `stockwise watch`, the desk, `stockwise statusbar` | [Commands](docs/commands.md) |
 | See your portfolio's value | `stockwise watch --portfolio` | [Commands](docs/commands.md#watch) |
-| Import your shares and trades from Groww | `stockwise holdings import`, `stockwise holdings trades` | [Commands](docs/commands.md#holdings) |
+| Import your shares and trades from Groww, Zerodha or a CSV file | `stockwise holdings import`, `stockwise holdings trades` | [Commands](docs/commands.md#holdings) |
 | See your day in one page | `stockwise dashboard` | [Commands](docs/commands.md#dashboard) |
 | See what your shares earned, next to the Nifty 50 | `stockwise holdings returns` | [Returns](docs/returns.md) |
 | Get one page a month: shares, paper strategies, index | `stockwise report` | [Commands](docs/commands.md#report) |

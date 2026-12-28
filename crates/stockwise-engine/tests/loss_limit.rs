@@ -2,12 +2,16 @@
 
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use stockwise_bus::EventEnvelope;
 use stockwise_engine::calendar::BarSize;
 use stockwise_engine::{
-    CostModel, FillModel, FillTiming, ReplayConfig, ReplayResult, TomlStrategySpec,
-    loss_limit_effect, run_cpcv, run_replay,
+    CostModel, FillModel, FillTiming, LossLimit, ReplayConfig, ReplayResult, Strategy,
+    StrategyContext, TomlStrategySpec, loss_limit_effect, run_cpcv, run_replay,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Price, RiskLimits, Side};
+use stockwise_types::{
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
+    Qty, RiskLimits, Side, TimeInForce,
+};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 
@@ -272,4 +276,82 @@ fn values_of_larger_bars_work_without_the_limit_too() {
     assert_eq!(without.total_return_pct, plain.total_return_pct);
     let [a, b] = [&limited, &free].map(|spec| run_cpcv(spec, &[], &events, &config()).unwrap());
     assert_eq!(a.trials, b.trials);
+}
+
+/// Remembers what it was told, and closes more than it holds.
+struct TooMuch(Vec<ExecutionEvent>);
+
+impl Strategy for TooMuch {
+    fn name(&self) -> &str {
+        "too-much"
+    }
+
+    fn loss_limit(&self) -> Option<LossLimit> {
+        Some(LossLimit {
+            pct: dec!(5),
+            basket: false,
+        })
+    }
+
+    fn on_event(
+        &mut self,
+        env: &EventEnvelope<MarketEvent>,
+        _: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let day = env.payload.ts_ns() / DAY_NS;
+        let order = |id: &str, side, qty| OrderIntent::Submit {
+            client_order_id: id.into(),
+            instrument: "AAPL".parse().unwrap(),
+            side,
+            qty: Qty::new(qty),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        };
+        match day {
+            0 => vec![order("buy", Side::Buy, dec!(50))],
+            2 => vec![
+                order("part", Side::Sell, dec!(30)),
+                order("rest", Side::Sell, dec!(30)),
+                order("more", Side::Sell, dec!(30)),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, _: &StrategyContext<'_>) {
+        self.0.push(env.payload.clone());
+    }
+}
+
+/// Orders that wait when the limit is reached close the position and open no new one. The strategy hears of those that
+/// ended, also when no day follows.
+#[test]
+fn waiting_orders_close_a_position_and_no_more() {
+    for days in [3, 5] {
+        let prices = [100, 100, 80, 80, 80];
+        let events: Vec<_> = bars("AAPL", &prices[..days])
+            .into_iter()
+            .map(MarketEvent::Bar)
+            .collect();
+        let config = ReplayConfig {
+            allow_short: true,
+            ..config()
+        };
+        let mut strategy = TooMuch(Vec::new());
+        let result = run_replay(&mut strategy, &events, &config).unwrap();
+        assert!(result.stopped_buying.is_some());
+        let sold = result.fills.iter().filter(|fill| fill.side == Side::Sell);
+        let sold: Vec<_> = sold.map(|fill| fill.fill_qty.as_decimal()).collect();
+        let want = if days == 5 {
+            vec![dec!(30), dec!(20)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(sold, want);
+        let ended = strategy
+            .0
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::Cancelled { .. }));
+        assert_eq!(ended.count(), 1, "{days}: {:?}", strategy.0);
+    }
 }

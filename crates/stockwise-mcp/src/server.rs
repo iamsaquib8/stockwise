@@ -1,4 +1,4 @@
-//! 19-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
+//! 20-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
 //!
 //! All tools return deterministic market data, local `.swv` vault records,
 //! historical backtest simulations, or paper-account operations. No live
@@ -17,7 +17,7 @@ use crate::staged::Store;
 use crate::strategy_text::Source;
 use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
 use crate::tested::Finished;
-use crate::tool_error::{plain, saying, whole};
+use crate::tool_error::{error_answer, plain, saying, whole};
 use anyhow::{Context, Result};
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
@@ -67,11 +67,12 @@ operations for educational and research purposes only. Not financial advice, not
 recommendation, and not a SEBI-registered investment advisory or research analyst service. \
 No price targets or forecasts.";
 
-/// Canonical names of all 19 MCP tools exposed by [`StockWiseMcpServer`].
+/// Canonical names of all 20 MCP tools exposed by [`StockWiseMcpServer`].
 pub const TOOL_NAMES: &[&str] = &[
     "get_quote",
     "get_bars",
     "get_orderbook",
+    "find_symbol",
     "list_venues",
     "vault_list",
     "vault_pull",
@@ -133,7 +134,7 @@ impl McpContext {
     }
 }
 
-/// `rmcp` [`ServerHandler`] exposing StockWise's 19 trading, vault, backtest, and paper-order tools.
+/// `rmcp` [`ServerHandler`] exposing StockWise's 20 trading, vault, backtest, and paper-order tools.
 #[derive(Clone)]
 pub struct StockWiseMcpServer {
     ctx: Arc<McpContext>,
@@ -391,7 +392,12 @@ impl StockWiseMcpServer {
             && crate::staged::TOOL_NAMES.contains(&name)
         {
             let answer = crate::staged::call(&self.ctx, store, name, args).await;
-            return answer.map_err(DispatchError::Tool);
+            return match answer {
+                Ok(value) => Ok(value),
+                Err(why) => Err(DispatchError::Tool(
+                    crate::symbols::enrich_error(&self.ctx, name, args, why).await,
+                )),
+            };
         }
         if let Some(real) = self.real()
             && crate::real::TOOL_NAMES.contains(&name)
@@ -400,6 +406,11 @@ impl StockWiseMcpServer {
             return answer.map_err(DispatchError::Tool);
         }
         let mut answer = self.run_tool(name, args).await;
+        if let Err(DispatchError::Tool(why)) = answer {
+            answer = Err(DispatchError::Tool(
+                crate::symbols::enrich_error(&self.ctx, name, args, why).await,
+            ));
+        }
         if let Some(what) = orders::take_format_change(&self.ctx) {
             match &mut answer {
                 Ok(Value::Object(map)) => {
@@ -433,6 +444,9 @@ impl StockWiseMcpServer {
                 .await
                 .map_err(DispatchError::Tool),
             "get_orderbook" => tool_get_orderbook(&self.ctx, args)
+                .await
+                .map_err(DispatchError::Tool),
+            "find_symbol" => crate::symbols::tool_find_symbol(&self.ctx, args)
                 .await
                 .map_err(DispatchError::Tool),
             "list_venues" => Ok(list_venues_with_backend(&OsKeyring)),
@@ -695,21 +709,14 @@ impl ServerHandler for StockWiseMcpServer {
             Err(DispatchError::UnknownTool) => {
                 Err(ErrorData::method_not_found::<CallToolRequestMethod>())
             }
-            // `error` is what apps read before there was a `code`.
-            Err(DispatchError::Tool(ToolError { code, message })) => {
-                Ok(CallToolResult::structured_error(json!({
-                    "error": message,
-                    "code": code,
-                    "message": message,
-                    "disclaimer": DISCLAIMER,
-                }))
-                .into())
+            Err(DispatchError::Tool(why)) => {
+                Ok(CallToolResult::structured_error(error_answer(why.code, &why.message)).into())
             }
         }
     }
 }
 
-/// Serve the 19-tool StockWise MCP server over stdin/stdout.
+/// Serve the 20-tool StockWise MCP server over stdin/stdout.
 pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     let running = rmcp::serve_server(server, rmcp::transport::io::stdio())
         .await
@@ -721,7 +728,7 @@ pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     Ok(())
 }
 
-/// Serve the 19-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
+/// Serve the 20-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
 pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
     let config = StreamableHttpServerConfig::default().with_allowed_hosts([
         "localhost".to_string(),
@@ -784,17 +791,17 @@ fn read_only_local() -> ToolAnnotations {
     annotations(true, false, true, false)
 }
 
-fn read_only_remote() -> ToolAnnotations {
+pub(crate) fn read_only_remote() -> ToolAnnotations {
     annotations(true, false, true, true)
 }
 
-/// Build the complete list of all 19 MCP [`Tool`] definitions.
+/// Build the complete list of all 20 MCP [`Tool`] definitions.
 #[must_use]
 pub fn all_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "get_quote",
-            "Only reads: fetches the last price and any bid/ask spread. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
+            "Only reads: fetches the last price and, where the source has them, the best bid, best ask and spread, also of coins. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier (e.g. AAPL, BTCUSDT, BINANCE:BTCUSDT, RELIANCE.NS)." }
@@ -822,7 +829,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "get_orderbook",
-            "Only reads: fetches a live L2 order book snapshot (bids, asks, spread, mid). Informational market data only.",
+            "Only reads: fetches the live order book of a coin: how much is on offer at each price level. For the price or the bid/ask spread alone use get_quote. Informational market data only.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier." },
@@ -832,6 +839,7 @@ pub fn all_tools() -> Vec<Tool> {
             ),
         )
         .with_annotations(read_only_remote()),
+        crate::symbols::tool_def(),
         Tool::new(
             "list_venues",
             format!(
@@ -843,7 +851,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "vault_list",
-            "Only reads: lists the .swv segments stored in the local market-data vault.",
+            "Only reads: lists the .swv segments stored in the local market-data vault, with the number of records (`record_count`) and the dates of each. For how much is saved use this, not vault_export.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Optional instrument filter." }
@@ -1008,7 +1016,7 @@ pub fn all_tools() -> Vec<Tool> {
                 json!({
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
                     "symbol": { "type": "string", "description": "Instrument identifier." },
-                    "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
+                    "qty": { "type": "string", "description": "Exact positive decimal order quantity, as the user said it. If they did not say how many, ask them first and never choose a number yourself." },
                     "limit": { "type": "string", "description": "Optional exact positive decimal limit price, in the currency of the quote (pounds, not pence)." },
                     "intraday": { "type": "boolean", "description": "Use intraday instead of delivery charges. Indian symbols only, and only for orders that fill at once. Default: false." }
                 }),
@@ -1018,12 +1026,12 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "place_paper_order",
-            "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order.",
+            "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits: `Accepted` in `event` means that it is open and not filled yet, so say so. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order.",
             schema_obj(
                 json!({
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
                     "symbol": { "type": "string", "description": "Instrument identifier." },
-                    "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
+                    "qty": { "type": "string", "description": "Exact positive decimal order quantity, as the user said it. If they did not say how many, ask them first and never choose a number yourself." },
                     "limit": { "type": "string", "description": "Optional exact positive decimal limit price, in the currency of the quote (pounds, not pence); a resting order if not marketable." },
                     "client_order_id": { "type": "string", "description": "Optional unique client order identifier." },
                     "intraday": { "type": "boolean", "description": "Use intraday instead of delivery charges. Indian symbols only, and only for orders that fill at once. Default: false." }
@@ -3116,10 +3124,10 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exact_nineteen_tools_with_valid_schemas() {
-        assert_eq!(TOOL_NAMES.len(), 19);
+    fn exposes_exact_twenty_tools_with_valid_schemas() {
+        assert_eq!(TOOL_NAMES.len(), 20);
         let tools = all_tools();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 20);
 
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(names.as_slice(), TOOL_NAMES);

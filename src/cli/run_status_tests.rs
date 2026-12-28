@@ -6,6 +6,7 @@ use crate::cli::run_days::Days;
 use crate::cli::run_log::{Line, Seen, Settings};
 use crate::cli::runtime::parse_ids;
 use async_trait::async_trait;
+use chrono::Datelike;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -319,7 +320,14 @@ impl Home {
     }
 
     async fn ask(&self, feed: &Feed, typed: Option<&str>) -> Result<(Value, String)> {
-        let status = status(feed, &self.account(), typed, feed.now_ns).await?;
+        let status = status(
+            feed,
+            &self.account(),
+            typed,
+            feed.now_ns,
+            &ExtraDays::default(),
+        )
+        .await?;
         let text = human(&status, feed.now_ns);
         Ok((serde_json::to_value(&status)?, text))
     }
@@ -429,10 +437,10 @@ async fn a_finished_day_without_a_start_is_behind_and_says_until_when_it_can_be_
     let gone = ["2026-12-28", "2026-12-29", "2026-12-30"];
     assert_eq!(s["missed_days"], json!(gone), "{text}");
     assert_eq!(s["shares"][0]["newest_finished_day"], "2026-12-31");
-    // Friday was a holiday, so the open in `start_before` is one that may not have been.
+    // Friday 2027-01-01 is a known NYSE holiday (New Year's Day), so `start_before` points to Monday's open.
     assert_eq!(
         (&s["behind"], &s["start_before"]),
-        (&json!(true), &Value::Null)
+        (&json!(true), &json!("2027-01-04T14:30:00Z"))
     );
 }
 
@@ -906,7 +914,8 @@ async fn every_account_has_its_own_state() {
     let feed = Feed::at("2026-12-24T23:00:00Z");
     let before = (usual.files(), trend.files());
     let ask = async |accounts: &[Account], typed| {
-        let status = status_of_all(&feed, accounts, typed, feed.now_ns).await?;
+        let status =
+            status_of_all(&feed, accounts, typed, feed.now_ns, &ExtraDays::default()).await?;
         let text = human(&status, feed.now_ns);
         anyhow::Ok((serde_json::to_value(&status)?, text))
     };
@@ -951,4 +960,434 @@ async fn every_account_has_its_own_state() {
         "{why}"
     );
     assert!(before == (usual.files(), trend.files()), "it only reads");
+}
+
+struct HolidayFeed {
+    now_ns: i64,
+    bars: Vec<(&'static str, i64, i64)>,
+    quote_ts_ns: Option<i64>,
+    quote_session: SessionState,
+}
+
+#[async_trait]
+impl MarketFeed for HolidayFeed {
+    fn id(&self) -> &str {
+        "holiday-feed"
+    }
+
+    async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        let Some(ts_ns) = self.quote_ts_ns else {
+            return Err(VenueError::Disconnected("no quote".into()));
+        };
+        Ok(Tick {
+            instrument: id.clone(),
+            ts_ns,
+            last: Price::try_new(dec!(100)).unwrap(),
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session: self.quote_session,
+        })
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        unreachable!()
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        id: &InstrumentId,
+        _: &str,
+        from_ns: i64,
+        _: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let price = Price::try_new(dec!(100)).unwrap();
+        Ok(self
+            .bars
+            .iter()
+            .filter(|(_, open, _)| *open >= from_ns)
+            .map(|(_, open, close)| Bar {
+                instrument: id.clone(),
+                open_ts_ns: *open,
+                close_ts_ns: *close,
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: dec!(1000),
+            })
+            .collect())
+    }
+}
+
+async fn see_any(home: &Home, feed: &HolidayFeed, extra: &ExtraDays) -> (Value, String) {
+    let st = status(feed, &home.account(), None, feed.now_ns, extra)
+        .await
+        .unwrap();
+    let text = human(&st, feed.now_ns);
+    (serde_json::to_value(&st).unwrap(), text)
+}
+
+#[tokio::test]
+async fn known_holiday_is_not_missed_and_price_wins_over_list() {
+    let extra = ExtraDays::default();
+    let home = Home::with_account("status-known-holiday");
+    home.evenings("sma-cross", &["NYSE:IBM"], &["2027-07-02"]);
+    let fri = hours_of("NYSE:IBM", "2027-07-02");
+    let mon = hours_of("NYSE:IBM", "2027-07-05");
+    // Real holiday: no bar, no quote -> up to date, not missed.
+    let closed = HolidayFeed {
+        now_ns: at("2027-07-05T21:30:00Z"),
+        bars: vec![("2027-07-02", fri.0, fri.1)],
+        quote_ts_ns: Some(fri.1),
+        quote_session: SessionState::Regular,
+    };
+    let (json, _) = see_any(&home, &closed, &extra).await;
+    assert_eq!(json["behind"], false, "{json:#}");
+    assert_eq!(json["strategies"][0]["missed_days"], json!([]));
+
+    // Price wins (bar exists on listed holiday): behind is true.
+    let with_bar = HolidayFeed {
+        now_ns: at("2027-07-05T21:30:00Z"),
+        bars: vec![("2027-07-02", fri.0, fri.1), ("2027-07-05", mon.0, mon.1)],
+        quote_ts_ns: Some(mon.1),
+        quote_session: SessionState::Regular,
+    };
+    let (json, _) = see_any(&home, &with_bar, &extra).await;
+    assert_eq!(json["behind"], true, "{json:#}");
+    assert_eq!(
+        json["strategies"][0]["shares"][0]["newest_finished_day"],
+        "2027-07-05"
+    );
+
+    // Price wins (no bar yet, regular quote on listed holiday): behind is true.
+    let with_quote = HolidayFeed {
+        now_ns: at("2027-07-05T21:30:00Z"),
+        bars: vec![("2027-07-02", fri.0, fri.1)],
+        quote_ts_ns: Some(at("2027-07-05T19:00:00Z")),
+        quote_session: SessionState::Regular,
+    };
+    let (json, _) = see_any(&home, &with_quote, &extra).await;
+    assert_eq!(json["behind"], true, "{json:#}");
+    assert_eq!(
+        json["strategies"][0]["shares"][0]["newest_finished_day"],
+        "2027-07-05"
+    );
+}
+
+#[tokio::test]
+async fn a_regular_quote_opens_the_listed_holiday_it_is_from() {
+    use stockwise_bus::holidays::{ExtraDay, HolidayScope};
+    // Tuesday is in the list too.
+    let extra = ExtraDays::new(vec![ExtraDay {
+        scope: HolidayScope::Nyse,
+        date: day("2027-07-06"),
+        name: "User Holiday".into(),
+        session: None,
+    }]);
+    let home = Home::with_account("status-holiday-quote");
+    home.evenings("sma-cross", &["NYSE:IBM"], &["2027-07-01"]);
+    let thu = hours_of("NYSE:IBM", "2027-07-01");
+    let fri = hours_of("NYSE:IBM", "2027-07-02");
+    let see = async |now: &str, quote: &str, bars: Vec<(&'static str, i64, i64)>| {
+        let feed = HolidayFeed {
+            now_ns: at(now),
+            bars,
+            quote_ts_ns: Some(at(quote)),
+            quote_session: SessionState::Regular,
+        };
+        see_any(&home, &feed, &extra).await.0["strategies"][0].clone()
+    };
+    let (thursday, friday) = (("2027-07-01", thu.0, thu.1), ("2027-07-02", fri.0, fri.1));
+    // A quote from Monday on Tuesday evening, with Friday's close and without it.
+    for bars in [vec![thursday, friday], vec![thursday]] {
+        let seen = see("2027-07-06T21:30:00Z", "2027-07-05T20:00:00Z", bars).await;
+        let newest = &seen["shares"][0]["newest_finished_day"];
+        assert_eq!(newest, "2027-07-05", "{seen:#}");
+    }
+    // While Monday's market is open it is too late for Friday; before that the list counts.
+    let bars = || vec![thursday, friday];
+    let seen = see("2027-07-05T15:00:00Z", "2027-07-05T14:55:00Z", bars()).await;
+    assert_eq!(seen["start_before"], Value::Null, "{seen:#}");
+    let seen = see("2027-07-05T12:00:00Z", "2027-07-02T20:00:00Z", bars()).await;
+    assert_eq!(seen["start_before"], "2027-07-07T13:30:00Z", "{seen:#}");
+}
+
+#[tokio::test]
+async fn listed_weekend_session_is_counted_by_run_status() {
+    let extra = ExtraDays::default();
+    let home = Home::with_account("status-budget-sunday");
+    home.evenings("sma-cross", &["INFY.NS"], &["2026-01-30"]);
+    let fri = hours_of("INFY.NS", "2026-01-30");
+    let sun = (at("2026-02-01T03:45:00Z"), at("2026-02-01T10:00:00Z"));
+    let feed = HolidayFeed {
+        now_ns: at("2026-02-01T11:00:00Z"),
+        bars: vec![("2026-01-30", fri.0, fri.1), ("2026-02-01", sun.0, sun.1)],
+        quote_ts_ns: Some(sun.1),
+        quote_session: SessionState::Regular,
+    };
+    let (json, _) = see_any(&home, &feed, &extra).await;
+    assert_eq!(json["behind"], true, "{json:#}");
+    assert_eq!(
+        json["strategies"][0]["shares"][0]["newest_finished_day"],
+        "2026-02-01"
+    );
+    home.start(Start {
+        name: "sma-cross",
+        symbols: &["INFY.NS"],
+        at: "2026-02-01T10:45:00Z",
+        traded: &["2026-02-01"],
+        ..Start::default()
+    });
+    let (json, _) = see_any(&home, &feed, &extra).await;
+    assert_eq!(json["behind"], false, "{json:#}");
+}
+
+#[tokio::test]
+async fn user_holidays_and_list_ended_note_work_in_run_status() {
+    use stockwise_bus::holidays::{ExtraDay, HolidayScope, SpecialSession};
+    let home = Home::with_account("status-user-and-2028");
+    home.evenings("sma-cross", &["NASDAQ:AAPL"], &["2027-04-13"]);
+    let tue = hours_of("NASDAQ:AAPL", "2027-04-13");
+    let extra = ExtraDays::new(vec![
+        ExtraDay {
+            scope: HolidayScope::Nasdaq,
+            date: day("2027-04-14"),
+            name: "User Holiday".into(),
+            session: None,
+        },
+        ExtraDay {
+            scope: HolidayScope::Nasdaq,
+            date: day("2027-04-17"),
+            name: "User Sat".into(),
+            session: Some(SpecialSession {
+                name: "User Sat".into(),
+                open_minute: Some(10 * 60),
+                close_minute: Some(12 * 60),
+            }),
+        },
+    ]);
+    let feed = HolidayFeed {
+        now_ns: at("2027-04-14T22:00:00Z"),
+        bars: vec![("2027-04-13", tue.0, tue.1)],
+        quote_ts_ns: Some(tue.1),
+        quote_session: SessionState::Regular,
+    };
+    let (json, _) = see_any(&home, &feed, &extra).await;
+    assert_eq!(json["behind"], false, "{json:#}");
+
+    // User-added Saturday special session is counted when it closes.
+    let sat_feed = HolidayFeed {
+        now_ns: at("2027-04-17T17:00:00Z"),
+        bars: vec![
+            ("2027-04-13", tue.0, tue.1),
+            (
+                "2027-04-17",
+                at("2027-04-17T14:00:00Z"),
+                at("2027-04-17T16:00:00Z"),
+            ),
+        ],
+        quote_ts_ns: Some(at("2027-04-17T16:00:00Z")),
+        quote_session: SessionState::Regular,
+    };
+    let (json, _) = see_any(&home, &sat_feed, &extra).await;
+    assert_eq!(json["behind"], true, "{json:#}");
+    assert_eq!(
+        json["strategies"][0]["shares"][0]["newest_finished_day"],
+        "2027-04-17"
+    );
+
+    let home_2028 = Home::with_account("status-ended-2028");
+    home_2028.evenings("sma-cross", &["NYSE:IBM", "INFY.NS"], &["2028-01-03"]);
+    let feed_2028 = HolidayFeed {
+        now_ns: at("2028-01-03T22:00:00Z"),
+        bars: vec![(
+            "2028-01-03",
+            hours_of("NYSE:IBM", "2028-01-03").0,
+            hours_of("NYSE:IBM", "2028-01-03").1,
+        )],
+        quote_ts_ns: Some(at("2028-01-03T21:00:00Z")),
+        quote_session: SessionState::Regular,
+    };
+    let (json, text) = see_any(&home_2028, &feed_2028, &ExtraDays::default()).await;
+    let notes = json["notes"].as_array().unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.to_string().contains("NSE holiday list ended after 2027"))
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.to_string().contains("NYSE holiday list ended after 2027"))
+            .count(),
+        1,
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn user_holidays_and_weekend_sessions_count_in_every_account() {
+    use stockwise_bus::holidays::{ExtraDay, HolidayScope, SpecialSession};
+    let (usual, trend) = (
+        Home::with_account("hol-usual"),
+        Home::with_account("hol-trend"),
+    );
+    usual.evenings("sma-cross", &["NASDAQ:AAPL"], &["2027-04-13"]);
+    trend.evenings("sma-cross", &["NASDAQ:AAPL"], &["2027-04-13"]);
+    let accounts = [
+        Account {
+            name: None,
+            path: usual.account(),
+        },
+        Account {
+            name: Some("trend".into()),
+            path: trend.account(),
+        },
+    ];
+    let extra = ExtraDays::new(vec![
+        ExtraDay {
+            scope: HolidayScope::Nasdaq,
+            date: day("2027-04-14"),
+            name: "User Holiday".into(),
+            session: None,
+        },
+        ExtraDay {
+            scope: HolidayScope::Nasdaq,
+            date: day("2027-04-17"),
+            name: "User Sat".into(),
+            session: Some(SpecialSession {
+                name: "User Sat".into(),
+                open_minute: Some(10 * 60),
+                close_minute: Some(12 * 60),
+            }),
+        },
+    ]);
+    let tue = hours_of("NASDAQ:AAPL", "2027-04-13");
+    let holiday_feed = HolidayFeed {
+        now_ns: at("2027-04-14T22:00:00Z"),
+        bars: vec![("2027-04-13", tue.0, tue.1)],
+        quote_ts_ns: Some(tue.1),
+        quote_session: SessionState::Regular,
+    };
+    let st = status_of_all(&holiday_feed, &accounts, None, holiday_feed.now_ns, &extra)
+        .await
+        .unwrap();
+    let json = serde_json::to_value(&st).unwrap();
+    assert_eq!(json["behind"], false, "{json:#}");
+    assert_eq!(json["strategies"][0]["behind"], false, "{json:#}");
+    assert_eq!(json["strategies"][1]["behind"], false, "{json:#}");
+
+    // On a user-added Saturday session, only the account that decided on it is up to date.
+    usual.start(Start {
+        name: "sma-cross",
+        symbols: &["NASDAQ:AAPL"],
+        at: "2027-04-17T16:30:00Z",
+        traded: &["2027-04-17"],
+        ..Start::default()
+    });
+    let sat_feed = HolidayFeed {
+        now_ns: at("2027-04-17T17:00:00Z"),
+        bars: vec![
+            ("2027-04-13", tue.0, tue.1),
+            (
+                "2027-04-17",
+                at("2027-04-17T14:00:00Z"),
+                at("2027-04-17T16:00:00Z"),
+            ),
+        ],
+        quote_ts_ns: Some(at("2027-04-17T16:00:00Z")),
+        quote_session: SessionState::Regular,
+    };
+    let st = status_of_all(&sat_feed, &accounts, None, sat_feed.now_ns, &extra)
+        .await
+        .unwrap();
+    let json = serde_json::to_value(&st).unwrap();
+    assert_eq!(json["behind"], true, "{json:#}");
+    assert_eq!(json["strategies"][0]["account"], "usual");
+    assert_eq!(json["strategies"][0]["behind"], false, "{json:#}");
+    assert_eq!(json["strategies"][1]["account"], "trend");
+    assert_eq!(json["strategies"][1]["behind"], true, "{json:#}");
+}
+
+/// The days of `NASDAQ` in the settings count for a share that was typed with that exchange.
+#[tokio::test]
+async fn the_typed_exchange_chooses_the_holidays() {
+    use stockwise_bus::holidays::{ExtraDay, HolidayScope};
+    let extra = ExtraDays::new(vec![ExtraDay {
+        scope: HolidayScope::Nasdaq,
+        date: day("2027-04-14"),
+        name: "User Holiday".into(),
+        session: None,
+    }]);
+    let home = Home::with_account("status-typed-exchange");
+    home.evenings("sma-cross", &["NASDAQ:AAPL"], &["2027-04-12"]);
+    let mon = hours_of("NASDAQ:AAPL", "2027-04-12");
+    let tue = hours_of("NASDAQ:AAPL", "2027-04-13");
+    let feed = HolidayFeed {
+        now_ns: at("2027-04-14T15:00:00Z"),
+        bars: vec![("2027-04-12", mon.0, mon.1), ("2027-04-13", tue.0, tue.1)],
+        quote_ts_ns: Some(tue.1),
+        quote_session: SessionState::Regular,
+    };
+    let (json, _) = see_any(&home, &feed, &extra).await;
+    let before = &json["strategies"][0]["start_before"];
+    assert_eq!(before, "2027-04-15T13:30:00Z", "{json:#}");
+}
+
+/// A quote from after the close does not say whether the market was open.
+#[tokio::test]
+async fn a_missing_close_is_in_doubt_without_a_regular_quote() {
+    let home = Home::with_account("status-post-market");
+    home.evenings("sma-cross", &["NYSE:IBM"], &["2027-06-01"]);
+    let tue = hours_of("NYSE:IBM", "2027-06-01");
+    let feed = HolidayFeed {
+        now_ns: at("2027-06-02T20:30:00Z"),
+        bars: vec![("2027-06-01", tue.0, tue.1)],
+        quote_ts_ns: Some(at("2027-06-02T20:29:00Z")),
+        quote_session: SessionState::PostMarket,
+    };
+    let (json, _) = see_any(&home, &feed, &ExtraDays::default()).await;
+    assert_eq!(json["behind"], Value::Null, "{json:#}");
+}
+
+/// Two strategies trade one share, and only one names its exchange. Each has the holidays of what was typed.
+#[tokio::test]
+async fn one_share_typed_in_two_ways_has_two_calendars() {
+    let home = Home::with_account("status-two-calendars");
+    for (name, share, at) in [
+        ("sma-cross", "NASDAQ:AAPL", "2027-07-02T22:00:00Z"),
+        ("breakout", "AAPL", "2027-07-02T22:10:00Z"),
+    ] {
+        home.start(Start {
+            name,
+            symbols: &[share],
+            at,
+            traded: &["2027-07-02"],
+            ..Start::default()
+        });
+    }
+    let fri = hours_of("NASDAQ:AAPL", "2027-07-02");
+    // On Monday evening, a holiday only in the list of NYSE, there is no answer about that day.
+    let feed = HolidayFeed {
+        now_ns: at("2027-07-05T21:00:00Z"),
+        bars: vec![("2027-07-02", fri.0, fri.1)],
+        quote_ts_ns: None,
+        quote_session: SessionState::Regular,
+    };
+    let (json, _) = see_any(&home, &feed, &ExtraDays::default()).await;
+    let behind = |name: &str| {
+        let mut all = json["strategies"].as_array().unwrap().iter();
+        all.find(|s| s["strategy"] == name).unwrap()["behind"].clone()
+    };
+    assert_eq!(behind("breakout"), false, "{json:#}");
+    assert_eq!(behind("sma-cross"), Value::Null, "{json:#}");
 }

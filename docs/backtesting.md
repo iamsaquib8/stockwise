@@ -300,8 +300,9 @@ are set, the smaller number counts. `max_daily_loss` looks at one day only, so a
 it.
 
 - **Open positions count at their price**, not only closed trades.
-- **Sales go on**, also stops and other exits. Purchases that were decided on at that close are cancelled.
-- **A basket does not rebalance any more** and keeps its shares.
+- **Sales go on**, also stops and other exits. Purchases that were decided on at that close are cancelled. With
+  `--fill close` they have filled at it already, so the limit counts from the next close on.
+- **A basket does not rebalance any more** and keeps its shares. A sale that already waits still fills.
 - **A strategy that [sells short](#selling-short)** opens no more short positions and still buys back.
 - **It stays stopped** for the rest of the test. `run` does the same until you [let it go
   on](paper.md#stop-after-a-long-loss).
@@ -310,8 +311,8 @@ The report names the day, and shows the return without the limit beside it. Look
 past was not chosen for the future, so do not pick the number that fits best. After a fall, a stopped
 strategy also misses a recovery.
 
-It measures the whole money of the test, not only the part that is invested: a strategy that buys for 10% of the
-account cannot lose 15% of it.
+It measures the whole money of the test, not only the part that is invested. A strategy that has only 10% of the
+account in shares reaches it much later than one that has all of it there.
 
 `signal check` does not use the limit and says so: it answers what the rule says today. `--cpcv` compares the parameter
 sets without it, because one that stops early trades in no later period.
@@ -564,8 +565,9 @@ differences between `run` and a backtest did to your own strategy, use
   are no prices of the days between. `run` counts the last day only, so it can place an order that the backtest refuses.
 - **On weekly bars, a week of [another symbol](#rules-that-look-at-another-symbol) that ends before a holiday can count
   later in `run`.** That is so when the other symbol's exchange closes later than that of the share, such as New York and
-  Mumbai. A backtest uses that week. `run` decides on Friday with the week before, because it does not
-  know holidays and the other exchange could still open.
+  Mumbai. A backtest uses that week. `run` does too when the holiday is
+  [in its list](paper.md#run). When it is not, `run` decides on Friday with the week before, because the other
+  exchange could still open.
 - **After an early close the last hour of a backtest is dated to its usual end.** Its prices are right, and its
   orders fill at the next open as always.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
