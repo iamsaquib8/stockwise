@@ -41,8 +41,14 @@ Commands: `stockwise tui` (the default), `stockwise watch`,
 ## What the User's Rule Says Today
 
 `stockwise signal check` says what a rule the user chose says about each share
-after its last finished day, next to how that rule did on it. There is no MCP
-tool for it.
+after its last finished day, next to how that rule did on it. The MCP tools give the
+same answers:
+
+- Change local data: `check_signals`, `get_saved_signals`
+
+`check_signals` downloads prices and saves the answers in the user's signal log. Set
+`save` to false when you only try something out. `get_saved_signals` lists what is saved,
+and with `score` it says how the signals turned out: quote `verdict_text` with it.
 
 ```bash
 stockwise signal check sma-cross --symbols INFY.NS,AAPL --json
@@ -72,6 +78,8 @@ stockwise signal check ./my-rule.toml --group india --json
   `stockwise signal list --all --json` shows the saved ones. Use `--no-log` when
   you only try something out. There is no command to change or delete one:
   never edit or remove `signals.db` yourself.
+- Add `--tell-changes` only when the user asks for it: it sends a message to their
+  chat or webhook.
 - `stockwise signal score --json` compares the saved signals after 20 trading days
   with ordinary days of the same shares. With `verdict` `too_few` or `no_index`,
   say that nothing can be concluded, and do not quote the averages as a result.

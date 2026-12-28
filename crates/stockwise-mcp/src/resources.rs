@@ -79,12 +79,11 @@ pub(crate) fn contents(uri: &str, value: &Value) -> ReadResourceResult {
     ])
 }
 
-pub(crate) fn read(ctx: &McpContext, uri: &str) -> Result<ReadResourceResult, ErrorData> {
+pub(crate) fn read(ctx: &McpContext, uri: &str) -> Result<Value, ErrorData> {
     if !known(uri) {
         return Err(unknown(uri));
     }
-    let value = positions(ctx).map_err(|e| ErrorData::internal_error(e.message, None))?;
-    Ok(contents(uri, &value))
+    positions(ctx).map_err(|e| ErrorData::internal_error(e.message, None))
 }
 
 fn positions(ctx: &McpContext) -> Result<Value, ToolError> {

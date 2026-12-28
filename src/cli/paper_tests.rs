@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use stockwise_types::{Bar, MarketEvent};
+use stockwise_types::{Bar, MarketEvent, StartingCash};
 use stockwise_venues::waiting::{Quotes, fetch_marks, strategy_order_id};
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
@@ -137,7 +137,7 @@ fn limits() -> RiskLimits {
 fn account() -> PaperBackplane {
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     paper
-        .deposit(Money::new(DEFAULT_PAPER_CASH, Currency::USD))
+        .deposit(Money::new(StartingCash::DEFAULT, Currency::USD))
         .unwrap();
     paper
 }
@@ -320,7 +320,17 @@ fn status_lists_waiting_orders_after_the_fills() {
         .unwrap();
     let fills = paper.recent_fills(9).unwrap();
     let waiting = paper.open_orders().unwrap();
-    let csv = status_csv(&fills, &waiting);
+    paper.set_note("cli-1", "breakout, \"stop\" at 95").unwrap();
+    paper.set_reason("cli-2", "close > sma(20)").unwrap();
+    let notes = paper.order_notes().unwrap();
+    // The note has a comma and quotes, so it stands apart from the count of the cells.
+    let csv = status_csv(&fills, &waiting, &notes);
+    assert!(
+        csv.contains(",\"breakout, \"\"stop\"\" at 95\",\n"),
+        "{csv}"
+    );
+    assert!(csv.ends_with(",,close > sma(20)\n"), "{csv}");
+    let csv = status_csv(&fills, &waiting, &Notes::new());
     let rows: Vec<Vec<&str>> = csv.lines().map(|l| l.split(',').collect()).collect();
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|r| r.len() == rows[0].len()), "{csv}");
@@ -329,7 +339,12 @@ fn status_lists_waiting_orders_after_the_fills() {
     assert_eq!((rows[2][0], rows[2][status]), ("cli-2", "waiting"));
     assert_eq!(rows[2][status + 3], "97");
 
-    let json = status_json(&fills, &waiting).unwrap();
+    let json = status_json(&fills, &waiting, &notes).unwrap();
+    assert_eq!(json[0]["note"], "breakout, \"stop\" at 95");
+    assert_eq!(json[1]["reason"], "close > sma(20)");
+    assert!(json[1]["note"].is_null());
+    let shown = note_lines(&notes, "cli-1");
+    assert_eq!(shown, "\n    note: breakout, \"stop\" at 95");
     assert_eq!(json[0]["status"], "filled");
     assert_eq!(json[0]["fill_price"], "97.5");
     assert_eq!(json[1]["status"], "waiting");
@@ -385,6 +400,75 @@ async fn try_order(
     (event, notes)
 }
 
+/// Commands that waited for each other go on in the same moment, and a clock that counts microseconds gives some of
+/// them the same time.
+#[test]
+fn commands_that_read_the_same_time_all_place_their_order() {
+    const COMMANDS: usize = 24;
+    let dir = std::env::temp_dir().join(format!("stockwise-same-time-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("paper.db");
+    drop(open_account_at(&path, &WorkspaceConfig::default()).unwrap());
+    let now_ns = WallClock::new().now_ns();
+    let coin: InstrumentId = "BTC-USD".parse().unwrap();
+    let at_once = std::sync::Barrier::new(COMMANDS);
+    let command = || {
+        let mut paper = open_account_at(&path, &WorkspaceConfig::default()).unwrap();
+        let feed = Feed {
+            quotes: vec![quote(&coin, dec!(100), now_ns)],
+            ..Feed::default()
+        };
+        let intent = OrderIntent::Submit {
+            client_order_id: format!("cli-{now_ns}"),
+            instrument: coin.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        let (cfg, free, mut notes) = (WorkspaceConfig::default(), CostModel::none(), Vec::new());
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(async {
+            let market = OrderType::Market;
+            let price = market_price(&feed, &coin, market, false, now_ns, &mut notes).await;
+            at_once.wait();
+            submit(
+                &feed,
+                &mut paper,
+                &cfg,
+                &intent,
+                &free,
+                price.unwrap(),
+                &mut notes,
+            )
+            .await
+        })
+    };
+    let said: Vec<_> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..COMMANDS).map(|_| scope.spawn(command)).collect();
+        all.into_iter().map(|one| one.join().unwrap()).collect()
+    });
+    // Each command names the order that is in the account.
+    let mut named: Vec<_> = (said.iter())
+        .map(|event| match event {
+            Ok(ExecutionEvent::Filled(fill)) => fill.client_order_id.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    named.sort();
+    let paper = open_account_at(&path, &WorkspaceConfig::default()).unwrap();
+    let fills = paper.recent_fills(100).unwrap();
+    let mut booked: Vec<_> = fills.iter().map(|f| f.client_order_id.clone()).collect();
+    booked.sort();
+    assert_eq!(named, booked);
+    booked.dedup();
+    assert_eq!(booked.len(), COMMANDS);
+    drop(paper);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_holding_without_a_current_price_stops_a_buy_that_adds_risk() {
     let mut paper = with_a_gone_holding();
@@ -426,7 +510,9 @@ async fn a_holding_without_a_current_price_stops_a_buy_that_adds_risk() {
 fn with_a_gone_holding() -> PaperBackplane {
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     let inr = Currency::INR;
-    paper.deposit(Money::new(DEFAULT_PAPER_CASH, inr)).unwrap();
+    paper
+        .deposit(Money::new(StartingCash::DEFAULT, inr))
+        .unwrap();
     let ids = ["INFY.NS", "TATAMOTORS.NS"].map(|s| s.parse::<InstrumentId>().unwrap());
     let marks = ids.iter().map(|id| (id.clone(), px(dec!(1000)))).collect();
     for id in &ids {
@@ -507,7 +593,9 @@ async fn a_price_of_the_users_own_is_checked_and_never_counts_as_a_market_price(
 
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     let inr = Currency::INR;
-    paper.deposit(Money::new(DEFAULT_PAPER_CASH, inr)).unwrap();
+    paper
+        .deposit(Money::new(StartingCash::DEFAULT, inr))
+        .unwrap();
     let short = OrderIntent::Submit {
         client_order_id: "short".into(),
         instrument: id.clone(),
@@ -587,6 +675,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         vault_dir: dir.join("vault"),
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
+        starting_cash: Default::default(),
         charges: stockwise_engine::PriceList::default(),
         risk_limits: RiskLimits {
             max_order_notional: dec!(100000),
@@ -595,7 +684,9 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
             kill_switch_armed: false,
         },
         risk_source: None,
+        test_log: None,
         allow_short: false,
+        max_drawdown_pct: None,
         router: Some(KeylessRouter::from_feeds(
             BinanceFeed::with_base_url(&url).unwrap(),
             CoinbaseFeed::with_base_url(&url).unwrap(),
@@ -609,6 +700,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         side,
         qty: Qty::new(qty),
         limit: limit.map(|p| Price::try_new(p).unwrap()),
+        stop: None,
         cost_model: CostModel::for_instrument(&id),
     };
     // 40 at 1300 is 52% of the account.
@@ -618,6 +710,17 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         assert!(err.to_string().contains("weight"), "{err}");
         assert!(crate::cli::error::json_error(&err).contains("\"rejected\""));
     }
+    // With more cash it is less of the account.
+    let mut chosen = StartingCash::default();
+    chosen
+        .choose(Money::new(dec!(500000), Currency::INR))
+        .unwrap();
+    let larger = McpContext {
+        starting_cash: chosen,
+        ..ctx.clone()
+    };
+    let fine = preview(&larger, &order(Side::Buy, dec!(40), None)).await;
+    assert_eq!(fine.unwrap().estimated_notional.as_deref(), Some("52000"));
     let fine = preview(&ctx, &order(Side::Buy, dec!(10), None))
         .await
         .unwrap();
@@ -641,6 +744,18 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
     paper
         .execute_order(&buy, price, inr, &free, &limits)
         .unwrap();
+    // The account began with 100,000, so the amount does nothing now, and the order says so.
+    let one = order(Side::Buy, dec!(1), None);
+    let (_, notes) = stockwise_mcp::preview_order(&larger, &one).await.unwrap();
+    assert!(
+        notes.iter().any(|n| n.contains("[paper] cash")),
+        "{notes:?}"
+    );
+    let (_, notes) = stockwise_mcp::preview_order(&ctx, &one).await.unwrap();
+    assert!(
+        !notes.iter().any(|n| n.contains("[paper] cash")),
+        "{notes:?}"
+    );
     ctx.risk_limits.kill_switch_armed = true;
     assert!(
         preview(&ctx, &order(Side::Buy, dec!(1), None))
@@ -927,7 +1042,10 @@ async fn an_order_for_a_closed_market_says_that_it_waits() {
         "{notes:?}"
     );
     // The dollar account pays for it only when it fills.
-    assert_eq!(paper.cash_balances().unwrap()[0].amount, DEFAULT_PAPER_CASH);
+    assert_eq!(
+        paper.cash_balances().unwrap()[0].amount,
+        StartingCash::DEFAULT
+    );
 }
 
 /// 10 AAPL bought three days ago, and what the command `order` does before it sends an order in AAPL.
@@ -1068,9 +1186,28 @@ fn two_programs_that_create_an_account_give_it_its_cash_once() {
             });
         }
     });
-    let paper = open_account_at(&path, Currency::USD).unwrap();
-    let cash = [Money::new(DEFAULT_PAPER_CASH, Currency::USD)];
+    let paper = open_account_at(&path, &WorkspaceConfig::default()).unwrap();
+    let cash = [Money::new(StartingCash::DEFAULT, Currency::USD)];
     assert_eq!(paper.cash_balances().unwrap(), cash);
     drop(paper);
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_note_needs_an_account_and_an_order() {
+    let dir = std::env::temp_dir().join(format!("sw-order-note-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("paper.db");
+    let said = |id: &str, text: &str| {
+        let err = note_on(&path, id, text, OutputFormat::Json).unwrap_err();
+        assert!(crate::cli::error::json_error(&err).contains("invalid_input"));
+        err.to_string()
+    };
+    assert!(said("cli-1", "x").contains("no paper account yet"));
+    assert!(!dir.exists(), "no account is made for a note");
+    std::fs::create_dir_all(&dir).unwrap();
+    drop(PaperBackplane::open(&path).unwrap());
+    assert!(said("cli-1", "x").contains("no paper order `cli-1`"));
+    assert!(said("cli-1", &"x".repeat(501)).contains("500 are the most"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

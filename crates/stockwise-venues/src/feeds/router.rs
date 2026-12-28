@@ -1,9 +1,10 @@
 //! Automatic keyless feed router across Binance, Coinbase, and Yahoo Finance.
 
+use crate::backup::Backup;
 use crate::broker_quotes::{BrokerQuotes, Quoted};
 use crate::brokers::openalgo;
 use crate::feeds::listing::{self, Listing};
-use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed};
+use crate::feeds::{BinanceFeed, CoinbaseFeed, SearchMatch, YahooFeed, massive};
 use crate::traits::{History, MarketFeed, OddBar, VenueError};
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -43,6 +44,7 @@ pub fn venue_label(venue: &str) -> &str {
         "binance" => "Binance",
         "coinbase" => "Coinbase",
         "yahoo" => "Yahoo Finance",
+        massive::ID => "Massive",
         openalgo::ID => openalgo::NAME,
         other => other,
     }
@@ -126,6 +128,7 @@ pub struct KeylessRouter {
     binance: BinanceFeed,
     coinbase: CoinbaseFeed,
     yahoo: YahooFeed,
+    backup: Option<Arc<Backup>>,
     broker: Option<Arc<BrokerQuotes>>,
 }
 
@@ -136,8 +139,17 @@ impl KeylessRouter {
             binance: BinanceFeed::new()?,
             coinbase: CoinbaseFeed::new()?,
             yahoo: YahooFeed::new()?,
+            backup: None,
             broker: None,
         })
+    }
+
+    /// Let `backup` give a series of daily prices when Yahoo fails. Only for commands that read: they
+    /// have to say so.
+    #[must_use]
+    pub fn with_backup(mut self, backup: Backup) -> Self {
+        self.backup = Some(Arc::new(backup));
+        self
     }
 
     /// Ask `broker` first in [`MarketFeed::fetch_quote_and_source`]. Nothing else asks it.
@@ -158,6 +170,7 @@ impl KeylessRouter {
             binance,
             coinbase,
             yahoo,
+            backup: None,
             broker: None,
         }
     }
@@ -166,6 +179,11 @@ impl KeylessRouter {
     pub async fn fetch_listing(&self, instrument: &InstrumentId) -> Result<Listing, VenueError> {
         ensure_supported(instrument)?;
         listing::fetch(self.yahoo.base_url(), instrument).await
+    }
+
+    /// Search Yahoo Finance for listed instruments matching `query`.
+    pub async fn search_symbols(&self, query: &str) -> Result<Vec<SearchMatch>, VenueError> {
+        self.yahoo.search_matches(query).await
     }
 
     fn select(&self, instrument: &InstrumentId) -> Result<&dyn MarketFeed, VenueError> {
@@ -262,6 +280,10 @@ impl MarketFeed for KeylessRouter {
         self.select(instrument)?
             .fetch_bars_between(instrument, resolution, from_ns, to_ns)
             .await
+    }
+
+    fn backup(&self) -> Option<&Backup> {
+        self.backup.as_deref()
     }
 
     fn has_dividends(&self, instrument: &InstrumentId) -> bool {

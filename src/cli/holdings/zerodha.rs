@@ -160,7 +160,9 @@ pub(super) fn trades(tables: &[Vec<Row>]) -> Result<TradesFile, String> {
             continue;
         }
         let segment = cells[4].to_ascii_uppercase();
-        if segment != "EQ" && segment.len() <= 12 && plain(&segment, "&-_") {
+        // It is printed. No segment has a digit, but a client code or a tax number in the wrong column does.
+        let is_name = plain(&segment, "&-_") && !segment.contains(|c: char| c.is_ascii_digit());
+        if segment != "EQ" && segment.len() <= 12 && is_name {
             *other_segments.entry(segment).or_default() += 1;
             continue;
         }

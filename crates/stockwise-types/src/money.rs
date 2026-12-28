@@ -323,6 +323,52 @@ impl Money {
     }
 }
 
+/// What each currency of a new paper account, and a backtest, begins with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StartingCash(Vec<Money>);
+
+impl StartingCash {
+    /// For each currency the user chose no amount for.
+    pub const DEFAULT: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
+
+    /// Take an amount the user chose. `Err` says what is wrong with it.
+    pub fn choose(&mut self, money: Money) -> Result<(), String> {
+        let code = money.currency.code();
+        if money.amount <= Decimal::ZERO {
+            return Err(format!("{} (must be more than zero)", money.amount));
+        }
+        if self.chosen(money.currency).is_some() {
+            return Err(format!("{} ({code} is there twice)", money.amount));
+        }
+        self.0.push(money);
+        Ok(())
+    }
+
+    /// These amounts, and those of `others` for every currency that has none here.
+    #[must_use]
+    pub fn before(&self, others: &Self) -> Self {
+        let mut all = self.0.clone();
+        let missing = |m: &&Money| self.chosen(m.currency).is_none();
+        all.extend(others.0.iter().filter(missing).copied());
+        Self(all)
+    }
+
+    /// The amount the user chose for `currency`, if any.
+    #[must_use]
+    pub fn chosen(&self, currency: Currency) -> Option<Money> {
+        let own = |m: &&Money| m.currency.code() == currency.code();
+        let chosen = self.0.iter().find(own)?;
+        Some(Money::new(chosen.amount, currency))
+    }
+
+    /// What `currency` begins with.
+    #[must_use]
+    pub fn of(&self, currency: Currency) -> Money {
+        self.chosen(currency)
+            .unwrap_or(Money::new(Self::DEFAULT, currency))
+    }
+}
+
 impl fmt::Display for Money {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.amount, self.currency)
@@ -713,5 +759,25 @@ mod tests {
         assert_eq!(big.try_to_minor_i64(), Err(TypesError::ArithmeticOverflow));
         let ok = Money::new(dec!(1), wei);
         assert_eq!(ok.try_to_minor_i64().unwrap(), 1_000_000_000_000_000_000);
+    }
+
+    #[test]
+    fn a_currency_begins_with_the_chosen_amount_or_100000() {
+        let mut cash = StartingCash::default();
+        assert_eq!(
+            cash.of(Currency::USD),
+            Money::new(dec!(100000), Currency::USD)
+        );
+        cash.choose(Money::new(dec!(500000), Currency::INR))
+            .unwrap();
+        assert_eq!(cash.of(Currency::INR).amount, dec!(500000));
+        assert_eq!(cash.of(Currency::USD).amount, dec!(100000));
+        assert_eq!(cash.chosen(Currency::USD), None);
+        for amount in [dec!(0), dec!(-1)] {
+            assert!(cash.choose(Money::new(amount, Currency::USD)).is_err());
+        }
+        let twice = cash.choose(Money::new(dec!(1), Currency::INR)).unwrap_err();
+        assert!(twice.contains("twice"), "{twice}");
+        assert_eq!(cash.of(Currency::INR).amount, dec!(500000));
     }
 }

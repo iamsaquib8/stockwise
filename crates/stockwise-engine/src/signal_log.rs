@@ -5,7 +5,7 @@
 use crate::error::EngineError;
 use crate::signal::Answer;
 use chrono::NaiveDate;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, ToSql, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::path::Path;
@@ -83,7 +83,7 @@ pub enum Saved {
 
 /// The file with the signals.
 pub struct SignalLog {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl SignalLog {
@@ -167,12 +167,26 @@ impl SignalLog {
 
     /// All entries. Those of the newest day come first.
     pub fn entries(&self) -> Result<Vec<LogEntry>, EngineError> {
-        let mut query = self.conn.prepare(
+        self.select("", params![])
+    }
+
+    /// The entries of one rule and share, the newest day first.
+    pub fn of_share(
+        &self,
+        settings_hash: &str,
+        id: &InstrumentId,
+    ) -> Result<Vec<LogEntry>, EngineError> {
+        let share = "WHERE settings_hash = ?1 AND instrument = ?2";
+        self.select(share, params![settings_hash, id.canonical().to_string()])
+    }
+
+    fn select(&self, only: &str, values: &[&dyn ToSql]) -> Result<Vec<LogEntry>, EngineError> {
+        let mut query = self.conn.prepare(&format!(
             "SELECT made_at_ns, day, since, instrument, currency, answer, close, official_close,
                 source, strategy, settings, settings_hash, version
-             FROM signals ORDER BY day DESC, id DESC",
-        )?;
-        let mut rows = query.query([])?;
+             FROM signals {only} ORDER BY day DESC, id DESC"
+        ))?;
+        let mut rows = query.query(values)?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
             let text = |column| row.get::<_, String>(column);
@@ -216,11 +230,11 @@ fn unreadable(text: &str) -> EngineError {
     }
 }
 
-fn read<T: std::str::FromStr>(text: &str) -> Result<T, EngineError> {
+pub(crate) fn read<T: std::str::FromStr>(text: &str) -> Result<T, EngineError> {
     text.parse().map_err(|_| unreadable(text))
 }
 
-fn answer(key: &str) -> Result<Answer, EngineError> {
+pub(crate) fn answer(key: &str) -> Result<Answer, EngineError> {
     Answer::from_key(key).ok_or_else(|| unreadable(key))
 }
 

@@ -1,6 +1,6 @@
 //! The latest backtest, kept for the dashboard.
 
-use super::paper;
+use super::account;
 use super::report::{self, BacktestOutput, Run};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -8,15 +8,21 @@ use std::path::{Path, PathBuf};
 use stockwise_engine::benchmark::CHOSEN_TODAY;
 use stockwise_engine::insights::{Curve, TestFact};
 use stockwise_types::private_fs;
+use stockwise_venues::backup::NOT_KEPT;
 
 const MAX_POINTS: usize = 200;
 
 pub(super) fn path() -> PathBuf {
-    paper::db_path().with_file_name("last-backtest.json")
+    account::shared("last-backtest.json")
 }
 
-/// Keep `output` for later. A backtest must not fail because of this, so a problem is a warning.
-pub(super) fn save(path: &Path, output: &BacktestOutput, run: &Run, now: i64) {
+/// Keep `output` for later. A backtest must not fail because of this, so a problem is a warning. One with
+/// prices of Massive, also of a symbol that only its rules look at, is not for keeping: `keep` is false.
+pub(super) fn save(path: &Path, output: &BacktestOutput, keep: bool, run: &Run, now: i64) {
+    if !keep {
+        eprintln!("note: this backtest is not kept for the dashboard, {NOT_KEPT}");
+        return;
+    }
     let saved = serde_json::to_vec(&fact(output, run, now))
         .map_err(std::io::Error::from)
         .and_then(|body| {

@@ -1,10 +1,12 @@
 //! SQLite WAL-backed `PaperBackplane` persisting cash balances, orders, and fills.
 
+use crate::benchmark::display_money;
 use crate::costs::CostModel;
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
 use crate::paper_copy;
+use crate::paper_rename::Renamed;
 use crate::paper_splits::{self, StoredFill};
 use crate::paper_units;
 use crate::session::Broker;
@@ -22,8 +24,8 @@ use std::str::FromStr;
 use std::time::Duration;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
-    Position, Price, Qty, RiskLimits, Side, SplitRatio, private_fs,
+    Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
+    Position, Price, Qty, RiskLimits, Side, SplitRatio, StartingCash, private_fs,
 };
 
 const PRAGMAS_SQL: &str = "
@@ -687,9 +689,16 @@ fn load_ledger_from_conn(
         }
     }
 
-    let max_id: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM fills", [], |r| r.get(0))?;
-    let order_count: i64 = conn.query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?;
-    let fill_seq = max_id.max(order_count).max(0) as u64;
+    // The highest number that any order has. Counting orders or fills gives one number twice, because an order can
+    // fill in several parts.
+    let last_number: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(CAST(SUBSTR(venue_order_id, 7) AS INTEGER)), 0)
+         FROM (SELECT venue_order_id FROM orders UNION ALL SELECT venue_order_id FROM fills)
+         WHERE venue_order_id LIKE 'paper-%'",
+        [],
+        |r| r.get(0),
+    )?;
+    let fill_seq = last_number.max(0) as u64;
 
     let fills = load_fills(conn)?;
 
@@ -919,6 +928,20 @@ fn status_of(conn: &Connection, client_order_id: &str) -> Result<Option<String>,
     Ok(status)
 }
 
+/// The next id after `taken` that no order has: `cli-8` after `cli-7`.
+fn next_free_id(conn: &Connection, taken: &str) -> Result<String, EngineError> {
+    let numbered = taken.rsplit_once('-');
+    let numbered = numbered.and_then(|(name, number)| Some((name, number.parse::<u64>().ok()?)));
+    let (name, mut number) = numbered.unwrap_or((taken, 1));
+    loop {
+        number = number.saturating_add(1);
+        let id = format!("{name}-{number}");
+        if status_of(conn, &id)?.is_none() {
+            return Ok(id);
+        }
+    }
+}
+
 /// The fills of an order, the newest first.
 fn fills_of(conn: &Connection, client_order_id: &str) -> Result<Vec<Fill>, EngineError> {
     let mut stmt = conn.prepare(
@@ -935,20 +958,15 @@ fn fills_of(conn: &Connection, client_order_id: &str) -> Result<Vec<Fill>, Engin
     Ok(out)
 }
 
-/// Stored status of an order that has ended, from the last thing that happened to it. One that
-/// traded in part before it was refused is stored as cancelled.
+/// Stored status of an order that has ended, from the last thing that happened to it, also when a part of it
+/// traded before. [`PaperBackplane::outcome`] tells a strategy from this whether to try the rest again.
 fn final_status(events: &[ExecutionEvent], client_order_id: &str) -> &'static str {
     let mut own = events
         .iter()
         .filter(|e| e.client_order_id() == client_order_id);
-    let first = own.next();
-    match own.next_back().or(first) {
+    match own.next_back() {
         Some(ExecutionEvent::Filled(_)) => "filled",
-        Some(ExecutionEvent::Rejected { .. })
-            if !matches!(first, Some(ExecutionEvent::Filled(_))) =>
-        {
-            "rejected"
-        }
+        Some(ExecutionEvent::Rejected { .. }) => "rejected",
         _ => "cancelled",
     }
 }
@@ -1050,6 +1068,29 @@ fn announce_cancelled(id: &str, side: &str, qty: &str, instrument: &str) {
     notice::send(notice.with("order_id", id));
 }
 
+/// The purchases among `orders` that would do more than close a short position. Several can close one together.
+#[must_use]
+pub fn opening_buys(
+    orders: impl IntoIterator<Item = OpenOrder>,
+    ledger: &PortfolioLedger,
+) -> Vec<OpenOrder> {
+    let mut short: BTreeMap<InstrumentId, Decimal> = BTreeMap::new();
+    let mut opens = |order: &OpenOrder| {
+        let left = short.entry(order.instrument.clone()).or_insert_with(|| {
+            let held = ledger.position(&order.instrument);
+            held.map_or(Decimal::ZERO, |held| (-held.net_qty()).max(Decimal::ZERO))
+        });
+        let qty = order.qty.as_decimal();
+        let closes = qty <= *left;
+        if closes {
+            *left -= qty;
+        }
+        !closes
+    };
+    let buys = orders.into_iter().filter(|order| order.side == Side::Buy);
+    buys.filter(|order| opens(order)).collect()
+}
+
 /// Tell the alert targets that today's loss is at the daily loss limit.
 fn announce_daily_loss(sim: &SimBroker, limit: Decimal, day: i64) {
     let ledger = &sim.ledger;
@@ -1096,10 +1137,16 @@ pub struct PaperBackplane {
     pub(crate) split_unknown: paper_splits::Unknown,
     /// The last split of a share that the sender of an order knows of; see [`Self::expect_split`].
     known_split: Option<(InstrumentId, Option<(i64, SplitRatio)>)>,
+    /// Shares that got a new symbol while this program had the account open.
+    renamed: Renamed,
+    /// See [`Self::use_free_ids`].
+    free_ids: bool,
     /// See [`Self::format_change`].
     format_change: Option<String>,
     /// See [`Self::take_size_notes`].
     size_notes: Vec<String>,
+    /// See [`Self::set_starting_cash`].
+    starting_cash: StartingCash,
 }
 
 /// What changes when a database file is written: its change counter, size and time.
@@ -1108,7 +1155,9 @@ type PlainFile = (std::path::PathBuf, Option<FileState>);
 
 /// Open the account at `path` so that nothing can change it, and nothing appears beside it while nobody
 /// writes. Then its state is returned as well: see [`PaperBackplane::is_current`].
-fn read_only_connection(path: &Path) -> Result<(Connection, Option<PlainFile>), EngineError> {
+pub(crate) fn read_only_connection(
+    path: &Path,
+) -> Result<(Connection, Option<PlainFile>), EngineError> {
     // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
     let path = &path.canonicalize().map_err(|source| EngineError::Io {
         path: path.display().to_string(),
@@ -1141,7 +1190,7 @@ fn read_only_connection(path: &Path) -> Result<(Connection, Option<PlainFile>), 
 }
 
 /// `None` while another program has the file open for writing, or when it cannot be read.
-fn file_state(path: &Path) -> Option<FileState> {
+pub(crate) fn file_state(path: &Path) -> Option<FileState> {
     use std::io::Read;
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
@@ -1248,8 +1297,11 @@ impl PaperBackplane {
             told: notice::is_watched(path),
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
+            renamed: Renamed::default(),
+            free_ids: false,
             format_change,
             size_notes: Vec::new(),
+            starting_cash: StartingCash::default(),
         };
         backplane.reload_ledger()?;
         Ok(backplane)
@@ -1286,8 +1338,11 @@ impl PaperBackplane {
             told: false,
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
+            renamed: Renamed::default(),
+            free_ids: false,
             format_change: None,
             size_notes: Vec::new(),
+            starting_cash: StartingCash::default(),
         })
     }
 
@@ -1320,8 +1375,11 @@ impl PaperBackplane {
             told: false,
             split_unknown: paper_splits::Unknown::default(),
             known_split: None,
+            renamed: Renamed::default(),
+            free_ids: false,
             format_change: None,
             size_notes: Vec::new(),
+            starting_cash: StartingCash::default(),
         };
         look.reload_ledger()?;
         Ok(Some(look))
@@ -1358,6 +1416,20 @@ impl PaperBackplane {
         let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
         let why = "another program is changing the paper account right now; try again";
         Err(rusqlite::Error::SqliteFailure(busy, Some(why.into())).into())
+    }
+
+    /// Save the account as it is in memory to `path`, a new file, to try something on it. With
+    /// [`Self::look`] this makes a copy without touching the account, not even its write-ahead log.
+    pub fn save_scratch(&self, path: &Path) -> Result<(), EngineError> {
+        private_fs::prepare_sqlite(path);
+        let mut to = Connection::open(path)?;
+        match Backup::new(&self.conn, &mut to)?.step(-1)? {
+            StepResult::Done => Ok(()),
+            _ => {
+                let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+                Err(rusqlite::Error::SqliteFailure(busy, None).into())
+            }
+        }
     }
 
     /// Whether all that was read since [`Self::open_read_only`] is from one state of the account.
@@ -1544,6 +1616,57 @@ impl PaperBackplane {
         Ok(seeded)
     }
 
+    /// What each currency begins with when it is first used, instead of [`StartingCash::DEFAULT`].
+    pub fn set_starting_cash(&mut self, cash: StartingCash) {
+        self.starting_cash = cash;
+    }
+
+    /// Give the account its first cash in `currency`. Cash that is there already, however much, stays as it
+    /// is. Returns `true` when the currency is new.
+    pub fn begin_currency(&mut self, currency: Currency) -> Result<bool, EngineError> {
+        self.ensure_currency_cash(self.starting_cash.of(currency))
+    }
+
+    /// What `currency` began with: its cash now, without every trade. `None` when it is new.
+    pub fn began_with(&self, currency: Currency) -> Result<Option<Money>, EngineError> {
+        let Some(now) = self.ledger.cash.get(&currency) else {
+            return Ok(None);
+        };
+        // As they were booked: a split rounds the shares, and changes no cash.
+        let mut stmt = self.conn.prepare(
+            "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns
+             FROM fills WHERE fee_currency = ?1",
+        )?;
+        let fills = stmt.query_map(params![encode_currency(currency)], |row| {
+            Ok(row_to_fill(row))
+        })?;
+        let mut amount = now.amount;
+        for fill in fills {
+            let traded = PortfolioLedger::cash_delta(&fill??, currency, Decimal::ONE)?;
+            amount = amount
+                .checked_sub(traded)
+                .ok_or(EngineError::Overflow("cash at the start"))?;
+        }
+        let amount = amount.round_dp(currency.minor_scale()).normalize();
+        Ok(Some(Money::new(amount, currency)))
+    }
+
+    /// Why the amount chosen for `currency` does nothing, when the account began it with another one.
+    pub fn starting_cash_note(&self, currency: Currency) -> Result<Option<String>, EngineError> {
+        let Some(chosen) = self.starting_cash.chosen(currency) else {
+            return Ok(None);
+        };
+        let began = self.began_with(currency)?;
+        Ok(began.filter(|began| began.amount != chosen.amount).map(|began| {
+            format!(
+                "`[paper] cash` for {currency} has no effect on this paper account: it began with {}, not {}. \
+                 A new amount needs a new account",
+                display_money(began.amount, currency),
+                display_money(chosen.amount, currency),
+            )
+        }))
+    }
+
     /// Place, cancel or amend an order for a caller that has just fetched `reference_price`.
     ///
     /// The order fills at once against that price or waits for a later one, which reaches it
@@ -1704,7 +1827,9 @@ impl PaperBackplane {
             quoted,
             now_ns,
         };
-        let (mut events, _) = self.operate(operation, Some(intent), |sim, _, now_ns| {
+        let (mut events, _) = self.operate(operation, Some(intent), |sim, _, now_ns, sent| {
+            let intent = sent.unwrap_or(intent);
+            let client_order_id = intent.client_order_id();
             sim.end_stale_day_orders(today);
             let events = sim.submit_today(intent, now_ns)?;
             let waits = matches!(events[..], [ExecutionEvent::Accepted { .. }]);
@@ -1771,13 +1896,13 @@ impl PaperBackplane {
     /// With `exits_only` only those see them that can do no more than reduce a position.
     pub fn on_volume(
         &mut self,
-        bars: impl IntoIterator<Item = Bar>,
+        bars: impl IntoIterator<Item = impl Into<NewPrice>>,
         exits_only: bool,
         limits: &RiskLimits,
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        let bars = bars.into_iter().map(|bar| MarketEvent::Bar(bar).into());
+        let bars = bars.into_iter().map(Into::into);
         let show = |sim: &mut SimBroker, bars: &[NewPrice], _| sim.count_volume(bars, exits_only);
         self.meet_market(bars.collect(), limits, marks, now_ns, show)
     }
@@ -1811,36 +1936,29 @@ impl PaperBackplane {
             quoted: BTreeSet::new(),
             now_ns,
         };
-        let show = |sim: &mut SimBroker, prices: &[NewPrice], now_ns| Ok(show(sim, prices, now_ns));
+        let show = |sim: &mut SimBroker, prices: &[NewPrice], now_ns, _: Option<&OrderIntent>| {
+            Ok(show(sim, prices, now_ns))
+        };
         let (events, _) = self.operate(operation, None, show)?;
         Ok(events)
     }
 
     /// [`Self::on_market`] for the orders that only reduce a position. The others do not see the
     /// price and go on waiting, whatever `limits` say.
-    pub fn on_market_for_exits(
+    pub fn on_price_for_exits(
         &mut self,
-        event: &MarketEvent,
+        price: &NewPrice,
         limits: &RiskLimits,
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        let price = NewPrice::from(event.clone());
-        self.meet_market(vec![price], limits, marks, now_ns, |sim, _, now_ns| {
-            let (mut out, mut stay) = (Vec::new(), Vec::new());
-            // One at a time: after a fill, the next may no longer be an exit.
-            for waiting in std::mem::take(&mut sim.waiting) {
-                if waiting.order.instrument == *event.instrument() && sim.is_exit(&waiting) {
-                    sim.waiting = vec![waiting];
-                    out.extend(sim.on_market(event, now_ns));
-                    stay.append(&mut sim.waiting);
-                } else {
-                    stay.push(waiting);
-                }
-            }
-            sim.waiting = stay;
-            out
-        })
+        self.meet_market(
+            vec![price.clone()],
+            limits,
+            marks,
+            now_ns,
+            |sim, _, now_ns| sim.on_price_for_exits(price, now_ns),
+        )
     }
 
     /// Say which split of `instrument` was the last, from [`Self::last_split`], when the quantity of the next
@@ -1848,6 +1966,14 @@ impl PaperBackplane {
     /// refused: it is for the old number of shares.
     pub fn expect_split(&mut self, instrument: &InstrumentId, last: Option<(i64, SplitRatio)>) {
         self.known_split = Some((instrument.canonical(), last));
+    }
+
+    /// Say that the ids of the next orders come from the clock. Programs that waited for each other go on in the
+    /// same moment and can read the same time. An id that is taken then becomes the next free one, in the
+    /// transaction that books the order. Without this the order is refused, because it can be a request that was
+    /// sent twice.
+    pub fn use_free_ids(&mut self) {
+        self.free_ids = true;
     }
 
     /// Whether the price given with an order for `instrument` is left over from an earlier session.
@@ -1877,7 +2003,8 @@ impl PaperBackplane {
     ///
     /// Everything happens in one `BEGIN IMMEDIATE` transaction: a second process waits for it and
     /// then sees the orders this one filled as closed, so no order fills twice. When `action`
-    /// fails only the day and the prices given are saved. `submitted` is the intent `action` sends, if any.
+    /// fails only the day and the prices given are saved. `submitted` is the intent to send, if any.
+    /// `action` gets it back, with another id where [`Self::use_free_ids`] asks for one.
     // ponytail: rebuilds positions from every stored fill each time. Store positions once ledgers
     // hold enough fills for that to show.
     fn operate(
@@ -1888,6 +2015,7 @@ impl PaperBackplane {
             &mut SimBroker,
             &[NewPrice],
             i64,
+            Option<&OrderIntent>,
         ) -> Result<Vec<ExecutionEvent>, EngineError>,
     ) -> Result<(Vec<ExecutionEvent>, SimBroker), EngineError> {
         let mut quote_times: Vec<_> = self.quote_times.iter().map(|(i, ts)| (i, *ts)).collect();
@@ -1919,6 +2047,13 @@ impl PaperBackplane {
         {
             return Err(changed);
         }
+        self.renamed.see(&self.ledger, &ledger);
+        self.renamed.price(
+            &ledger,
+            &mut operation.last_prices,
+            &mut self.quote_times,
+            &mut self.not_current,
+        );
         // A holding whose price is in another unit now counts as one without a price.
         let (mut usable, mut changed) = (BTreeMap::new(), BTreeMap::new());
         for (instrument, price) in std::mem::take(&mut operation.last_prices) {
@@ -1995,12 +2130,21 @@ impl PaperBackplane {
         sim.current = prices.last().map(|price| price.event.clone());
         sim.waiting = before.iter().map(|(w, _)| w.clone()).collect();
 
-        let duplicate = match submitted {
+        let mut duplicate = match submitted {
             Some(OrderIntent::Submit {
                 client_order_id, ..
             }) => status_of(&tx, client_order_id)?.is_some(),
             _ => false,
         };
+        let mut renamed = submitted.filter(|_| duplicate && self.free_ids).cloned();
+        if let Some(OrderIntent::Submit {
+            client_order_id, ..
+        }) = &mut renamed
+        {
+            *client_order_id = next_free_id(&tx, client_order_id)?;
+            duplicate = false;
+        }
+        let submitted = renamed.as_ref().or(submitted);
         let began = (sim.today.clone(), sim.ledger.today.clone());
         // In this transaction, so that no other program can book one in between.
         let split_since = match (submitted, &self.known_split) {
@@ -2045,7 +2189,7 @@ impl PaperBackplane {
                 reason: "an order with this id already exists".into(),
             }])
         } else {
-            action(&mut sim, &prices, now_ns)
+            action(&mut sim, &prices, now_ns, submitted)
         };
         let events = match acted {
             Ok(events) => events,
@@ -2238,9 +2382,9 @@ impl PaperBackplane {
         let mut events: Vec<_> = fills.into_iter().map(ExecutionEvent::Filled).collect();
         let client_order_id = client_order_id.to_string();
         match status.as_deref() {
-            // What the cash did not pay for was refused.
+            // What the cash did not pay for. An older version saved it as cancelled when a part had filled.
             Some("rejected") => {}
-            Some("cancelled") if !events.is_empty() => {}
+            // By the user, or the rest of an order that the volume cut.
             Some("cancelled") => {
                 events.push(ExecutionEvent::Cancelled { client_order_id });
                 return Ok(events);
@@ -2279,6 +2423,32 @@ impl PaperBackplane {
             }
             None => self.recent_fills(limit),
         }
+    }
+
+    /// Cancel the waiting purchases whose id is `own`, but not those that only close a short position, see
+    /// [`opening_buys`]. The position is the one of this moment: no other program trades in between.
+    pub fn cancel_opening_buys(
+        &mut self,
+        own: impl Fn(&str) -> bool,
+    ) -> Result<Vec<OpenOrder>, EngineError> {
+        let mut ended = Vec::new();
+        self.with_current(|conn, ledger| {
+            let waiting = load_waiting_from_conn(conn, ledger)?;
+            let waiting = waiting.into_iter().map(|(order, _)| order.shown());
+            ended = opening_buys(waiting.filter(|o| own(&o.client_order_id)), ledger);
+            for order in &ended {
+                conn.execute(
+                    "UPDATE orders SET status = 'cancelled' WHERE client_order_id = ?1",
+                    params![order.client_order_id],
+                )?;
+            }
+            Ok(())
+        })?;
+        for order in ended.iter().filter(|_| self.told) {
+            let (qty, instrument) = (order.qty.as_decimal(), order.instrument.to_string());
+            announce_cancelled(&order.client_order_id, "Buy", &qty.to_string(), &instrument);
+        }
+        Ok(ended)
     }
 
     /// Cancel an open/accepted order by `client_order_id` in the SQLite orders table.
@@ -2401,6 +2571,7 @@ impl PaperBackplane {
 
     fn take(&mut self, loaded: Loaded) {
         self.clock_in_doubt = loaded.doubt != Doubt::None;
+        self.renamed.see(&self.ledger, &loaded.ledger);
         self.ledger = loaded.ledger;
         self.fill_seq = loaded.fill_seq;
     }
@@ -2482,6 +2653,9 @@ impl<'a> PaperBroker<'a> {
             quoted: self.marked.clone(),
             now_ns,
         };
+        let action = |sim: &mut SimBroker, prices: &[NewPrice], now_ns, _: Option<&OrderIntent>| {
+            action(sim, prices, now_ns)
+        };
         let (events, sim) = self.paper.operate(operation, submitted, action)?;
         self.last_prices = sim.last_prices;
         self.current = sim.current;
@@ -2527,6 +2701,10 @@ impl Broker for PaperBroker<'_> {
 
     fn last_prices(&self) -> &BTreeMap<InstrumentId, Price> {
         &self.last_prices
+    }
+
+    fn waiting_orders(&self) -> Result<Vec<OpenOrder>, EngineError> {
+        self.paper.open_orders()
     }
 }
 
@@ -3587,5 +3765,61 @@ mod tests {
         assert_eq!(kinds(), [Kind::OrderBlocked, Kind::DailyLoss]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_chosen_cash_counts_only_for_a_currency_that_is_new() {
+        let (usd, inr) = (Currency::USD, Currency::INR);
+        let mut chosen = StartingCash::default();
+        chosen.choose(Money::new(dec!(500000), inr)).unwrap();
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        assert!(paper.begin_currency(usd).unwrap());
+        paper.set_starting_cash(chosen.clone());
+        assert_eq!(paper.began_with(inr).unwrap(), None);
+        assert_eq!(paper.starting_cash_note(inr).unwrap(), None);
+        assert!(paper.begin_currency(inr).unwrap());
+        let cash = |paper: &PaperBackplane, c| paper.ledger().cash_balance(c).amount;
+        assert_eq!(
+            (cash(&paper, usd), cash(&paper, inr)),
+            (dec!(100000), dec!(500000))
+        );
+
+        // Trades change the cash, not what the account began with.
+        for (n, side) in [Side::Buy, Side::Buy, Side::Sell].into_iter().enumerate() {
+            let intent = OrderIntent::Submit {
+                client_order_id: format!("o{n}"),
+                instrument: "RELIANCE.NS".parse().unwrap(),
+                side,
+                qty: Qty::new(dec!(7)),
+                order_type: OrderType::Market,
+                tif: TimeInForce::Day,
+            };
+            let price = Price::try_new(dec!(1301.35)).unwrap();
+            let costs = CostModel::for_instrument(&"RELIANCE.NS".parse().unwrap());
+            paper
+                .execute_order(&intent, price, inr, &costs, &test_risk())
+                .unwrap();
+        }
+        assert_eq!(paper.positions().unwrap().len(), 1);
+        let now = cash(&paper, inr);
+        assert_ne!(now, dec!(500000));
+        assert_eq!(
+            paper.began_with(inr).unwrap(),
+            Some(Money::new(dec!(500000), inr))
+        );
+        assert_eq!(paper.starting_cash_note(inr).unwrap(), None);
+
+        // Another amount changes nothing, and the account says so.
+        let mut other = StartingCash::default();
+        other.choose(Money::new(dec!(900000), inr)).unwrap();
+        paper.set_starting_cash(other);
+        assert!(!paper.begin_currency(inr).unwrap());
+        assert_eq!(cash(&paper, inr), now);
+        let note = paper.starting_cash_note(inr).unwrap().unwrap();
+        assert!(
+            note.contains("500,000.00") && note.contains("900,000.00"),
+            "{note}"
+        );
+        assert_eq!(paper.starting_cash_note(usd).unwrap(), None);
     }
 }

@@ -1,0 +1,347 @@
+//! Symbol search by company name and unknown-symbol match hints matching the CLI.
+
+use crate::ToolError;
+use crate::server::{DISCLAIMER, McpContext, read_only_remote, required_str, schema_obj};
+use rmcp::model::Tool;
+use serde_json::{Map, Value, json};
+use stockwise_types::{Currency, InstrumentId};
+use stockwise_venues::symbols::{
+    MOST_MATCHES, Match, SEARCH_LIMIT, did_you_mean, find_alias, name_of, names_no_market,
+    table_matches, table_matches_for_name,
+};
+use stockwise_venues::{SearchMatch, VenueError, route_venue};
+
+const MAX_QUERY_CHARS: usize = 100;
+const MAX_TOOL_MATCHES: usize = 5;
+const SYMBOL_TOOLS: &[&str] = &[
+    "get_quote",
+    "get_bars",
+    "vault_pull",
+    "run_backtest",
+    "preview_order",
+    "place_paper_order",
+    "stage_practice_order",
+];
+
+pub(crate) fn tool_def() -> Tool {
+    Tool::new(
+        "find_symbol",
+        "Only reads: searches Yahoo Finance for symbols matching a company name and returns up to 5 candidates with symbol, name, exchange and currency. Never picks one for you; pass the exact symbol to other tools.",
+        schema_obj(
+            json!({
+                "query": {
+                    "type": "string",
+                    "description": "Company name or partial ticker to search (for example: Infosys, Tata Motors)."
+                }
+            }),
+            &["query"],
+        ),
+    )
+    .with_annotations(read_only_remote())
+}
+
+fn validate_query(raw: &str) -> Result<&str, ToolError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ToolError::invalid(
+            "parameter `query` must not contain control characters",
+        ));
+    }
+    let query = raw.trim();
+    if query.is_empty() {
+        return Err(ToolError::invalid("parameter `query` must not be empty"));
+    }
+    if query.chars().count() > MAX_QUERY_CHARS {
+        return Err(ToolError::invalid(format!(
+            "parameter `query` is too long (at most {MAX_QUERY_CHARS} characters)"
+        )));
+    }
+    Ok(query)
+}
+
+fn match_to_json(found: SearchMatch) -> Option<Value> {
+    let id = found.symbol.parse::<InstrumentId>().ok()?;
+    let (currency, currency_note) = match id.quote_currency() {
+        Ok(cur) => (Some(cur.code().to_string()), None),
+        Err(reason) => match found.currency.as_deref() {
+            Some(raw) if raw.parse::<Currency>().is_ok() => (
+                Some(raw.to_ascii_uppercase()),
+                Some(
+                    "reported by Yahoo search; confirm with get_quote before placing a paper order"
+                        .to_string(),
+                ),
+            ),
+            Some(raw) => (
+                None,
+                Some(format!(
+                    "currency is not known ({reason}; Yahoo search reported `{raw}`) — do not assume one"
+                )),
+            ),
+            None => (
+                None,
+                Some(format!(
+                    "currency is not known ({reason}) — do not assume one"
+                )),
+            ),
+        },
+    };
+    Some(json!({
+        "symbol": found.symbol,
+        "name": found.name,
+        "exchange": found.exchange,
+        "currency": currency,
+        "currency_note": currency_note,
+    }))
+}
+
+pub(crate) async fn tool_find_symbol(
+    ctx: &McpContext,
+    args: &Map<String, Value>,
+) -> Result<Value, ToolError> {
+    let query = validate_query(required_str(args, "query")?)?;
+    let router = ctx.router.as_ref().ok_or_else(|| {
+        ToolError::offline(
+            "cannot search symbols without a connection: live keyless router is not enabled (offline mode)",
+        )
+    })?;
+    let found = match tokio::time::timeout(SEARCH_LIMIT, router.search_symbols(query)).await {
+        Err(_) => {
+            return Err(ToolError::offline(
+                "symbol search timed out after 4 seconds",
+            ));
+        }
+        Ok(Err(err)) => {
+            let message = match &err {
+                VenueError::Disconnected(_) | VenueError::Timeout(_) => {
+                    format!("symbol search failed (no connection): {err}")
+                }
+                _ => {
+                    format!("symbol search failed: Yahoo search returned no usable answer: {err}")
+                }
+            };
+            return Err(ToolError::caused_by(&err, message));
+        }
+        Ok(Ok(found)) => found,
+    };
+    let matches: Vec<Value> = found
+        .into_iter()
+        .filter_map(match_to_json)
+        .take(MAX_TOOL_MATCHES)
+        .collect();
+    let note = if matches.is_empty() {
+        "No matching symbols were found. Try another name or check the spelling."
+    } else {
+        "Pass an exact `symbol` to other tools. This tool never picks a match for you."
+    };
+    Ok(json!({
+        "query": query,
+        "count": matches.len(),
+        "matches": matches,
+        "note": note,
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '^')
+}
+
+fn contains_whole_name(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.match_indices(needle).any(|(start, _)| {
+        let before = &haystack[..start];
+        let after = &haystack[start + needle.len()..];
+        let prev_ok = match before.chars().next_back() {
+            None => true,
+            Some('.' | ':') => !before.chars().rev().nth(1).is_some_and(is_word_char),
+            Some(c) => !is_word_char(c),
+        };
+        let next_ok = match after.chars().next() {
+            None => true,
+            Some('.' | ':') => !after.chars().nth(1).is_some_and(is_word_char),
+            Some(c) => !is_word_char(c),
+        };
+        prev_ok && next_ok
+    })
+}
+
+fn failing_symbol(tool: &str, args: &Map<String, Value>, err: &ToolError) -> Option<InstrumentId> {
+    if let Some(raw) = args.get("symbol").and_then(Value::as_str) {
+        return raw.parse::<InstrumentId>().ok();
+    }
+    if tool == "run_backtest"
+        && err.code == "not_found"
+        && let Some(list) = args.get("symbols").and_then(Value::as_str)
+    {
+        let ids: Vec<InstrumentId> = list
+            .split(',')
+            .filter_map(|s| s.trim().parse::<InstrumentId>().ok())
+            .collect();
+        return ids
+            .iter()
+            .find(|id| contains_whole_name(&err.message, &id.to_string()))
+            .or_else(|| {
+                ids.iter()
+                    .find(|id| contains_whole_name(&err.message, id.symbol()))
+            })
+            .cloned();
+    }
+    None
+}
+
+async fn search_hints(ctx: &McpContext, query: &str, typed: Option<&InstrumentId>) -> Vec<Match> {
+    let Ok(query) = validate_query(query) else {
+        return Vec::new();
+    };
+    let Some(router) = &ctx.router else {
+        return Vec::new();
+    };
+    let Ok(Ok(found)) = tokio::time::timeout(SEARCH_LIMIT, router.search_symbols(query)).await
+    else {
+        return Vec::new();
+    };
+    found
+        .into_iter()
+        .filter(|m| {
+            m.symbol
+                .parse::<InstrumentId>()
+                .is_ok_and(|id| Some(&id) != typed)
+        })
+        .take(MOST_MATCHES)
+        .map(|m| {
+            // Match the CLI: typed alone, an alias like `TCS` means the Indian share.
+            let symbol = match find_alias(&m.symbol) {
+                Some(_) => format!("AUTO:{}", m.symbol),
+                None => m.symbol,
+            };
+            Match {
+                symbol,
+                name: m.name.unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+/// Append CLI-matching `(did you mean ...?)` hints when a symbol tool fails because a symbol is
+/// unknown or ambiguous. Leaves all other errors untouched and never picks a match.
+pub(crate) async fn enrich_error(
+    ctx: &McpContext,
+    tool: &str,
+    args: &Map<String, Value>,
+    err: ToolError,
+) -> ToolError {
+    if !SYMBOL_TOOLS.contains(&tool) {
+        return err;
+    }
+    let Some(id) = failing_symbol(tool, args, &err) else {
+        if err.code != "invalid_input" {
+            return err;
+        }
+        let Some(raw) = args.get("symbol").and_then(Value::as_str) else {
+            return err;
+        };
+        if !raw.trim().contains(char::is_whitespace) || raw.contains(':') {
+            return err;
+        }
+        let mut matches = table_matches_for_name(raw);
+        if matches.is_empty()
+            && let Ok(query) = validate_query(raw)
+        {
+            matches = search_hints(ctx, query, None).await;
+        }
+        return if matches.is_empty() {
+            err
+        } else {
+            err.reworded(|msg| format!("{msg} {}", did_you_mean(&matches)))
+        };
+    };
+    if route_venue(&id) != "yahoo" {
+        return err;
+    }
+    let unknown_market = err.code == "invalid_input"
+        && names_no_market(&id)
+        && err.message.contains("quote currency");
+    if err.code != "not_found" && !unknown_market {
+        return err;
+    }
+    let mut matches = table_matches(&id);
+    if matches.is_empty() {
+        matches = search_hints(ctx, name_of(&id), Some(&id)).await;
+    }
+    if matches.is_empty() {
+        err
+    } else {
+        err.reworded(|msg| format!("{msg} {}", did_you_mean(&matches)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list_args(symbols: &str) -> Map<String, Value> {
+        let mut map = Map::new();
+        map.insert("symbols".to_string(), json!(symbols));
+        map
+    }
+
+    #[test]
+    fn failing_symbol_matches_whole_names_with_venue_before_bare_words() {
+        for single in ["A", "F", "T", "V"] {
+            let args = list_args(&format!("{single},SUZLON"));
+            let err = ToolError::new(
+                "not_found",
+                "failed to fetch 1d bars for AUTO:SUZLON: not found: Yahoo 404",
+            );
+            assert_eq!(
+                failing_symbol("run_backtest", &args, &err).map(|id| id.to_string()),
+                Some("AUTO:SUZLON".to_string()),
+                "{single},SUZLON"
+            );
+
+            let bare_err = ToolError::new("not_found", "NOT FOUND: SUZLON CALLED UNKNOWN");
+            assert_eq!(
+                failing_symbol("run_backtest", &args, &bare_err).map(|id| id.to_string()),
+                Some("AUTO:SUZLON".to_string()),
+                "{single},SUZLON bare"
+            );
+        }
+
+        // Full venue-qualified name wins across the whole list before any bare symbol word.
+        let args = list_args("A,SUZLON");
+        let err = ToolError::new("not_found", "no data for AUTO:SUZLON (note: A is fine)");
+        assert_eq!(
+            failing_symbol("run_backtest", &args, &err).map(|id| id.to_string()),
+            Some("AUTO:SUZLON".to_string())
+        );
+
+        // Dotted and venue-prefixed symbols do not let a shorter prefix match.
+        let dotted_args = list_args("F,F.NS");
+        let dotted_err = ToolError::new("not_found", "no data for F.NS: not found");
+        assert_eq!(
+            failing_symbol("run_backtest", &dotted_args, &dotted_err).map(|id| id.to_string()),
+            Some("AUTO:F.NS".to_string())
+        );
+
+        let venue_args = list_args("AUTO:HDFC,NSE:HDFC");
+        let venue_err = ToolError::new("not_found", "failed for NSE:HDFC.");
+        assert_eq!(
+            failing_symbol("run_backtest", &venue_args, &venue_err).map(|id| id.to_string()),
+            Some("NSE:HDFC".to_string())
+        );
+        let other_venue_args = list_args("AUTO:HDFC");
+        assert_eq!(
+            failing_symbol("run_backtest", &other_venue_args, &venue_err),
+            None
+        );
+
+        // A standalone one-letter symbol still matches when it is the failing symbol.
+        let one_err = ToolError::new("not_found", "failed to fetch 1d bars for A: not found");
+        assert_eq!(
+            failing_symbol("run_backtest", &list_args("A,SUZLON"), &one_err)
+                .map(|id| id.to_string()),
+            Some("AUTO:A".to_string())
+        );
+    }
+}

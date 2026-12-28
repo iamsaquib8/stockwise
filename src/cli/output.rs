@@ -109,8 +109,8 @@ mod tests {
     use serde_json::Value;
     use std::collections::BTreeSet;
     use stockwise_engine::{
-        CostModel, ReplayConfig, benchmark::assess, monte_carlo_bootstrap, resolve_strategy,
-        resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
+        CostModel, ReplayConfig, benchmark::assess, breakdown, monte_carlo_bootstrap,
+        resolve_strategy, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
     };
     use stockwise_mcp::ConnectReport;
     use stockwise_types::{Bar, Currency, Fill, InstrumentId, Lot, MarketEvent, Price, Qty, Side};
@@ -216,10 +216,13 @@ mod tests {
         ("vault check", "json, csv"),
         ("vault export", "json, csv (selects the file format)"),
         ("backtest", "json, csv"),
+        ("tested", "json, csv"),
         ("signal check", "json, csv"),
         ("signal list", "json, csv"),
         ("signal score", "json, csv (one row per signal)"),
         ("run", "json, csv (one record per execution event)"),
+        ("pause", "json; csv is refused"),
+        ("resume", "json; csv is refused"),
         (
             "compare",
             "json, csv (one row per trade that only one of them made)",
@@ -229,7 +232,11 @@ mod tests {
         ("order cancel", "json, csv"),
         ("order status", "json, csv"),
         ("order positions", "json, csv"),
+        ("order note", "json, csv"),
+        ("order account new", "json; csv is refused"),
+        ("order trades", "json, csv (one row per trade)"),
         ("order check", "json, csv"),
+        ("alert check", "json, csv"),
         (
             "alert set",
             "none: reads the address from stdin, prints text",
@@ -237,6 +244,7 @@ mod tests {
         ("alert forget", "none: prints text"),
         ("alert test", "none: prints text"),
         ("order currency", "json, csv"),
+        ("order rename", "json, csv"),
         ("order confirm", "refused: it is for a person at a terminal"),
         ("venue ls", "json, csv"),
         (
@@ -251,11 +259,13 @@ mod tests {
         ("mcp", "none: stdout carries the MCP protocol"),
         ("connect", "json, csv"),
         ("folder", "json, csv"),
+        ("folder copy", "json; csv is refused"),
     ];
 
     fn leaves(cmd: &clap::Command, path: &str, out: &mut BTreeSet<String>) {
         let mut subs = cmd.get_subcommands().peekable();
-        if subs.peek().is_none() {
+        // Some also do something without a subcommand.
+        if subs.peek().is_none() || !cmd.is_subcommand_required_set() {
             out.insert(path.to_string());
         }
         for sub in subs {
@@ -266,7 +276,7 @@ mod tests {
 
     #[test]
     fn every_command_declares_its_machine_output() {
-        let mut actual = BTreeSet::from([String::new()]);
+        let mut actual = BTreeSet::new();
         leaves(&Cli::command(), "", &mut actual);
         let listed: BTreeSet<String> = MACHINE_OUTPUT.iter().map(|(c, _)| c.to_string()).collect();
         assert_eq!(listed, actual, "update MACHINE_OUTPUT");
@@ -365,11 +375,15 @@ mod tests {
             missing_days: Vec::new(),
             bars: events.len(),
             unofficial_closes: Vec::new(),
+            instead: Vec::new(),
             monte_carlo: monte_carlo_bootstrap(&[0.01, -0.01, 0.02], 10, 42),
             walk_forward: Some(
                 run_walk_forward(&events, 0, 150, 60, 60, &cfg, |_| Ok(strategy())).unwrap(),
             ),
             cpcv: Some(run_cpcv(&spec, &[], &events, &cfg).unwrap()),
+            tested_before: None,
+            breakdown: breakdown(&result, &[], &events).unwrap(),
+            loss_limit: None,
             assessment: assess(&result, &events, &cfg, Ok(bars()), 30, 0, Vec::new()).unwrap(),
             result,
         }
@@ -394,6 +408,7 @@ mod tests {
             symbol: "NSE:INFY".into(),
             qty: "1".into(),
             limit: Some("100".into()),
+            stop: None,
             estimated_notional: Some("100".into()),
             status: "ok".into(),
             dry_run: true,

@@ -7,12 +7,21 @@ use chrono::{DateTime, NaiveDate};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use stockwise_types::{Currency, InstrumentId};
+use stockwise_venues::TimeFrame;
 
 type DaySet = BTreeSet<NaiveDate>;
 
 /// The UTC day of a time. The sessions in India and the United States each lie within one.
 pub(super) fn day_of(ts_ns: i64) -> NaiveDate {
     DateTime::from_timestamp_nanos(ts_ns).date_naive()
+}
+
+/// The UTC days from one time to another.
+fn days_between(from_ns: i64, to_ns: i64) -> impl Iterator<Item = NaiveDate> {
+    let last = day_of(to_ns);
+    day_of(from_ns)
+        .iter_days()
+        .take_while(move |day| *day <= last)
 }
 
 /// One start of `run`.
@@ -23,7 +32,8 @@ pub(super) struct Run {
     /// All that makes two starts the same strategy, besides the name and the shares.
     pub(super) settings: String,
     pub(super) shares: BTreeSet<InstrumentId>,
-    /// Days on whose bars it could trade, for each share. One bar of a day is enough.
+    /// Days on whose bars it could trade, for each share. One bar of a day is enough, and a weekly bar has
+    /// all days of its week.
     pub(super) on: BTreeMap<InstrumentId, DaySet>,
     /// Ids of its orders that filled.
     pub(super) filled: BTreeSet<String>,
@@ -41,10 +51,34 @@ impl Run {
             symbols,
             ..
         } = past.settings;
+        let weekly = TimeFrame::parse(&resolution) == Ok(TimeFrame::W1);
         let mut on: BTreeMap<InstrumentId, DaySet> = BTreeMap::new();
         for bar in past.bars.iter().filter(|bar| bar.traded) {
             if let Ok(share) = bar.symbol.parse() {
-                on.entry(share).or_default().insert(day_of(bar.open_ns));
+                let days = on.entry(share).or_default();
+                days.insert(day_of(bar.open_ns));
+                if weekly {
+                    days.extend(days_between(bar.open_ns, bar.close_ns));
+                }
+            }
+        }
+        if weekly {
+            // Of a week that came too late to trade on, nobody knows that it was on.
+            let late = past.bars.iter().filter(|bar| !bar.traded);
+            let late: BTreeSet<(InstrumentId, NaiveDate)> = late
+                .filter_map(|bar| Some((bar.symbol.parse().ok()?, bar)))
+                .flat_map(|(share, bar): (InstrumentId, _)| {
+                    days_between(bar.open_ns, bar.close_ns).map(move |day| (share.clone(), day))
+                })
+                .collect();
+            // The week that is not over yet, as long as it was on.
+            for (share, days) in &mut on {
+                let Some(last) = days.last().copied() else {
+                    continue;
+                };
+                let week = last.iter_days().skip(1).take(7);
+                let week = week.take_while(|day| *day <= day_of(past.last_ns));
+                days.extend(week.filter(|day| !late.contains(&(share.clone(), *day))));
             }
         }
         Self {

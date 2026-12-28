@@ -1,0 +1,9 @@
+# A daily breakout, bought only while the weekly trend is up: the last weekly close is above its 30-week average.
+# Run it with `stockwise backtest examples/strategies/weekly_trend.toml --symbols RELIANCE.NS`.
+# A week counts from the first session after it, so the rule never knows how the current week ends.
+name = "weekly_trend"
+kind = "rules"
+size = "20%"
+entry = ["close > highest(20)"]
+filter = ["close on 1w > sma(30) on 1w"]
+exit = [{ any_of = ["close < lowest(10)", "close on 1w < sma(30) on 1w"] }]

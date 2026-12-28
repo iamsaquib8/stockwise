@@ -10,8 +10,10 @@
 //! next opens, and buys go out each day with the cash it brought. A new period starts afresh: a sell
 //! that still waits is cancelled, and what is too much by then is sold instead.
 
+use crate::calendar;
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
+use crate::reason::{Reason, ReasonKind, Reasons};
 use crate::rules::{self, RuleText, Screen};
 use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
 use crate::strategies::{market_submit, next_order_id};
@@ -52,7 +54,7 @@ pub enum Every {
 impl Every {
     const ALL: [Self; 4] = [Self::Week, Self::Month, Self::Quarter, Self::Year];
 
-    const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Week => "week",
             Self::Month => "month",
@@ -91,8 +93,17 @@ fn year_month(day: i64) -> (i64, i64) {
 
 /// The date a bar or quote trades on. Some feeds stamp Indian daily bars at midnight in India,
 /// which is still the day before in UTC, and in summer Sydney opens before midnight UTC.
+///
+/// A weekly bar counts as the Friday that ends it, so that a week that begins in one month and ends in
+/// the next is the first of the new month, and holidays do not change how far two weeks are apart.
 fn trading_day(event: &MarketEvent) -> i64 {
     const INDIA_OFFSET_NS: i64 = 19_800 * 1_000_000_000;
+    if let MarketEvent::Bar(bar) = event
+        && calendar::is_long(bar)
+    {
+        let day = calendar::trading_day(&bar.instrument, bar.open_ts_ns);
+        return calendar::week_start(&bar.instrument, day) + 6;
+    }
     let offset = if event.instrument().is_indian_market() {
         INDIA_OFFSET_NS
     } else {
@@ -163,7 +174,11 @@ impl TomlStrategySpec {
             ("weights", self.weights.is_some()),
             ("hold_if", self.hold_if.is_some()),
             ("top", self.top.is_some()),
-            ("rank_by", self.rank_by.is_some()),
+            // `max_positions` ranks its symbols too.
+            (
+                "rank_by",
+                self.rank_by.is_some() && self.max_positions.is_none(),
+            ),
             ("min_trade", self.min_trade.is_some()),
         ];
         fields.iter().find(|(_, set)| *set).map(|(name, _)| *name)
@@ -187,7 +202,11 @@ impl TomlStrategySpec {
             ("trailing_stop_pct", self.trailing_stop_pct.is_some()),
             ("atr_stop_mult", self.atr_stop_mult.is_some()),
             ("atr_period", self.atr_period.is_some()),
+            ("stop_loss_pct", self.stop_loss_pct.is_some()),
+            ("take_profit_pct", self.take_profit_pct.is_some()),
             ("exit_after_bars", self.exit_after_bars.is_some()),
+            ("wait_after_exit", self.wait_after_exit.is_some()),
+            ("max_positions", self.max_positions.is_some()),
         ];
         match unused.iter().find(|(_, set)| *set) {
             Some((name, _)) => invalid(format!(
@@ -319,7 +338,7 @@ impl TomlStrategySpec {
             parts.push(format!("top={top}"));
         }
         let text = self.rule_text();
-        if text != RuleText::default() {
+        if !text.is_empty() {
             parts.push(rules::label(&text).unwrap_or_else(|e| e.to_string()));
         }
         parts.join(" ")
@@ -407,6 +426,7 @@ pub struct RebalanceStrategy {
     /// The day of a rebalance that was made later.
     made_up: Option<i64>,
     warnings: BTreeMap<InstrumentId, String>,
+    reasons: Reasons,
 }
 
 impl RebalanceStrategy {
@@ -428,6 +448,7 @@ impl RebalanceStrategy {
             closes: BTreeMap::new(),
             made_up: None,
             warnings: BTreeMap::new(),
+            reasons: Reasons::new(),
         })
     }
 
@@ -667,6 +688,8 @@ impl RebalanceStrategy {
             late: false,
         };
         self.memory.pending.insert(instrument.clone(), pending);
+        let reason = Reason::new(ReasonKind::Rebalance, "rebalance");
+        self.reasons.push((id.clone(), reason));
         market_submit(id, instrument, side, Qty::new(qty))
     }
 }
@@ -677,6 +700,10 @@ fn goal(instrument: &InstrumentId, close: Decimal, target: Decimal, equity: Deci
 }
 
 impl Strategy for RebalanceStrategy {
+    fn reasons(&self) -> Reasons {
+        self.reasons.clone()
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -686,6 +713,7 @@ impl Strategy for RebalanceStrategy {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
+        self.reasons.clear();
         let event = &env.payload;
         let instrument = event.instrument();
         if !self.plan.weights.contains_key(instrument) || !self.screen.update(event) {

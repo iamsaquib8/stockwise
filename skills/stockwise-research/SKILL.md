@@ -10,8 +10,14 @@ See the `stockwise` skill for symbols, currencies and config.
 
 ## MCP Tools
 
-- Only read: `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`
+- Only read: `get_quote`, `get_bars`, `get_orderbook`, `find_symbol`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`
 - Change local data: `vault_pull`
+
+`get_bars` answers questions about prices. Give `from` and `to` (`YYYY-MM-DD`) for
+certain days, and `summary: true` for a long period, such as "the high of 2024".
+`vault_export` returns saved records only: use it for CSV or `ticks`. When `cut` is
+set, the answer is not complete: say so, or ask for the next part with the `skip` it
+names.
 
 `get_bars` and the vault tools that only read still create an empty vault if there
 is none, and bring one from an older version up to date.

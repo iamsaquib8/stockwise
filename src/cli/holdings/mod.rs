@@ -5,9 +5,15 @@
 
 mod groww;
 pub(super) mod isin;
+mod own;
+mod splits;
 mod table;
 pub(super) mod trades;
 mod zerodha;
+
+#[cfg(test)]
+pub(super) use splits::ImportDay;
+pub(super) use splits::{Shown, imported, imported_for_ai, imported_so_far};
 
 use super::config::{ConfigLot, WorkspaceConfig};
 use super::error::bail_invalid;
@@ -19,6 +25,7 @@ use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use stockwise_engine::PriceList;
@@ -37,6 +44,7 @@ const FORMAT: u32 = 1;
 pub enum Broker {
     Groww,
     Zerodha,
+    Csv,
 }
 
 impl Broker {
@@ -44,6 +52,7 @@ impl Broker {
         match self {
             Self::Groww => "groww",
             Self::Zerodha => "zerodha",
+            Self::Csv => "csv",
         }
     }
 
@@ -51,14 +60,16 @@ impl Broker {
         match self {
             Self::Groww => "Groww",
             Self::Zerodha => "Zerodha",
+            Self::Csv => "CSV",
         }
     }
 
-    /// Whose charges the trades of its file paid.
-    pub(super) const fn price_list(self) -> PriceList {
+    /// Whose charges the trades of its file paid, or `None` when the file is broker-neutral.
+    pub(super) const fn price_list(self) -> Option<PriceList> {
         match self {
-            Self::Groww => PriceList::Groww,
-            Self::Zerodha => PriceList::Zerodha,
+            Self::Groww => Some(PriceList::Groww),
+            Self::Zerodha => Some(PriceList::Zerodha),
+            Self::Csv => None,
         }
     }
 }
@@ -102,8 +113,11 @@ pub enum HoldingsCommand {
     /// Show what your imported trades earned after charges, next to the same money in a Nifty 50 fund.
     ///
     /// It also lists the dividends you received. It is a record of the past and gives no advice.
-    #[command(after_help = "Example: stockwise holdings returns --to 2026-03-31")]
+    #[command(after_help = "Example: stockwise holdings returns --from 2026-04-01 --to 2026-12-31")]
     Returns {
+        /// First day to count (`YYYY-MM-DD`). Shares held then start at the previous close.
+        #[arg(long)]
+        from: Option<String>,
         /// Last day to count (`YYYY-MM-DD`). Default: the last day with a closing price.
         #[arg(long)]
         to: Option<String>,
@@ -142,7 +156,7 @@ struct Snapshot {
 pub(super) fn folder() -> Result<PathBuf> {
     // A test must never see the holdings of the person who runs it.
     #[cfg(test)]
-    return Ok(super::paper::db_path().with_file_name("holdings"));
+    return Ok(super::account::shared("holdings"));
     #[cfg(not(test))]
     stockwise_types::folders::settings_dir()
         .map(|dir| dir.join("holdings"))
@@ -201,13 +215,132 @@ fn load(folder: &Path, broker: Broker) -> Result<Option<Snapshot>> {
     Ok(snapshot)
 }
 
+/// The symbol `id` as imports save it, or `None` for one that is not from India.
+fn indian(id: &InstrumentId) -> Option<String> {
+    let symbol = id.canonical().symbol().to_string();
+    (symbol.ends_with(".NS") || symbol.ends_with(".BO")).then_some(symbol)
+}
+
+/// The imports of one broker.
+struct Imported {
+    broker: Broker,
+    snapshot: Option<Snapshot>,
+    trades: Vec<trades::Trade>,
+}
+
+fn all_imported(folder: &Path) -> Result<Vec<Imported>> {
+    let brokers = Broker::value_variants().iter();
+    brokers
+        .map(|&broker| {
+            Ok(Imported {
+                broker,
+                snapshot: load(folder, broker)?,
+                trades: trades::saved(folder, broker)?,
+            })
+        })
+        .collect()
+}
+
+/// What imports have under `old`, a line for each broker that has any.
+pub(super) fn booked(folder: &Path, old: &InstrumentId, new: &InstrumentId) -> Result<Vec<String>> {
+    let (Some(old), Some(new)) = (indian(old), indian(new)) else {
+        return Ok(Vec::new());
+    };
+    let mut lines = Vec::new();
+    for one in all_imported(folder)? {
+        let shares = || one.snapshot.iter().flat_map(|s| &s.holdings);
+        let held: Vec<_> = shares().filter(|h| h.symbol == old).collect();
+        let trades = one.trades.iter().filter(|t| t.symbol == old).count();
+        if held.is_empty() && trades == 0 {
+            continue;
+        }
+        let quantity: Decimal = held.iter().map(|h| h.quantity).sum();
+        let mut line = format!(
+            "imported from {}: {} held, {trades} trade(s)",
+            one.broker.name(),
+            quantity.normalize()
+        );
+        // The file of the broker is the truth here, and comes anew with each import.
+        if shares().any(|h| h.symbol == new) || one.trades.iter().any(|t| t.symbol == new) {
+            line += &format!("; added to what is there under {new}");
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+/// Give the imported shares and trades of `old` the symbol `new`, and use it for later imports too. After a
+/// failure it can be done again.
+pub(super) fn rename(folder: &Path, old: &InstrumentId, new: &InstrumentId) -> Result<()> {
+    let (Some(old), Some(new)) = (indian(old), indian(new)) else {
+        return Ok(());
+    };
+    if !folder.exists() {
+        return Ok(());
+    }
+    alone(folder, || {
+        let mut all = all_imported(folder)?;
+        let mut has_any = false;
+        let mut chosen = Vec::new();
+        for one in &all {
+            let shares = one.snapshot.iter().flat_map(|s| &s.holdings);
+            let shares = shares.map(|h| (&h.symbol, &h.isin));
+            let trades = one.trades.iter().map(|t| (&t.symbol, &t.isin));
+            for (_, isin) in shares.chain(trades).filter(|(symbol, _)| **symbol == old) {
+                has_any = true;
+                if !isin.is_empty() {
+                    chosen.push((isin.clone(), new.clone()));
+                }
+            }
+        }
+        if !has_any {
+            return Ok(());
+        }
+        // First, because without a share under the old symbol nobody would come back for it.
+        if !chosen.is_empty() {
+            isin::add(&folder.join(SYMBOLS), &chosen, Vec::new())?;
+        }
+        for one in &mut all {
+            let shares = one.snapshot.iter_mut().flat_map(|s| &mut s.holdings);
+            let mut shares: Vec<_> = shares.filter(|h| h.symbol == old).collect();
+            shares.iter_mut().for_each(|h| h.symbol.clone_from(&new));
+            if !shares.is_empty() {
+                write_json(&snapshot_path(folder, one.broker), &one.snapshot)?;
+            }
+            let trades = one.trades.iter_mut();
+            let mut trades: Vec<_> = trades.filter(|t| t.symbol == old).collect();
+            trades.iter_mut().for_each(|t| t.symbol.clone_from(&new));
+            if !trades.is_empty() {
+                trades::save(folder, one.broker, &one.trades)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The imported trades of each broker that has any, oldest first.
 pub(super) fn saved_trades(folder: &Path) -> Result<Vec<(Broker, Vec<trades::Trade>)>> {
     let mut all = Vec::new();
+    let known = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
     for &broker in Broker::value_variants() {
-        let trades = trades::saved(folder, broker)?;
+        let mut trades = trades::saved(folder, broker)?;
+        // The holdings can have been imported after them.
+        trades::name_shares(&mut trades, &known);
         if !trades.is_empty() {
             all.push((broker, trades));
+        }
+    }
+    Ok(all)
+}
+
+/// The imported trades of every broker for the chart of the desk, as they were made.
+pub(super) fn chart_trades(folder: &Path) -> Result<Vec<stockwise_tui::ChartTrade>> {
+    let mut all = Vec::new();
+    for (broker, trades) in saved_trades(folder)? {
+        for trade in trades {
+            all.push(trades::for_chart(&trade).with_context(|| {
+                format!("`{}` is damaged", trades::path(folder, broker).display())
+            })?);
         }
     }
     Ok(all)
@@ -223,34 +356,6 @@ pub(super) fn differences(
 ) -> Result<Option<Vec<trades::Difference>>> {
     let holdings = load(folder, broker)?;
     Ok(holdings.map(|h| trades::compare(trades, splits, &h, today)))
-}
-
-/// The settings with every imported share added to the typed `[[lots]]`.
-pub(super) fn with_imported(cfg: &WorkspaceConfig) -> Result<WorkspaceConfig> {
-    Ok(imported(cfg)?.0)
-}
-
-/// [`with_imported`], and one line for each import: how old it is and what no total counts. Both are
-/// from one read of the files, so that the notes belong to the shares.
-pub(super) fn imported(cfg: &WorkspaceConfig) -> Result<(WorkspaceConfig, Vec<String>)> {
-    imported_from(&folder()?, cfg)
-}
-
-fn imported_from(folder: &Path, cfg: &WorkspaceConfig) -> Result<(WorkspaceConfig, Vec<String>)> {
-    let (mut cfg, mut notes) = (cfg.clone(), Vec::new());
-    for &broker in Broker::value_variants() {
-        let Some(snapshot) = load(folder, broker)? else {
-            continue;
-        };
-        notes.push(note(&snapshot));
-        for held in snapshot.holdings {
-            let lot = lot(&held).with_context(|| {
-                format!("`{}` is damaged", snapshot_path(folder, broker).display())
-            })?;
-            cfg.lots.push(lot);
-        }
-    }
-    Ok((cfg, notes))
 }
 
 fn note(s: &Snapshot) -> String {
@@ -307,11 +412,19 @@ async fn look(
     let read = match broker {
         Broker::Groww => groww::holdings(&tables),
         Broker::Zerodha => zerodha::holdings(&tables),
+        Broker::Csv => own::holdings(&tables),
     };
     let read = match read {
         Ok(read) => read,
         Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
     };
+    let today = trades::india(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX));
+    if let Some(day) = read.as_of.filter(|day| *day > today) {
+        bail_invalid!(
+            "cannot use `{}`: it says that it is from {day}, which is in the future",
+            file.display()
+        );
+    }
     let old = load(folder, broker)?;
     if let Some(saved) = old.as_ref().and_then(|s| s.as_of)
         && read.as_of.is_none_or(|new| new < saved)
@@ -332,11 +445,21 @@ async fn look(
     {
         bail_invalid!("`--match {isin}=...`: this ISIN is not in the file");
     }
-    // Without a cost there is no gain to show, so its symbol is not asked for.
+    fn qualified(h: &groww::Held) -> Option<&str> {
+        h.symbol
+            .as_deref()
+            .filter(|s| s.ends_with(".NS") || s.ends_with(".BO"))
+    }
+    let chosen = |isin: &str| matches.iter().any(|(given, _)| given == isin);
+    // The symbol that is known for an ISIN goes before that of the file: the share can have a new one since.
+    let known: BTreeMap<String, String> = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    // Without a cost there is no gain to show, so its symbol is not asked for. A share that
+    // already carries `.NS` or `.BO` needs no lookup unless `--match` overrides it.
     let shares: Vec<isin::Share<'_>> = read
         .held
         .iter()
         .filter(|h| h.average_price.is_some() && h.unsure.is_none())
+        .filter(|h| qualified(h).is_none() || chosen(&h.isin) || known.contains_key(&h.isin))
         .map(|h| isin::Share {
             isin: &h.isin,
             name: &h.name,
@@ -352,7 +475,11 @@ async fn look(
         left_out: Vec::new(),
     };
     for held in read.held {
-        let symbol = symbols.get(&held.isin).cloned();
+        let symbol = symbols
+            .get(&held.isin)
+            .filter(|_| !held.isin.is_empty())
+            .cloned()
+            .or_else(|| qualified(&held).map(|s| Ok(s.to_string())));
         match (held.average_price, symbol) {
             (Some(average_price), Some(Ok(symbol))) => new.holdings.push(Holding {
                 isin: held.isin,
@@ -467,7 +594,7 @@ fn preview_csv(new: &Snapshot) -> String {
 }
 
 /// Whether to save: `--yes`, or a yes on the terminal. Anything else means no.
-fn agreed(format: OutputFormat, yes: bool, question: &str) -> Result<bool> {
+pub(super) fn agreed(format: OutputFormat, yes: bool, question: &str) -> Result<bool> {
     let ask = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if yes || format != OutputFormat::Human || !ask {
         return Ok(yes);
@@ -489,6 +616,24 @@ fn outcome(changed: bool, saved: bool, path: &Path) -> String {
     }
 }
 
+/// Refuse to save an ISIN under another symbol than the one that is known for it now: a share can have been
+/// renamed since the preview.
+fn check_symbols<'a>(
+    folder: &Path,
+    shares: impl Iterator<Item = (&'a String, &'a String)>,
+) -> Result<()> {
+    let known: BTreeMap<String, String> = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    for (isin, symbol) in shares.filter(|(isin, _)| !isin.is_empty()) {
+        if let Some(now) = known.get(isin).filter(|now| *now != symbol) {
+            bail_invalid!(
+                "{symbol} was renamed to {now} while this import was waiting, so nothing was saved; run the \
+                 command again"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Save what the user agreed to, unless another import saved something since the preview.
 fn save(folder: &Path, found: &Found) -> Result<()> {
     let broker = found.new.broker;
@@ -499,6 +644,18 @@ fn save(folder: &Path, found: &Found) -> Result<()> {
                  run the command again",
                 broker.name()
             );
+        }
+        let shares = found.new.holdings.iter();
+        check_symbols(folder, shares.map(|h| (&h.isin, &h.symbol)))?;
+        let pairs: Vec<(&str, String)> = found
+            .new
+            .holdings
+            .iter()
+            .filter(|h| !h.isin.is_empty())
+            .map(|h| (h.isin.as_str(), h.symbol.clone()))
+            .collect();
+        if !pairs.is_empty() {
+            isin::add(&folder.join(SYMBOLS), &[], pairs)?;
         }
         write_json(&snapshot_path(folder, broker), &found.new)
     })
@@ -520,8 +677,10 @@ pub(super) async fn run(
         HoldingsCommand::Trades { file, broker, yes } => {
             return trades::run(file, *broker, *yes, format).await;
         }
-        HoldingsCommand::Returns { to } => {
-            return super::returns::run(&folder()?, to.as_deref(), format).await;
+        HoldingsCommand::Returns { from, to } => {
+            let charges = super::returns::named_price_list(cfg.charges);
+            let (from, to) = (from.as_deref(), to.as_deref());
+            return super::returns::run(&folder()?, from, to, charges, format).await;
         }
     };
     let folder = folder()?;

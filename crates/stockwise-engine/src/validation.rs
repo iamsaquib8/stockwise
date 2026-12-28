@@ -1,6 +1,7 @@
 //! Walk-forward validation, Combinatorially Purged Cross-Validation (CPCV / PBO),
 //! and deterministic bootstrap Monte Carlo stress testing.
 
+use crate::calendar::bars_per_year;
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::replay::{
@@ -409,7 +410,7 @@ fn sharpe_over(r: &[f64], ranges: &[Range<usize>]) -> f64 {
     let mean = values().sum::<f64>() / n as f64;
     let var = values().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
     if var.is_finite() && var > 0.0 {
-        mean / var.sqrt() * 252.0_f64.sqrt()
+        mean / var.sqrt() * TRADING_DAYS_PER_YEAR.sqrt()
     } else {
         0.0
     }
@@ -537,7 +538,13 @@ pub struct CpcvReport {
     pub embargo: usize,
     /// Probability of backtest overfitting across all splits.
     pub pbo: PboResult,
+    /// What was tested in another way than the strategy itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
+
+/// A set that stopped early would stand still in all later periods, which says nothing about its numbers.
+const WITHOUT_LIMIT: &str = "the parameter sets were tested without max_drawdown_pct, because one that stops early trades in no later period";
 
 /// Replay every parameter set around `spec` over `events` and cross-validate picking the best one. The
 /// `earlier` events only get the indicators ready, as for the run itself; what they are too few for is
@@ -562,9 +569,14 @@ pub fn run_cpcv_all(
     events: &[MarketEvent],
     cfg: &ReplayConfig,
 ) -> Result<CpcvReport, EngineError> {
+    let limited = strategies.iter().any(|s| s.max_drawdown_pct.is_some());
     let specs: Vec<TomlStrategySpec> = strategies
         .iter()
-        .flat_map(TomlStrategySpec::parameter_neighbourhood)
+        .map(|strategy| TomlStrategySpec {
+            max_drawdown_pct: None,
+            ..strategy.clone()
+        })
+        .flat_map(|strategy| strategy.parameter_neighbourhood())
         .collect();
     let warmup = specs
         .iter()
@@ -573,6 +585,7 @@ pub fn run_cpcv_all(
         .unwrap_or(0)
         .saturating_sub(period_count(earlier));
 
+    let yearly = bars_per_year(events).sqrt();
     let mut trials = Vec::with_capacity(specs.len());
     let mut moments = Vec::with_capacity(specs.len());
     let mut returns = Vec::with_capacity(specs.len());
@@ -585,7 +598,7 @@ pub fn run_cpcv_all(
             variant.build_warm(earlier, cfg.initial_cash)?.as_mut(),
             earlier,
             events,
-            cfg,
+            &variant.config(cfg)?,
         )?;
         let all = result.period_returns();
         let needed = warmup + CPCV_GROUPS * MIN_CPCV_GROUP_PERIODS;
@@ -604,7 +617,7 @@ pub fn run_cpcv_all(
         trials.push(CpcvTrial {
             params,
             total_return_pct: result.total_return_pct,
-            sharpe: m.as_ref().map_or(0.0, |m| m.sharpe) * TRADING_DAYS_PER_YEAR.sqrt(),
+            sharpe: m.as_ref().map_or(0.0, |m| m.sharpe) * yearly,
             fills: result.fills.len(),
         });
         moments.push(m);
@@ -635,12 +648,19 @@ pub fn run_cpcv_all(
     let periods = returns[0].len();
     // 1% of the sample either side of each test group.
     let gap = periods.div_ceil(100);
-    let pbo = cpcv_pbo_purged(&returns, CPCV_GROUPS, gap, gap).ok_or_else(|| {
+    let mut pbo = cpcv_pbo_purged(&returns, CPCV_GROUPS, gap, gap).ok_or_else(|| {
         EngineError::InvalidParameter {
             name: "cpcv",
             detail: "return series could not be cross-validated".into(),
         }
     })?;
+
+    // They are worked out as if each period were a day.
+    let factor = yearly / TRADING_DAYS_PER_YEAR.sqrt();
+    if factor != 1.0 {
+        pbo.oos_sharpes.iter_mut().for_each(|s| *s *= factor);
+        pbo.median_oos_sharpe *= factor;
+    }
 
     let best = best_of_moments(&moments, periods);
     Ok(CpcvReport {
@@ -651,6 +671,7 @@ pub fn run_cpcv_all(
         embargo: gap,
         pbo,
         trials,
+        note: limited.then(|| WITHOUT_LIMIT.into()),
     })
 }
 
@@ -1260,5 +1281,25 @@ mod tests {
         assert_ne!(a.return_p50_pct, c.return_p50_pct);
         assert_eq!(monte_carlo_bootstrap(&[], 10, 1), None);
         assert_eq!(monte_carlo_bootstrap(&returns, 0, 1), None);
+    }
+
+    /// A set that stopped early would stand still in all later periods, which says nothing about its numbers.
+    #[test]
+    fn cpcv_compares_the_settings_without_a_limit_on_losses() {
+        let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(20))).unwrap();
+        let limited = TomlStrategySpec {
+            max_drawdown_pct: Some("0.5".into()),
+            ..spec.clone()
+        };
+        let events = wavy_events(&["AAPL"], 400);
+        let [free, stopped] =
+            [&spec, &limited].map(|s| run_cpcv(s, &[], &events, &cpcv_cfg()).unwrap());
+        assert_eq!(free.note, None);
+        assert!(stopped.note.unwrap().contains("max_drawdown_pct"));
+        assert_eq!(
+            serde_json::to_value(&free.trials).unwrap(),
+            serde_json::to_value(&stopped.trials).unwrap()
+        );
+        assert_eq!(free.pbo.pbo, stopped.pbo.pbo);
     }
 }

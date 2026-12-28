@@ -1,7 +1,8 @@
-use super::paper_side::{judged, read, strategy_of};
+use super::paper_side::{judged, read};
 use super::watch::{Run, Runs};
 use super::*;
 use crate::cli::config::WorkspaceConfig;
+use crate::cli::pause::Pause;
 use crate::cli::returns::tests::{Feed, day, folder, line, ns};
 use crate::cli::run_days;
 use crate::cli::run_log::{Line, RunLog, Seen, Settings, dir_beside};
@@ -9,7 +10,7 @@ use chrono::Days;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::verdict::Judged;
 use stockwise_engine::{PaperBackplane, resolve_strategy_spec};
 use stockwise_types::{Currency, Fill, InstrumentId, Money, Price, Qty, Side};
@@ -95,6 +96,8 @@ fn runs(runs: Vec<Run>) -> Runs {
 
 fn facts() -> PaperFacts {
     PaperFacts {
+        pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: fills(),
         runs: runs(vec![
             on("sma-cross", &["TCS.NS"], "2025-02-01", NOW, &[]),
@@ -108,9 +111,10 @@ async fn made(tag: &str, trades: &[Value], paper: PaperFacts, of: &str) -> Repor
     let report = build(
         &Feed::default(),
         &holdings,
-        &Ok(paper),
+        &[(None, &Ok(paper))],
         day(of),
         ns(day(NOW)),
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -424,7 +428,15 @@ async fn a_month_is_over_when_its_last_day_has_ended_in_new_york_too() {
     let facts = Ok(facts());
     let mut over = Vec::new();
     for now in [afternoon, afternoon + 6 * 3_600 * 1_000_000_000] {
-        let report = build(&Feed::default(), &holdings, &facts, day("2026-11-01"), now).await;
+        let report = build(
+            &Feed::default(),
+            &holdings,
+            &[(None, &facts)],
+            day("2026-11-01"),
+            now,
+            None,
+        )
+        .await;
         over.push(report.unwrap().over);
     }
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -456,9 +468,16 @@ async fn early_in_a_month_there_is_no_result_of_the_month_before_in_its_place() 
     ));
     let holdings = folder("first", &real());
     let now = ns(day("2026-12-01"));
-    let report = build(&feed, &holdings, &Ok(paper), day("2026-12-01"), now)
-        .await
-        .unwrap();
+    let report = build(
+        &feed,
+        &holdings,
+        &[(None, &Ok(paper))],
+        day("2026-12-01"),
+        now,
+        None,
+    )
+    .await
+    .unwrap();
     std::fs::remove_dir_all(&holdings).unwrap();
     for title in ["Your shares", "sma-cross"] {
         let row = &part(&report, title).rows[0];
@@ -475,6 +494,8 @@ async fn early_in_a_month_there_is_no_result_of_the_month_before_in_its_place() 
 #[tokio::test]
 async fn a_share_that_is_gone_does_not_stop_the_page() {
     let paper = PaperFacts {
+        pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: vec![fill(
             "lost-1",
             "GONE.NS",
@@ -503,9 +524,10 @@ async fn with_nothing_to_report_it_says_how_to_begin() {
     let report = build(
         &Feed::default(),
         &nothing,
-        &facts,
+        &[(None, &facts)],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     let shown = text::text(&report.unwrap());
@@ -523,9 +545,10 @@ async fn with_nothing_to_report_it_says_how_to_begin() {
     let report = build(
         &Feed::default(),
         &nothing,
-        &broken,
+        &[(None, &broken)],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     assert!(text::text(&report.unwrap()).contains("the account is damaged"));
@@ -534,6 +557,8 @@ async fn with_nothing_to_report_it_says_how_to_begin() {
 #[tokio::test]
 async fn a_strategy_that_waits_for_its_first_trade_is_there() {
     let paper = PaperFacts {
+        pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: Vec::new(),
         runs: runs(vec![on("patient", &["TCS.NS"], "2026-11-20", NOW, &[])]),
     };
@@ -556,7 +581,7 @@ async fn the_page_is_private_and_loads_nothing() {
     let _ = std::fs::remove_dir_all(&folder);
     let path = folder.join("2026-11.html");
     assert_eq!(
-        save(&report, &folder).unwrap(),
+        save(&report, &folder, None).unwrap(),
         Saved::Written(path.clone())
     );
     let page = std::fs::read_to_string(&path).unwrap();
@@ -567,7 +592,7 @@ async fn the_page_is_private_and_loads_nothing() {
         assert_eq!((mode(&path), mode(&folder)), (0o600, 0o700));
     }
     // The same month again replaces the page and leaves nothing beside it.
-    save(&report, &folder).unwrap();
+    save(&report, &folder, None).unwrap();
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     std::fs::remove_dir_all(&folder).unwrap();
 
@@ -595,19 +620,22 @@ async fn a_failed_download_does_not_replace_a_good_page() {
     // Without a page yet, a worse one is better than none, and the next one replaces it.
     report.outage = true;
     assert_eq!(
-        save(&report, &folder).unwrap(),
+        save(&report, &folder, None).unwrap(),
         Saved::Written(path.clone())
     );
     assert_eq!(
-        save(&report, &folder).unwrap(),
+        save(&report, &folder, None).unwrap(),
         Saved::Written(path.clone())
     );
     report.outage = false;
-    save(&report, &folder).unwrap();
+    save(&report, &folder, None).unwrap();
     let good = std::fs::read_to_string(&path).unwrap();
     report.outage = true;
     report.parts.truncate(1);
-    assert_eq!(save(&report, &folder).unwrap(), Saved::Kept(path.clone()));
+    assert_eq!(
+        save(&report, &folder, None).unwrap(),
+        Saved::Kept(path.clone())
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -621,11 +649,26 @@ async fn an_outage_is_known_to_the_report() {
     };
     let facts = Ok(PaperFacts::default());
     let now = ns(day(NOW));
-    let report = build(&feed, &holdings, &facts, day("2026-11-01"), now)
-        .await
-        .unwrap();
+    let report = build(
+        &feed,
+        &holdings,
+        &[(None, &facts)],
+        day("2026-11-01"),
+        now,
+        None,
+    )
+    .await
+    .unwrap();
     let locked = Err(anyhow::anyhow!("locked"));
-    let second = build(&Feed::default(), &holdings, &locked, day("2026-11-01"), now).await;
+    let second = build(
+        &Feed::default(),
+        &holdings,
+        &[(None, &locked)],
+        day("2026-11-01"),
+        now,
+        None,
+    )
+    .await;
     std::fs::remove_dir_all(&holdings).unwrap();
     assert!(report.outage && second.unwrap().outage);
 }
@@ -638,6 +681,8 @@ async fn half(tag: &str, slow: &'static str) -> Report {
         ..Feed::default()
     };
     let paper = PaperFacts {
+        pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: vec![fill(
             "rsi-1",
             "INFY.NS",
@@ -651,9 +696,10 @@ async fn half(tag: &str, slow: &'static str) -> Report {
     let report = build(
         &feed,
         &holdings,
-        &Ok(paper),
+        &[(None, &Ok(paper))],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -694,7 +740,15 @@ async fn without_any_prices_there_is_an_error_and_no_page() {
     let holdings = folder("all-down", &real());
     let nothing = holdings.join("none");
     for from in [&holdings, &nothing] {
-        let report = build(&feed, from, &Ok(facts()), day("2026-11-01"), now).await;
+        let report = build(
+            &feed,
+            from,
+            &[(None, &Ok(facts()))],
+            day("2026-11-01"),
+            now,
+            None,
+        )
+        .await;
         let err = format!("{:#}", report.err().unwrap());
         assert!(err.contains("no connection"), "{err}");
     }
@@ -719,6 +773,8 @@ async fn a_split_does_not_look_like_a_sale_of_somebody_elses_shares() {
     );
     by_hand.client_order_id = "cli-1700000000000000001".into();
     let paper = PaperFacts {
+        pauses: BTreeMap::new(),
+        pauses_unknown: None,
         fills: vec![
             by_hand,
             fill(
@@ -743,9 +799,10 @@ async fn a_split_does_not_look_like_a_sale_of_somebody_elses_shares() {
     let report = build(
         &feed,
         &holdings,
-        &Ok(paper),
+        &[(None, &Ok(paper))],
         day("2026-11-01"),
         ns(day(NOW)),
+        None,
     )
     .await;
     std::fs::remove_dir_all(&holdings).unwrap();
@@ -843,4 +900,205 @@ async fn the_account_and_the_notes_of_run_are_only_read() {
     assert!(lost.runs.runs.is_empty());
     // While `run --once` is at work the report still reads its file, and it leaves no lock behind.
     assert_eq!(locks, locks_after);
+}
+
+#[tokio::test]
+async fn a_weekly_run_is_on_for_the_days_of_its_weeks() {
+    // Without a bar of the next week that one counts too, and with a bar that came too late it does not.
+    for (missed, last) in [(false, "2026-11-13"), (true, "2026-11-08")] {
+        weekly_days_on(missed, last);
+    }
+}
+
+fn weekly_days_on(missed: bool, last: &str) {
+    let folder = std::env::temp_dir().join(format!("sw-month-weeks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let account = folder.join("paper.db");
+    drop(PaperBackplane::open(&account).unwrap());
+    let id: InstrumentId = "TCS.NS".parse().unwrap();
+    let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(1))).unwrap();
+    let spec = spec.with_symbols(std::slice::from_ref(&id));
+    let risk = WorkspaceConfig::default().risk;
+    let began = ns(day("2026-10-30"));
+    let kept = Settings::of(began, "sma-cross", None, None, &spec, "1w", risk);
+    let log = RunLog::start(&dir_beside(&account), kept).unwrap();
+    log.add(&Line::Bar(Seen {
+        symbol: id.to_string(),
+        open_ns: ns(day("2026-11-02")),
+        close_ns: ns(day("2026-11-06")) + 1,
+        traded: true,
+        orders: Vec::new(),
+    }));
+    if missed {
+        log.add(&Line::Bar(Seen {
+            symbol: id.to_string(),
+            open_ns: ns(day("2026-11-09")),
+            close_ns: ns(day("2026-11-13")) + 1,
+            traded: false,
+            orders: Vec::new(),
+        }));
+    }
+    // It ends now, long after. No later week counts.
+    drop(log);
+    let facts = read(&account).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let on = &facts.runs.runs[0].on[&id];
+    let (first, last) = (day("2026-11-02"), day(last));
+    let want: BTreeSet<_> = first.iter_days().take_while(|d| *d <= last).collect();
+    assert_eq!(*on, want);
+}
+
+#[tokio::test]
+async fn a_pause_is_named_beside_the_numbers() {
+    let pause = |from: &str, to: Option<&str>| Pause {
+        from_ns: ns(day(from)),
+        to_ns: to.map(|to| ns(day(to))),
+        ended: Vec::new(),
+        limit: None,
+    };
+    let mut paper = facts();
+    paper
+        .runs
+        .runs
+        .push(on("idle", &["AAPL"], "2025-02-01", NOW, &[]));
+    let begun = vec![
+        pause("2026-10-05", Some("2026-10-07")),
+        pause("2026-11-10", None),
+    ];
+    for name in ["sma-cross", "idle"] {
+        paper.pauses.insert(name.into(), begun.clone());
+    }
+    // It began after the month.
+    paper
+        .pauses
+        .insert("rsi".into(), vec![pause("2026-12-02", None)]);
+    let holdings = folder("paused", &real());
+    let now = ns(day(NOW));
+    let report = build(
+        &Feed::default(),
+        &holdings,
+        &[(None, &Ok(paper))],
+        day("2026-11-01"),
+        now,
+        None,
+    )
+    .await;
+    std::fs::remove_dir_all(&holdings).unwrap();
+    let report = report.unwrap();
+    let idle = part(&report, "idle").empty.clone().unwrap();
+    for text in [part(&report, "sma-cross").unsure.join(" "), idle] {
+        assert!(
+            text.contains("It was paused from 5 October 2026 to 7 October 2026"),
+            "{text}"
+        );
+        assert!(
+            text.contains("It is paused since 10 November 2026"),
+            "{text}"
+        );
+    }
+    let other = part(&report, "rsi (INR)").unsure.join(" ");
+    assert!(!other.contains("paused"), "{other}");
+}
+
+#[tokio::test]
+async fn a_list_of_pauses_that_cannot_be_read_is_a_note_and_no_error() {
+    let mut paper = facts();
+    paper.pauses_unknown = Some("cannot read paused.json".into());
+    let holdings = folder("paused-unread", &real());
+    let now = ns(day(NOW));
+    let report = build(
+        &Feed::default(),
+        &holdings,
+        &[(None, &Ok(paper))],
+        day("2026-11-01"),
+        now,
+        None,
+    )
+    .await;
+    std::fs::remove_dir_all(&holdings).unwrap();
+    let report = report.unwrap();
+    let text = part(&report, "sma-cross").unsure.join(" ");
+    assert!(
+        text.contains("not known whether it was paused: cannot read paused.json."),
+        "{text}"
+    );
+}
+
+/// In two accounts nobody else trades the share, so both strategies count, each with its own money.
+#[tokio::test]
+async fn one_share_in_two_accounts_counts_in_both() {
+    let trade = |id: &str, qty| fill(id, "INFY.NS", "2025-02-03", Side::Buy, qty, dec!(200));
+    let one = |name: &str, fills| PaperFacts {
+        fills,
+        runs: runs(vec![on(name, &["INFY.NS"], "2025-02-01", NOW, &[])]),
+        ..PaperFacts::default()
+    };
+    let usual = Account {
+        name: None,
+        path: "paper.db".into(),
+    };
+    let trend = Account {
+        name: Some("trend".into()),
+        path: "accounts/trend/paper.db".into(),
+    };
+    let nothing = std::env::temp_dir().join("stockwise-monthly-no-holdings");
+    let show = async |papers: &[Paper<'_>]| {
+        let now = ns(day(NOW));
+        build(
+            &Feed::default(),
+            &nothing,
+            papers,
+            day("2026-11-01"),
+            now,
+            None,
+        )
+        .await
+        .unwrap()
+    };
+    let (own, other) = (
+        Ok(one("rsi", vec![trade("rsi-1", dec!(2))])),
+        Ok(one("rsi", vec![trade("rsi-1", dec!(3))])),
+    );
+    let report = show(&[(Some(&usual), &own), (Some(&trend), &other)]).await;
+    let titles: Vec<_> = report.parts.iter().map(|p| p.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["Your shares", "rsi, usual account", "rsi, account trend"]
+    );
+    let (first, second) = (&report.parts[1].json, &report.parts[2].json);
+    assert_eq!(
+        (&first["account"], &second["account"]),
+        (&json!("usual"), &json!("trend"))
+    );
+    assert_eq!(first["set_aside"], "401.00");
+    assert_eq!(second["set_aside"], "601.00");
+    assert_eq!(first["left_out"], json!([]));
+    assert_eq!(second["left_out"], json!([]));
+    let shown = text::text(&report);
+    assert!(shown.contains("never added together"), "{shown}");
+
+    // Alone, each is what it was without accounts.
+    let alone = show(&[(None, &other)]).await;
+    assert_eq!(alone.parts[1].title, "rsi");
+    assert_eq!(alone.parts[1].json["account"], Value::Null);
+    assert_eq!(alone.parts[1].json["profit"], second["profit"]);
+    assert!(!text::text(&alone).contains("account trend"));
+
+    // An account without a strategy is not worth a part, and one that cannot be read is named.
+    let empty = Ok(PaperFacts::default());
+    let report = show(&[(Some(&usual), &empty), (Some(&trend), &other)]).await;
+    assert_eq!(report.parts.len(), 2);
+    let report = show(&[(Some(&usual), &empty), (Some(&trend), &empty)]).await;
+    assert!(
+        report.parts[1]
+            .empty
+            .as_ref()
+            .unwrap()
+            .contains("No strategy had begun")
+    );
+    let broken = Err(anyhow::anyhow!("it is damaged"));
+    let report = show(&[(Some(&usual), &own), (Some(&trend), &broken)]).await;
+    assert_eq!(report.parts[2].title, "Paper strategies, account trend");
+    assert!(report.outage);
 }

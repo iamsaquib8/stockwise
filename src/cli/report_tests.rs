@@ -3,11 +3,13 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_engine::benchmark::assess;
 use stockwise_engine::{
-    CostModel, CutOrder, DividendSet, FillModel, FillTiming, resolve_strategy_spec, run_cpcv,
-    run_replay, run_replay_after, split_warmup,
+    CostModel, CutOrder, DividendSet, FillModel, FillTiming, breakdown, resolve_strategy_spec,
+    run_cpcv, run_replay, run_replay_after, split_warmup,
 };
-use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits, Side};
-use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed};
+use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits, Side, Tick};
+use stockwise_vault::SegmentKind;
+use stockwise_venues::frames::Known;
+use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, VenueError, YahooFeed};
 
 const DAY: i64 = 86_400_000_000_000;
 
@@ -68,18 +70,24 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
     let result = run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
     let assessment = assess(&result, &events, &config, Ok(index), 20, 0, Vec::new()).unwrap();
+    let id: InstrumentId = symbol.parse().unwrap();
+    let breakdown = breakdown(&result, &[id], &events).unwrap();
     let output = BacktestOutput {
         symbol: symbol.into(),
         symbols_file: None,
         source: "yahoo".into(),
-        last_bar: last_bar(SegmentKind::Bars1d, &events),
+        last_bar: last_bar(TimeFrame::D1, &events),
         missing_days: Vec::new(),
         bars: events.len(),
         unofficial_closes: Vec::new(),
+        instead: Vec::new(),
         cpcv: run_cpcv(&spec, &[], &events, &config).ok(),
+        tested_before: None,
+        loss_limit: None,
         result,
         walk_forward: None,
         monte_carlo: None,
+        breakdown,
         assessment,
     };
     let args = BacktestArgs {
@@ -92,6 +100,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         fill_model: FillModel::Fixed,
         dividends: true,
         size: None,
+        cash: None,
         query: BarQuery {
             symbols: Vec::new(),
             file: None,
@@ -105,7 +114,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         force: false,
     };
     let ids = vec![symbol.parse().unwrap()];
-    let run = Run::new(&args, ids, spec, config, SegmentKind::Bars1d, &events);
+    let run = Run::new(&args, ids, spec, config, TimeFrame::D1, &events);
     (output, run)
 }
 
@@ -299,6 +308,7 @@ fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
     run.args.fill_timing = FillTiming::NextOpen;
     run.args.fill_model = FillModel::SquareRoot {
         max_volume_pct: dec!(2.5),
+        price_limits: true,
     };
     output.result.fill_model = run.args.fill_model;
     let volume = &mut output.result.volume;
@@ -306,11 +316,30 @@ fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
     volume.held_up = 1;
     volume.unknown = ["^NSEI".parse().unwrap()].into();
     volume.estimated = 3;
+    let locked = |id: &str, symbol: &str, side, days| LockedOrder {
+        client_order_id: id.into(),
+        venue_order_id: id.into(),
+        instrument: symbol.parse().unwrap(),
+        side,
+        since_ns: DateTime::parse_from_rfc3339("2026-03-11T03:45:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap(),
+        days,
+    };
+    volume.locked = vec![
+        locked("c", "TINY.NS", Side::Buy, 1),
+        locked("d", "SMALL.NS", Side::Sell, 3),
+    ];
+    volume.unsure_limits = 2;
     let model =
         "square-root: 0.05% and more for larger orders, which get at most 2.5% of a bar's volume";
     let notes = [
         "2 order(s) wanted more than 2.5% of a bar's volume. 50% of their value was cancelled or is still open.",
         "1 order(s) had to wait because nothing traded on a bar.",
+        "2 order(s) met a day on which the share was locked at its price limit, so nobody took the other side: \
+         buy of TINY.NS on 2026-03-11 (upper limit), sale of SMALL.NS on 2026-03-11 (lower limit, 3 days).",
+        "2 fill(s) were on a day on which the Indian share had one price only",
         "3 fill(s) were on bars without a volume, so the usual volume was taken.",
         "The volume of ^NSEI is not known, so orders filled whole at the fixed slippage.",
     ];
@@ -327,6 +356,12 @@ fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
         assert!(html.contains(words), "{words}");
     }
     assert!(run.command().contains(" --max-volume 2.5%"));
+    assert!(!run.command().contains("price-limits"));
+    run.args.fill_model = run.args.fill_model.with_price_limits(false);
+    assert!(
+        run.command()
+            .contains(" --max-volume 2.5% --price-limits off")
+    );
 
     let json = serde_json::to_value(&output).unwrap();
     assert_eq!(json["result"]["fill_model"]["name"], "square-root");
@@ -346,6 +381,9 @@ fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
     assert!(run.command().contains(" --slippage fixed"));
     run.args.fill_model = FillModel::default();
     assert!(!run.command().contains("slippage") && !run.command().contains("volume"));
+    assert!(!run.command().contains("--cash"));
+    run.config.initial_cash.amount = dec!(500000);
+    assert!(run.command().contains(" --cash 500000"));
 }
 
 #[test]
@@ -535,8 +573,13 @@ fn every_format_says_the_source_and_the_last_bar() {
     assert_eq!(json["last_bar"], "2024-10-26");
     let csv = csv(&output);
     let mut rows = csv.lines();
-    assert!(rows.next().unwrap().ends_with(",source,last_bar"));
-    assert!(rows.next().unwrap().ends_with(",yahoo,2024-10-26"), "{csv}");
+    assert!(rows.next().unwrap().ends_with(
+        ",settings_tested_before,all_tries_dsr,max_drawdown_limit_pct,limit_reached_on,return_without_limit_pct"
+    ));
+    assert!(
+        rows.next().unwrap().ends_with(",yahoo,2024-10-26,,,,,"),
+        "{csv}"
+    );
 }
 
 #[test]
@@ -547,11 +590,8 @@ fn a_minute_bar_is_named_with_its_time() {
         .map(MarketEvent::Bar)
         .collect();
     events.reverse();
-    assert_eq!(
-        last_bar(SegmentKind::Bars1m, &events),
-        "2024-01-02T14:30:00Z"
-    );
-    assert_eq!(last_bar(SegmentKind::Bars1d, &events), "2024-01-02");
+    assert_eq!(last_bar(TimeFrame::M1, &events), "2024-01-02T14:30:00Z");
+    assert_eq!(last_bar(TimeFrame::D1, &events), "2024-01-02");
 }
 
 #[test]
@@ -562,16 +602,30 @@ fn each_source_of_a_basket_is_named_once() {
         .1
         .args
         .query;
-    assert_eq!(source_name(&query, &ids(&["AAPL", "NVDA"])), "yahoo");
+    assert_eq!(source_name(&query, &ids(&["AAPL", "NVDA"]), &[]), "yahoo");
     assert_eq!(
-        source_name(&query, &ids(&["BTC-USD", "BINANCE:ETHUSDT", "ETH-USD"])),
+        source_name(
+            &query,
+            &ids(&["BTC-USD", "BINANCE:ETHUSDT", "ETH-USD"]),
+            &[]
+        ),
         "coinbase,binance"
     );
     query.source = Some(crate::cli::bhavcopy::Source::Nse);
-    assert_eq!(source_name(&query, &ids(&["INFY.NS"])), "nse");
+    assert_eq!(source_name(&query, &ids(&["INFY.NS"]), &[]), "nse");
     query.source = None;
+    let instead = [Instead {
+        symbol: "AUTO:NVDA".into(),
+        source: "massive".into(),
+        instead_of: "yahoo".into(),
+        reason: String::new(),
+        last_day: String::new(),
+        starts: None,
+    }];
+    let both = ids(&["AAPL", "NVDA"]);
+    assert_eq!(source_name(&query, &both, &instead), "yahoo,massive");
     query.own = true;
-    assert_eq!(source_name(&query, &ids(&["AAPL"])), "own");
+    assert_eq!(source_name(&query, &ids(&["AAPL"]), &[]), "own");
 }
 
 #[test]
@@ -614,10 +668,13 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         vault_dir: dir.join("vault"),
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
+        starting_cash: Default::default(),
         charges: stockwise_engine::PriceList::default(),
         risk_limits: limits,
         risk_source: None,
+        test_log: None,
         allow_short: false,
+        max_drawdown_pct: None,
         router: None,
     });
     let args = serde_json::json!({ "strategy": "breakout", "symbol": "AAPL", "dividends": "off" });
@@ -672,7 +729,7 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
     let folder = std::env::temp_dir().join(format!("sw-kept-{}", std::process::id()));
     let path = folder.join("last-backtest.json");
-    save(&path, &output, &run, 5);
+    save(&path, &output, true, &run, 5);
     let kept = read(&path).unwrap();
     assert_eq!(kept.symbols, ["AAPL"]);
     assert_eq!(kept.tested_at, 5);
@@ -694,6 +751,14 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
         assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
     assert_eq!(kept.note, None);
+
+    // One with prices of Massive neither replaces it nor makes a file.
+    save(&path, &output, false, &run, 6);
+    assert_eq!(read(&path).unwrap().tested_at, 5);
+    let fresh = folder.join("fresh.json");
+    save(&fresh, &output, false, &run, 6);
+    assert!(!fresh.exists());
+
     let missing = |symbol: &str| MissingDays {
         symbol: symbol.into(),
         days: vec!["2026-12-14".into()],
@@ -705,7 +770,7 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
         "AUTO:INFY.NS: too small for one share".into(),
     ];
     warned.assessment.no_trades_reason = Some("AUTO:TCS.NS: nothing bought".into());
-    save(&path, &warned, &run, 5);
+    save(&path, &warned, true, &run, 5);
     let kept = read(&path).unwrap();
     assert_eq!(kept.no_trades.as_deref(), Some("TCS.NS: nothing bought"));
     let note = kept.note.unwrap();
@@ -721,7 +786,473 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     // A folder in the way: the backtest goes on, and nothing half-written is left.
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    save(&path, &output, &run, 6);
+    save(&path, &output, true, &run, 6);
     assert_eq!(read(&path), None);
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_test_with_prices_of_massive_is_listed_without_results() {
+    let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let folder = std::env::temp_dir().join(format!("sw-listed-{}", std::process::id()));
+    let log = stockwise_engine::TestLog::beside(&folder.join("paper.db"));
+    let (specs, outputs) = ([run.spec.clone()], [output]);
+    for (now, kept) in [(1, true), (2, false)] {
+        let before =
+            crate::cli::tested::note(&log, &specs, &outputs, &[kept], &run, (0, 16.0), now);
+        assert!(before.is_some());
+    }
+    let saved = log.read().unwrap().entries;
+    let has: Vec<_> = saved.iter().map(|e| e.results.is_some()).collect();
+    assert_eq!(has, [true, false]);
+    assert_eq!(saved[0].settings_hash, saved[1].settings_hash);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The page says what was tested, also when the settings had a stricter limit than the file.
+#[test]
+fn the_text_of_the_strategy_has_the_limit_that_was_used() {
+    let (_, mut run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let path = std::env::temp_dir().join(format!("sw-limit-{}.toml", std::process::id()));
+    run.args.strategy = path.display().to_string();
+    let rules = "# mine\nname = 'x'\nkind = 'rules'\norder_qty = '1'\nentry = ['close > 1']\nexit = ['close < 1']\n";
+    for (own, settings, same) in [
+        ("", None, true),
+        ("", Some("5"), false),
+        ("15", Some("5"), false),
+        ("15", None, true),
+    ] {
+        let line = if own.is_empty() {
+            String::new()
+        } else {
+            format!("max_drawdown_pct = '{own}'\n")
+        };
+        let text = format!("{rules}{line}");
+        std::fs::write(&path, &text).unwrap();
+        let file: TomlStrategySpec = toml::from_str(&text).unwrap();
+        let limit = settings.map(|pct| pct.parse().unwrap());
+        run.spec = file
+            .with_max_drawdown(limit)
+            .unwrap()
+            .with_symbols(&run.ids);
+        let said = run.strategy_text();
+        assert_eq!(said == text, same, "{said}");
+        assert!(said.contains("# mine"), "{said}");
+        let back: TomlStrategySpec = toml::from_str(&said).unwrap();
+        assert_eq!(back.max_drawdown_pct, run.spec.max_drawdown_pct, "{said}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Weeks around the new year, the last one before a Friday without trading.
+#[test]
+fn a_weekly_report_can_be_repeated_and_counts_a_week_in_the_year_it_closed() {
+    let (output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let at = |time: &str| {
+        let time = DateTime::parse_from_rfc3339(time).unwrap();
+        time.timestamp_nanos_opt().unwrap()
+    };
+    let weeks = [
+        ("2025-12-22T14:30:00Z", "2025-12-26T21:00:00Z"),
+        ("2025-12-29T14:30:00Z", "2026-01-02T21:00:00Z"),
+        ("2026-03-30T13:30:00Z", "2026-04-02T20:00:00Z"),
+    ];
+    let weeks = weeks.map(|(open, close)| (at(close) - 1, at(open)));
+    let years = |run: &Run| weeks.map(|(close, _)| run.year(close));
+    run.opens = weeks.into();
+    run.frame = TimeFrame::D1;
+    assert_eq!(years(&run), [2025, 2025, 2026]);
+    assert!(run.command().contains("--from 2025-12-22 --to 2026-03-30 "));
+    run.frame = TimeFrame::W1;
+    assert_eq!(years(&run), [2025, 2026, 2026]);
+    // Good Friday is asked for too, or the last week would not be over. The report names the last trading day.
+    let command = run.command();
+    assert!(
+        command.contains("--from 2025-12-22 --to 2026-04-03 "),
+        "{command}"
+    );
+    assert_eq!(run.period().1, "2026-04-02");
+    drop(output);
+}
+
+/// Without `--from`, the first bars get the averages ready, and the test can begin at any hour.
+#[test]
+fn the_command_names_a_first_day_only_when_the_test_began_with_it() {
+    let (_, mut run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let mut command = |frame, first: &str, from: Option<&str>| {
+        let open = DateTime::parse_from_rfc3339(first).unwrap();
+        let open = open.timestamp_nanos_opt().unwrap();
+        run.opens = [(open + 59 * 60_000_000_000, open)].into();
+        (run.frame, run.args.query.from) = (frame, from.map(Into::into));
+        run.command()
+    };
+    let (noon, open) = ("2026-06-02T16:30:00Z", "2026-06-02T13:30:00Z");
+    for frame in [TimeFrame::M1, TimeFrame::H1] {
+        let said = command(frame, noon, None);
+        assert!(said.contains("--symbols AAPL --to 2026-06-02 "), "{said}");
+        for (first, from) in [(open, None), (noon, Some("2026-06-02"))] {
+            let said = command(frame, first, from);
+            assert!(
+                said.contains("--from 2026-06-02 --to 2026-06-02 "),
+                "{said}"
+            );
+        }
+    }
+    let said = command(TimeFrame::D1, noon, None);
+    assert!(said.contains("--from 2026-06-02 "), "{said}");
+}
+
+/// Has the days of every symbol that are given to it.
+struct Days(Vec<i64>);
+
+#[async_trait::async_trait]
+impl MarketFeed for Days {
+    fn id(&self) -> &str {
+        "made-up"
+    }
+
+    async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        Err(VenueError::Disconnected(format!("no quote of {id}")))
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        unreachable!("the index is asked for by its days")
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        id: &InstrumentId,
+        _: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let days = self
+            .0
+            .iter()
+            .filter(|open| (from_ns..=to_ns).contains(*open));
+        Ok(days.map(|open| daily(id, *open)).collect())
+    }
+}
+
+fn daily(id: &InstrumentId, open_ts_ns: i64) -> Bar {
+    let price = Price::try_new(dec!(100)).unwrap();
+    Bar {
+        instrument: id.clone(),
+        open_ts_ns,
+        close_ts_ns: open_ts_ns + 13 * DAY / 48 - 1,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: dec!(1),
+    }
+}
+
+/// The last week of the test ends on a Thursday, because Friday was a holiday.
+#[tokio::test]
+async fn the_index_has_the_last_week_also_before_a_holiday() {
+    let first = DateTime::parse_from_rfc3339("2026-03-16T13:30:00Z").unwrap();
+    let first = first.timestamp_nanos_opt().unwrap();
+    let days = (0..18).filter(|n| n % 7 < 5).map(|n| first + n * DAY);
+    let feed = Days(days.collect());
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let own: Vec<Bar> = feed.0.iter().map(|open| daily(&id, *open)).collect();
+    let known = Known::of(TimeFrame::W1, None, None);
+    let weeks = TimeFrame::W1.build(own, known).unwrap();
+    assert_eq!(weeks.len(), 3);
+    let events: Vec<MarketEvent> = weeks.into_iter().map(MarketEvent::Bar).collect();
+    let dir = std::env::temp_dir().join(format!("sw-index-weeks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let vault = Vault::open(&dir).unwrap();
+    let ids = std::slice::from_ref(&id);
+    let index = index_bars(
+        &feed,
+        &vault,
+        ids,
+        TimeFrame::W1,
+        &events,
+        false,
+        &mut Vec::new(),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let index = index.unwrap();
+    let ends = |bars: Vec<&Bar>| bars.iter().map(|b| b.close_ts_ns).collect::<Vec<_>>();
+    let own = events.iter().filter_map(|e| match e {
+        MarketEvent::Bar(bar) => Some(bar),
+        _ => None,
+    });
+    assert_eq!(ends(index.iter().collect()), ends(own.collect()));
+}
+
+/// Two shares in one test: one sold again with a loss and a dividend, one still held.
+fn two_shares() -> (BacktestOutput, Run) {
+    let (mut output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let ids: Vec<InstrumentId> = ["MSFT", "AAPL"].map(|s| s.parse().unwrap()).into();
+    // The second one never falls below 170, so it is still held at the end.
+    let mut all = bars("AAPL", 60, |i| 300 + i % 7);
+    all.extend(bars("MSFT", 60, |i| 200 - i));
+    all.sort_by_key(|bar| bar.close_ts_ns);
+    let events: Vec<MarketEvent> = all.into_iter().map(MarketEvent::Bar).collect();
+    let rules = "name = 'both'\nkind = 'rules'\norder_qty = '10'\nentry = ['close > 0']\nexit = ['close < 170']\n";
+    let spec: TomlStrategySpec = toml::from_str(rules).unwrap();
+    let mut config = run.config.clone();
+    config.dividends.dividends = vec![Dividend {
+        instrument: ids[0].clone(),
+        ex_ns: 1_704_119_400_000_000_000 + 10 * DAY,
+        amount: dec!(2),
+    }];
+    config.cost_model = CostModel::generic_bps();
+    let mut strategy = spec.build().unwrap();
+    output.result = run_replay(strategy.as_mut(), &events, &config).unwrap();
+    output.breakdown = breakdown(&output.result, &ids, &events).unwrap();
+    run.ids = ids;
+    run.config = config;
+    (output, run)
+}
+
+#[test]
+fn the_results_of_the_shares_add_up_to_the_final_value() {
+    let (output, run) = two_shares();
+    let (r, shares) = (&output.result, &output.breakdown.shares);
+    assert!(r.trades > 0 && r.total_dividends > Decimal::ZERO, "{r:?}");
+    let sum: Decimal = shares.iter().map(|s| s.closed + s.open).sum();
+    assert_eq!(sum, r.final_equity - r.initial_cash.amount);
+    assert_eq!(shares.iter().map(|s| s.trades).sum::<usize>(), r.trades);
+    let parts: f64 = shares.iter().map(|s| s.return_pct).sum();
+    assert!((parts - r.total_return_pct).abs() < 1e-9);
+    // As asked for, not the best first.
+    let names: Vec<&str> = shares.iter().map(|s| s.instrument.symbol()).collect();
+    assert_eq!(names, ["MSFT", "AAPL"]);
+    assert_eq!(
+        (shares[0].open_qty, shares[1].open_qty),
+        (dec!(0), dec!(10))
+    );
+    assert!(shares[0].closed < Decimal::ZERO && shares[1].closed.is_zero());
+    let html = report_html::render(&output, &run).unwrap();
+    assert!(html.contains("<h2>Result by share</h2>"));
+    let table = html.split("<h2>Result by share</h2>").nth(1).unwrap();
+    assert!(table.find(">MSFT<") < table.find(">AAPL<"));
+
+    // With one share the page has said it all already.
+    let (one, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    assert!(
+        !report_html::render(&one, &run)
+            .unwrap()
+            .contains("Result by share")
+    );
+}
+
+#[test]
+fn the_page_and_the_json_have_the_months_and_the_deepest_falls() {
+    let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let b = &output.breakdown;
+    let months: usize = b.years.iter().map(|y| y.months.len()).sum();
+    // 1 January to 26 October 2024.
+    assert_eq!((b.years.len(), months), (1, 10));
+    assert!(b.years[0].months[..9].iter().all(|m| m.whole) && !b.years[0].months[9].whole);
+    assert!((b.years[0].return_pct - output.result.total_return_pct).abs() < 1e-9);
+    assert!((b.falls[0].depth_pct - output.result.max_drawdown_pct).abs() < 1e-9);
+
+    let html = report_html::render(&output, &run).unwrap();
+    for part in [
+        "<h2>Return by month</h2>",
+        "does not cover every weekday of this month",
+        "<h2>The deepest falls</h2>",
+    ] {
+        assert!(html.contains(part), "{part}");
+    }
+    // A gain has a sign too, so that no colour is needed.
+    let table = html.split("<h2>Return by month</h2>").nth(1).unwrap();
+    let table = table.split("</table>").next().unwrap();
+    assert!(
+        table.contains("<td>+") && table.contains("%*</td>"),
+        "{table}"
+    );
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(
+        json["breakdown"]["years"][0]["months"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+    assert!(json["breakdown"]["falls"][0]["from"].is_string());
+    // The text in the terminal stays short.
+    let text = human(&output, &run);
+    assert!(
+        !text.contains("month") && !text.contains("deepest"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_page_and_the_json_say_why_positions_were_closed() {
+    let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let html = report_html::render(&output, &run).unwrap();
+    let table = html
+        .split("<h2>Why positions were closed</h2>")
+        .nth(1)
+        .unwrap();
+    let table = table.split("</section>").next().unwrap();
+    assert!(table.contains("<td class=\"l\">exit rule</td>"), "{table}");
+    // The condition stands beside each trade, escaped.
+    assert!(html.contains("close &lt; lowest(20)") && html.contains("close &gt; highest(20)"));
+    let json = serde_json::to_value(&output).unwrap();
+    let sale = &json["breakdown"]["sales"][0];
+    assert_eq!(sale["reason"]["kind"], "exit_rule");
+    assert!(sale["best_pct"].is_string() && sale["worst_pct"].is_string());
+    assert_eq!(
+        json["breakdown"]["reasons"][0]["sales"],
+        output.result.trades
+    );
+    let text = human(&output, &run);
+    assert!(!text.contains("lowest(20)"), "{text}");
+}
+
+/// The run as with `--report`, which keeps the prices for the charts.
+fn with_prices(mut run: Run, shares: &[(&str, Vec<Bar>)]) -> Run {
+    run.prices = shares
+        .iter()
+        .map(|(symbol, bars)| {
+            let closes = bars.iter().map(|b| (b.open_ts_ns, b.close.as_decimal()));
+            (symbol.parse().unwrap(), closes.collect())
+        })
+        .collect();
+    run
+}
+
+#[test]
+fn buys_and_sells_are_drawn_on_the_price() {
+    let prices = bars("AAPL", 300, wave);
+    let (output, run) = backtest("AUTO:AAPL", prices.clone(), dec!(100_000));
+    assert!(
+        !report_html::render(&output, &run)
+            .unwrap()
+            .contains("on the price")
+    );
+    let run = with_prices(run, &[("AAPL", prices)]);
+    let html = report_html::render(&output, &run).unwrap();
+    let chart = html
+        .split("<h2>Buys and sells on the price</h2>")
+        .nth(1)
+        .unwrap();
+    let chart = chart.split("</section>").next().unwrap();
+    let marks = |class: &str| {
+        let path = chart.split(&format!("<path class=\"{class}\" d=\"")).nth(1);
+        path.map_or(0, |p| p.split('"').next().unwrap().matches('M').count())
+    };
+    let bought = output
+        .result
+        .fills
+        .iter()
+        .filter(|f| f.side == Side::Buy)
+        .count();
+    // Every one is there: a buy points up and a sale down, whatever their colours are.
+    assert!(bought > 0);
+    assert_eq!(
+        (marks("mb"), marks("ms")),
+        (bought, output.result.fills.len() - bought)
+    );
+    assert!(chart.contains("l5 9h-10z") && chart.contains("l5 -9h-10z"));
+    // One share is not folded.
+    assert!(!chart.contains("<details>"));
+    assert!(!html.contains("<script") && !html.contains("NaN"));
+}
+
+#[test]
+fn each_traded_share_has_a_folded_chart_and_marks_left_out_are_counted() {
+    let (mut output, run) = two_shares();
+    let share = |symbol: &str| bars(symbol, 60, |i| 200 - i);
+    let shares = [
+        ("MSFT", share("MSFT")),
+        ("AAPL", share("AAPL")),
+        ("IDLE", share("IDLE")),
+    ];
+    let run = with_prices(run, &shares);
+    let html = report_html::render(&output, &run).unwrap();
+    assert_eq!(html.matches("<details><summary>").count(), 2);
+    assert!(!html.contains("<summary>IDLE</summary>"));
+
+    let one = output.result.fills[0].clone();
+    output.result.fills = vec![one; 1_200];
+    let html = report_html::render(&output, &run).unwrap();
+    assert!(html.contains("The first 200 buys and sells are not drawn, only the newest 1000."));
+}
+
+#[test]
+fn prices_that_may_not_be_passed_on_are_not_drawn() {
+    let (mut output, run) = two_shares();
+    let share = |symbol: &str| bars(symbol, 60, |i| 200 - i);
+    let run = with_prices(run, &[("MSFT", share("MSFT")), ("AAPL", share("AAPL"))]);
+    let charts = |html: &str| html.matches("aria-label=\"Closing price of").count();
+    assert_eq!(charts(&report_html::render(&output, &run).unwrap()), 2);
+    let second = |id: &InstrumentId| stockwise_venues::Instead {
+        symbol: id.to_string(),
+        source: "massive".into(),
+        instead_of: "yahoo".into(),
+        reason: "it did not answer".into(),
+        last_day: "2024-02-29".into(),
+        starts: None,
+    };
+    output.instead = vec![second(&run.ids[0])];
+    let html = report_html::render(&output, &run).unwrap();
+    assert_eq!(charts(&html), 1);
+    assert!(html.contains("No chart for MSFT: the prices are from the second source"));
+    output.instead.push(second(&run.ids[1]));
+    let html = report_html::render(&output, &run).unwrap();
+    assert_eq!(charts(&html), 0);
+    assert!(html.contains("No chart for MSFT, AAPL:"));
+}
+
+#[test]
+fn the_years_and_months_of_the_page_are_those_at_the_exchange() {
+    // The last of these bars opens on 31 December 2024 at 14:30 UTC, when it is the next day in Sydney.
+    let (output, run) = backtest("BHP.AX", bars("BHP.AX", 366, wave), dec!(100_000));
+    let years: Vec<i32> = output.breakdown.years.iter().map(|y| y.year).collect();
+    assert_eq!(years, [2024, 2025]);
+    let html = report_html::render(&output, &run).unwrap();
+    for title in ["Return by year", "Return by month"] {
+        let table = html.split(&format!("<h2>{title}</h2>")).nth(1).unwrap();
+        let table = table.split("</table>").next().unwrap();
+        assert!(
+            table.contains("<td class=\"l\">2025</td>"),
+            "{title}: {table}"
+        );
+    }
+}
+
+/// Weeks have no table by month, because a week can lie in two of them. Years and falls go by the close.
+#[test]
+fn a_weekly_test_has_no_months_and_its_falls_are_on_the_day_of_the_close() {
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let first = DateTime::parse_from_rfc3339("2025-12-01T14:30:00Z").unwrap();
+    let first = first.timestamp_nanos_opt().unwrap();
+    let days = (0..70).filter(|n| n % 7 < 5);
+    let own: Vec<Bar> = days
+        .map(|n| {
+            let mut bar = daily(&id, first + n * DAY);
+            // It falls in the week that begins in one year and ends in the next.
+            bar.close = Price::try_new(if n < 28 { dec!(100) } else { dec!(80) }).unwrap();
+            bar.low = bar.close;
+            bar
+        })
+        .collect();
+    let weeks = TimeFrame::W1.build(own, Known::of(TimeFrame::W1, None, None));
+    let events: Vec<MarketEvent> = weeks.unwrap().into_iter().map(MarketEvent::Bar).collect();
+    let rules = "name = 'all'\nkind = 'rules'\norder_qty = '10'\nentry = ['close > 1']\nexit = ['close < 1']\n";
+    let spec: TomlStrategySpec = toml::from_str(rules).unwrap();
+    let (_, run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let result = run_replay(spec.build().unwrap().as_mut(), &events, &run.config).unwrap();
+    let parts = breakdown(&result, &[id], &events).unwrap();
+    assert!(parts.years.is_empty());
+    // Fridays: the end of the first week, and that of the week from 29 December 2025.
+    let fall = &parts.falls[0];
+    let days = [fall.from, fall.lowest].map(|day| day.to_string());
+    assert_eq!(days, ["2025-12-05", "2026-01-02"]);
 }

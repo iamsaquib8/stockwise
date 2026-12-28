@@ -1,8 +1,11 @@
-//! Trailing stops and an exit after a number of bars, which wrap any [`Strategy`], so every run mode
-//! shares one implementation.
+//! Stops, a target, an exit after a number of bars and a pause after a sale, which wrap any [`Strategy`],
+//! so every run mode shares one implementation.
 
 use crate::error::EngineError;
 use crate::indicators::AtrState;
+use crate::reason::{Reason, ReasonKind, Reasons};
+use crate::short::Direction;
+use crate::sim::OpenOrder;
 use crate::strategies::event_high_low_close;
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext};
 use rust_decimal::Decimal;
@@ -11,17 +14,20 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
-    Bar, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, OrderType, Qty, Side, TimeInForce,
+    Bar, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, OrderType, Qty, TimeInForce,
 };
 
 /// ATR stop distance as `(multiple, period)`.
 pub type AtrStop = (f64, usize);
 
-/// Highest close since entry, and the stop price it has earned so far.
+/// The best close since entry, and the stop price it has earned so far.
 #[derive(Debug, Clone, Copy)]
 struct Trail {
-    highest: Decimal,
+    /// The highest close of a long position, the lowest of a short one.
+    best: Decimal,
     stop: Option<Decimal>,
+    /// Which of the two set the stop.
+    by: ReasonKind,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -30,10 +36,15 @@ struct ExitState {
     trail: Option<Trail>,
     /// Bars of the instrument that ended while the position was held.
     held_bars: usize,
+    /// Bars of the instrument that ended since the strategy last sold, if it did.
+    since_exit: Option<usize>,
+    /// A buy was left out since then.
+    left_out: bool,
 }
 
-/// Wraps a strategy and sells the whole long position when a close falls below its trailing stop, or
-/// after a number of bars ([`Self::with_exit_after`]).
+/// Wraps a strategy and sells the whole long position when a close falls below its trailing stop, at a loss
+/// or gain counted from the price paid ([`Self::with_stop_loss`], [`Self::with_take_profit`]), or after a
+/// number of bars ([`Self::with_exit_after`]).
 ///
 /// - The stop is the highest close since entry, minus a percentage and/or a multiple of ATR. With
 ///   both, the higher (tighter) stop wins. It only ever moves up, even when ATR grows.
@@ -42,16 +53,26 @@ struct ExitState {
 /// - ATR and closes are measured per event: a tick counts as a bar with `high = low = close`. Until
 ///   ATR has seen `atr_period` events, the ATR stop is inactive.
 /// - When the stop fires, the inner strategy's new orders for that instrument in that event are
-///   dropped, so there is one exit and no instant re-buy. From the next event on it may buy again;
-///   there is no cool-down, and the new position gets a fresh stop.
-/// - Short positions are left untouched.
+///   dropped, so there is one exit and no instant re-buy. From the next event on it may buy again, or
+///   later with [`Self::with_wait_after_exit`], and the new position gets a fresh stop.
+/// - Short positions are left untouched, unless [`Self::with_direction`] says that the strategy sells short.
+///   Then all of this is turned around: the stop is above the lowest close, only ever moves down, and buys
+///   back when a close is above it. Long positions are then left untouched.
 pub struct TrailingStopStrategy {
     inner: Box<dyn Strategy>,
     trailing_pct: Option<Decimal>,
     atr: Option<AtrStop>,
+    stop_loss_pct: Option<Decimal>,
+    take_profit_pct: Option<Decimal>,
     exit_after: Option<usize>,
+    wait_after: Option<usize>,
+    direction: Direction,
     seq: u64,
+    /// Why its own orders of the last event were sent.
+    own: Reasons,
     states: BTreeMap<InstrumentId, ExitState>,
+    /// After how many sales a buy was left out.
+    left_out: usize,
 }
 
 impl TrailingStopStrategy {
@@ -67,10 +88,40 @@ impl TrailingStopStrategy {
             inner,
             trailing_pct,
             atr,
+            stop_loss_pct: None,
+            take_profit_pct: None,
             exit_after: None,
+            wait_after: None,
+            direction: Direction::Long,
             seq: 0,
+            own: Reasons::new(),
             states: BTreeMap::new(),
+            left_out: 0,
         }
+    }
+
+    /// Also sell when a close is `pct` percent or more below the average price paid, without charges.
+    #[must_use]
+    pub const fn with_stop_loss(mut self, pct: Decimal) -> Self {
+        self.stop_loss_pct = Some(pct);
+        self
+    }
+
+    /// Also sell when a close is `pct` percent or more above the average price paid, without charges. It
+    /// is no limit order: the sale fills at the next price, which can be better or worse.
+    #[must_use]
+    pub const fn with_take_profit(mut self, pct: Decimal) -> Self {
+        self.take_profit_pct = Some(pct);
+        self
+    }
+
+    /// Open no new position for the signals of the first `bars` events of the instrument that end after
+    /// the strategy closed one, whatever closed it. The bar at whose open the exit filled is the first.
+    /// Orders that close a position always pass.
+    #[must_use]
+    pub const fn with_wait_after_exit(mut self, bars: usize) -> Self {
+        self.wait_after = Some(bars);
+        self
     }
 
     /// Also sell after `bars` events of the instrument that ended while it was held, whatever the
@@ -82,28 +133,118 @@ impl TrailingStopStrategy {
         self
     }
 
-    /// Move `inst`'s trail up for `close`, starting it if needed, and return the current stop.
+    /// Watch the positions of a strategy that trades this way, and no others.
+    #[must_use]
+    pub const fn with_direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// Move `inst`'s trail along for `close`, starting it if needed, and return the current stop.
     fn advance(&mut self, inst: &InstrumentId, close: Decimal) -> Option<Decimal> {
+        let direction = self.direction;
+        // Of two prices the one that is better for the position, which is also the tighter stop.
+        let better = |a: Decimal, b: Decimal| match direction {
+            Direction::Long => a.max(b),
+            Direction::Short => a.min(b),
+        };
         let state = self.states.entry(inst.clone()).or_default();
-        let highest = state.trail.map_or(close, |t| t.highest.max(close));
+        let best = state.trail.map_or(close, |t| better(t.best, close));
+        let away = |distance: Decimal| match direction {
+            Direction::Long => best.checked_sub(distance),
+            Direction::Short => best.checked_add(distance),
+        };
         let pct_stop = self
             .trailing_pct
-            .map(|pct| highest * (Decimal::ONE - pct / Decimal::ONE_HUNDRED));
-        let atr_stop = self.atr.and_then(|(mult, _)| {
-            let distance = Decimal::from_f64(mult * state.atr.as_ref()?.value()?)?;
-            highest.checked_sub(distance)
+            .and_then(|pct| away(best * (pct / Decimal::ONE_HUNDRED)));
+        let atr_stop = self
+            .atr
+            .and_then(|(mult, _)| away(Decimal::from_f64(mult * state.atr.as_ref()?.value()?)?));
+        let earned = state.trail.and_then(|t| Some((t.stop?, t.by)));
+        let new = [
+            (pct_stop, ReasonKind::TrailingStop),
+            (atr_stop, ReasonKind::AtrStop),
+        ];
+        let new = new.into_iter().filter_map(|(stop, by)| Some((stop?, by)));
+        let tightest = earned.into_iter().chain(new).reduce(|a, b| {
+            // The one that was there first stays when both are the same.
+            if better(a.0, b.0) == a.0 { a } else { b }
         });
-        let stop = state.trail.and_then(|t| t.stop).max(pct_stop).max(atr_stop);
-        state.trail = Some(Trail { highest, stop });
+        let stop = tightest.map(|(stop, _)| stop);
+        let by = tightest.map_or(ReasonKind::TrailingStop, |(_, by)| by);
+        state.trail = Some(Trail { best, stop, by });
         stop
     }
-}
 
-fn long_qty(ctx: &StrategyContext<'_>, inst: &InstrumentId) -> Option<Decimal> {
-    ctx.ledger
-        .position(inst)
-        .map(|p| p.net_qty())
-        .filter(|q| *q > Decimal::ZERO)
+    fn held(&self, ctx: &StrategyContext<'_>, inst: &InstrumentId) -> Option<Decimal> {
+        Some(self.direction.held(ctx, inst)).filter(|held| *held > Decimal::ZERO)
+    }
+
+    /// Whether `close` is as far from the average price of the position as a loss or a gain may be, and which of
+    /// the two it is.
+    fn far_from_entry(
+        &self,
+        ctx: &StrategyContext<'_>,
+        inst: &InstrumentId,
+        close: Decimal,
+    ) -> Option<ReasonKind> {
+        // The account knows the price, also after a restart, and in the shares that trade now.
+        let paid = ctx.ledger.position(inst)?.avg_unit_cost()?;
+        let away = |pct: Decimal| paid.checked_mul(pct / Decimal::ONE_HUNDRED);
+        let gain = match self.direction {
+            Direction::Long => close - paid,
+            Direction::Short => paid - close,
+        };
+        let lost = self
+            .stop_loss_pct
+            .and_then(away)
+            .is_some_and(|d| -gain >= d);
+        let won = self
+            .take_profit_pct
+            .and_then(away)
+            .is_some_and(|d| gain >= d);
+        if lost {
+            Some(ReasonKind::StopLoss)
+        } else {
+            won.then_some(ReasonKind::TakeProfit)
+        }
+    }
+
+    /// Why a position is closed, in words.
+    fn reason(&self, kind: ReasonKind) -> Reason {
+        let pct = |pct: Option<Decimal>| pct.unwrap_or_default().normalize();
+        let text = match kind {
+            ReasonKind::StopLoss => format!("stop loss {}%", pct(self.stop_loss_pct)),
+            ReasonKind::TakeProfit => format!("take profit {}%", pct(self.take_profit_pct)),
+            ReasonKind::AtrStop => {
+                let (multiple, period) = self.atr.unwrap_or_default();
+                format!("stop at {multiple} ATR({period})")
+            }
+            ReasonKind::Bars => {
+                format!("held for {} bars", self.exit_after.unwrap_or_default())
+            }
+            _ => format!("trailing stop {}%", pct(self.trailing_pct)),
+        };
+        Reason::new(kind, text)
+    }
+
+    /// Leave the orders that open a position in `inst` out of `intents` while it waits after an exit.
+    fn hold_back(&mut self, inst: &InstrumentId, intents: &mut Vec<OrderIntent>) {
+        let (Some(wait), Some(state)) = (self.wait_after, self.states.get_mut(inst)) else {
+            return;
+        };
+        if state.since_exit.is_none_or(|bars| bars > wait) {
+            return;
+        }
+        let entry = self.direction.entry();
+        let before = intents.len();
+        intents.retain(|i| {
+            !matches!(i, OrderIntent::Submit { instrument, side, .. } if instrument == inst && *side == entry)
+        });
+        if intents.len() < before && !std::mem::replace(&mut state.left_out, true) {
+            self.left_out += 1;
+        }
+    }
 }
 
 impl Strategy for TrailingStopStrategy {
@@ -116,12 +257,15 @@ impl Strategy for TrailingStopStrategy {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
+        self.own.clear();
         let mut intents = self.inner.on_event(env, ctx);
         let Some((high, low, close)) = event_high_low_close(&env.payload) else {
             return intents;
         };
         let inst = env.payload.instrument();
+        let held = self.held(ctx, inst);
         let state = self.states.entry(inst.clone()).or_default();
+        state.since_exit = state.since_exit.map(|bars| bars.saturating_add(1));
         if let Some((_, period)) = self.atr
             && let (Some(h), Some(l), Some(c)) = (high.to_f64(), low.to_f64(), close.to_f64())
         {
@@ -131,16 +275,31 @@ impl Strategy for TrailingStopStrategy {
                 .update(h, l, c);
         }
 
-        let Some(qty) = long_qty(ctx, inst) else {
+        let Some(qty) = held else {
             (state.trail, state.held_bars) = (None, 0);
+            self.hold_back(inst, &mut intents);
             return intents;
         };
         state.held_bars = state.held_bars.saturating_add(1);
         let too_long = self.exit_after.is_some_and(|bars| state.held_bars >= bars);
-        let stopped = self.advance(inst, close).is_some_and(|stop| close < stop);
-        if !stopped && !too_long {
+        let stopped = self
+            .advance(inst, close)
+            .is_some_and(|stop| match self.direction {
+                Direction::Long => close < stop,
+                Direction::Short => close > stop,
+            });
+        let far = self.far_from_entry(ctx, inst, close);
+        // When several hold, the fixed stop is named, then the one that follows the price, then the target.
+        let trail = self.states.get(inst).and_then(|state| state.trail);
+        let kind = far
+            .filter(|kind| *kind == ReasonKind::StopLoss)
+            .or_else(|| trail.filter(|_| stopped).map(|trail| trail.by))
+            .or(far)
+            .or(too_long.then_some(ReasonKind::Bars));
+        let Some(kind) = kind else {
+            self.hold_back(inst, &mut intents);
             return intents;
-        }
+        };
 
         intents
             .retain(|i| !matches!(i, OrderIntent::Submit { instrument, .. } if instrument == inst));
@@ -148,10 +307,12 @@ impl Strategy for TrailingStopStrategy {
         // the broker drops an order that repeats an unfinished one, as in a backtest. A venue that
         // does neither needs in-flight tracking here, or this sells twice.
         self.seq = self.seq.saturating_add(1);
+        let id = format!("{}-stop-{}", self.inner.name(), self.seq);
+        self.own.push((id.clone(), self.reason(kind)));
         intents.push(OrderIntent::Submit {
-            client_order_id: format!("{}-stop-{}", self.inner.name(), self.seq),
+            client_order_id: id,
             instrument: inst.clone(),
-            side: Side::Sell,
+            side: self.direction.exit(),
             qty: Qty::new(qty),
             order_type: OrderType::Market,
             tif: TimeInForce::Ioc,
@@ -159,13 +320,34 @@ impl Strategy for TrailingStopStrategy {
         intents
     }
 
+    fn reasons(&self) -> Reasons {
+        let mut all = self.inner.reasons();
+        all.extend(self.own.iter().cloned());
+        all
+    }
+
+    fn on_bars_end(
+        &mut self,
+        now_ns: i64,
+        waiting: &[OpenOrder],
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        self.inner.on_bars_end(now_ns, waiting, ctx)
+    }
+
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
         // Start the trail on the entry event itself, so its close counts towards the highest.
         if let ExecutionEvent::Filled(fill) = &env.payload
-            && long_qty(ctx, &fill.instrument).is_some()
+            && self.held(ctx, &fill.instrument).is_some()
             && let Some(close) = ctx.last_price(&fill.instrument)
         {
             self.advance(&fill.instrument, close.as_decimal());
+        }
+        if let ExecutionEvent::Filled(fill) = &env.payload
+            && fill.side == self.direction.exit()
+        {
+            let state = self.states.entry(fill.instrument.clone()).or_default();
+            (state.since_exit, state.left_out) = (Some(0), false);
         }
         self.inner.on_execution(env, ctx);
     }
@@ -178,7 +360,7 @@ impl Strategy for TrailingStopStrategy {
         self.inner.set_order_prefix(prefix);
     }
 
-    // The stop and the number of bars follow from the bars and the account's fills.
+    // The stops and the numbers of bars follow from the bars and the account's fills.
     fn save(&self) -> Option<Value> {
         self.inner.save()
     }
@@ -191,11 +373,34 @@ impl Strategy for TrailingStopStrategy {
         self.inner.missed_rebalance()
     }
 
+    fn bars_to_wait(&self, instrument: &InstrumentId) -> Option<usize> {
+        let since = self.states.get(instrument)?.since_exit?;
+        // A signal counts again on the first bar after the ones that are left out.
+        let left = self.wait_after?.saturating_add(1).checked_sub(since)?;
+        Some(left).filter(|left| *left > 0)
+    }
+
     fn warnings(&self) -> Vec<String> {
         self.inner.warnings()
     }
 
+    fn left_out(&self) -> Vec<String> {
+        let mut all = self.inner.left_out();
+        if let (Some(wait), 1..) = (self.wait_after, self.left_out) {
+            let (order, closed) = match self.direction {
+                Direction::Long => ("buy", "sale"),
+                Direction::Short => ("short sale", "purchase"),
+            };
+            let (left_out, plural) = (self.left_out, if self.left_out == 1 { "" } else { "s" });
+            all.push(format!(
+                "wait_after_exit = {wait} left out a {order} after {left_out} {closed}{plural}"
+            ));
+        }
+        all
+    }
+
     fn clear_warnings(&mut self) {
+        self.left_out = 0;
         self.inner.clear_warnings();
     }
 }
@@ -210,7 +415,7 @@ mod tests {
     use crate::toml_strategy::parse_toml_strategy;
     use rust_decimal_macros::dec;
     use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
-    use stockwise_types::{Currency, Fill, Money, Price, RiskLimits};
+    use stockwise_types::{Currency, Fill, Money, Price, RiskLimits, Side};
 
     fn px(v: Decimal) -> Price {
         Price::try_new(v).unwrap()
@@ -271,9 +476,9 @@ mod tests {
             ctx: &StrategyContext<'_>,
         ) -> Vec<OrderIntent> {
             let inst = env.payload.instrument();
-            match long_qty(ctx, inst) {
-                Some(_) => Vec::new(),
-                None => vec![order(inst, Side::Buy, dec!(1))],
+            match Direction::Long.held(ctx, inst) > Decimal::ZERO {
+                true => Vec::new(),
+                false => vec![order(inst, Side::Buy, dec!(1))],
             }
         }
     }
@@ -645,5 +850,114 @@ mod tests {
             above_100(both, &prices, FillTiming::NextOpen),
             [(2, Buy), (4, Sell), (6, Buy)]
         );
+    }
+
+    #[test]
+    fn a_stop_and_a_target_count_from_the_price_paid() {
+        use Side::{Buy, Sell};
+        let on = |exits: &str, prices: &[Decimal]| above_100(exits, prices, FillTiming::NextOpen);
+        // Bought at 101 on bar 2, so the stop is 90.9, whatever the highest close was.
+        let falls = [
+            dec!(101),
+            dec!(101),
+            dec!(140),
+            dec!(90.91),
+            dec!(90.9),
+            dec!(90),
+        ];
+        assert_eq!(on("stop_loss_pct = '10'", &falls), [(2, Buy), (6, Sell)]);
+        assert_eq!(on("stop_loss_pct = '10'", &falls[..5]), [(2, Buy)]);
+        // The target is 111.1. The sale is at the next open, here far below it.
+        let rises = [dec!(101), dec!(101), dec!(111.09), dec!(111.1), dec!(99)];
+        assert_eq!(on("take_profit_pct = '10'", &rises), [(2, Buy), (5, Sell)]);
+        assert_eq!(on("take_profit_pct = '10'", &rises[..4]), [(2, Buy)]);
+        // Together, and with a trailing stop, whichever comes first sells.
+        let both = "stop_loss_pct = '10'\ntake_profit_pct = '10'";
+        assert_eq!(on(both, &falls)[..2], [(2, Buy), (4, Sell)]);
+        let all = format!("{both}\ntrailing_stop_pct = '3'");
+        let slips = [dec!(101), dec!(101), dec!(105), dec!(101), dec!(99)];
+        assert_eq!(on(&all, &slips), [(2, Buy), (5, Sell)]);
+        assert_eq!(on(both, &slips), [(2, Buy)]);
+    }
+
+    #[test]
+    fn the_price_paid_is_the_average_of_all_buys_without_charges() {
+        let i = aapl();
+        let mut rig = Rig::new(None, None, vec![]);
+        rig.strat = rig.strat.with_stop_loss(dec!(10));
+        rig.close(&i, dec!(100));
+        rig.fill(&i, Side::Buy, dec!(1));
+        rig.close(&i, dec!(120));
+        rig.fill(&i, Side::Buy, dec!(3)); // paid 115 on average, stop 103.5
+        assert_eq!(sold(&rig.close(&i, dec!(103.51))), None);
+        assert_eq!(
+            sold(&rig.close(&i, dec!(103.5))),
+            Some((i.to_string(), dec!(4)))
+        );
+    }
+
+    #[test]
+    fn stops_that_are_never_reached_change_nothing() {
+        // Long waves that cross 100 and 50 many times.
+        let prices: Vec<Decimal> = (0..400)
+            .map(|n: i64| Decimal::from(40 + (n * 7 % 90 - 45).abs() * 2))
+            .collect();
+        let plain = above_100("", &prices, FillTiming::NextOpen);
+        assert!(plain.len() > 6, "{plain:?}");
+        let far = "stop_loss_pct = '99.9'\ntake_profit_pct = '99999'";
+        assert_eq!(above_100(far, &prices, FillTiming::NextOpen), plain);
+    }
+
+    #[test]
+    fn it_waits_after_a_sale_and_says_so() {
+        use Side::{Buy, Sell};
+        let prices = [dec!(101); 12];
+        let on = |exits: &str, timing| above_100(exits, &prices, timing);
+        // Sold at the open of bar 4, which gives the next signal without a wait.
+        let one = "exit_after_bars = 2";
+        assert_eq!(
+            on(one, FillTiming::NextOpen)[..3],
+            [(2, Buy), (4, Sell), (5, Buy)]
+        );
+        // The signals of bars 4, 5 and 6 do not count, that of bar 7 does.
+        let wait = "exit_after_bars = 2\nwait_after_exit = 3";
+        assert_eq!(
+            on(wait, FillTiming::NextOpen),
+            [(2, Buy), (4, Sell), (8, Buy), (10, Sell)]
+        );
+        // Sold at the close of bar 3, so bar 4 is the first one after it.
+        assert_eq!(
+            on(wait, FillTiming::SameClose)[..3],
+            [(1, Buy), (3, Sell), (7, Buy)]
+        );
+    }
+
+    #[test]
+    fn a_wait_holds_back_buys_of_that_share_only_and_counts_the_sales() {
+        let (a, b): (InstrumentId, InstrumentId) = (aapl(), "ALPACA:NVDA".parse().unwrap());
+        let (buy, other) = (order(&a, Side::Buy, dec!(1)), order(&b, Side::Buy, dec!(1)));
+        let sell = order(&a, Side::Sell, dec!(1));
+        let mut rig = Rig::new(None, None, vec![buy.clone(), sell.clone(), other.clone()]);
+        rig.strat = rig.strat.with_wait_after_exit(2);
+        assert_eq!(rig.close(&a, dec!(100)).len(), 3);
+        assert_eq!(rig.strat.bars_to_wait(&a), None);
+        rig.fill(&a, Side::Buy, dec!(2));
+        // It also waits after a sale that the strategy itself decided, and of a part.
+        rig.fill(&a, Side::Sell, dec!(1));
+        assert_eq!(rig.close(&a, dec!(100)), [sell.clone(), other.clone()]);
+        rig.fill(&a, Side::Sell, dec!(1));
+        assert_eq!(rig.close(&a, dec!(100)), [sell.clone(), other.clone()]);
+        assert_eq!(rig.strat.bars_to_wait(&a), Some(2));
+        // A bar of another share does not count.
+        rig.close(&b, dec!(100));
+        assert_eq!(rig.strat.bars_to_wait(&a), Some(2));
+        assert_eq!(rig.close(&a, dec!(100)), [sell, other]);
+        assert_eq!(rig.strat.bars_to_wait(&a), Some(1));
+        assert_eq!(rig.close(&a, dec!(100)).len(), 3);
+        assert_eq!(rig.strat.bars_to_wait(&a), None);
+        let said = "wait_after_exit = 2 left out a buy after 2 sales";
+        assert_eq!(rig.strat.left_out(), [said]);
+        rig.strat.clear_warnings();
+        assert!(rig.strat.left_out().is_empty());
     }
 }

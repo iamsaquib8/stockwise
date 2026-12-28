@@ -192,7 +192,7 @@ fn add_holdings(folder: &Path, held: &[(&str, &str)], unmatched: Option<&str>) {
 
 async fn of(tag: &str, feed: &Feed, trades: &[Value], to: &str) -> Report {
     let folder = folder(tag, trades);
-    let report = report(feed, &folder, Some(day(to)), ns(day("2026-12-24"))).await;
+    let report = report(feed, &folder, Some(day(to)), ns(day("2026-12-24")), None).await;
     std::fs::remove_dir_all(&folder).unwrap();
     report.unwrap()
 }
@@ -321,6 +321,7 @@ async fn when_nothing_can_be_measured_no_zero_stands_for_it() {
     ] {
         assert_eq!(out[field], Value::Null, "{field}");
     }
+    assert_eq!(out["charges"]["total"], Value::Null);
 }
 
 #[tokio::test]
@@ -330,7 +331,7 @@ async fn without_a_connection_there_is_an_error_and_no_report() {
         ..Feed::default()
     };
     let folder = folder("down", &[line("TCS.NS", "2025-01-01", "buy", "1", "100")]);
-    let err = report(&feed, &folder, None, ns(day("2026-12-24"))).await;
+    let err = report(&feed, &folder, None, ns(day("2026-12-24")), None).await;
     std::fs::remove_dir_all(&folder).unwrap();
     assert!(format!("{:#}", err.err().unwrap()).contains("no connection"));
 }
@@ -354,7 +355,7 @@ async fn without_the_fund_the_shares_are_still_shown() {
 async fn no_saved_trades_say_how_to_get_them() {
     let missing = std::env::temp_dir().join(format!("sw-returns-none-{}", std::process::id()));
     let now = ns(day("2026-12-24"));
-    let err = report(&Feed::default(), &missing, None, now)
+    let err = report(&Feed::default(), &missing, None, now, None)
         .await
         .err()
         .unwrap();
@@ -365,16 +366,30 @@ async fn no_saved_trades_say_how_to_get_them() {
     );
 
     let folder = folder("later", &[line("TCS.NS", "2025-01-01", "buy", "1", "100")]);
-    let future = report(&Feed::default(), &folder, Some(day("2027-01-01")), now).await;
+    let future = report(
+        &Feed::default(),
+        &folder,
+        Some(day("2027-01-01")),
+        now,
+        None,
+    )
+    .await;
     assert!(future.err().unwrap().to_string().contains("2027-01-01"));
-    let early = report(&Feed::default(), &folder, Some(day("2024-12-31")), now).await;
+    let early = report(
+        &Feed::default(),
+        &folder,
+        Some(day("2024-12-31")),
+        now,
+        None,
+    )
+    .await;
     assert!(early.err().unwrap().to_string().contains("2025-01-01"));
     std::fs::write(
         folder.join("groww-trades.json"),
         r#"{"format": 2, "broker": "groww", "trades": []}"#,
     )
     .unwrap();
-    let newer = report(&Feed::default(), &folder, None, now).await;
+    let newer = report(&Feed::default(), &folder, None, now, None).await;
     let newer = format!("{:#}", newer.err().unwrap());
     std::fs::remove_dir_all(&folder).unwrap();
     assert!(
@@ -398,8 +413,8 @@ async fn it_ends_on_the_last_day_with_a_price_and_names_later_trades() {
     );
     // 02:00 on 25 December in India is still the 24th in UTC.
     let now = ns(day("2026-12-24")) + 17 * 3_600 * 1_000_000_000;
-    let latest = report(&feed, &folder, None, now).await.unwrap();
-    let today = report(&feed, &folder, Some(day("2026-12-25")), now).await;
+    let latest = report(&feed, &folder, None, now, None).await.unwrap();
+    let today = report(&feed, &folder, Some(day("2026-12-25")), now, None).await;
     std::fs::remove_dir_all(&folder).unwrap();
     assert_eq!(
         (latest.returns.as_of, latest.returns.trades),
@@ -427,13 +442,17 @@ async fn shares_that_do_not_follow_from_the_trades_are_left_out() {
     ];
     let folder = folder("differ", &trades);
     let now = ns(day("2026-12-24"));
-    let unknown = report(&Feed::default(), &folder, None, now).await.unwrap();
+    let unknown = report(&Feed::default(), &folder, None, now, None)
+        .await
+        .unwrap();
     add_holdings(
         &folder,
         &[("TCS.NS", "10"), ("INFY.NS", "3")],
         Some("MADE UP LIMITED"),
     );
-    let compared = report(&Feed::default(), &folder, None, now).await.unwrap();
+    let compared = report(&Feed::default(), &folder, None, now, None)
+        .await
+        .unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 
     assert!(unknown.returns.left_out.is_empty());
@@ -520,7 +539,7 @@ async fn a_damaged_trade_is_refused_with_the_name_of_the_file() {
         let mut trade = line("TCS.NS", "2025-01-01", "buy", "1", "100");
         trade[field] = value.into();
         let folder = folder(tag, &[trade]);
-        let err = report(&Feed::default(), &folder, None, ns(day("2026-12-24"))).await;
+        let err = report(&Feed::default(), &folder, None, ns(day("2026-12-24")), None).await;
         std::fs::remove_dir_all(&folder).unwrap();
         let err = format!("{:#}", err.err().unwrap());
         assert!(err.contains("Groww"), "{err}");
@@ -569,6 +588,7 @@ async fn zerodha_takes_the_depository_charge_once_for_a_share_and_day() {
         &folder,
         Some(day("2026-01-01")),
         ns(day("2026-12-24")),
+        None,
     )
     .await;
     std::fs::remove_dir_all(&folder).unwrap();
@@ -598,12 +618,12 @@ async fn a_share_held_at_two_brokers_is_one_share_with_the_charges_of_each() {
     add_zerodha(&folder, &in_parts());
     let (feed, now) = (Feed::default(), ns(day("2026-12-24")));
     let to = Some(day("2026-01-01"));
-    let both = report(&feed, &folder, to, now).await.unwrap();
+    let both = report(&feed, &folder, to, now, None).await.unwrap();
     // The holdings of each broker are compared with its own trades only.
     add_holdings(&folder, &[("TCS.NS", "10")], None);
-    let agrees = report(&feed, &folder, to, now).await.unwrap();
+    let agrees = report(&feed, &folder, to, now, None).await.unwrap();
     add_holdings(&folder, &[("TCS.NS", "15")], None);
-    let differs = report(&feed, &folder, to, now).await.unwrap();
+    let differs = report(&feed, &folder, to, now, None).await.unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 
     let r = &both.returns;
@@ -620,4 +640,568 @@ async fn a_share_held_at_two_brokers_is_one_share_with_the_charges_of_each() {
     // Then nobody knows which trades are missing, so the whole share is left out.
     assert!(differs.returns.shares.is_empty());
     assert_eq!(differs.returns.left_out[0].share, "TCS.NS");
+}
+
+#[tokio::test]
+async fn without_from_every_line_and_field_stays_as_before() {
+    let trades = [line("TCS.NS", "2025-01-01", "buy", "10", "1000")];
+    let report = of("unchanged", &Feed::default(), &trades, "2026-01-01").await;
+    let text = show::text(&report);
+    let expected_text = "\
+What your shares earned, 1 January 2025 to 1 January 2026
+Real money in INR, after charges and before tax
+
+                          Your shares         Index fund
+Put in                       1,000.00
+Sold for                         0.00
+Dividends                        0.00
+Worth at the end             1,500.00           1,200.00
+Profit                         500.00             200.00
+Yearly return                   50.0%              20.0%
+Charges                          0.00
+
+So far your shares made 300.00 more than the same money in the index fund.
+Verdict: too early to tell. 11 whole months so far, and a verdict needs 24.
+
+SHARE                QUANTITY          PUT IN        SOLD FOR     DIVIDENDS           WORTH          PROFIT
+TCS.NS                     10        1,000.00            0.00          0.00        1,500.00          500.00
+
+About these numbers
+- Nobody checked whether trades are missing, because your Groww holdings are not imported. `stockwise holdings import` does that.
+- The index is Nippon India ETF Nifty 50 BeES (NIFTYBEES.NS), a real fund that follows the Nifty 50. It keeps the dividends of its shares, so they and its own costs are in its price. Charges for buying and selling it are not counted.
+- The same rupees go into the fund and out of it on the days of your buys, sales and dividends.
+- Only trades in your broker's file count. Shares that came or left without a trade are not seen: a gift, a transfer, a buyback, or a new company after a demerger.
+- Prices, dividends and splits are Yahoo's. This is a record of the past, not advice.
+";
+    assert_eq!(text, expected_text);
+
+    let out = show::json(&report);
+    let keys: Vec<&str> = out
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "money",
+            "currency",
+            "from",
+            "to",
+            "priced_on",
+            "paid_in",
+            "sold_for",
+            "dividends_received",
+            "value",
+            "profit",
+            "yearly",
+            "charges",
+            "index",
+            "verdict",
+            "months_compared",
+            "dividends",
+            "shares",
+            "left_out",
+            "notes",
+        ]
+    );
+    let index_keys: Vec<&str> = out["index"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        index_keys,
+        [
+            "symbol",
+            "name",
+            "dividends",
+            "value",
+            "profit",
+            "yearly",
+            "ran_out"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn report_with_from_shows_gain_line_explanation_and_opening_value() {
+    // 10 TCS bought 2025-01-01 at 100 (1,000). CHANGE is 2025-06-02 (TCS 100 -> 150, fund 50 -> 60).
+    // Period 2025-04-01..=2025-12-31:
+    //   Opening = 10 * 100 = 1,000 (close of 2025-03-31).
+    //   End = 10 * 150 = 1,500. Profit = 500. Gain on money put in = 500 / 1,000 = 50.0%.
+    //   Index: 1,000 at 50 (20 units) -> at 60 = 1,200. Profit = 200. Gain = 200 / 1,000 = 20.0%.
+    //   275 days -> Yearly return = none yet; Verdict = too early to tell (9 whole months).
+    let trades = [line("TCS.NS", "2025-01-01", "buy", "10", "1000")];
+    let folder = folder("with-from", &trades);
+    let report = report_period(
+        &Feed::default(),
+        &folder,
+        Some(day("2025-04-01")),
+        Some(day("2025-12-31")),
+        ns(day("2026-12-24")),
+        None,
+    )
+    .await;
+    std::fs::remove_dir_all(&folder).unwrap();
+    let report = report.unwrap();
+
+    let text = show::text(&report);
+    for part in [
+        "1 April 2025 to 31 December 2025",
+        "Of money put in",
+        "50.0%",
+        "20.0%",
+        "Yearly return",
+        "none yet",
+        "too early to tell",
+        "9 whole months so far",
+        "weighs money by how long it stayed in",
+    ] {
+        assert!(text.contains(part), "no `{part}` in:\n{text}");
+    }
+    assert!(
+        text.contains("counted in Put in as 1,000.00"),
+        "missing opening note in:\n{text}"
+    );
+    for word in ["should", "will earn", "expect", "recommend", "guarantee"] {
+        assert!(!text.contains(word), "`{word}` in:\n{text}");
+    }
+    // Gain line sits directly next to Yearly return.
+    let lines: Vec<&str> = text.lines().collect();
+    let gain_idx = lines
+        .iter()
+        .position(|l| l.starts_with("Of money put in"))
+        .unwrap();
+    assert!(lines[gain_idx + 1].starts_with("Yearly return"), "{text}");
+
+    let out = show::json(&report);
+    assert_eq!(out["from"], "2025-04-01");
+    assert_eq!(out["to"], "2025-12-31");
+    assert_eq!(out["opening_value"], "1000.00");
+    assert_eq!(out["gain_percent"], "50.0");
+    assert_eq!(out["index"]["gain_percent"], "20.0");
+    assert_eq!(out["yearly"]["status"], "too_short");
+}
+
+#[tokio::test]
+async fn invalid_from_dates_are_refused() {
+    let trades = [line("TCS.NS", "2025-01-01", "buy", "1", "100")];
+    let folder = folder("bad-from", &trades);
+    let now = ns(day("2026-12-24"));
+    let feed = Feed {
+        until: "2026-12-23",
+        ..Feed::default()
+    };
+    let future = report_period(&feed, &folder, Some(day("2027-01-01")), None, now, None).await;
+    let reversed = report_period(
+        &feed,
+        &folder,
+        Some(day("2026-06-01")),
+        Some(day("2026-04-01")),
+        now,
+        None,
+    )
+    .await;
+    let after_last = report_period(&feed, &folder, Some(day("2026-12-24")), None, now, None).await;
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    assert!(future.err().unwrap().to_string().contains("2027-01-01"));
+    assert!(reversed.err().unwrap().to_string().contains("after"));
+    assert!(after_last.err().unwrap().to_string().contains("2026-12-23"));
+}
+
+#[tokio::test]
+async fn share_without_price_or_other_currency_sold_before_from_is_skipped() {
+    let mut usd_buy = line("AAPL", "2022-01-01", "buy", "10", "1000");
+    usd_buy["currency"] = "USD".into();
+    let mut usd_sell = line("AAPL", "2023-06-01", "sell", "10", "1200");
+    usd_sell["currency"] = "USD".into();
+    let trades = [
+        line("GONE.NS", "2022-01-01", "buy", "10", "1000"),
+        line("GONE.NS", "2023-06-01", "sell", "10", "1200"),
+        usd_buy,
+        usd_sell,
+        line("TCS.NS", "2025-01-01", "buy", "10", "1000"),
+    ];
+    let dir = folder("sold-before-from", &trades);
+    let report = report_period(
+        &Feed::default(),
+        &dir,
+        Some(day("2026-04-01")),
+        Some(day("2026-12-23")),
+        ns(day("2026-12-24")),
+        None,
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let r = &report.returns;
+    assert!(r.left_out.is_empty(), "{:?}", r.left_out);
+    assert_eq!(r.shares.len(), 1);
+    assert_eq!(plain_name(&r.shares[0].instrument), "TCS.NS");
+    assert_eq!(r.opening_value, Some(dec!(1500)));
+    assert!(!r.verdict.why.starts_with("Not known"), "{}", r.verdict.why);
+
+    // Still-held shares without price or in another currency remain named.
+    let mut usd_held = line("MSFT", "2022-01-01", "buy", "5", "500");
+    usd_held["currency"] = "USD".into();
+    let kept_trades = [
+        line("STILLGONE.NS", "2022-01-01", "buy", "10", "1000"),
+        line("STILLGONE.NS", "2023-06-01", "sell", "5", "600"),
+        usd_held,
+        line("TCS.NS", "2025-01-01", "buy", "10", "1000"),
+    ];
+    let dir = folder("still-held-before-from", &kept_trades);
+    let kept = report_period(
+        &Feed::default(),
+        &dir,
+        Some(day("2026-04-01")),
+        Some(day("2026-12-23")),
+        ns(day("2026-12-24")),
+        None,
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let names: Vec<_> = kept
+        .returns
+        .left_out
+        .iter()
+        .map(|l| l.share.as_str())
+        .collect();
+    assert_eq!(names, ["MSFT", "STILLGONE.NS"]);
+}
+
+#[tokio::test]
+async fn from_before_and_after_a_split_with_imported_holdings_gives_right_qty_and_value() {
+    // 10 old TCS.NS shares bought 2025-01-01 for 10,000. 10:1 split on 2025-06-02 (CHANGE).
+    // Restated prices: 100 before 2025-06-02, 150 from 2025-06-02 on.
+    // Holdings imported on 2026-12-20 have 100 post-split shares.
+    // - Before split (2025-04-01..=2025-06-01): qty 10 (pre-split), opening 10,000, value 10,000, profit 0.
+    // - Starting on split day (2025-06-02..=2026-12-23): opening 10,000 (= close of 2025-06-01),
+    //   qty 100 (post-split), value 15,000, profit 5,000.
+    // - Starting before split through end (2025-04-01..=2026-12-23): opening 10,000, qty 100, value 15,000, profit 5,000.
+    // - Starting after split (2025-07-01..=2026-12-23): opening 15,000, qty 100, value 15,000, profit 0.
+    let feed = Feed {
+        split: Some(("TCS.NS", CHANGE, 10)),
+        ..Feed::default()
+    };
+    let trades = [line("TCS.NS", "2025-01-01", "buy", "10", "10000")];
+    let dir = folder("split-with-holdings", &trades);
+    add_holdings(&dir, &[("TCS.NS", "100")], None);
+    let now = ns(day("2026-12-24"));
+
+    let before = report_period(
+        &feed,
+        &dir,
+        Some(day("2025-04-01")),
+        Some(day("2025-06-01")),
+        now,
+        None,
+    )
+    .await
+    .unwrap();
+    let on_split = report_period(
+        &feed,
+        &dir,
+        Some(day("2025-06-02")),
+        Some(day("2026-12-23")),
+        now,
+        None,
+    )
+    .await
+    .unwrap();
+    let across = report_period(
+        &feed,
+        &dir,
+        Some(day("2025-04-01")),
+        Some(day("2026-12-23")),
+        now,
+        None,
+    )
+    .await
+    .unwrap();
+    let after = report_period(
+        &feed,
+        &dir,
+        Some(day("2025-07-01")),
+        Some(day("2026-12-23")),
+        now,
+        None,
+    )
+    .await
+    .unwrap();
+    // Holdings imported before the split (10 old shares on 2025-05-30) also match.
+    let old_holdings = json!({
+        "format": 1, "broker": "groww", "as_of": "2025-05-30",
+        "holdings": [{"isin": "IN-TCS.NS", "symbol": "TCS.NS", "name": "TCS.NS",
+                      "quantity": "10", "average_price": "1000", "reason": "no symbol"}],
+        "left_out": []
+    });
+    std::fs::write(dir.join("groww.json"), old_holdings.to_string()).unwrap();
+    let with_old_import = report_period(
+        &feed,
+        &dir,
+        Some(day("2025-04-01")),
+        Some(day("2026-12-23")),
+        now,
+        None,
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    for (name, rep) in [
+        ("before", &before),
+        ("on_split", &on_split),
+        ("across", &across),
+        ("after", &after),
+        ("old_import", &with_old_import),
+    ] {
+        assert!(
+            rep.returns.left_out.is_empty(),
+            "{name}: {:?}",
+            rep.returns.left_out
+        );
+    }
+    assert_eq!(before.returns.shares[0].qty, dec!(10));
+    assert_eq!(before.returns.opening_value, Some(dec!(10000)));
+    assert_eq!(before.returns.value, dec!(10000));
+    assert_eq!(before.returns.profit, dec!(0));
+
+    assert_eq!(on_split.returns.opening_value, Some(before.returns.value));
+    assert_eq!(on_split.returns.shares[0].qty, dec!(100));
+    assert_eq!(on_split.returns.value, dec!(15000));
+    assert_eq!(on_split.returns.profit, dec!(5000));
+
+    assert_eq!(across.returns.opening_value, Some(dec!(10000)));
+    assert_eq!(across.returns.shares[0].qty, dec!(100));
+    assert_eq!(across.returns.value, dec!(15000));
+    assert_eq!(across.returns.profit, dec!(5000));
+    assert_eq!(across.returns.gain_percent(), Some(dec!(50.0)));
+
+    assert_eq!(after.returns.opening_value, Some(dec!(15000)));
+    assert_eq!(after.returns.shares[0].qty, dec!(100));
+    assert_eq!(after.returns.value, dec!(15000));
+    assert_eq!(after.returns.profit, dec!(0));
+    assert_eq!(after.returns.gain_percent(), Some(dec!(0)));
+
+    assert_eq!(with_old_import.returns.shares[0].qty, dec!(100));
+    assert_eq!(with_old_import.returns.value, dec!(15000));
+}
+
+fn add_csv(folder: &Path, trades: &[Value]) {
+    let file = json!({"format": 1, "broker": "csv", "trades": trades});
+    std::fs::write(folder.join("csv-trades.json"), file.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn csv_trades_use_file_charges_and_leave_blank_ones_unknown_without_settings() {
+    let mut buy = line("TCS.NS", "2025-01-01", "buy", "10", "1000");
+    buy["charges"] = "12.50".into();
+    let mut sell = line("TCS.NS", "2025-07-01", "sell", "4", "600");
+    sell["charges"] = "0".into();
+    let folder = folder("csv-known", &[]);
+    std::fs::remove_file(folder.join("groww-trades.json")).unwrap();
+    add_csv(&folder, &[buy.clone(), sell.clone()]);
+    let known = report(
+        &Feed::default(),
+        &folder,
+        Some(day("2026-01-01")),
+        ns(day("2026-12-24")),
+        None,
+    )
+    .await
+    .unwrap();
+    // Hand check:
+    //   paid_in   = 1000 + 12.50 = 1012.50
+    //   taken_out = 600 - 0      =  600.00
+    //   value     = 6 * 150      =  900.00
+    //   profit    = 900 + 600 - 1012.50 = 487.50
+    let r = &known.returns;
+    assert_eq!(
+        (r.paid_in, r.taken_out, r.value, r.profit, r.charges),
+        (
+            dec!(1012.50),
+            dec!(600),
+            dec!(900),
+            dec!(487.50),
+            dec!(12.50)
+        )
+    );
+    assert_eq!((r.charges_estimated, r.charges_unknown), (0, 0));
+    assert!(
+        show::json(&known)["charges"]
+            .get("unknown_trades")
+            .is_none()
+    );
+
+    // Without charges in the file and without a price list in settings, charges are not known.
+    buy["charges"] = Value::Null;
+    sell["charges"] = Value::Null;
+    add_csv(&folder, &[buy, sell]);
+    let unknown = report(
+        &Feed::default(),
+        &folder,
+        Some(day("2026-01-01")),
+        ns(day("2026-12-24")),
+        None,
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let r = &unknown.returns;
+    assert_eq!((r.charges_estimated, r.charges_unknown), (0, 2));
+    assert_eq!(
+        (r.paid_in, r.taken_out, r.profit),
+        (dec!(1000), dec!(600), dec!(500))
+    );
+    let text = show::text(&unknown);
+    assert!(text.contains("not known"), "{text}");
+    assert!(
+        text.contains("no price list is named in your settings"),
+        "{text}"
+    );
+    let out = show::json(&unknown);
+    assert_eq!(out["charges"]["total"], Value::Null);
+    assert_eq!(out["charges"]["unknown_trades"], 2);
+}
+
+#[tokio::test]
+async fn csv_trades_without_charges_estimate_only_when_settings_name_a_price_list() {
+    let mut buy = line("TCS.NS", "2025-01-01", "buy", "10", "1000");
+    buy["charges"] = Value::Null;
+    let folder = folder("csv-settings", &[]);
+    std::fs::remove_file(folder.join("groww-trades.json")).unwrap();
+    add_csv(&folder, &[buy]);
+    let estimated = report(
+        &Feed::default(),
+        &folder,
+        Some(day("2026-01-01")),
+        ns(day("2026-12-24")),
+        Some(PriceList::Groww),
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    // Hand check: Groww delivery buy on 1000 = 5 + 1 + 0.15 + 0.0317 + 0.905706 = 7.09.
+    assert_eq!(estimated.returns.charges, dec!(7.09));
+    assert_eq!(
+        (
+            estimated.returns.charges_estimated,
+            estimated.returns.charges_unknown,
+            estimated.csv_estimated
+        ),
+        (1, 0, 1)
+    );
+    let text = show::text(&estimated);
+    assert!(
+        text.contains("Groww price list named in your settings"),
+        "{text}"
+    );
+    assert!(!text.contains("your broker's price list"), "{text}");
+}
+
+#[tokio::test]
+async fn csv_trades_work_next_to_groww_and_zerodha_with_each_brokers_charges() {
+    let mut at_groww = line("TCS.NS", "2025-01-01", "buy", "10", "1000");
+    at_groww["charges"] = Value::Null;
+    let mut at_zerodha = line("TCS.NS", "2025-07-01", "sell", "4", "600");
+    at_zerodha["charges"] = Value::Null;
+    let mut csv_known = line("TCS.NS", "2025-01-01", "buy", "5", "500");
+    csv_known["id"] = "id:CSV-1".into();
+    csv_known["charges"] = "5.00".into();
+    let mut csv_blank = line("TCS.NS", "2025-07-01", "sell", "1", "150");
+    csv_blank["id"] = "id:CSV-2".into();
+    csv_blank["charges"] = Value::Null;
+
+    let folder = folder("csv-all-three", &[at_groww]);
+    add_zerodha(&folder, &[at_zerodha]);
+    add_csv(&folder, &[csv_known, csv_blank]);
+    let (feed, now, to) = (
+        Feed::default(),
+        ns(day("2026-12-24")),
+        Some(day("2026-01-01")),
+    );
+
+    // Without a price list in settings:
+    //   Groww buy 1000 = 7.09 (est), Zerodha sell 600 = 15.96 (est),
+    //   CSV known = 5.00, CSV blank = unknown.
+    //   charges = 7.09 + 15.96 + 5.00 = 28.05
+    //   paid_in = 1007.09 + 505.00 = 1512.09
+    //   taken_out = (600 - 15.96) + 150 = 734.04
+    //   value = (10 + 5 - 4 - 1) * 150 = 1500.00
+    //   profit = 1500.00 + 734.04 - 1512.09 = 721.95
+    let none = report(&feed, &folder, to, now, None).await.unwrap();
+    let r = &none.returns;
+    assert_eq!(
+        (
+            r.trades,
+            r.charges_estimated,
+            r.charges_unknown,
+            none.csv_estimated
+        ),
+        (4, 2, 1, 0)
+    );
+    assert_eq!(
+        (r.charges, r.paid_in, r.taken_out, r.value, r.profit),
+        (
+            dec!(28.05),
+            dec!(1512.09),
+            dec!(734.04),
+            dec!(1500),
+            dec!(721.95)
+        )
+    );
+    let text = show::text(&none);
+    assert!(text.contains("28.05 (+ 1 unknown)"), "{text}");
+    assert!(text.contains("2 of 4 trades"), "{text}");
+    assert!(
+        text.contains("no price list is named in your settings"),
+        "{text}"
+    );
+    assert_eq!(show::json(&none)["charges"]["total"], "28.05");
+    assert_eq!(show::json(&none)["charges"]["unknown_trades"], 1);
+
+    // With `charges = "zerodha"` in settings:
+    //   CSV blank sell 150 pays its own depository fee (not shared with Zerodha):
+    //   0.15 + 0.004755 + 0.0008559 + 15.34 = 15.50.
+    //   charges = 7.09 + 15.96 + 5.00 + 15.50 = 43.55
+    //   taken_out = (600 - 15.96) + (150 - 15.50) = 718.54
+    //   profit = 1500.00 + 718.54 - 1512.09 = 706.45
+    let with_zerodha = report(&feed, &folder, to, now, Some(PriceList::Zerodha))
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let r = &with_zerodha.returns;
+    assert_eq!(
+        (
+            r.trades,
+            r.charges_estimated,
+            r.charges_unknown,
+            with_zerodha.csv_estimated
+        ),
+        (4, 3, 0, 1)
+    );
+    assert_eq!(
+        (r.charges, r.paid_in, r.taken_out, r.value, r.profit),
+        (
+            dec!(43.55),
+            dec!(1512.09),
+            dec!(718.54),
+            dec!(1500),
+            dec!(706.45)
+        )
+    );
+    let text = show::text(&with_zerodha);
+    assert!(text.contains("2 of 4 trades"), "{text}");
+    assert!(
+        text.contains(
+            "1 of 4 trades. They are an estimate from the Zerodha price list named in your settings"
+        ),
+        "{text}"
+    );
 }

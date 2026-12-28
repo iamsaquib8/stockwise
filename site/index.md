@@ -16,7 +16,7 @@ stockwise order buy AAPL 1 --dry-run
 
 Start with [Install](install.md) and the [Quickstart](quickstart.md).
 
-Two things to know first. `run --live` does not trade yet. Backtests have
+Two things to know first. `run --live` is refused: StockWise does not trade with real money. Backtests have
 [current limits](backtesting.md#current-limits) that make results optimistic.
 
 StockWise is educational software, **not financial advice**. See the [disclaimer](disclaimer.md).

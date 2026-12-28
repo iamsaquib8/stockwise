@@ -1,10 +1,11 @@
 //! Waiting paper orders and the prices they missed while no program was watching. The commands, the
 //! MCP server and the desk all fill them from here.
 
+use crate::frames::Known;
 use crate::history::{leave_out_idle, odd_texts};
 use crate::risk::ForWaiting;
 use crate::splits::{self, Found};
-use crate::{MarketFeed, OddBar, VenueError, ensure_supported, route_venue};
+use crate::{MarketFeed, OddBar, TimeFrame, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -12,8 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use stockwise_bus::hours::session_day;
 use stockwise_engine::{
-    EngineError, LimitedBy, NewPrice, OpenOrder, OrderSize, PaperBackplane, QuoteDate, SplitCheck,
-    split_since,
+    EngineError, NewPrice, OpenOrder, OrderSize, PaperBackplane, QuoteDate, SplitCheck, split_since,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, Qty, SplitRatio,
@@ -105,8 +105,9 @@ pub fn average_cost(position: &Position) -> Option<Price> {
 pub struct Missed {
     /// Finished bars since the orders were placed and then the current quotes, oldest first.
     events: Vec<MarketEvent>,
-    /// Finished days of the shares whose orders are limited by the volume of a day, oldest first.
-    days: Vec<Bar>,
+    /// Finished days, weeks or parts of a session of the shares whose orders are limited by the volume of
+    /// one, each with its size, oldest first.
+    days: Vec<(TimeFrame, Bar)>,
     /// Current price of each holding and ordered instrument.
     quotes: Quotes,
     /// Splits to book before anything else.
@@ -124,7 +125,7 @@ impl Missed {
     pub fn without(&mut self, ids: &BTreeSet<InstrumentId>) {
         self.events
             .retain(|event| !ids.contains(event.instrument()));
-        self.days.retain(|bar| !ids.contains(&bar.instrument));
+        self.days.retain(|(_, bar)| !ids.contains(&bar.instrument));
         self.quotes.prices.retain(|id, _| !ids.contains(id));
         self.quotes.dates.retain(|id, _| !ids.contains(id));
     }
@@ -265,6 +266,31 @@ fn note_left_out(id: &InstrumentId, odd: &[OddBar], notes: &mut Vec<String>) {
     notes.append(&mut texts);
 }
 
+/// The finished bars of `frame` that `bars` hold, which are all since `since_ns`. Those longer than a minute
+/// stand in for times without minutes and are none of them.
+fn finished_parts(frame: TimeFrame, bars: &[Bar], since_ns: i64, now_ns: i64) -> Vec<Bar> {
+    let minutes = bars
+        .iter()
+        .filter(|bar| bar.close_ts_ns - bar.open_ts_ns < MINUTE_NS);
+    let known = Known {
+        from: Some(since_ns),
+        to: i64::MAX,
+        now: now_ns,
+    };
+    let built = frame.build(minutes.cloned().collect(), known);
+    built.unwrap_or_default()
+}
+
+/// The finished weeks of `days`, which are all since `since_ns`.
+fn finished_weeks(days: Vec<Bar>, since_ns: i64, now_ns: i64) -> Vec<Bar> {
+    let known = Known {
+        from: Some(since_ns),
+        to: i64::MAX,
+        now: now_ns,
+    };
+    TimeFrame::W1.build(days, known).unwrap_or_default()
+}
+
 /// Finished bars since `since_ns`: daily ones as far as minutes no longer reach, then minutes.
 async fn bars_since(
     feed: &dyn MarketFeed,
@@ -350,12 +376,13 @@ async fn fetch_missed(
         let first = since.entry(&o.instrument).or_insert(o.placed_ns);
         *first = o.placed_ns.min(*first);
     }
-    // Since when an order can have been waiting for the volume of a day.
-    let mut by_day: BTreeMap<&InstrumentId, i64> = BTreeMap::new();
+    // Since when an order can have been waiting for the volume of a longer bar, for each size of it.
+    let mut by_bar: BTreeMap<(&InstrumentId, TimeFrame), i64> = BTreeMap::new();
     for o in orders {
-        if let Some(by) = o.by_volume.filter(|by| by.limited_by == LimitedBy::Day) {
+        let by = o.by_volume.map(|by| (TimeFrame::of(by.limited_by), by));
+        if let Some((Some(frame), by)) = by {
             let from_ns = by.priced.map_or(o.placed_ns, |(_, ts_ns)| ts_ns);
-            let first = by_day.entry(&o.instrument).or_insert(from_ns);
+            let first = by_bar.entry((&o.instrument, frame)).or_insert(from_ns);
             *first = from_ns.min(*first);
         }
     }
@@ -366,7 +393,16 @@ async fn fetch_missed(
     for (id, since_ns) in since {
         if since_ns < now_ns {
             match bars_since(feed, id, since_ns, now_ns, notes).await {
-                Ok(bars) => events.extend(bars.into_iter().map(MarketEvent::Bar)),
+                Ok(bars) => {
+                    let sizes = by_bar
+                        .keys()
+                        .filter(|(of, frame)| *of == id && frame.is_intraday());
+                    for (_, frame) in sizes {
+                        let parts = finished_parts(*frame, &bars, since_ns, now_ns);
+                        days.extend(parts.into_iter().map(|bar| (*frame, bar)));
+                    }
+                    events.extend(bars.into_iter().map(MarketEvent::Bar));
+                }
                 Err(e) => {
                     // A later quote on its own could fill an order at a worse price than it missed.
                     notes.push(format!("could not check the waiting orders for {id}: {e}"));
@@ -379,9 +415,21 @@ async fn fetch_missed(
             now_ns - from_ns >= SHORTEST_SESSION_NS
                 || session_day(id, *from_ns) < session_day(id, now_ns)
         };
-        if let Some(from_ns) = by_day.get(id).copied().filter(over) {
-            match finished_days(feed, id, from_ns - DAY_NS, now_ns).await {
-                Ok(bars) => days.extend(bars),
+        for frame in [TimeFrame::D1, TimeFrame::W1] {
+            let Some(from_ns) = by_bar.get(&(id, frame)).copied().filter(over) else {
+                continue;
+            };
+            // The bar of the time before has ended, and settles nothing.
+            let from_ns = from_ns - frame.span_ns();
+            match finished_days(feed, id, from_ns, now_ns).await {
+                Ok(bars) => {
+                    let bars = if frame == TimeFrame::W1 {
+                        finished_weeks(bars, from_ns, now_ns)
+                    } else {
+                        bars
+                    };
+                    days.extend(bars.into_iter().map(|bar| (frame, bar)));
+                }
                 Err(e) => notes.push(format!(
                     "the volume of {id} could not be read, so its orders wait for that: {e}"
                 )),
@@ -413,7 +461,7 @@ async fn fetch_missed(
     events.sort_by_key(|e| (e.ts_ns(), e.instrument().canonical()));
     ticks.sort_by_key(|t| t.ts_ns);
     events.extend(ticks.into_iter().map(MarketEvent::Tick));
-    days.sort_by_key(|bar| bar.close_ts_ns);
+    days.sort_by_key(|(_, bar)| bar.close_ts_ns);
     Missed {
         events,
         days,
@@ -433,9 +481,8 @@ fn opened_since(id: &InstrumentId, ts_ns: i64, looked_ns: i64) -> bool {
 /// day is over.
 ///
 /// Every price since an order was placed is shown again each time. That is harmless: a price that
-/// did not reach a market, limit or stop order does not reach it the second time.
-// ponytail: a triggered stop-limit is stored as a limit, so a bar from before the trigger could
-// fill it here. Nothing can place one; store the time last checked before something can.
+/// did not reach a market, limit or stop order does not reach it the second time. A stop-limit whose stop
+/// was reached is a limit from then on, and the account leaves out the prices from before that.
 pub fn show_missed(
     paper: &mut PaperBackplane,
     missed: Missed,
@@ -449,6 +496,7 @@ pub fn show_missed(
     let mut marks = missed.quotes.prices;
     let mut out = Vec::new();
     let mut days = missed.days.into_iter().peekable();
+    let whole = |(frame, bar): (TimeFrame, Bar)| NewPrice::whole(bar, frame.limited_by());
     // Bars that end together are shown to the orders before any of their closes counts. The quotes at
     // the end are all current.
     let is_tick = |event: &MarketEvent| matches!(event, MarketEvent::Tick(_));
@@ -466,11 +514,11 @@ pub fn show_missed(
         };
         // A day that was over by then has all its minutes, and an order takes what that day let through
         // before it meets the next one.
-        while let Some(first) = days.peek().map(|day| day.close_ts_ns)
+        while let Some(first) = days.peek().map(|(_, day)| day.close_ts_ns)
             && (first < together[0].ts_ns() || is_tick(&together[0]))
         {
-            let ended = |day: &Bar| day.close_ts_ns == first;
-            let ended: Vec<_> = std::iter::from_fn(|| days.next_if(ended)).collect();
+            let ended = std::iter::from_fn(|| days.next_if(|(_, day)| day.close_ts_ns == first));
+            let ended = ended.map(whole).collect();
             out.extend(on_volume(paper, ended, limits, &marks, first)?);
         }
         let prices = together.iter().cloned().map(NewPrice::from).collect();
@@ -484,10 +532,11 @@ pub fn show_missed(
             Some((event.instrument().clone(), last))
         }));
     }
-    let mut days: Vec<_> = days.collect();
-    for ended in days.chunk_by_mut(|a, b| a.close_ts_ns == b.close_ts_ns) {
-        let ended_ns = ended[0].close_ts_ns;
-        out.extend(on_volume(paper, ended.to_vec(), limits, &marks, ended_ns)?);
+    let days: Vec<_> = days.collect();
+    for ended in days.chunk_by(|a, b| a.1.close_ts_ns == b.1.close_ts_ns) {
+        let ended_ns = ended[0].1.close_ts_ns;
+        let ended = ended.iter().cloned().map(whole).collect();
+        out.extend(on_volume(paper, ended, limits, &marks, ended_ns)?);
     }
     Ok(out)
 }
@@ -576,7 +625,7 @@ pub fn on_prices(
     // Exits need no cash, so their order does not matter.
     let mut out = Vec::new();
     for price in prices {
-        out.extend(paper.on_market_for_exits(&price.event, &limits, marks, now_ns)?);
+        out.extend(paper.on_price_for_exits(&price, &limits, marks, now_ns)?);
     }
     Ok(out)
 }
@@ -584,7 +633,7 @@ pub fn on_prices(
 /// Show finished `bars` to the orders that the volume limits, see [`PaperBackplane::on_volume`].
 pub fn on_volume(
     paper: &mut PaperBackplane,
-    bars: Vec<Bar>,
+    bars: Vec<NewPrice>,
     limits: impl Into<ForWaiting>,
     marks: &BTreeMap<InstrumentId, Price>,
     now_ns: i64,
@@ -599,9 +648,26 @@ pub fn strategy_order_id(stored: &str) -> Option<&str> {
     time.bytes().all(|b| b.is_ascii_digit()).then_some(id)
 }
 
+/// The strategy that asked for the order `id`: `run-<time>-<name>-<number>`, or `-stop-<number>` for its stop.
+/// A name in `known` can end in `-stop` itself.
+#[must_use]
+pub fn strategy_of<'a>(id: &'a str, known: &BTreeSet<String>) -> Option<&'a str> {
+    let (name, number) = strategy_order_id(id)?.rsplit_once('-')?;
+    let numbered = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    let shorter = || name.strip_suffix("-stop").unwrap_or(name);
+    numbered.then(|| {
+        if known.contains(name) {
+            name
+        } else {
+            shorter()
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stockwise_engine::LimitedBy;
     use stockwise_engine::{CostModel, StartPrice};
     use stockwise_types::{
         Fill, Money, OrderIntent, OrderType, RiskLimits, SessionState, Side, TimeInForce,

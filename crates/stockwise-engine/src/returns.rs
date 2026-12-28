@@ -10,8 +10,8 @@ use crate::error::EngineError;
 use crate::money_weighted::{CashFlow, Yearly, yearly};
 use crate::verdict::{Judged, judge};
 use chrono::{Datelike, Months, NaiveDate};
-use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,6 +119,15 @@ pub struct MonthResult {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Returns {
     pub first_day: Option<NaiveDate>,
+    /// The first day asked for with `--from`, when a period was chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub period_from: Option<NaiveDate>,
+    /// Value of shares held at the start of `period_from`, at the closing price of the trading day before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening_value: Option<Decimal>,
+    /// Day of the newest closing price behind `opening_value`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening_priced_on: Option<NaiveDate>,
     /// Day of the prices behind `value`. `None` when nothing is held.
     pub priced_on: Option<NaiveDate>,
     pub as_of: NaiveDate,
@@ -157,6 +166,39 @@ impl Returns {
     pub fn is_unknown(&self) -> bool {
         self.shares.is_empty() && !self.left_out.is_empty()
     }
+
+    /// Profit as a percent of the money put in, rounded to one decimal place.
+    /// `None` when nothing was put in or when the result is unknown.
+    #[must_use]
+    pub fn gain_percent(&self) -> Option<Decimal> {
+        if self.is_unknown() || self.paid_in <= Decimal::ZERO {
+            return None;
+        }
+        percent_of(self.profit, self.paid_in)
+    }
+
+    /// Index fund profit as a percent of the money put in, rounded to one decimal place.
+    /// `None` when there is no index result or nothing was put in.
+    #[must_use]
+    pub fn index_gain_percent(&self) -> Option<Decimal> {
+        let index = self.index.as_ref()?;
+        if self.paid_in <= Decimal::ZERO {
+            return None;
+        }
+        percent_of(index.profit, self.paid_in)
+    }
+}
+
+fn percent_of(profit: Decimal, paid_in: Decimal) -> Option<Decimal> {
+    let rounded = profit
+        .checked_mul(Decimal::ONE_HUNDRED)?
+        .checked_div(paid_in)?
+        .round_dp_with_strategy(1, RoundingStrategy::MidpointAwayFromZero);
+    Some(if rounded.is_zero() {
+        Decimal::ZERO
+    } else {
+        rounded
+    })
 }
 
 /// How old a price may be, for days on which the market was closed or the share did not trade.
@@ -248,6 +290,12 @@ struct Measured<'a> {
     received: Vec<Received>,
     /// Day of the price behind `result.value`, when shares are held.
     priced_on: Option<NaiveDate>,
+    /// Value of shares held at the start of a chosen period.
+    opening_value: Decimal,
+    /// Day of the price behind `opening_value`, when shares were held at the start.
+    opening_priced_on: Option<NaiveDate>,
+    /// Whether anything was held at the start or traded in the period.
+    in_period: bool,
     notes: Vec<String>,
 }
 
@@ -289,7 +337,7 @@ impl Measured<'_> {
     }
 
     /// The largest fall in one day while shares were held, when no split explains it.
-    fn sudden_fall(&self, as_of: NaiveDate) -> Option<String> {
+    fn sudden_fall(&self, from: Option<NaiveDate>, as_of: NaiveDate) -> Option<String> {
         /// A bonus issue of one share for four takes a fifth off the price.
         const LARGEST: Decimal = dec!(0.8);
         let days: Vec<_> = self.history.prices.range(..=as_of).collect();
@@ -297,8 +345,9 @@ impl Measured<'_> {
             .windows(2)
             .filter_map(|pair| {
                 let (day, ratio) = (*pair[1].0, pair[1].1.close.checked_div(pair[0].1.close)?);
+                let in_window = from.is_none_or(|f| day >= f);
                 let explained = self.history.splits.iter().any(|s| s.day == day);
-                (ratio <= LARGEST && !explained && !self.held(|d| d < day).is_zero())
+                (in_window && ratio <= LARGEST && !explained && !self.held(|d| d < day).is_zero())
                     .then_some((day, ratio))
             })
             .min_by_key(|(_, ratio)| *ratio)?;
@@ -336,16 +385,47 @@ pub fn settled(qty: Decimal) -> Decimal {
     }
 }
 
+/// Whether nothing was traded on or after `from` and earlier trades add up to nothing held without ever selling
+/// more than was bought before.
+#[must_use]
+pub fn sold_out_before(
+    trades: impl IntoIterator<Item = (NaiveDate, Side, Decimal)>,
+    from: NaiveDate,
+) -> bool {
+    let mut trades: Vec<_> = trades.into_iter().collect();
+    trades.sort_by_key(|(day, side, _)| (*day, *side == Side::Sell));
+    let mut held = Decimal::ZERO;
+    for (day, side, qty) in trades {
+        if day >= from {
+            return false;
+        }
+        let next = match side {
+            Side::Buy => held.checked_add(qty),
+            Side::Sell => held.checked_sub(qty),
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        held = settled(next);
+        if held < Decimal::ZERO {
+            return false;
+        }
+    }
+    held.is_zero()
+}
+
 /// The trades of one share, or why they cannot be measured. `trades` are in the order of their days.
 fn measure_one<'a>(
     id: &InstrumentId,
     trades: &[&DatedTrade],
     history: Option<&'a ShareHistory>,
+    from: Option<NaiveDate>,
     as_of: NaiveDate,
 ) -> Result<Result<Measured<'a>, String>, EngineError> {
     let Some(history) = history.filter(|h| !h.prices.is_empty()) else {
         return Ok(Err("no prices are known".into()));
     };
+    let in_period = |day: NaiveDate| from.is_none_or(|f| day >= f);
     let mut one = Measured {
         history,
         steps: Vec::new(),
@@ -361,6 +441,9 @@ fn measure_one<'a>(
         },
         received: Vec::new(),
         priced_on: None,
+        opening_value: Decimal::ZERO,
+        opening_priced_on: None,
+        in_period: from.is_none(),
         notes: Vec::new(),
     };
     let mut unchecked = BTreeSet::new();
@@ -379,9 +462,11 @@ fn measure_one<'a>(
             return Ok(held);
         };
         let part = history.in_todays_shares(part, day)?;
-        let cash = times(part, close)?;
-        one.result.taken_out = plus(one.result.taken_out, cash)?;
-        one.flows.push((day, -cash));
+        if in_period(day) {
+            let cash = times(part, close)?;
+            one.result.taken_out = plus(one.result.taken_out, cash)?;
+            one.flows.push((day, -cash));
+        }
         one.steps.push((day, -part));
         Ok(settled(plus(held, -part)?))
     };
@@ -393,8 +478,12 @@ fn measure_one<'a>(
         if let Some(why) = misfit(trade, qty, history)? {
             return Ok(Err(why));
         }
-        if !history.prices.contains_key(&trade.day) {
-            unchecked.insert(trade.day);
+        let active = in_period(trade.day);
+        if active {
+            one.in_period = true;
+            if !history.prices.contains_key(&trade.day) {
+                unchecked.insert(trade.day);
+            }
         }
         let gross = trade.value;
         let charge = match trade.charge {
@@ -404,16 +493,20 @@ fn measure_one<'a>(
         let sum = &mut one.result;
         match trade.side {
             Side::Buy => {
-                let paid = plus(gross, charge)?;
-                sum.paid_in = plus(sum.paid_in, paid)?;
-                one.flows.push((trade.day, paid));
+                if active {
+                    let paid = plus(gross, charge)?;
+                    sum.paid_in = plus(sum.paid_in, paid)?;
+                    one.flows.push((trade.day, paid));
+                }
                 one.steps.push((trade.day, qty));
                 held = plus(held, qty)?;
             }
             Side::Sell => {
-                let got = plus(gross, -charge)?;
-                sum.taken_out = plus(sum.taken_out, got)?;
-                one.flows.push((trade.day, -got));
+                if active {
+                    let got = plus(gross, -charge)?;
+                    sum.taken_out = plus(sum.taken_out, got)?;
+                    one.flows.push((trade.day, -got));
+                }
                 one.steps.push((trade.day, -qty));
                 held = settled(plus(held, -qty)?);
             }
@@ -447,9 +540,38 @@ fn measure_one<'a>(
             split.day
         )));
     }
+    if let Some(from) = from {
+        let start = from.pred_opt();
+        let opening_held = match start {
+            Some(start) => one.held(|d| d <= start),
+            None => Decimal::ZERO,
+        };
+        one.steps.retain(|(d, _)| *d >= from);
+        if let (Some(start), false) = (start, opening_held.is_zero()) {
+            let Some((on, close)) = history.close_at(start) else {
+                let last = history.prices.range(..=start).next_back();
+                return Ok(Err(match last {
+                    Some((day, _)) => {
+                        format!("its last known price before {from} is of {day}")
+                    }
+                    None => format!("no price before {from} is known"),
+                }));
+            };
+            let opening_value = times(opening_held, close)?;
+            one.result.paid_in = plus(one.result.paid_in, opening_value)?;
+            one.flows.insert(0, (start, opening_value));
+            one.steps.insert(0, (start, opening_held));
+            one.opening_value = opening_value;
+            one.opening_priced_on = Some(on);
+            one.in_period = true;
+        }
+        if !one.in_period {
+            return Ok(Ok(one));
+        }
+    }
     for (ex_day, amount) in &history.dividends {
         let qty = one.held(|d| d < *ex_day);
-        if *ex_day > as_of || qty.is_zero() {
+        if *ex_day > as_of || !in_period(*ex_day) || qty.is_zero() {
             continue;
         }
         let cash = times(qty, *amount)?;
@@ -468,7 +590,7 @@ fn measure_one<'a>(
             None => format!("no price up to {as_of} is known"),
         }));
     };
-    one.notes.extend(one.sudden_fall(as_of));
+    one.notes.extend(one.sudden_fall(from, as_of));
     let holds = !one.held(|_| true).is_zero();
     one.priced_on = history.close_at(as_of).filter(|_| holds).map(|p| p.0);
     one.result.qty = history.in_shares_of(one.held(|_| true), as_of)?;
@@ -531,9 +653,11 @@ impl Fund<'_> {
     }
 
     /// The result of `flows` in the fund. `Err` names a day without a price.
+    /// `opening_day` is checked against the shares' opening price date instead of flagging weekends.
     fn result(
         &mut self,
         flows: &BTreeMap<NaiveDate, Decimal>,
+        opening_day: Option<NaiveDate>,
         as_of: NaiveDate,
         days: i64,
     ) -> Result<Result<IndexResult, NaiveDate>, EngineError> {
@@ -542,7 +666,12 @@ impl Fund<'_> {
         let mut moved = Vec::new();
         let mut profit = Decimal::ZERO;
         for (day, amount) in flows {
-            let Some(level) = self.level_for_flow(*day) else {
+            let level = if opening_day == Some(*day) {
+                self.level(*day).map(|(_, level)| level)
+            } else {
+                self.level_for_flow(*day)
+            };
+            let Some(level) = level else {
                 return Ok(Err(*day));
             };
             units = plus(units, amount.checked_div(level).ok_or_else(overflow)?)?;
@@ -675,7 +804,13 @@ fn growth(
         let now = value(day)?;
         if capital > 0.0 {
             grown.own *= (now + moved.out.to_f64()?) / capital;
-            grown.index *= (quiet * level(day)? / level(before)? + into) / capital;
+            // With nothing in, no price of the day before is needed.
+            let carried = if quiet > 0.0 {
+                quiet * level(day)? / level(before)?
+            } else {
+                0.0
+            };
+            grown.index *= (carried + into) / capital;
             invested = true;
         }
         (at, worth) = (day, now);
@@ -764,7 +899,29 @@ pub fn measure_set_aside(
     begun: NaiveDate,
     as_of: NaiveDate,
 ) -> Result<Returns, EngineError> {
-    measure_from(trades, histories, index, left_out, Some(begun), as_of)
+    measure_from(trades, histories, index, left_out, Some(begun), None, as_of)
+}
+
+/// Measure `trades` from the start of `from` through the end of `as_of`, next to `fund`.
+///
+/// Shares held before `from` count at their closing price of the trading day before (within ten days), as if that
+/// money had been put in then. The index fund receives the same starting money on the same day. Dividends, trades
+/// and charges count only when they fall into `from..=as_of`.
+pub fn measure_period(
+    trades: &[DatedTrade],
+    histories: &BTreeMap<InstrumentId, ShareHistory>,
+    fund: Option<&ShareHistory>,
+    left_out: Vec<LeftOut>,
+    from: NaiveDate,
+    as_of: NaiveDate,
+) -> Result<Returns, EngineError> {
+    if from > as_of {
+        return Err(EngineError::InvalidParameter {
+            name: "from",
+            detail: format!("{from} is after {as_of}"),
+        });
+    }
+    measure_from(trades, histories, fund, left_out, None, Some(from), as_of)
 }
 
 /// Measure `trades` up to the end of `as_of`, next to `fund`. `left_out` are shares that already could not be
@@ -779,7 +936,7 @@ pub fn measure(
     left_out: Vec<LeftOut>,
     as_of: NaiveDate,
 ) -> Result<Returns, EngineError> {
-    measure_from(trades, histories, fund, left_out, None, as_of)
+    measure_from(trades, histories, fund, left_out, None, None, as_of)
 }
 
 fn measure_from(
@@ -788,14 +945,19 @@ fn measure_from(
     fund: Option<&ShareHistory>,
     left_out: Vec<LeftOut>,
     begun: Option<NaiveDate>,
+    from: Option<NaiveDate>,
     as_of: NaiveDate,
 ) -> Result<Returns, EngineError> {
     let mut by_share: BTreeMap<&InstrumentId, Vec<&DatedTrade>> = BTreeMap::new();
     for trade in trades.iter().filter(|t| t.day <= as_of) {
         by_share.entry(&trade.instrument).or_default().push(trade);
     }
+    let in_period = |day: NaiveDate| from.is_none_or(|f| day >= f);
     let mut out = Returns {
         first_day: None,
+        period_from: from,
+        opening_value: from.map(|_| Decimal::ZERO),
+        opening_priced_on: None,
         priced_on: None,
         as_of,
         paid_in: Decimal::ZERO,
@@ -824,7 +986,13 @@ fn measure_from(
     for (id, mut own) in by_share {
         // A buy and a sell of one day have no order.
         own.sort_by_key(|t| (t.day, t.side == Side::Sell));
-        let mut one = match measure_one(id, &own, histories.get(id), as_of)? {
+        if let Some(from) = from
+            && histories.get(id).is_none_or(|h| h.prices.is_empty())
+            && sold_out_before(own.iter().map(|t| (t.day, t.side, t.qty)), from)
+        {
+            continue;
+        }
+        let mut one = match measure_one(id, &own, histories.get(id), from, as_of)? {
             Ok(one) => one,
             Err(why) => {
                 let share = plain_name(id);
@@ -832,8 +1000,16 @@ fn measure_from(
                 continue;
             }
         };
+        if !one.in_period {
+            continue;
+        }
         let average_days = one.average_days(as_of);
-        for trade in &own {
+        if one.opening_value > Decimal::ZERO {
+            let amount = one.opening_value.to_f64().unwrap_or(0.0);
+            bought += amount;
+            waited += amount * average_days;
+        }
+        for trade in own.iter().filter(|t| in_period(t.day)) {
             out.trades += 1;
             match trade.charge {
                 Charge::Known(c) => out.charges = plus(out.charges, c)?,
@@ -858,6 +1034,9 @@ fn measure_from(
             }
         }
         out.notes.append(&mut one.notes);
+        if let Some(opening) = out.opening_value.as_mut() {
+            *opening = plus(*opening, one.opening_value)?;
+        }
         out.paid_in = plus(out.paid_in, one.result.paid_in)?;
         out.taken_out = plus(out.taken_out, one.result.taken_out)?;
         out.dividends = plus(out.dividends, one.result.dividends)?;
@@ -869,7 +1048,48 @@ fn measure_from(
     }
     out.received
         .sort_by(|a, b| (a.ex_day, &a.instrument).cmp(&(b.ex_day, &b.instrument)));
-    out.first_day = moves.keys().next().copied();
+    let opening_day = match from {
+        Some(from) => {
+            out.opening_priced_on = measured.iter().filter_map(|m| m.opening_priced_on).max();
+            let start = from.pred_opt();
+            if let Some(start) = start
+                && out.opening_priced_on.is_some()
+            {
+                let market_start = fund
+                    .and_then(|f| f.prices.range(..=start).next_back())
+                    .map(|(day, _)| *day);
+                let newest_start = out.opening_priced_on.max(market_start);
+                for one in &measured {
+                    if let (Some(day), Some(newest)) = (one.opening_priced_on, newest_start)
+                        && day < newest
+                    {
+                        out.notes.push(format!(
+                            "The opening price of {} is of {day}, older than the last market day before {from}, {newest}.",
+                            plain_name(&one.result.instrument)
+                        ));
+                    }
+                }
+                out.first_day = Some(from);
+                Some(start)
+            } else {
+                out.first_day = moves.keys().next().copied();
+                match out.first_day {
+                    Some(first) if out.left_out.is_empty() => out.notes.push(format!(
+                        "No shares were held on {from}. The first trade in this period is on {first}."
+                    )),
+                    None if out.left_out.is_empty() => out.notes.push(format!(
+                        "No shares were held or traded from {from} to {as_of}."
+                    )),
+                    _ => {}
+                }
+                None
+            }
+        }
+        None => {
+            out.first_day = moves.keys().next().copied();
+            None
+        }
+    };
     out.priced_on = measured.iter().filter_map(|m| m.priced_on).max();
     let market = fund.and_then(|f| f.prices.range(..=as_of).next_back());
     let newest = out.priced_on.max(market.map(|(day, _)| *day));
@@ -939,7 +1159,7 @@ fn measure_from(
             history,
             older: BTreeSet::new(),
         };
-        match fund.result(&flows, as_of, days)? {
+        match fund.result(&flows, opening_day, as_of, days)? {
             Ok(index) => {
                 out.index = Some(index);
                 out.month = last_month(&account, &moves, Some(&fund), as_of);
@@ -951,6 +1171,12 @@ fn measure_from(
                         "{unknown} month{s} could not be compared with the index, because a price is missing."
                     ));
                     missing = Some(format!("how {unknown} month{s} compared with the index"));
+                }
+                if let (Some(start), Some(priced)) = (opening_day, out.opening_priced_on)
+                    && let Some((on, _)) = fund.level(start)
+                    && on < priced
+                {
+                    fund.older.insert(priced);
                 }
                 if let (Some(priced), Some((on, _))) = (out.priced_on, fund.level(as_of))
                     && on < priced

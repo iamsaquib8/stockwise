@@ -1,28 +1,38 @@
 //! `stockwise signal`: what the rule the user chose says about each share today, and how good it has
 //! been on it.
 
+mod for_ai;
 mod list;
 mod log;
 mod output;
 mod past;
 mod prices;
 mod scored;
+mod tell;
 
+use crate::cli::alerts::Courier;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
-use crate::cli::exchange_time::{hours_known, time_zone};
+use crate::cli::exchange_time::hours_known;
 use crate::cli::history::{DAY_NS, date_range, now_ns};
 use crate::cli::symbol_file::SymbolFile;
-use crate::cli::{OutputFormat, paper, report, symbols};
-use anyhow::{Context, Result, bail};
-use chrono::DateTime;
+use crate::cli::{OutputFormat, paper, report, run, symbols};
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Datelike};
 use clap::{ArgGroup, Args, Subcommand};
+pub(super) use for_ai::answer as answer_ai;
 use list::Wanted;
 pub(super) use log::log_path;
 use log::{IS_OTHER_PERIOD, NOT_ASKED, keep, leave_out};
-use prices::{Prices, is_weekend, load};
+pub(super) use output::{csv_line, wrapped};
+use prices::{Prices, load};
 use std::path::PathBuf;
 use std::slice::from_ref;
+use stockwise_bus::holidays::{
+    DayStatus, ExtraDays, closed_holiday, day_status, exchange_date, exchange_tz, is_trading_day,
+    list_ended_notes, session_window_ns,
+};
+use stockwise_bus::hours::session_ns;
 use stockwise_engine::benchmark::market_index;
 use stockwise_engine::{
     Answer, DEFAULT_ORDER_QTY, LogEntry, PriceList, Saved, ShareSignal, SignalLog, StrategyKind,
@@ -30,7 +40,7 @@ use stockwise_engine::{
 };
 use stockwise_types::{Bar, InstrumentId, Qty};
 use stockwise_vault::Vault;
-use stockwise_venues::{KeylessRouter, MarketFeed};
+use stockwise_venues::{Backup, Instead, KeylessRouter, MarketFeed, route_venue};
 
 /// How far back a rule is tested: 5 years.
 const TESTED_DAYS: i64 = 1826;
@@ -87,6 +97,10 @@ pub struct CheckArgs {
     /// Do not save the answers in your signal log.
     #[arg(long)]
     no_log: bool,
+    /// Send one message to the targets of `notify` when your rule changed to ENTER or EXIT since the last
+    /// saved check, or has no answer. The same day is not told twice.
+    #[arg(long, conflicts_with_all = ["no_log", "from"])]
+    tell_changes: bool,
 }
 
 /// A check that can start.
@@ -106,13 +120,23 @@ pub(super) struct Row {
     pub signal: Result<ShareSignal, String>,
     /// Whether the last close is Yahoo's last price, because the official one is not out yet.
     pub unofficial: bool,
+    /// Set when the prices are from another source than usual.
+    pub instead: Option<Instead>,
     /// Whether the market has opened since the last finished day. `None` when its hours are not known.
     pub opened_since: Option<bool>,
+    /// Today's known exchange holiday name, if closed and no regular price exists for today.
+    pub holiday: Option<String>,
     /// What became of the answer in the signal log, or why it was not saved. `None` without an answer.
     pub saved: Option<Result<Saved, &'static str>>,
 }
 
 impl Row {
+    /// The source of the prices, for machines.
+    fn source(&self) -> &str {
+        let other = self.instead.as_ref().map(|instead| instead.source.as_str());
+        other.unwrap_or_else(|| route_venue(&self.id))
+    }
+
     /// The test behind an answer, or the reason for NO ANSWER.
     fn tested(&self) -> Result<&ShareSignal, &str> {
         match &self.signal {
@@ -139,13 +163,14 @@ impl Row {
 }
 
 /// Execute `stockwise signal …`.
-pub(crate) async fn run(
+pub(crate) async fn execute(
     cfg: &WorkspaceConfig,
     action: &SignalCommand,
+    webhook: Option<String>,
     format: OutputFormat,
 ) -> Result<()> {
     match action {
-        SignalCommand::Check(args) => run_check(cfg, args, format).await,
+        SignalCommand::Check(args) => run_check(cfg, args, webhook, format).await,
         SignalCommand::List {
             symbols,
             strategy,
@@ -199,7 +224,47 @@ fn wanted(
     })
 }
 
-async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat) -> Result<()> {
+async fn run_check(
+    cfg: &WorkspaceConfig,
+    args: &CheckArgs,
+    webhook: Option<String>,
+    format: OutputFormat,
+) -> Result<()> {
+    if !args.tell_changes {
+        let (rows, spec, from_ns) = checked(cfg, args, format).await?.0;
+        return shown(&rows, &spec, from_ns, format);
+    }
+    let targets = tell::targets(&cfg.notify)?;
+    // The computer may have started this, and then nobody reads what it prints.
+    let told = |e: &anyhow::Error| run::tell_failure("signal check", &args.strategy, e);
+    let ((rows, spec, from_ns), warning) =
+        checked(cfg, args, format).await.inspect_err(|e| told(e))?;
+    // Before the answers are printed: whoever reads those may stop reading.
+    let courier = Courier::new(webhook);
+    let sent = match warning {
+        Some(warning) => Err(anyhow!(warning)),
+        None => tell::tell(&log_path(), &rows, &spec, (&targets, &courier), &now_ns).await,
+    };
+    let printed = shown(&rows, &spec, from_ns, format);
+    let sent = sent.inspect_err(|e| told(e))?;
+    for note in &sent.notes {
+        eprintln!("note: {note}");
+    }
+    if !sent.failed.is_empty() {
+        bail!(tell::not_sent(&sent.failed));
+    }
+    printed
+}
+
+/// The rows of a check, its rule and the first day of the test.
+type Checked = (Vec<Row>, TomlStrategySpec, i64);
+
+/// Load the prices, test the rule and save the answers. Also returns why they could not be saved.
+async fn checked(
+    cfg: &WorkspaceConfig,
+    args: &CheckArgs,
+    format: OutputFormat,
+) -> Result<(Checked, Option<String>)> {
     let began_ns = now_ns();
     let mut args = args.clone();
     // The settings and a list file would bring the same question every time.
@@ -211,28 +276,40 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
         from_ns,
     } = request(cfg, &args, began_ns)?;
     let vault = Vault::open(&paper::vault_dir())?;
-    let router = KeylessRouter::new()?;
-    let mut rows = check(
+    let router = KeylessRouter::new()?.with_backup(Backup::new(vault.root()));
+    let mut rows = check_with_holidays(
         &router,
         &vault,
         (&spec, cfg.charges),
+        &cfg.holidays,
         &ids,
         from_ns,
         began_ns,
         &now_ns,
     )
     .await;
+    for note in list_ended_notes(&ids, began_ns) {
+        eprintln!("note: {note}");
+    }
     if let Some(file) = &file {
         name_lines(&mut rows, file);
     }
+    let mut warning = None;
     if args.no_log {
         leave_out(&mut rows, NOT_ASKED);
     } else if args.from.is_some() {
         leave_out(&mut rows, IS_OTHER_PERIOD);
-    } else if let Some(warning) = keep(&mut rows, &spec, &log_path(), now_ns()) {
+    } else {
+        warning = keep(&mut rows, &spec, &log_path(), now_ns());
+    }
+    if let Some(warning) = &warning {
         eprintln!("warning: {warning}");
     }
-    output::emit(&rows, &spec, from_ns, format)?;
+    Ok(((rows, spec, from_ns), warning))
+}
+
+fn shown(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64, format: OutputFormat) -> Result<()> {
+    output::emit(rows, spec, from_ns, format)?;
     if rows.iter().all(|row| row.tested().is_err()) {
         bail!("no share has an answer");
     }
@@ -248,6 +325,7 @@ fn request(cfg: &WorkspaceConfig, args: &CheckArgs, now_ns: i64) -> Result<Reque
         file,
         from,
         no_log: _,
+        tell_changes: _,
     } = args;
     let file = SymbolFile::given(file.as_deref())?;
     let ids = InstrumentId::one_per_listing(shares(cfg, symbols, group.as_deref(), file.as_ref())?);
@@ -268,7 +346,8 @@ fn request(cfg: &WorkspaceConfig, args: &CheckArgs, now_ns: i64) -> Result<Reque
         bail_invalid!("`--from` is in the future");
     }
     Ok(Request {
-        spec: rule(strategy)?,
+        // It is not used, and the answer says so also when it is from the settings.
+        spec: rule(strategy)?.with_max_drawdown(cfg.max_drawdown_pct)?,
         ids,
         file,
         from_ns,
@@ -327,13 +406,15 @@ fn rule(strategy: &str) -> Result<TomlStrategySpec> {
     Ok(spec)
 }
 
-/// Test `spec` on each of `ids` from `from_ns` on, with the days that ended by `now_ns`. A long list
-/// loads for minutes, so `clock` tells the time after that. The rows come in the order in which they
-/// are shown.
-pub(super) async fn check(
+/// Test `spec` on each of `ids` from `from_ns` on, with the days that ended by `now_ns`, accounting
+/// for user-added `[[holidays]]` entries. A long list loads for minutes, so `clock` tells the time
+/// after that. The rows come in the order in which they are shown.
+#[expect(clippy::too_many_arguments)]
+pub(super) async fn check_with_holidays(
     feed: &dyn MarketFeed,
     vault: &Vault,
     (spec, charges): (&TomlStrategySpec, PriceList),
+    extra: &ExtraDays,
     ids: &[InstrumentId],
     from_ns: i64,
     now_ns: i64,
@@ -344,17 +425,28 @@ pub(super) async fn check(
     let loaded_ns = clock();
     let mut rows = Vec::with_capacity(shares.len());
     for (id, loaded) in shares {
-        let (mut unofficial, mut opened) = (false, None);
+        let (mut unofficial, mut opened, mut instead, mut holiday) = (false, None, None, None);
         let signal = loaded.and_then(|share| {
             let index = market_index(from_ref(&share.id))
                 .and_then(|symbol| indices.get(&(symbol, share.dividends.is_total_return())))
                 .cloned()
                 .unwrap_or_else(|| Err(report::NO_INDEX.into()));
             unofficial = share.unofficial.is_some();
-            opened = share
-                .bars
-                .last()
-                .and_then(|last| opened_since(&share.id, last, loaded_ns));
+            instead = share.instead;
+            opened = share.bars.last().and_then(|last| {
+                opened_since_with(&share.id, last, loaded_ns, extra, share.today_open_ns)
+            });
+            let today = exchange_date(&share.id, loaded_ns);
+            let has_today_bar = share
+                .today_open_ns
+                .is_some_and(|open_ts_ns| exchange_date(&share.id, open_ts_ns) == today)
+                || share
+                    .bars
+                    .last()
+                    .is_some_and(|last| exchange_date(&share.id, last.open_ts_ns) == today);
+            if !has_today_bar {
+                holiday = closed_holiday(&share.id, today, extra);
+            }
             test_share(
                 spec,
                 &share.id,
@@ -369,7 +461,9 @@ pub(super) async fn check(
             id,
             signal,
             unofficial,
+            instead,
             opened_since: opened,
+            holiday,
             saved: None,
         });
     }
@@ -379,15 +473,35 @@ pub(super) async fn check(
 
 /// Whether the market of `id` has opened since its bar `last`, so that the next open is gone. `None`
 /// when its hours are not known.
+#[cfg(test)]
 fn opened_since(id: &InstrumentId, last: &Bar, now_ns: i64) -> Option<bool> {
+    opened_since_with(id, last, now_ns, &ExtraDays::default(), None)
+}
+
+fn opened_since_with(
+    id: &InstrumentId,
+    last: &Bar,
+    now_ns: i64,
+    extra: &ExtraDays,
+    today_open_ns: Option<i64>,
+) -> Option<bool> {
     if !hours_known(id) {
         return None;
     }
+    let tz = exchange_tz(id);
     let local = |ts_ns| {
         let utc = DateTime::from_timestamp_nanos(ts_ns);
-        time_zone(id).local_at(utc).naive_local()
+        tz.local_at(utc).naive_local()
     };
     let (open, now) = (local(last.open_ts_ns), local(now_ns));
+    // A regular price from the source after `last`'s day proves the market opened, even if the
+    // day is on the holiday list.
+    if let Some(today_open) = today_open_ns
+        && today_open <= now_ns
+        && exchange_date(id, today_open) > open.date()
+    {
+        return Some(true);
+    }
     let mut first = open.date() + chrono::Days::new(1);
     // `load` refuses a share that lacks a trading day of its index, so a weekday that is over and
     // has no bar was a holiday.
@@ -396,7 +510,21 @@ fn opened_since(id: &InstrumentId, last: &Bar, now_ns: i64) -> Option<bool> {
     }
     let next = first
         .iter_days()
-        .find(|day| id.is_crypto_pair() || !is_weekend(*day))?;
+        .find(|day| is_trading_day(id, *day, extra))?;
+    if matches!(
+        day_status(id, next, extra),
+        DayStatus::SpecialSession { .. }
+    ) {
+        let window = session_window_ns(id, next, extra)?;
+        return Some(window.start <= now_ns);
+    }
+    if matches!(
+        day_status(id, open.date(), extra),
+        DayStatus::SpecialSession { .. }
+    ) && let Some(window) = session_ns(id, i64::from(next.num_days_from_ce() - 719_163))
+    {
+        return Some(window.start <= now_ns);
+    }
     Some(next.and_time(open.time()) <= now)
 }
 

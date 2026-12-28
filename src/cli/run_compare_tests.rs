@@ -3,6 +3,7 @@ use crate::cli::run_log::{Asked, Line, Seen, Settings};
 use async_trait::async_trait;
 use rust_decimal_macros::dec;
 use stockwise_types::{Price, Tick};
+use stockwise_vault::SegmentKind;
 use stockwise_venues::VenueError;
 
 const DAY: i64 = 86_400 * 1_000_000_000;
@@ -21,7 +22,7 @@ fn settings(name: &str, started_ns: i64, size: Option<&str>) -> Settings {
 }
 
 fn past(settings: Settings, more: Vec<Line>) -> Past {
-    Past::of([Line::Start(settings)].into_iter().chain(more)).unwrap()
+    Past::of([Line::Start(Box::new(settings))].into_iter().chain(more)).unwrap()
 }
 
 fn fill(id: &str, side: Side, qty: i64, price: Decimal, ts_ns: i64) -> Fill {
@@ -50,6 +51,7 @@ fn account(fills: &[Fill]) -> Account {
         ledger,
         made: fills.to_vec(),
         waiting: BTreeSet::new(),
+        starting_cash: Default::default(),
     }
 }
 
@@ -221,6 +223,7 @@ fn an_order_by_hand_is_named_and_a_foreign_holding_is_not_the_runs_result() {
         id: "run-1-sma-cross-1".into(),
         symbol: "AUTO:AAPL".into(),
         side: Side::Sell,
+        reason: None,
     };
     let mut lines: Vec<Line> = days[36..].iter().map(|b| seen(b, Vec::new())).collect();
     lines[2] = seen(&days[38], vec![sold]);
@@ -228,6 +231,7 @@ fn an_order_by_hand_is_named_and_a_foreign_holding_is_not_the_runs_result() {
         at_ns: days[59].close_ts_ns + 1,
     });
     let chosen = Chosen {
+        pauses: Vec::new(),
         starts: vec![past(settings("sma-cross", start, None), lines)],
         notes: Vec::new(),
     };
@@ -260,7 +264,11 @@ fn an_order_by_hand_is_named_and_a_foreign_holding_is_not_the_runs_result() {
     );
     assert!(notes.contains("1 other trade(s)"), "{notes}");
     let text = human(&out);
-    assert!(text.contains("the reason is not known"), "{text}");
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("the reason is not known"), "{text}");
+    // The backtest knows why it bought, and an old file does not say why `run` sold.
+    assert!(flat.contains("(sma(10) crosses above sma(30))"), "{text}");
+    assert_eq!(m.only_run[0].signal_reason, None);
 }
 
 #[test]
@@ -286,6 +294,7 @@ fn few_trades_prove_nothing_and_every_format_says_so() {
     ];
     let second = past(settings("sma-cross", late, None), lines);
     let chosen = Chosen {
+        pauses: Vec::new(),
         starts: vec![first, second],
         notes: Vec::new(),
     };
@@ -323,6 +332,7 @@ fn only_a_run_that_noted_its_end_is_said_to_have_been_off() {
     let last = || later(58, vec![seen(&days[59], Vec::new())]);
     let why = |starts: Vec<Past>| {
         let chosen = Chosen {
+            pauses: Vec::new(),
             starts,
             notes: Vec::new(),
         };
@@ -405,6 +415,7 @@ async fn saved_prices_are_enough_without_internet_and_the_account_is_not_changed
         at_ns: days[55].close_ts_ns + 1,
     }];
     let chosen = Chosen {
+        pauses: Vec::new(),
         starts: vec![past(settings("sma-cross", start, None), lines)],
         notes: Vec::new(),
     };
@@ -451,6 +462,7 @@ async fn a_symbol_that_is_gone_is_no_wrong_name() {
         }
         kept.symbols = vec![traded.into()];
         let chosen = Chosen {
+            pauses: Vec::new(),
             starts: vec![past(kept, Vec::new())],
             notes: Vec::new(),
         };
@@ -509,4 +521,64 @@ fn an_order_belongs_to_the_start_before_it() {
     assert_eq!(limited(MONDAY + 7 * DAY), Some(true));
     assert_eq!(limited(MONDAY - 1), None);
     assert!(started_by(&starts, "tui-5-1").is_none());
+}
+
+/// The paper account can give two orders of one evening the same number, and a basket fills both at one open.
+#[test]
+fn orders_with_the_same_paper_number_keep_their_own_quantity() {
+    let mut fills = [
+        fill("a", Side::Buy, 12, dec!(1900), 7),
+        fill("b", Side::Buy, 145, dec!(17), 7),
+    ];
+    for fill in &mut fills {
+        fill.venue_order_id = "paper-17".into();
+    }
+    let account = account(&fills).in_new_shares(&[]).unwrap();
+    let kept = account.ledger.fills.iter();
+    let kept: Vec<_> = kept
+        .map(|f| (f.fill_qty.as_decimal(), f.fill_price))
+        .collect();
+    assert_eq!(kept[0], (dec!(12), fills[0].fill_price));
+    assert_eq!(kept[1], (dec!(145), fills[1].fill_price));
+}
+
+/// Results of several accounts are never joined, and the user is not left with a guess.
+#[tokio::test]
+async fn a_strategy_in_several_accounts_needs_the_name_of_one() {
+    use crate::cli::account::Account;
+    let folder = std::env::temp_dir().join(format!("stockwise-compare-in-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let account = |name: Option<&str>| Account {
+        name: name.map(str::to_string),
+        path: folder.join(name.unwrap_or("usual")).join("paper.db"),
+    };
+    let (usual, trend, value) = (
+        account(None),
+        account(Some("trend")),
+        account(Some("value")),
+    );
+    let ran = |account: &Account, name: &str| {
+        let spec = resolve_strategy_spec(name, Qty::new(dec!(1))).unwrap();
+        let risk = WorkspaceConfig::default().risk;
+        let settings = run_log::Settings::of(1, name, None, None, &spec, "1d", risk);
+        run_log::RunLog::start(&run_log::dir_beside(&account.path), settings).unwrap();
+    };
+    let accounts = [usual.clone(), trend.clone(), value.clone()];
+    let ask = |name: &str| ensure_one_account(&args(name), &accounts).map_err(|e| e.to_string());
+    assert_eq!(ask("sma-cross"), Ok(()), "it says itself that nothing ran");
+    ran(&usual, "sma-cross");
+    ran(&trend, "rsi-reversion");
+    assert_eq!(ask("sma-cross"), Ok(()));
+    let why = ask("rsi-reversion").unwrap_err();
+    assert!(
+        why.contains("not run in the usual account") && why.contains("--account trend"),
+        "{why}"
+    );
+    ran(&value, "sma-cross");
+    let why = ask("sma-cross").unwrap_err();
+    assert!(
+        why.contains("several paper accounts: usual, value"),
+        "{why}"
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
 }

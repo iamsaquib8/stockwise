@@ -29,15 +29,19 @@
   "tools": [
     {
       "name": "get_quote",
-      "description": "Only reads: fetches the last price and any bid/ask spread. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice."
+      "description": "Only reads: fetches the last price and, where the source has them, the best bid, best ask and spread, also of coins. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice."
     },
     {
       "name": "get_bars",
-      "description": "Only reads: returns the latest OHLCV bars, from the local .swv vault when it is up to date, else from the live feed. If `note` is set, the bars are old: say so. Informational data only."
+      "description": "Only reads: returns OHLCV prices, saved or from the live feed. Without dates: the newest bars. For certain days give `from` and `to`; for a long period add `summary`, which gives the first and last close, the highest and the lowest price instead of rows. `cut` says what is left out and how to get it. If `note` is set, say it. Informational data only."
     },
     {
       "name": "get_orderbook",
-      "description": "Only reads: fetches a live L2 order book snapshot (bids, asks, spread, mid). Informational market data only."
+      "description": "Only reads: fetches the live order book of a coin: how much is on offer at each price level. For the price or the bid/ask spread alone use get_quote. Informational market data only."
+    },
+    {
+      "name": "find_symbol",
+      "description": "Only reads: searches Yahoo Finance for symbols matching a company name and returns up to 5 candidates with symbol, name, exchange and currency. Never picks one for you; pass the exact symbol to other tools."
     },
     {
       "name": "list_venues",
@@ -45,7 +49,7 @@
     },
     {
       "name": "vault_list",
-      "description": "Only reads: lists the .swv segments stored in the local market-data vault."
+      "description": "Only reads: lists the .swv segments stored in the local market-data vault, with the number of records (`record_count`) and the dates of each. For how much is saved use this, not vault_export."
     },
     {
       "name": "vault_pull",
@@ -57,19 +61,31 @@
     },
     {
       "name": "vault_export",
-      "description": "Only reads: returns local .swv records for a symbol as JSON or CSV (exact Decimal strings)."
+      "description": "Only reads: returns records saved in the local vault as JSON or CSV, oldest first, for certain days with `from` and `to`. Use it for CSV and for recorded prices (`ticks`), and get_bars for all other questions about prices. `cut` says what is left out and how to get it."
     },
     {
       "name": "list_strategies",
       "description": "Only reads: lists the built-in strategies (sma-cross, rsi-reversion, breakout) and the TOML v2 strategy schema, with rules, baskets, position sizes and stops."
     },
     {
+      "name": "check_strategy",
+      "description": "Only reads: checks the text of a strategy file that you wrote and says in plain words what the rule does: when it buys and sells, size and stops. Downloads and saves nothing. An error names the line to correct. Use it before run_backtest when the user describes a rule of their own."
+    },
+    {
       "name": "run_backtest",
-      "description": "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them, for one `symbol` or for several `symbols` in one account. To compare strategies, give all in one call with `compare_with`, not one call each: only then do the checks for luck count every try. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice."
+      "description": "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them, for one `symbol` or for several `symbols` in one account, and notes the test in the user's list of tests. To compare strategies, give all in one call with `compare_with`, not one call each: only then do the checks for luck count every try. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice."
     },
     {
       "name": "compare_paper_run",
       "description": "Changes local data: first downloads missing or stale bars into the local vault, then compares a strategy that `stockwise run` has traded on paper with a backtest over the same days, symbols and settings. Shows both results and the trades that only one of them made, with the reason where it is known. The paper account is only read. Say `too_few_trades` and `notes` with the numbers. For several strategies against each other use `run_backtest` with `compare_with`. Paper trading only, not forecasts or advice."
+    },
+    {
+      "name": "check_signals",
+      "description": "Changes local data: downloads daily prices, then says what a rule that the user chose says about each share after its last finished day: `enter`, `hold`, `exit`, `out` or `no_answer` with the reason, and how the rule did on that share. Use it for questions such as \"what does my rule say today?\". The answers are saved in the user's signal log, once for each day, and nobody can delete them: set `save` to false when you only try something out. The output of a rule, not advice: never turn it into \"buy\" or \"sell\", and never rank shares by it."
+    },
+    {
+      "name": "get_saved_signals",
+      "description": "Changes local data: downloads prices, but only with `score`. Returns the signals that the user has saved, newest first, or with `score` how they turned out after 20 trading days. It never changes or deletes a signal. Say `verdict_text` with a score. The output of rules that the user chose, not advice."
     },
     {
       "name": "get_paper_positions",
@@ -85,7 +101,7 @@
     },
     {
       "name": "place_paper_order",
-      "description": "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order."
+      "description": "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits: `Accepted` in `event` means that it is open and not filled yet, so say so. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order."
     },
     {
       "name": "cancel_paper_order",

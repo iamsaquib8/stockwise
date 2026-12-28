@@ -93,8 +93,13 @@ async fn yahoo_while(
     (YahooFeed::with_base_url(url).unwrap(), asked)
 }
 
+/// As it is without any answer about splits.
+fn read_imported(folder: &Path, cfg: &WorkspaceConfig) -> Result<splits::Shown> {
+    splits::shown(folder, cfg, splits::saved(folder)?, &Default::default(), 0)
+}
+
 fn add_imported(folder: &Path, cfg: &WorkspaceConfig) -> Result<WorkspaceConfig> {
-    Ok(imported_from(folder, cfg)?.0)
+    Ok(read_imported(folder, cfg)?.cfg)
 }
 
 const ROWS: &str = "ASIAN PAINTS LIMITED,INE021A01026,100,2410.04\n\
@@ -232,7 +237,7 @@ async fn imported_shares_join_the_typed_ones_and_each_counts_once() {
     ];
     assert_eq!(held, want.map(|(symbol, qty)| (symbol.to_string(), qty)));
 
-    let notes = imported_from(&folder.saved(), &cfg).unwrap().1;
+    let notes = read_imported(&folder.saved(), &cfg).unwrap().dates;
     assert_eq!(
         notes,
         ["your Groww holdings are as of 2026-10-20; left out: MADE UP LIMITED"]
@@ -410,6 +415,26 @@ async fn holdings_saved_while_an_import_waited_are_not_overwritten() {
     assert_eq!(kept.as_ref(), Some(&other.new));
 }
 
+/// The first import of a broker waits for the answer, and in another terminal one of its shares is renamed.
+#[tokio::test]
+async fn an_import_does_not_bring_back_a_symbol_that_was_renamed_meanwhile() {
+    let (feed, _) = yahoo().await;
+    let folder = Folder::new("renamed-meanwhile");
+    let waiting = import(&feed, &folder, &file("21-10-2026", ROWS))
+        .await
+        .unwrap();
+    let held = &waiting.new.holdings[0];
+    let chosen = [(held.isin.clone(), "NEWNAME.NS".to_string())];
+    isin::add(&folder.saved().join(SYMBOLS), &chosen, Vec::new()).unwrap();
+    let err = save(&folder.saved(), &waiting).unwrap_err().to_string();
+    assert!(err.contains("was renamed to NEWNAME.NS"), "{err}");
+    assert!(load(&folder.saved(), Broker::Groww).unwrap().is_none());
+    let again = import(&feed, &folder, &file("21-10-2026", ROWS))
+        .await
+        .unwrap();
+    save(&folder.saved(), &again).unwrap();
+}
+
 #[tokio::test]
 async fn a_symbol_another_import_saved_meanwhile_is_kept() {
     let folder = Folder::new("symbols");
@@ -480,4 +505,70 @@ async fn zerodhas_shares_are_matched_by_their_symbol_and_join_those_of_groww() {
     let lots = add_imported(&folder.saved(), &cfg).unwrap().lots;
     let shares: Vec<Decimal> = lots.iter().map(|lot| lot.qty.as_decimal()).collect();
     assert_eq!(shares, [dec!(100), dec!(10), dec!(10)]);
+}
+
+/// Else every later file would be older than this one, and refused.
+#[tokio::test]
+async fn a_file_from_the_future_is_refused() {
+    let (feed, _) = yahoo().await;
+    let folder = Folder::new("future");
+    let err = import(&feed, &folder, &file("20-10-2126", ROWS)).await;
+    let err = err.unwrap_err().to_string();
+    assert!(err.contains("2126-10-20, which is in the future"), "{err}");
+}
+
+#[tokio::test]
+async fn csv_holdings_remembers_isin_symbol_on_save_not_preview() {
+    let (feed, asked) = yahoo().await;
+    let folder = Folder::new("csv-isin-pair");
+    let cfg = WorkspaceConfig::default();
+    let holdings_file =
+        folder.file("isin,symbol,quantity,average_price\nINE000A00099,TCS.NS,10,3500\n");
+    let found = look(
+        &feed,
+        &folder.saved(),
+        &cfg,
+        Broker::Csv,
+        &holdings_file,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(asked.lock().unwrap().is_empty());
+    // Preview must not remember the pair before the user saves.
+    assert!(!folder.saved().join(SYMBOLS).exists());
+
+    save(&folder.saved(), &found).unwrap();
+    let known: BTreeMap<String, String> = read_json(&folder.saved().join(SYMBOLS))
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(
+        known.get("INE000A00099").map(String::as_str),
+        Some("TCS.NS")
+    );
+
+    // A later CSV trades file with only the ISIN resolves from symbols.json.
+    let trades_csv = "date,side,quantity,price,isin\n2026-03-16,buy,10,3500,INE000A00099\n";
+    let read = own::trades(&table::parse(trades_csv.as_bytes()).unwrap(), &known).unwrap();
+    assert_eq!(read.trades.len(), 1);
+    assert_eq!(read.trades[0].symbol, "TCS.NS");
+    assert_eq!(read.trades[0].exchange, "NSE");
+}
+
+/// A CSV file keeps the symbol that the share had when it was written. The one that is known for the ISIN counts.
+#[tokio::test]
+async fn a_csv_share_with_a_known_isin_gets_the_symbol_that_is_known_for_it() {
+    let (feed, asked) = yahoo().await;
+    let folder = Folder::new("csv-known-isin");
+    std::fs::create_dir_all(folder.saved()).unwrap();
+    let known = folder.saved().join(SYMBOLS);
+    std::fs::write(&known, r#"{"INE000A00099":"NEWNAME.NS"}"#).unwrap();
+    let cfg = WorkspaceConfig::default();
+    let file = folder.file("isin,symbol,quantity,average_price\nINE000A00099,OLDNAME.NS,10,3500\n");
+    let found = look(&feed, &folder.saved(), &cfg, Broker::Csv, &file, &[])
+        .await
+        .unwrap();
+    assert_eq!(found.new.holdings[0].symbol, "NEWNAME.NS");
+    save(&folder.saved(), &found).unwrap();
+    assert!(asked.lock().unwrap().is_empty());
 }

@@ -501,6 +501,154 @@ impl PriorExtremeState {
     }
 }
 
+/// Simple moving average over a fixed window where missing values poison the window until evicted.
+#[derive(Debug, Clone)]
+struct OptionalSma {
+    period: usize,
+    window: VecDeque<Option<f64>>,
+    missing: usize,
+}
+
+impl OptionalSma {
+    fn new(period: usize) -> Self {
+        Self {
+            period,
+            window: VecDeque::with_capacity(period),
+            missing: 0,
+        }
+    }
+
+    fn update(&mut self, value: Option<f64>) -> Option<f64> {
+        if self.period == 0 {
+            return None;
+        }
+        let value = value.filter(|v| v.is_finite());
+        if self.window.len() == self.period
+            && let Some(oldest) = self.window.pop_front()
+            && oldest.is_none()
+        {
+            self.missing -= 1;
+        }
+        if value.is_none() {
+            self.missing += 1;
+        }
+        self.window.push_back(value);
+        if self.window.len() == self.period && self.missing == 0 {
+            let sum: f64 = self.window.iter().flatten().sum();
+            let avg = sum / self.period as f64;
+            avg.is_finite().then_some(avg)
+        } else {
+            None
+        }
+    }
+}
+
+/// Stochastic oscillator output value.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StochasticValue {
+    /// Simple average of the last `k` raw values (`%K`).
+    pub k: f64,
+    /// Simple average of the last `d` values of `%K` (`%D`).
+    pub d: f64,
+}
+
+/// Streaming Stochastic oscillator updater including the current bar.
+#[derive(Debug, Clone)]
+pub struct StochasticState {
+    n: usize,
+    seen: usize,
+    last_bad: Option<usize>,
+    /// `(index, high)`, falling from front to back.
+    highs: VecDeque<(usize, f64)>,
+    /// `(index, low)`, rising from front to back.
+    lows: VecDeque<(usize, f64)>,
+    k_sma: OptionalSma,
+    d_sma: OptionalSma,
+}
+
+impl StochasticState {
+    /// Construct a Stochastic oscillator with lookback `n`, `%K` smoothing `k`, and `%D` smoothing `d`.
+    #[must_use]
+    pub fn new(n: usize, k: usize, d: usize) -> Self {
+        Self {
+            n,
+            seen: 0,
+            last_bad: None,
+            highs: VecDeque::new(),
+            lows: VecDeque::new(),
+            k_sma: OptionalSma::new(k),
+            d_sma: OptionalSma::new(d),
+        }
+    }
+
+    /// Feed a new bar `(high, low, close)` and return `%K` and `%D` once warmed up.
+    ///
+    /// When the highest high equals the lowest low over the last `n` bars, the raw value is
+    /// unknown, and any `%K` or `%D` average containing it is unknown too.
+    pub fn update(&mut self, high: f64, low: f64, close: f64) -> Option<StochasticValue> {
+        if self.n == 0 {
+            return None;
+        }
+        let idx = self.seen;
+        self.seen += 1;
+        let raw = if high.is_finite() && low.is_finite() && close.is_finite() {
+            while self.highs.back().is_some_and(|(_, v)| *v <= high) {
+                self.highs.pop_back();
+            }
+            self.highs.push_back((idx, high));
+            while self.lows.back().is_some_and(|(_, v)| *v >= low) {
+                self.lows.pop_back();
+            }
+            self.lows.push_back((idx, low));
+            while self
+                .highs
+                .front()
+                .is_some_and(|(i, _)| i + self.n < self.seen)
+            {
+                self.highs.pop_front();
+            }
+            while self
+                .lows
+                .front()
+                .is_some_and(|(i, _)| i + self.n < self.seen)
+            {
+                self.lows.pop_front();
+            }
+            let clean = self.last_bad.is_none_or(|b| b + self.n < self.seen);
+            if self.seen >= self.n
+                && clean
+                && let (Some(&(_, hh)), Some(&(_, ll))) = (self.highs.front(), self.lows.front())
+                && hh != ll
+            {
+                let r = 100.0 * (close - ll) / (hh - ll);
+                r.is_finite().then_some(r)
+            } else {
+                None
+            }
+        } else {
+            self.last_bad = Some(idx);
+            while self
+                .highs
+                .front()
+                .is_some_and(|(i, _)| i + self.n < self.seen)
+            {
+                self.highs.pop_front();
+            }
+            while self
+                .lows
+                .front()
+                .is_some_and(|(i, _)| i + self.n < self.seen)
+            {
+                self.lows.pop_front();
+            }
+            None
+        };
+        let k = self.k_sma.update(raw);
+        let d = self.d_sma.update(k);
+        Some(StochasticValue { k: k?, d: d? })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +778,136 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stochastic_matches_hand_calculation_and_poisons_unknowns() {
+        // n=3, k=2, d=2 (high, low, close):
+        // Bar 0: (12, 10, 11) -> warmup
+        // Bar 1: (14, 10, 12) -> warmup
+        // Bar 2: (15, 11, 14) -> HH=15, LL=10 -> raw = 100*(14-10)/(15-10) = 80.0
+        // Bar 3: (18, 10, 12) -> HH=18, LL=10 -> raw = 100*(12-10)/(18-10) = 25.0
+        //        k = (80.0 + 25.0) / 2 = 52.5, d = None
+        // Bar 4: (20, 12, 18) -> HH=20, LL=10 -> raw = 100*(18-10)/(20-10) = 80.0
+        //        k = (25.0 + 80.0) / 2 = 52.5, d = (52.5 + 52.5) / 2 = 52.5
+        // Bar 5: (20, 10, 10) -> HH=20, LL=10 -> raw = 100*(10-10)/(20-10) = 0.0
+        //        k = (80.0 + 0.0) / 2 = 40.0, d = (52.5 + 40.0) / 2 = 46.25
+        // Bar 6: (20, 12, 20) -> HH=20, LL=10 -> raw = 100*(20-10)/(20-10) = 100.0
+        //        k = (0.0 + 100.0) / 2 = 50.0, d = (40.0 + 50.0) / 2 = 45.0
+        // Bar 7: (16, 12, 15) -> HH=20, LL=10 -> raw = 100*(15-10)/(20-10) = 50.0
+        //        k = (100.0 + 50.0) / 2 = 75.0, d = (50.0 + 75.0) / 2 = 62.5
+        let bars = [
+            (12.0, 10.0, 11.0),
+            (14.0, 10.0, 12.0),
+            (15.0, 11.0, 14.0),
+            (18.0, 10.0, 12.0),
+            (20.0, 12.0, 18.0),
+            (20.0, 10.0, 10.0),
+            (20.0, 12.0, 20.0),
+            (16.0, 12.0, 15.0),
+        ];
+        let mut kd = StochasticState::new(3, 2, 2);
+        let mut k_only = StochasticState::new(3, 2, 1);
+        let expected_k = [
+            None,
+            None,
+            None,
+            Some(52.5),
+            Some(52.5),
+            Some(40.0),
+            Some(50.0),
+            Some(75.0),
+        ];
+        let expected_d = [
+            None,
+            None,
+            None,
+            None,
+            Some(52.5),
+            Some(46.25),
+            Some(45.0),
+            Some(62.5),
+        ];
+        for (i, &(h, l, c)) in bars.iter().enumerate() {
+            assert_eq!(k_only.update(h, l, c).map(|v| v.k), expected_k[i], "k[{i}]");
+            assert_eq!(kd.update(h, l, c).map(|v| v.d), expected_d[i], "d[{i}]");
+        }
+
+        // k > n: n=2, k=3, d=1 warms up on bar n + k - 1 = 4 (index 3).
+        // Bar 0: (10, 8, 9)
+        // Bar 1: (12, 8, 10) -> HH=12, LL=8 -> raw = 100*(10-8)/(12-8) = 50.0
+        // Bar 2: (12, 10, 12) -> HH=12, LL=8 -> raw = 100*(12-8)/(12-8) = 100.0
+        // Bar 3: (14, 10, 10) -> HH=14, LL=10 -> raw = 100*(10-10)/(14-10) = 0.0
+        //        k = (50 + 100 + 0) / 3 = 50.0
+        let mut kn = StochasticState::new(2, 3, 1);
+        assert_eq!(kn.update(10.0, 8.0, 9.0), None);
+        assert_eq!(kn.update(12.0, 8.0, 10.0), None);
+        assert_eq!(kn.update(12.0, 10.0, 12.0), None);
+        assert_eq!(kn.update(14.0, 10.0, 10.0).unwrap().k, 50.0);
+
+        // HH == LL on bar 5 poisons k on bars 5 & 6 and d on bars 5, 6 & 7.
+        // Bar 6: HH=18, LL=14, close=15 -> raw=25.0, k window [None, 25.0] -> None
+        // Bar 7: HH=18, LL=14, close=18 -> raw=100.0, k=(25+100)/2=62.5, d window [None, 62.5] -> None
+        // Bar 8: HH=20, LL=16, close=16 -> raw=0.0, k=(100+0)/2=50.0, d=(62.5+50)/2=56.25
+        let flat = [
+            (10.0, 10.0, 10.0),
+            (10.0, 10.0, 10.0),
+            (14.0, 10.0, 12.0),
+            (14.0, 12.0, 14.0),
+            (14.0, 14.0, 14.0),
+            (14.0, 14.0, 14.0),
+            (18.0, 14.0, 15.0),
+            (18.0, 16.0, 18.0),
+            (20.0, 16.0, 16.0),
+        ];
+        let mut s = StochasticState::new(2, 2, 2);
+        let got: Vec<Option<f64>> = flat
+            .iter()
+            .map(|&(h, l, c)| s.update(h, l, c).map(|v| v.d))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                None,
+                None,
+                None,
+                None,
+                Some(87.5),
+                None,
+                None,
+                None,
+                Some(56.25),
+            ]
+        );
+
+        // Non-finite bar poisons the n-bar range window, then recovers.
+        let mut nf = StochasticState::new(2, 1, 1);
+        assert_eq!(nf.update(f64::NAN, 10.0, 10.0), None);
+        assert_eq!(nf.update(14.0, 10.0, 12.0), None);
+        // Bar 2: window is bars 1 & 2 -> HH=14, LL=10, close=14 -> raw = 100.0
+        assert_eq!(nf.update(14.0, 12.0, 14.0).unwrap().k, 100.0);
+
+        // Zero period always returns None.
+        assert_eq!(StochasticState::new(0, 1, 1).update(12.0, 10.0, 11.0), None);
+        assert_eq!(StochasticState::new(1, 0, 1).update(12.0, 10.0, 11.0), None);
+        assert_eq!(StochasticState::new(1, 1, 0).update(12.0, 10.0, 11.0), None);
+    }
+
+    #[test]
+    fn stochastic_k_is_exact_zero_after_three_low_closes() {
+        let mut state = StochasticState::new(14, 3, 1);
+        for i in 0..50_u32 {
+            let base = 100.0 + f64::from((i * 37 + 13) % 101) / 4.0;
+            state.update(
+                base + 1.25,
+                base - 0.75,
+                base + f64::from((i + 1) % 5) / 4.0 - 0.5,
+            );
+        }
+        let mut last = None;
+        for low in [80.0, 79.0, 78.0] {
+            last = state.update(90.0, low, low);
+        }
+        assert_eq!(last.unwrap().k, 0.0);
     }
 }

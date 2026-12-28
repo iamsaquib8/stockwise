@@ -1,21 +1,35 @@
 //! Declarative TOML strategy parser and strategy resolver.
 
+mod explain;
+
+pub use explain::Explained;
+
+use crate::calendar::BarSize;
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
+use crate::loss_limit::{LossLimit, LossLimited, parse_max_drawdown};
 use crate::rebalance::{self, Every, RebalanceStrategy, Weights};
-use crate::rules::{self, RuleCondition, RuleText, RulesStrategy};
+use crate::replay::ReplayConfig;
+use crate::room::RoomStrategy;
+use crate::rules::{self, RuleCondition, RuleText, RulesStrategy, Screen};
 use crate::session::warm_up;
+use crate::short::{Direction, ShortTerms, why_no_short};
 use crate::sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy, parse_pct};
 use crate::strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy};
 use crate::strategy::Strategy;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use stockwise_types::{Bar, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
+
+/// A target has to be below this. It only keeps the sums within what a number can hold.
+const HIGHEST_TARGET_PCT: Decimal = dec!(100_000);
 
 /// Supported built-in declarative strategy kinds for TOML files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -50,10 +64,13 @@ pub struct TomlStrategySpec {
     /// Buy this share of account equity, such as `"25%"`.
     pub size: Option<String>,
     /// Buy so much that a fall to the first stop loses this share of account equity, such as
-    /// `"1%"`. Needs `trailing_stop_pct` or `atr_stop_mult`.
+    /// `"1%"`. Needs `trailing_stop_pct`, `stop_loss_pct` or `atr_stop_mult`.
     pub risk_per_trade: Option<String>,
-    /// Only `"long"`, the default, is supported.
+    /// `"long"`, the default, or `"short"`: sell shares that are borrowed first and buy them back later. Short
+    /// strategies need `borrow_rate` and work in backtests only, see [`Self::for_backtest`].
     pub side: Option<String>,
+    /// What borrowed shares cost in a year, such as `"3%"` (for `side = "short"`).
+    pub borrow_rate: Option<String>,
     /// Conditions that must all hold to buy (for `rules`).
     pub entry: Option<Vec<RuleCondition>>,
     /// Conditions that must all hold to sell (for `rules`).
@@ -72,15 +89,29 @@ pub struct TomlStrategySpec {
     pub overbought: Option<f64>,
     /// Breakout prior lookback bars (for `breakout`).
     pub lookback: Option<usize>,
-    /// Exit a long when a close is this many percent below the highest close since entry, as an
+    /// Exit when a close is this many percent below the highest close since entry (above the lowest one
+    /// when it sells short), as an
     /// exact decimal string (`"5"` means 5%).
     pub trailing_stop_pct: Option<String>,
-    /// Exit a long when a close is this many ATRs below the highest close since entry.
+    /// Exit when a close is this many ATRs below the highest close since entry, or above the lowest one.
     pub atr_stop_mult: Option<f64>,
     /// ATR period for `atr_stop_mult` (default 14).
     pub atr_period: Option<usize>,
-    /// Exit a long after it was held for this many bars. The bar it was bought on counts.
+    /// Exit when a close is this many percent or more on the losing side of the average price paid, as an
+    /// exact decimal string (`"8"` means 8%).
+    pub stop_loss_pct: Option<String>,
+    /// Exit when a close is this many percent or more on the winning side of the average price paid.
+    pub take_profit_pct: Option<String>,
+    /// Exit after a position was held for this many bars. The bar it was opened on counts.
     pub exit_after_bars: Option<usize>,
+    /// Buy no more once the strategy's money is this many percent below its highest value at a close, as an exact
+    /// decimal string (`"15"` means 15%). It still sells.
+    pub max_drawdown_pct: Option<String>,
+    /// Open no new position for the signals of this many bars after an exit. The bar of the exit counts.
+    pub wait_after_exit: Option<usize>,
+    /// Hold at most this many symbols at once. When more of them give a signal on one bar, `rank_by` decides,
+    /// or their order in the list.
+    pub max_positions: Option<usize>,
     /// Rebalance in every new period (for `rebalance`).
     pub every: Option<Every>,
     /// Rebalance when a holding is more than this many points off its target, such as `"5%"`
@@ -92,7 +123,7 @@ pub struct TomlStrategySpec {
     pub hold_if: Option<Vec<RuleCondition>>,
     /// Hold only this many symbols, the ones with the highest `rank_by` (for `rebalance`).
     pub top: Option<usize>,
-    /// Value to rank symbols by, such as `"return(126)"` (for `rebalance`).
+    /// Value to rank symbols by, such as `"return(126)"` (for `rebalance` and `max_positions`).
     pub rank_by: Option<String>,
     /// Leave out orders below this share of the account (for `rebalance`, default `"0.5%"`).
     pub min_trade: Option<String>,
@@ -102,6 +133,12 @@ pub struct TomlStrategySpec {
     /// Bars of the other symbols that the rules look at, set by [`Self::with_references`].
     #[serde(skip)]
     pub references: Option<Arc<[Bar]>>,
+    /// The size of the bars it is run on, set by [`Self::on_bars`]. A day until then.
+    #[serde(skip)]
+    pub bars: Option<BarSize>,
+    /// Set by [`Self::for_backtest`].
+    #[serde(skip)]
+    pub may_sell_short: bool,
 }
 
 impl TomlStrategySpec {
@@ -121,6 +158,7 @@ impl TomlStrategySpec {
             size: None,
             risk_per_trade: None,
             side: None,
+            borrow_rate: None,
             entry: None,
             exit: None,
             filter: None,
@@ -133,7 +171,12 @@ impl TomlStrategySpec {
             trailing_stop_pct: None,
             atr_stop_mult: None,
             atr_period: None,
+            stop_loss_pct: None,
+            take_profit_pct: None,
             exit_after_bars: None,
+            max_drawdown_pct: None,
+            wait_after_exit: None,
+            max_positions: None,
             every: None,
             drift: None,
             weights: None,
@@ -143,6 +186,8 @@ impl TomlStrategySpec {
             min_trade: None,
             symbols: Vec::new(),
             references: None,
+            bars: None,
+            may_sell_short: false,
         }
     }
 
@@ -182,16 +227,110 @@ impl TomlStrategySpec {
         self
     }
 
+    /// The strategy with the symbol `new` wherever it names `old`: in its weights and in its rules.
+    #[must_use]
+    pub fn renamed(mut self, old: &InstrumentId, new: &InstrumentId) -> Self {
+        let is_old = |name: &str| name.parse().is_ok_and(|id: InstrumentId| id == *old);
+        if let Some(Weights::Table(table)) = &mut self.weights {
+            let named = std::mem::take(table).into_iter().map(|(name, weight)| {
+                let name = if is_old(&name) { new.to_string() } else { name };
+                (name, weight)
+            });
+            *table = named.collect();
+        }
+        let lists = [
+            &mut self.entry,
+            &mut self.exit,
+            &mut self.filter,
+            &mut self.hold_if,
+        ];
+        for condition in lists.into_iter().flatten().flatten() {
+            condition.each(|text| *text = rules::renamed(text, old, new));
+        }
+        if let Some(text) = &mut self.rank_by {
+            *text = rules::renamed(text, old, new);
+        }
+        for symbol in self.symbols.iter_mut().filter(|s| *s == old) {
+            *symbol = new.clone();
+        }
+        self
+    }
+
+    /// Run it on bars of this size. The rules count in it how many bars they need, and can look at larger bars
+    /// with `on`.
+    #[must_use]
+    pub const fn on_bars(mut self, size: BarSize) -> Self {
+        self.bars = Some(size);
+        self
+    }
+
     /// The symbols that the rules look at with `of`, which need not be traded.
     pub fn reference_symbols(&self) -> Result<Vec<InstrumentId>, EngineError> {
-        Ok(rules::references(&self.rule_text())?.0)
+        let (mut symbols, _) = rules::references(&self.rule_text())?;
+        symbols.extend(rules::references(&self.rank_text())?.0);
+        Ok(InstrumentId::one_per_listing(symbols))
+    }
+
+    /// Let the strategy sell short, if its file says so. Only a backtest knows what that costs and when a
+    /// broker would end it, and only with the settings of [`Self::config`]. Everywhere else [`Self::build`]
+    /// refuses such a file.
+    #[must_use]
+    pub fn for_backtest(mut self) -> Self {
+        self.may_sell_short = true;
+        self
+    }
+
+    /// The terms of a strategy that sells short, `None` for all others. Fails when the file is not clear.
+    pub fn short_terms(&self) -> Result<Option<ShortTerms>, EngineError> {
+        let invalid = |message: String| Err(EngineError::InvalidStrategySpec(message));
+        match (self.side.as_deref(), &self.borrow_rate) {
+            (None | Some("long"), None) => Ok(None),
+            (None | Some("long"), Some(_)) => {
+                invalid("borrow_rate has no effect without side = \"short\"".into())
+            }
+            (Some("short"), None) => invalid(
+                "side = \"short\" needs borrow_rate, what borrowing the shares costs in a year, such as \"3%\". \
+                 Brokers publish it for each share; one that many people sell short can cost far more"
+                    .into(),
+            ),
+            (Some("short"), Some(raw)) => match ShortTerms::parse(raw) {
+                Ok(terms) => Ok(Some(terms)),
+                Err(why) => invalid(why),
+            },
+            (Some(side), _) => invalid(format!(
+                "side = {side:?} is not supported: use \"long\" or \"short\""
+            )),
+        }
+    }
+
+    /// `cfg` with what this strategy needs in it: the terms for selling short, or none.
+    pub fn config(&self, cfg: &ReplayConfig) -> Result<ReplayConfig, EngineError> {
+        let mut own = cfg.clone();
+        own.cost_model.short = self.short_terms()?;
+        own.allow_short |= own.cost_model.short.is_some();
+        Ok(own)
+    }
+
+    /// Fail when the strategy sells short and one of its symbols cannot be, and when its rules look at bars
+    /// that are not larger than those of [`Self::on_bars`].
+    pub fn check_symbols(&self) -> Result<(), EngineError> {
+        rules::check_sizes(&self.rule_text())?;
+        rules::check_sizes(&self.rank_text())?;
+        if self.short_terms()?.is_none() {
+            return Ok(());
+        }
+        match self.symbols.iter().find_map(why_no_short) {
+            Some(why) => Err(EngineError::InvalidStrategySpec(why)),
+            None => Ok(()),
+        }
     }
 
     /// Bars needed of each of [`Self::reference_symbols`] before every condition can hold.
     #[must_use]
     pub fn reference_warmup_bars(&self) -> usize {
         // Rules that do not parse never run.
-        rules::references(&self.rule_text()).map_or(0, |(_, bars)| bars)
+        let bars = |text| rules::references(&text).map_or(0, |(_, bars)| bars);
+        bars(self.rule_text()).max(bars(self.rank_text()))
     }
 
     /// Give the rules the finished bars of [`Self::reference_symbols`], of all times: a bar counts for
@@ -238,6 +377,22 @@ impl TomlStrategySpec {
         Ok(self)
     }
 
+    /// The size of each buy in a few words, the same for `"25%"` and `"25.0%"`.
+    #[must_use]
+    pub fn size_label(&self) -> String {
+        if self.kind == StrategyKind::Rebalance {
+            return "by weights".into();
+        }
+        match self.sizing() {
+            Ok((_, Some(SizeRule::Equity(pct)))) => format!("{}% of the account", pct.normalize()),
+            Ok((_, Some(SizeRule::Risk { risk_pct, .. }))) => {
+                format!("{}% of the account at risk", risk_pct.normalize())
+            }
+            Ok((qty, None)) => qty.as_decimal().normalize().to_string(),
+            Err(why) => why.to_string(),
+        }
+    }
+
     /// Fail when `limits` would refuse every order of this size.
     pub fn check_limits(&self, limits: &RiskLimits) -> Result<(), EngineError> {
         let max = limits.max_position_weight_pct;
@@ -247,8 +402,13 @@ impl TomlStrategySpec {
         }
         match self.sizing()?.1.and_then(|rule| rule.known_weight_pct()) {
             Some(weight) if weight > max => Err(EngineError::InvalidStrategySpec(format!(
-                "each buy would be {}% of the account, above max_position_weight_pct = {max} in \
+                "each {} would be {}% of the account, above max_position_weight_pct = {max} in \
                  the risk limits, so it would be refused; use a smaller size{}, or raise the limit",
+                if self.short_terms()?.is_some() {
+                    "short sale"
+                } else {
+                    "buy"
+                },
                 weight.round_dp(2).normalize(),
                 if self.risk_per_trade.is_some() {
                     " or a wider stop"
@@ -284,11 +444,14 @@ impl TomlStrategySpec {
             }
             (None, None, Some(raw)) => {
                 let risk_pct = parse_pct("risk_per_trade", raw).map_err(invalid)?;
-                let (stop_pct, atr) = self.stops()?;
+                let (trailing_pct, atr) = self.stops()?;
+                // At the start both stops count from about the same price, so the closer one comes first.
+                let stops = trailing_pct.into_iter().chain(self.fixed_exits()?.0);
+                let stop_pct = stops.min();
                 if stop_pct.is_none() && atr.is_none() {
                     return Err(invalid(
-                        "risk_per_trade needs a stop to measure the risk: set trailing_stop_pct or \
-                         atr_stop_mult"
+                        "risk_per_trade needs a stop to measure the risk: set trailing_stop_pct, \
+                         stop_loss_pct or atr_stop_mult"
                             .into(),
                     ));
                 }
@@ -307,19 +470,33 @@ impl TomlStrategySpec {
         }
     }
 
-    /// Fail on fields that the strategy kind would ignore, and on short strategies.
+    /// Fail on fields that the strategy kind would ignore, and on short strategies outside a backtest.
     fn check_fields(&self) -> Result<(), EngineError> {
         let invalid = |message| Err(EngineError::InvalidStrategySpec(message));
-        if let Some(side) = self.side.as_deref().filter(|s| *s != "long") {
-            return invalid(format!(
-                "side = {side:?} is not supported: strategy files are long only for now"
-            ));
+        if self.short_terms()?.is_some() {
+            if self.kind == StrategyKind::Rebalance {
+                return invalid(
+                    "a basket (kind = \"rebalance\") cannot sell short; use another kind".into(),
+                );
+            }
+            if !self.may_sell_short {
+                return invalid(
+                    "side = \"short\" works in backtests only: `stockwise backtest` and the AI tool \
+                     `run_backtest`. Paper trading with `run`, signals and alerts cannot sell short"
+                        .into(),
+                );
+            }
         }
         if self.kind == StrategyKind::Rebalance {
             return self.check_rebalance_fields();
         }
         if let Some(name) = self.rebalance_field() {
-            return invalid(format!("`{name}` needs kind = \"rebalance\""));
+            let or = if name == "rank_by" {
+                " or max_positions"
+            } else {
+                ""
+            };
+            return invalid(format!("`{name}` needs kind = \"rebalance\"{or}"));
         }
         let rules = [&self.entry, &self.exit, &self.filter];
         if self.kind != StrategyKind::Rules && rules.iter().any(|list| list.is_some()) {
@@ -359,8 +536,71 @@ impl TomlStrategySpec {
             exit: list(&self.exit),
             filter: list(&self.filter),
             hold_if: list(&self.hold_if),
-            rank_by: self.rank_by.clone(),
+            rank_by: self
+                .rank_by
+                .clone()
+                .filter(|_| self.max_positions.is_none()),
+            base: self.bars,
+            symbols: self.symbols.clone(),
         }
+    }
+
+    /// Forget `max_positions` and what ranks the symbols for it. Returns whether the file had it.
+    pub(crate) fn leave_out_max_positions(&mut self) -> bool {
+        let had = self.max_positions.take().is_some();
+        if had {
+            self.rank_by = None;
+        }
+        had
+    }
+
+    /// What ranks the symbols for `max_positions`.
+    fn rank_text(&self) -> RuleText {
+        RuleText {
+            rank_by: self
+                .rank_by
+                .clone()
+                .filter(|_| self.max_positions.is_some()),
+            base: self.bars,
+            symbols: self.symbols.clone(),
+            ..RuleText::default()
+        }
+    }
+
+    /// Validated percentages of the stop and the target that count from the price paid.
+    fn fixed_exits(&self) -> Result<(Option<Decimal>, Option<Decimal>), EngineError> {
+        fn invalid<T>(message: String) -> Result<T, EngineError> {
+            Err(EngineError::InvalidStrategySpec(message))
+        }
+        let read = |name: &str, raw: &Option<String>| {
+            let Some(raw) = raw else { return Ok(None) };
+            match Decimal::from_str(raw.trim()) {
+                Ok(pct) if pct > Decimal::ZERO => Ok(Some(pct)),
+                Ok(pct) => invalid(format!("{name} must be more than 0, got {pct}")),
+                Err(e) => invalid(format!("invalid exact decimal {name} {raw:?}: {e}")),
+            }
+        };
+        let stop = read("stop_loss_pct", &self.stop_loss_pct)?;
+        let target = read("take_profit_pct", &self.take_profit_pct)?;
+        if let Some(pct) = stop.filter(|pct| *pct >= Decimal::ONE_HUNDRED) {
+            return invalid(format!(
+                "stop_loss_pct must be between 0 and 100, got {pct}"
+            ));
+        }
+        // A price can double many times, but it cannot fall by all it is worth.
+        let short = self.short_terms()?.is_some();
+        let highest = if short {
+            Decimal::ONE_HUNDRED
+        } else {
+            HIGHEST_TARGET_PCT
+        };
+        if let Some(pct) = target.filter(|pct| *pct >= highest) {
+            return invalid(format!(
+                "take_profit_pct must be below {highest}{}, got {pct}",
+                if short { " with side = \"short\"" } else { "" }
+            ));
+        }
+        Ok((stop, target))
     }
 
     /// Validated trailing percentage and ATR `(multiple, period)`.
@@ -421,6 +661,12 @@ impl TomlStrategySpec {
             StrategyKind::Rebalance => self.rebalance_label(),
         };
         label.push_str(&self.stops_label());
+        if let Some(max) = self.max_positions {
+            label.push_str(&format!(" max_positions={max}"));
+            if let Some(rank) = &self.rank_by {
+                label.push_str(&format!(" rank_by={}", rank.trim()));
+            }
+        }
         label
     }
 
@@ -436,22 +682,45 @@ impl TomlStrategySpec {
                 self.atr_period()
             ));
         }
+        for (name, pct) in [
+            ("stop_loss_pct", &self.stop_loss_pct),
+            ("take_profit_pct", &self.take_profit_pct),
+        ] {
+            if let Some(pct) = pct {
+                label.push_str(&format!(" {name}={}", pct.trim()));
+            }
+        }
         if let Some(bars) = self.exit_after_bars {
             label.push_str(&format!(" exit_after_bars={bars}"));
+        }
+        if let Some(bars) = self.wait_after_exit {
+            label.push_str(&format!(" wait_after_exit={bars}"));
+        }
+        if let (Some("short"), Some(rate)) = (self.side.as_deref(), &self.borrow_rate) {
+            // Without spaces, because the settings of a label are apart by one.
+            let rate: String = rate.split_whitespace().collect();
+            label.push_str(&format!(" side=short borrow_rate={rate}"));
         }
         label
     }
 
     /// The kind and the settings in effect, without name and size, and their SHA-256 as hex. A
-    /// saved record of a rule belongs to these settings.
+    /// saved record of a rule belongs to these settings. See also [`Self::test_settings`].
     #[must_use]
     pub fn signal_settings(&self) -> (String, String) {
         let mut spec = self.clone();
+        // A signal looks at each share alone.
+        spec.leave_out_max_positions();
         // "5" and "5.0" are the same stop.
-        if let Some(pct) = &mut spec.trailing_stop_pct
-            && let Ok(number) = Decimal::from_str(pct.trim())
-        {
-            *pct = number.normalize().to_string();
+        let stops = [
+            &mut spec.trailing_stop_pct,
+            &mut spec.stop_loss_pct,
+            &mut spec.take_profit_pct,
+        ];
+        for pct in stops.into_iter().flatten() {
+            if let Ok(number) = Decimal::from_str(pct.trim()) {
+                *pct = number.normalize().to_string();
+            }
         }
         let kind = match self.kind {
             StrategyKind::SmaCross => "sma_cross",
@@ -460,13 +729,40 @@ impl TomlStrategySpec {
             StrategyKind::Rules => "rules",
             StrategyKind::Rebalance => "rebalance",
         };
-        let params = if self.kind == StrategyKind::Rules {
-            // `params_label` names only the windows, so `>` and `<` would read the same.
-            let json = |list: &Option<Vec<RuleCondition>>| {
-                let one_space = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-                let list = list.iter().flatten().map(|c| c.map(one_space));
-                serde_json::Value::from_iter(list.map(|c| c.json())).to_string()
+        // `params_label` names only the windows, so `>` and `<` would read the same.
+        let json = |list: &Option<Vec<RuleCondition>>| {
+            let one_space = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let list = list.iter().flatten().map(|c| c.map(one_space));
+            serde_json::Value::from_iter(list.map(|c| c.json())).to_string()
+        };
+        let params = if self.kind == StrategyKind::Rebalance {
+            // "5%" and "5.0%" are the same share.
+            let pct = |raw: &str| {
+                let number = raw.trim().trim_end_matches('%').trim();
+                Decimal::from_str(number)
+                    .map_or_else(|_| raw.trim().into(), |n| format!("{}%", n.normalize()))
             };
+            let weights = match &spec.weights {
+                Some(Weights::Table(table)) => {
+                    let one = |(symbol, share): (&String, &String)| {
+                        let id = symbol.parse::<InstrumentId>();
+                        let name = id.map_or(symbol.clone(), |id| id.canonical().to_string());
+                        (name, pct(share))
+                    };
+                    let table: BTreeMap<String, String> = table.iter().map(one).collect();
+                    serde_json::json!(table).to_string()
+                }
+                Some(Weights::Word(_)) | None => "equal".into(),
+            };
+            // The label has the rest, but neither the weights nor the conditions in full.
+            format!(
+                "{} weights={weights} hold_if={} rank_by={} min_trade={}",
+                spec.params_label(),
+                json(&spec.hold_if),
+                spec.rank_by.as_deref().map_or("none", str::trim),
+                pct(spec.min_trade.as_deref().unwrap_or("0.5%")),
+            )
+        } else if self.kind == StrategyKind::Rules {
             format!(
                 "entry={} filter={} exit={}{}",
                 json(&spec.entry),
@@ -477,12 +773,26 @@ impl TomlStrategySpec {
         } else {
             spec.params_label()
         };
-        let settings = format!("{kind} {params}");
-        let hash = Sha256::digest(settings.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        (settings, hash)
+        with_hash(format!("{kind} {params}"))
+    }
+
+    /// [`Self::signal_settings`] with what a signal of one share leaves out: `max_positions`, which chooses between
+    /// symbols, and `max_drawdown_pct`, which looks at the money.
+    #[must_use]
+    pub fn test_settings(&self) -> (String, String) {
+        let (mut settings, _) = self.signal_settings();
+        if let Some(max) = self.max_positions {
+            let rank = self.rank_by.as_deref().unwrap_or("none");
+            let rank: Vec<&str> = rank.split_whitespace().collect();
+            settings.push_str(&format!(" max_positions={max} rank_by={}", rank.join(" ")));
+        }
+        if let Some(raw) = &self.max_drawdown_pct {
+            // "15" and "15.0" are the same limit.
+            let pct = parse_max_drawdown(raw);
+            let pct = pct.map_or_else(|_| raw.trim().into(), |pct| pct.normalize().to_string());
+            settings.push_str(&format!(" max_drawdown_pct={pct}"));
+        }
+        with_hash(settings)
     }
 
     /// Bars needed before the strategy can emit its first signal.
@@ -500,8 +810,15 @@ impl TomlStrategySpec {
         // Without another stop, a size from the risk waits for the ATR.
         let needs_atr = self.risk_per_trade.is_some()
             && self.atr_stop_mult.is_some()
-            && self.trailing_stop_pct.is_none();
-        signal.max(if needs_atr { self.atr_period() } else { 0 })
+            && self.trailing_stop_pct.is_none()
+            && self.stop_loss_pct.is_none();
+        let rank = match self.rank_text() {
+            none if none.is_empty() => 0,
+            text => rules::warmup_bars(&text).unwrap_or(0),
+        };
+        signal
+            .max(if needs_atr { self.atr_period() } else { 0 })
+            .max(rank)
     }
 
     /// This spec (first) plus the valid parameter sets around it: each window at 0.5x, 1x and
@@ -578,8 +895,35 @@ impl TomlStrategySpec {
         Ok(strategy)
     }
 
+    /// The limit of `max_drawdown_pct`.
+    pub fn max_drawdown(&self) -> Result<Option<Decimal>, EngineError> {
+        let raw = self.max_drawdown_pct.as_deref();
+        raw.map(parse_max_drawdown).transpose()
+    }
+
+    /// The strategy with the stricter one of its own limit and `other`, such as the one in the settings.
+    pub fn with_max_drawdown(mut self, other: Option<Decimal>) -> Result<Self, EngineError> {
+        let own = self.max_drawdown()?;
+        if let Some(other) = other
+            && own.is_none_or(|own| other < own)
+        {
+            self.max_drawdown_pct = Some(other.normalize().to_string());
+        }
+        Ok(self)
+    }
+
     /// Validate and instantiate this declarative spec as a boxed [`Strategy`].
     pub fn build(self) -> Result<Box<dyn Strategy>, EngineError> {
+        let pct = self.max_drawdown()?;
+        let basket = self.kind == StrategyKind::Rebalance;
+        let strategy = self.build_unlimited()?;
+        Ok(match pct {
+            Some(pct) => Box::new(LossLimited::new(strategy, LossLimit { pct, basket })),
+            None => strategy,
+        })
+    }
+
+    fn build_unlimited(self) -> Result<Box<dyn Strategy>, EngineError> {
         let trimmed_name = self.name.trim();
         if trimmed_name.is_empty() {
             return Err(EngineError::InvalidStrategySpec(
@@ -596,6 +940,22 @@ impl TomlStrategySpec {
         }
         let (qty, size_rule) = self.sizing()?;
         let (trailing_pct, atr) = self.stops()?;
+        let (stop_loss_pct, take_profit_pct) = self.fixed_exits()?;
+        for (name, bars) in [
+            ("exit_after_bars", self.exit_after_bars),
+            ("wait_after_exit", self.wait_after_exit),
+            ("max_positions", self.max_positions),
+        ] {
+            if bars == Some(0) {
+                return Err(EngineError::InvalidStrategySpec(format!(
+                    "{name} must be 1 or more"
+                )));
+            }
+        }
+        let direction = match self.short_terms()? {
+            Some(_) => Direction::Short,
+            None => Direction::Long,
+        };
 
         let strategy: Box<dyn Strategy> = match self.kind {
             StrategyKind::SmaCross => {
@@ -606,7 +966,9 @@ impl TomlStrategySpec {
                         "sma_cross requires 0 < fast < slow, got fast={fast}, slow={slow}"
                     )));
                 }
-                Box::new(SmaCrossStrategy::new(trimmed_name, fast, slow, qty))
+                Box::new(
+                    SmaCrossStrategy::new(trimmed_name, fast, slow, qty).with_direction(direction),
+                )
             }
             StrategyKind::RsiReversion => {
                 let period = self.period();
@@ -627,13 +989,10 @@ impl TomlStrategySpec {
                         "rsi_reversion requires 0 < oversold < overbought < 100, got ({oversold}, {overbought})"
                     )));
                 }
-                Box::new(RsiReversionStrategy::new(
-                    trimmed_name,
-                    period,
-                    oversold,
-                    overbought,
-                    qty,
-                ))
+                Box::new(
+                    RsiReversionStrategy::new(trimmed_name, period, oversold, overbought, qty)
+                        .with_direction(direction),
+                )
             }
             StrategyKind::Breakout => {
                 let lookback = self.lookback();
@@ -642,28 +1001,62 @@ impl TomlStrategySpec {
                         "breakout requires lookback > 0".into(),
                     ));
                 }
-                Box::new(BreakoutStrategy::new(trimmed_name, lookback, qty))
+                Box::new(
+                    BreakoutStrategy::new(trimmed_name, lookback, qty).with_direction(direction),
+                )
             }
             StrategyKind::Rules => {
                 let (text, bars) = (self.rule_text(), self.known_references()?);
-                Box::new(RulesStrategy::new(trimmed_name, &text, bars, qty)?)
+                let rules = RulesStrategy::new(trimmed_name, &text, bars, qty)?;
+                Box::new(rules.with_direction(direction))
             }
             StrategyKind::Rebalance => unreachable!("returned above"),
         };
-        let stops = |inner| TrailingStopStrategy::new(inner, trailing_pct, atr);
-        let stopped: Box<dyn Strategy> = match self.exit_after_bars {
-            Some(0) => {
-                return Err(EngineError::InvalidStrategySpec(
-                    "exit_after_bars must be 1 or more".into(),
-                ));
+        let wrapped = trailing_pct.is_some()
+            || atr.is_some()
+            || stop_loss_pct.is_some()
+            || take_profit_pct.is_some()
+            || self.exit_after_bars.is_some()
+            || self.wait_after_exit.is_some();
+        let stopped: Box<dyn Strategy> = if wrapped {
+            let mut stops =
+                TrailingStopStrategy::new(strategy, trailing_pct, atr).with_direction(direction);
+            if let Some(pct) = stop_loss_pct {
+                stops = stops.with_stop_loss(pct);
             }
-            Some(bars) => Box::new(stops(strategy).with_exit_after(bars)),
-            None if trailing_pct.is_none() && atr.is_none() => strategy,
-            None => Box::new(stops(strategy)),
+            if let Some(pct) = take_profit_pct {
+                stops = stops.with_take_profit(pct);
+            }
+            if let Some(bars) = self.exit_after_bars {
+                stops = stops.with_exit_after(bars);
+            }
+            if let Some(bars) = self.wait_after_exit {
+                stops = stops.with_wait_after_exit(bars);
+            }
+            Box::new(stops)
+        } else {
+            strategy
+        };
+        let chosen: Box<dyn Strategy> = match self.max_positions {
+            Some(max) => {
+                let text = self.rank_text();
+                let ranks = match self.rank_by {
+                    Some(_) => Some(Screen::new(&text, self.known_references()?)?),
+                    None => None,
+                };
+                Box::new(RoomStrategy::new(
+                    stopped,
+                    max,
+                    direction,
+                    ranks,
+                    &self.symbols,
+                ))
+            }
+            None => stopped,
         };
         Ok(match size_rule {
-            Some(rule) => Box::new(SizedStrategy::new(stopped, rule)),
-            None => stopped,
+            Some(rule) => Box::new(SizedStrategy::new(chosen, rule).with_direction(direction)),
+            None => chosen,
         })
     }
 }
@@ -734,14 +1127,236 @@ pub fn resolve_strategy(spec: &str, default_qty: Qty) -> Result<Box<dyn Strategy
     resolve_strategy_spec(spec, default_qty)?.build()
 }
 
+/// `settings` and their SHA-256 as hex.
+fn with_hash(settings: String) -> (String, String) {
+    let hash = Sha256::digest(settings.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    (settings, hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
 
     fn settings(body: &str) -> (String, String) {
         let spec: TomlStrategySpec = toml::from_str(body).unwrap();
         spec.signal_settings()
+    }
+
+    /// Two different rules with the same settings would count as one, in the saved signals and in the list of
+    /// backtests.
+    #[test]
+    fn every_field_is_part_of_the_settings_or_left_out_on_purpose() {
+        // A new field stops this from compiling: add it here, and to the pairs or the reasons below.
+        let TomlStrategySpec {
+            // The same rule under another name, in another size, or in a file with its format named.
+            format_version: _,
+            name: _,
+            order_qty: _,
+            size: _,
+            risk_per_trade: _,
+            // Not in a file: which shares are tested, and their bars.
+            symbols: _,
+            references: _,
+            // Not in a file: a backtest sets it.
+            may_sell_short: _,
+            // Each of these has a pair below.
+            kind: _,
+            side: _,
+            borrow_rate: _,
+            entry: _,
+            exit: _,
+            filter: _,
+            fast: _,
+            slow: _,
+            period: _,
+            oversold: _,
+            overbought: _,
+            lookback: _,
+            trailing_stop_pct: _,
+            atr_stop_mult: _,
+            atr_period: _,
+            exit_after_bars: _,
+            stop_loss_pct: _,
+            take_profit_pct: _,
+            wait_after_exit: _,
+            max_positions: _,
+            max_drawdown_pct: _,
+            every: _,
+            drift: _,
+            weights: _,
+            hold_if: _,
+            top: _,
+            rank_by: _,
+            min_trade: _,
+            // The size of the bars, which each test in the list has beside its settings.
+            bars: _,
+        } = resolve_strategy_spec("sma-cross", Qty::new(dec!(1))).unwrap();
+
+        let rules = "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) > 70']";
+        let basket = "kind='rebalance'\nevery='month'";
+        for (field, one, other) in [
+            ("kind", "kind='breakout'", "kind='sma_cross'"),
+            ("fast", "kind='sma_cross'", "kind='sma_cross'\nfast=9"),
+            ("slow", "kind='sma_cross'", "kind='sma_cross'\nslow=31"),
+            (
+                "period",
+                "kind='rsi_reversion'",
+                "kind='rsi_reversion'\nperiod=15",
+            ),
+            (
+                "oversold",
+                "kind='rsi_reversion'",
+                "kind='rsi_reversion'\noversold=29",
+            ),
+            (
+                "overbought",
+                "kind='rsi_reversion'",
+                "kind='rsi_reversion'\noverbought=71",
+            ),
+            (
+                "lookback",
+                "kind='breakout'",
+                "kind='breakout'\nlookback=21",
+            ),
+            (
+                "entry",
+                rules,
+                "kind='rules'\nentry=['rsi(14) > 30']\nexit=['rsi(14) > 70']",
+            ),
+            (
+                "exit",
+                rules,
+                "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) < 70']",
+            ),
+            ("filter", rules, &format!("{rules}\nfilter=['close > 5']")),
+            (
+                "trailing_stop_pct",
+                rules,
+                &format!("{rules}\ntrailing_stop_pct='5'"),
+            ),
+            (
+                "atr_stop_mult",
+                rules,
+                &format!("{rules}\natr_stop_mult=2.0"),
+            ),
+            (
+                "atr_period",
+                &format!("{rules}\natr_stop_mult=2.0"),
+                &format!("{rules}\natr_stop_mult=2.0\natr_period=15"),
+            ),
+            (
+                "exit_after_bars",
+                rules,
+                &format!("{rules}\nexit_after_bars=5"),
+            ),
+            (
+                "stop_loss_pct",
+                rules,
+                &format!("{rules}\nstop_loss_pct='8'"),
+            ),
+            (
+                "take_profit_pct",
+                rules,
+                &format!("{rules}\ntake_profit_pct='8'"),
+            ),
+            (
+                "stop_loss_pct as a target",
+                &format!("{rules}\nstop_loss_pct='8'"),
+                &format!("{rules}\ntake_profit_pct='8'"),
+            ),
+            (
+                "wait_after_exit",
+                rules,
+                &format!("{rules}\nwait_after_exit=5"),
+            ),
+            (
+                "side",
+                rules,
+                &format!("{rules}\nside='short'\nborrow_rate='3%'"),
+            ),
+            (
+                "side of a built-in strategy",
+                "kind='breakout'",
+                "kind='breakout'\nside='short'\nborrow_rate='3%'",
+            ),
+            (
+                "borrow_rate",
+                &format!("{rules}\nside='short'\nborrow_rate='3%'"),
+                &format!("{rules}\nside='short'\nborrow_rate='4%'"),
+            ),
+            ("every", basket, "kind='rebalance'\nevery='quarter'"),
+            ("drift", basket, &format!("{basket}\ndrift='5%'")),
+            (
+                "weights",
+                &format!("{basket}\n[weights]\nAAPL='40%'\nMSFT='50%'"),
+                &format!("{basket}\n[weights]\nAAPL='50%'\nMSFT='40%'"),
+            ),
+            (
+                "hold_if",
+                basket,
+                &format!("{basket}\nhold_if=['close > sma(200)']"),
+            ),
+            (
+                "hold_if with the same window",
+                &format!("{basket}\nhold_if=['close > sma(200)']"),
+                &format!("{basket}\nhold_if=['close < sma(200)']"),
+            ),
+            (
+                "top",
+                &format!("{basket}\ntop=2\nrank_by='return(126)'"),
+                &format!("{basket}\ntop=3\nrank_by='return(126)'"),
+            ),
+            (
+                "rank_by",
+                &format!("{basket}\ntop=2\nrank_by='return(126)'"),
+                &format!("{basket}\ntop=2\nrank_by='return(63)'"),
+            ),
+            ("min_trade", basket, &format!("{basket}\nmin_trade='1%'")),
+        ] {
+            let [one, other] = [one, other].map(|body| settings(&format!("name='t'\n{body}")));
+            assert_ne!(one.1, other.1, "`{field}` is not in {}", other.0);
+        }
+        // They count in the list of backtests, and not for a signal, which looks at one share and at no money.
+        for (one, other) in [
+            ("", "max_positions=2"),
+            ("max_positions=2", "max_positions=3"),
+            ("", "max_drawdown_pct='15'"),
+            ("max_drawdown_pct='15'", "max_drawdown_pct='14'"),
+            ("max_positions=2", "max_positions=2\nmax_drawdown_pct='15'"),
+            ("max_positions=2", "max_positions=2\nrank_by='return(126)'"),
+            (
+                "max_positions=2\nrank_by='return(126)'",
+                "max_positions=2\nrank_by='return(63)'",
+            ),
+        ] {
+            for kind in [rules, "kind='breakout'"] {
+                let [one, other] = [one, other].map(|more| {
+                    let text = format!("name='t'\norder_qty='1'\n{kind}\n{more}");
+                    TomlStrategySpec::from_toml(&text).unwrap()
+                });
+                assert_eq!(one.signal_settings(), other.signal_settings());
+                assert_ne!(one.test_settings().1, other.test_settings().1, "{other:?}");
+            }
+        }
+        let limited = |pct: &str| {
+            let text = format!("name='t'\norder_qty='1'\n{rules}\nmax_drawdown_pct='{pct}'");
+            TomlStrategySpec::from_toml(&text).unwrap().test_settings()
+        };
+        assert_eq!(limited("15"), limited(" 15.0 "));
+        // Without them there is one kind of settings.
+        let plain =
+            TomlStrategySpec::from_toml(&format!("name='t'\norder_qty='1'\n{rules}")).unwrap();
+        assert_eq!(plain.test_settings(), plain.signal_settings());
+        // The same basket in other words.
+        let [one, other] = [
+            "min_trade='0.5%'\n[weights]\nAAPL='40%'",
+            "[weights]\n'NASDAQ:AAPL'='40.0%'",
+        ]
+        .map(|more| settings(&format!("name='t'\n{basket}\n{more}")));
+        assert_eq!(one, other);
     }
 
     #[test]
@@ -1010,5 +1625,45 @@ mod tests {
                 .iter()
                 .all(|s| s.fast() < s.slow())
         );
+    }
+
+    #[test]
+    fn exits_from_the_price_paid_are_checked_and_named() {
+        let text = |lines: &str| {
+            format!("name = 'x'\nkind = 'breakout'\norder_qty = '1'\nlookback = 5\n{lines}")
+        };
+        let spec = |lines: &str| TomlStrategySpec::from_toml(&text(lines)).unwrap();
+        let all = "stop_loss_pct = ' 8.0 '\ntake_profit_pct = '250'\nwait_after_exit = 5";
+        assert_eq!(
+            spec(all).params_label(),
+            "lookback=5 stop_loss_pct=8.0 take_profit_pct=250 wait_after_exit=5"
+        );
+        assert_eq!(
+            spec(all).signal_settings(),
+            spec("stop_loss_pct = '8'\ntake_profit_pct = '250.00'\nwait_after_exit = 5")
+                .signal_settings()
+        );
+        // The label and the hash of a file without them stay as they were.
+        assert_eq!(spec("").params_label(), "lookback=5");
+        assert!(spec(all).build().is_ok());
+        assert!(spec(all).parameter_neighbourhood().len() > 1);
+        let short = "side = 'short'\nborrow_rate = '3%'\n";
+        for (lines, why) in [
+            ("stop_loss_pct = '0'".to_string(), "more than 0"),
+            ("stop_loss_pct = '100'".into(), "between 0 and 100"),
+            ("take_profit_pct = '-2'".into(), "more than 0"),
+            ("take_profit_pct = '100000'".into(), "below 100000"),
+            ("take_profit_pct = '8%'".into(), "invalid exact decimal"),
+            (
+                format!("{short}take_profit_pct = '100'"),
+                "below 100 with side",
+            ),
+            ("wait_after_exit = 0".into(), "1 or more"),
+            ("exit_after_bars = 0".into(), "1 or more"),
+        ] {
+            let built = spec(&lines).for_backtest().build();
+            let err = built.err().expect(&lines).to_string();
+            assert!(err.contains(why), "{lines}: {err}");
+        }
     }
 }

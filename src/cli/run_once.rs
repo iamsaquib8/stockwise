@@ -5,7 +5,7 @@
 //! knew, as after a restart of `run`; [`Strategy::save`] has the rest.
 
 use super::*;
-use crate::cli::run_days::{Days, Kept, Saved, dir_beside, key, keys};
+use crate::cli::run_days::{self, Days, Kept, Saved, dir_beside, key, keys};
 use stockwise_bus::notice::{self, Kind, Notice};
 
 /// How long a start waits for a closing price or a connection before it fails.
@@ -29,7 +29,12 @@ pub(super) enum Claim {
 pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[InstrumentId]) -> String {
     let mut ids: Vec<_> = ids.iter().map(InstrumentId::canonical).collect();
     ids.sort();
-    format!("{:?}", spec.clone().with_symbols(&ids))
+    // The loss limit is no part of what the strategy remembers.
+    let spec = stockwise_engine::TomlStrategySpec {
+        max_drawdown_pct: None,
+        ..spec.clone()
+    };
+    format!("{:?}", spec.with_symbols(&ids))
 }
 
 /// The date of a daily bar at its exchange. Sydney opens on the evening before in UTC.
@@ -37,22 +42,27 @@ fn day_of(id: &InstrumentId, open_ns: i64) -> String {
     local_date(id, open_ns).to_string()
 }
 
-/// Tell the targets of `notify` that a start failed: nobody may be looking.
-pub(in crate::cli) fn tell_failure(strategy: &str, error: &anyhow::Error) {
+/// Tell the targets of `notify` that a start of `command` failed: nobody may be looking.
+pub(in crate::cli) fn tell_failure(command: &str, strategy: &str, error: &anyhow::Error) {
     // Not the folders of the user, which messages to others need not show.
     let name = std::path::Path::new(strategy).file_stem();
     let name = name.map_or(strategy.into(), |name| name.to_string_lossy());
-    let mut text = format!("`run --once` of {name} failed: {error:#}");
-    if let Some(home) = stockwise_types::folders::user_home().filter(|home| home.parent().is_some())
-    {
-        text = text.replace(&*home.to_string_lossy(), "~");
-    }
+    let text = without_home(&format!("`{command}` of {name} failed: {error:#}"));
     notice::send(Notice::new(Kind::RunFailed, name, text));
 }
 
+/// `text` without the folder of the user, whose name a message to others need not show.
+pub(in crate::cli) fn without_home(text: &str) -> String {
+    let home = stockwise_types::folders::user_home().filter(|home| home.parent().is_some());
+    home.map_or_else(
+        || text.to_string(),
+        |home| text.replace(&*home.to_string_lossy(), "~"),
+    )
+}
+
 /// Refuse what one start a day cannot trade.
-pub(super) fn ensure_possible(ids: &[InstrumentId], kind: SegmentKind) -> Result<()> {
-    if kind != SegmentKind::Bars1d {
+pub(super) fn ensure_possible(ids: &[InstrumentId], frame: TimeFrame) -> Result<()> {
+    if frame != TimeFrame::D1 {
         bail_invalid!("`--once` decides on finished days, so it needs `--resolution 1d`");
     }
     if let Some(coin) = ids.iter().find(|id| id.is_crypto_pair()) {
@@ -68,9 +78,9 @@ pub(super) async fn claim(
     once: bool,
     strategy: &str,
     ids: &[InstrumentId],
-    kind: SegmentKind,
+    frame: TimeFrame,
 ) -> Result<Claim> {
-    if kind != SegmentKind::Bars1d {
+    if frame != TimeFrame::D1 {
         return Ok(Claim::Days(None));
     }
     let dir = dir_beside(&paper::db_path());
@@ -97,6 +107,24 @@ pub(super) async fn claim(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Keep a rename away from the shares of a `run` on other than daily bars, for which [`claim`] takes nothing.
+pub(super) fn hold_shares(
+    dir: &std::path::Path,
+    strategy: &str,
+    ids: &[InstrumentId],
+    frame: TimeFrame,
+) -> Vec<std::fs::File> {
+    if frame == TimeFrame::D1 {
+        return Vec::new();
+    }
+    run_days::be_on(dir, strategy, ids).unwrap_or_else(|e| {
+        eprintln!(
+            "warning: do not use `order rename` while this `run` is on, it would not notice: {e:#}"
+        );
+        Vec::new()
+    })
 }
 
 /// Wait until the price source answers: a computer that has just woken up has no network yet.
@@ -273,7 +301,7 @@ impl Once {
         };
         // An order waits for a price from after the day it was decided on, and before the next one opens.
         let mut placed = account.orders_after(*first_ns)?;
-        placed.retain(|(order, ..)| is_order_of(strategy, order));
+        placed.retain(|(order, ..)| self.days.is_order_of(strategy, order));
         // Those that were there when the last decision was noted can have a later time: a close that came late
         // was decided on in the next session.
         let noted = |id: &InstrumentId| {
@@ -328,20 +356,16 @@ impl Once {
     }
 }
 
-/// Whether `run` stored `id` for an order of this strategy: `<name>-<number>`, or `<name>-stop-<number>`.
-pub(super) fn is_order_of(strategy: &str, id: &str) -> bool {
-    let own = waiting::strategy_order_id(id).and_then(|id| id.strip_prefix(strategy));
-    let number = own.and_then(|rest| rest.strip_prefix('-'));
-    let number = number.map(|rest| rest.strip_prefix("stop-").unwrap_or(rest));
-    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// The last order that the strategy placed in the two weeks before the bar that opened at `open_ns`, or
 /// after it. An older one is of no day that is still to be decided on.
-fn last_order(account: &PaperBackplane, strategy: &str, open_ns: i64) -> Result<Option<String>> {
+fn last_order(
+    (account, days): (&PaperBackplane, &Days),
+    strategy: &str,
+    open_ns: i64,
+) -> Result<Option<String>> {
     let placed = account.orders_after(open_ns - 14 * DAY_NS)?;
     let mut own = placed.into_iter().map(|(id, ..)| id);
-    Ok(own.rfind(|id| is_order_of(strategy, id)))
+    Ok(own.rfind(|id| days.is_order_of(strategy, id)))
 }
 
 /// Whether the day of a finished bar can still be traded.
@@ -355,10 +379,17 @@ enum Day {
 }
 
 impl Session {
-    /// The open of the first session on a later day than that of `ts_ns`, if no holiday comes in between.
-    fn open_after(&self, ts_ns: i64) -> Option<i64> {
+    /// The open of the first expected session on a later day than that of `ts_ns`, skipping known
+    /// holidays but those in `opened`.
+    fn open_after_for(
+        &self,
+        id: &InstrumentId,
+        ts_ns: i64,
+        extra: &ExtraDays,
+        opened: &BTreeSet<(InstrumentId, NaiveDate)>,
+    ) -> Option<i64> {
         let day = self.local(ts_ns).div_euclid(DAY_NS);
-        let later = (day + 1..day + 9).filter_map(|d| self.on_day(d));
+        let later = (day + 1..day + 14).filter_map(|d| self.on_day_for(id, d, extra, opened));
         later.map(|(open, _)| open).next()
     }
 }
@@ -392,7 +423,7 @@ impl Runner<'_> {
         else {
             return;
         };
-        let last = last_order(&self.broker.paper, self.strategy.name(), open_ns);
+        let last = last_order((&self.broker.paper, days), self.strategy.name(), open_ns);
         if let Err(e) = last.and_then(|last| days.note(id, open_ns, last)) {
             let text =
                 format!("warning: `run --once` will not know which days `run` decided on: {e:#}");
@@ -428,9 +459,13 @@ impl Runner<'_> {
                     let Some(own) = waiting::strategy_order_id(id) else {
                         continue;
                     };
-                    for event in self.broker.paper.outcome(id)? {
+                    // An order that takes several days gets a fill on each. The saved state has the earlier ones.
+                    let heard = kept.told_fills.get(id).copied().unwrap_or(0);
+                    self.broker.told_fills.insert(id.clone(), heard);
+                    for event in self.broker.paper.outcome(id)?.into_iter().skip(heard) {
                         let filled = matches!(event, ExecutionEvent::Filled(_));
-                        if !filled {
+                        // A pause says itself what it ended.
+                        if !filled && self.broker.paused.is_none() {
                             notes.push(format!(
                                 "warning: an order for {instrument} ended without filling whole. It gets a tenth of what is traded \
                                  in a day at most. A late start also judges the risk limits with the prices of now, and a `run` that \
@@ -439,9 +474,9 @@ impl Runner<'_> {
                         }
                         // Those of other strategies are known from the bars and the account.
                         if !filled || self.settings.basket {
-                            let told = with_id(&event, own);
                             let untold = &mut self.broker.untold;
-                            untold.entry(instrument.clone()).or_default().push(told);
+                            let of_share = untold.entry(instrument.clone()).or_default();
+                            of_share.push(Untold::new(&event, own));
                         }
                     }
                 }
@@ -472,9 +507,14 @@ impl Runner<'_> {
         loop {
             for track in &mut self.tracks {
                 // The pauses of a `run` that stays on are too long here.
-                track.next_try_ns = track.next_try_ns.min(track.wanted_ns + MINUTE_NS);
+                track.next_try_ns = track.next_try_ns.min(track.first_try_ns);
                 if !self.broker.sessions.contains_key(&track.id) {
                     self.session_due_ns.remove(&track.id);
+                }
+            }
+            for (day, after_close) in &self.holiday_unanswered {
+                if *after_close {
+                    self.holiday_look_ns.remove(day);
                 }
             }
             let mut fetched = self.fetch_due().await;
@@ -542,7 +582,7 @@ impl Runner<'_> {
     }
 
     /// See which closing prices are still to come, and which days can be traded.
-    async fn judge(&self, fetched: &[Fetched]) -> Round {
+    async fn judge(&mut self, fetched: &[Fetched]) -> Round {
         let now_ns = self.clock.now_ns();
         let mut round = Round::default();
         let mut finished = Vec::new();
@@ -560,25 +600,61 @@ impl Runner<'_> {
                 continue;
             };
             let slack = 2 * HOUR_NS;
-            let expected = session.newest_bar(self.settings.kind, now_ns);
-            let expected = expected.filter(|(open, _)| *open > track.last_open_ns + slack);
+            let expected = |opened: &BTreeSet<_>| {
+                let holidays = &self.settings.holidays;
+                let kind = SegmentKind::Bars1d;
+                let newest = session.newest_bar_for(&track.id, kind, now_ns, holidays, opened);
+                newest.filter(|(open, _)| *open > track.last_open_ns + slack)
+            };
+            let unanswered = |all: &BTreeMap<(InstrumentId, NaiveDate), bool>| {
+                let own = |((id, _), over): &(&(InstrumentId, NaiveDate), &bool)| {
+                    **over && *id == track.id.canonical()
+                };
+                all.iter().find(own).map(|((_, day), _)| *day)
+            };
             let answer = fetched
                 .iter()
                 .find(|(n, ..)| *n == i)
                 .map(|(.., bars)| bars);
             let newest = answer.and_then(|bars| bars.as_ref().ok()?.last());
             let newest = newest.map(|bar| bar.open_ts_ns);
-            if expected.is_none() && newest.is_none() {
+            if expected(&self.broker.holiday_open).is_none()
+                && newest.is_none()
+                && unanswered(&self.holiday_unanswered).is_none()
+            {
                 continue;
             }
             let priced_ns = last_price_ns(&*self.feed, &track.id).await;
-            if let Some((open_ns, _)) = expected
+            // A regular price on a listed holiday always wins over the holiday list.
+            if let Some(ts_ns) = priced_ns.filter(|ns| *ns > 0) {
+                let day = local_date(&track.id, ts_ns);
+                if closed_holiday(&track.id, day, &self.settings.holidays).is_some() {
+                    let key = (track.id.canonical(), day);
+                    self.holiday_unanswered.remove(&key);
+                    self.broker.holiday_open.insert(key);
+                }
+            }
+            if let Some(day) = unanswered(&self.holiday_unanswered) {
+                lacks(format!(
+                    "it is not known whether the market of {} opened on {day}, a listed holiday",
+                    track.id
+                ));
+            }
+            if let Some((open_ns, _)) = expected(&self.broker.holiday_open)
                 && newest.is_none_or(|newest| newest < open_ns - slack)
             {
                 let failed = answer.and_then(|bars| bars.as_ref().err());
                 // Without any price of that day its market did not open.
                 if failed.is_some() || priced_ns.is_none_or(|ns| ns >= open_ns - slack) {
-                    let why = failed.map_or(String::new(), |why| format!(" ({why})"));
+                    let why = match failed {
+                        Some(why) => format!(" ({why})"),
+                        None if now_ns < track.first_try_ns => format!(
+                            ", because it can change until the closing auction is over and free prices show it, \
+                             {} UTC",
+                            DateTime::from_timestamp_nanos(track.first_try_ns).format("%H:%M")
+                        ),
+                        None => String::new(),
+                    };
                     let day = day_of(&track.id, open_ns);
                     lacks(format!("no closing price of {} for {day}{why}", track.id));
                 }
@@ -589,19 +665,50 @@ impl Runner<'_> {
         }
         // The answers can take a while, and a market can open meanwhile.
         let now_ns = self.clock.now_ns();
+        let holidays = &self.settings.holidays;
         for (id, session, newest, priced_ns) in finished {
+            // A listed holiday can be open as long as no answer says otherwise, and free prices are late.
+            let mut opened = self.broker.holiday_open.clone();
+            let today = session.local(now_ns).div_euclid(DAY_NS);
+            for day in session.local(newest).div_euclid(DAY_NS) + 1..=today {
+                let date = i32::try_from(day).ok().and_then(NaiveDate::from_epoch_days);
+                let Some(date) = date.filter(|date| closed_holiday(id, *date, holidays).is_some())
+                else {
+                    continue;
+                };
+                let key = (id.canonical(), date);
+                let (open, _) = session.regular_on_day(date, day);
+                let early = (open..open + HOLIDAY_SURE_NS).contains(&now_ns);
+                if early || (priced_ns.is_none() && !self.holiday_closed.contains(&key)) {
+                    opened.insert(key);
+                }
+            }
+            let open_override = &opened;
             let traded = priced_ns.is_some_and(|ns| ns >= next_local_day(id, newest));
+            let own = |((of, _), after_close): (&(InstrumentId, NaiveDate), &bool)| {
+                *after_close && *of == id.canonical()
+            };
             let day = if traded {
                 Day::Over
-            } else if session.open_after(newest).is_none_or(|open| now_ns < open) {
+            } else if self.holiday_unanswered.iter().any(own) {
+                // Its market can have opened since then.
+                Day::Unclear
+            } else if session
+                .open_after_for(id, newest, holidays, open_override)
+                .is_none_or(|open| now_ns < open)
+            {
                 Day::InTime
-            } else if priced_ns.is_none() || session.contains(now_ns) {
+            } else if priced_ns.is_none()
+                || session.contains_for(id, now_ns, holidays, open_override)
+            {
                 Day::Unclear
             } else {
                 // The session that should have been is over, without a price: it was a holiday.
                 Day::InTime
             };
-            let opens = session.next(now_ns).map(|(open, _)| open);
+            let opens = session
+                .next_for(id, now_ns, holidays, open_override)
+                .map(|(open, _)| open);
             let soon = opens.is_some_and(|open| open > now_ns && open - now_ns <= HURRY_NS);
             // A basket needs all of its shares.
             round.hurry |= soon && day == Day::InTime && !self.settings.basket;
@@ -706,8 +813,23 @@ impl Runner<'_> {
                 orders.insert(id, order.instrument);
             }
         }
+        // One that ended after the strategy placed it, and that it has not heard of: the next start tells it.
+        for (instrument, untold) in &self.broker.untold {
+            for one in untold {
+                if matches!(one.event, ExecutionEvent::Cancelled { .. }) {
+                    orders.insert(one.stored_id.clone(), instrument.clone());
+                }
+            }
+        }
+        let told_fills = self.broker.told_fills.iter();
+        let told_fills = told_fills.filter(|(id, _)| orders.contains_key(*id));
+        let told_fills = told_fills.map(|(id, n)| (id.clone(), *n)).collect();
         let newest_ns = opens.values().max().copied().unwrap_or(0);
-        let last = last_order(&self.broker.paper, self.strategy.name(), newest_ns)?;
+        let last = last_order(
+            (&self.broker.paper, &once.days),
+            self.strategy.name(),
+            newest_ns,
+        )?;
         let last_fill = self.broker.paper.ledger().fills.last();
         let kept = Kept {
             last_fill: last_fill.map(|fill| fill.client_order_id.clone()),
@@ -716,6 +838,7 @@ impl Runner<'_> {
             opens: opens.clone(),
             state: self.strategy.save(),
             orders,
+            told_fills,
         };
         let missed = late.iter().map(|(i, open_ns)| {
             let id = &self.tracks[*i].id;
@@ -771,7 +894,29 @@ impl Runner<'_> {
 
     /// Say what is left to say at the end. An error when a closing price did not come.
     fn sum_up(&mut self, round: &Round) -> Result<()> {
+        // Nothing more comes, so a share without its close does not hold this up.
+        self.look_at_losses();
         let now_ns = self.clock.now_ns();
+        let closed_today: Vec<_> = self
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                let today = local_date(&t.id, now_ns);
+                let key = (t.id.canonical(), today);
+                if self.broker.holiday_open.contains(&key)
+                    || self.holiday_unanswered.contains_key(&key)
+                    || round.days.get(&t.id) == Some(&Day::Unclear)
+                {
+                    return None;
+                }
+                let name = closed_holiday(&t.id, today, &self.settings.holidays)?;
+                Some((t.id.clone(), today, name))
+            })
+            .collect();
+        for (id, today, name) in closed_today {
+            self.note_holiday_closed(&id, today, &name);
+        }
+        self.note_list_ended(now_ns);
         for (id, day) in &round.days {
             if *day == Day::Unclear {
                 self.note(format!(
@@ -790,9 +935,11 @@ impl Runner<'_> {
             ));
         }
         let name = self.strategy.name();
-        let waiting = self.broker.paper.open_orders()?;
-        let own = waiting.iter().filter(|o| {
-            is_order_of(name, &o.client_order_id) && self.settings.symbols.contains(&o.instrument)
+        let open = self.broker.paper.open_orders()?;
+        let once = self.settings.once.as_ref();
+        let own = open.iter().filter(|o| {
+            once.is_some_and(|once| once.days.is_order_of(name, &o.client_order_id))
+                && self.settings.symbols.contains(&o.instrument)
         });
         let own = own.count();
         if own > 0 {
@@ -801,6 +948,9 @@ impl Runner<'_> {
             ));
         }
         self.list_missed();
+        // The last look, for a pause that came while the orders were placed.
+        self.broker.read_pause()?;
+        self.report_executions();
         if round.missing.is_empty() {
             return Ok(());
         }

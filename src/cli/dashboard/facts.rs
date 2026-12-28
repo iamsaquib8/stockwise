@@ -5,7 +5,7 @@ use crate::cli::broker::Held;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::exchange_time::local_date;
 use crate::cli::portfolio::{self, MAX_SILENCE_SECS};
-use crate::cli::report::{shell_quote, short};
+use crate::cli::report::short;
 use crate::cli::statusbar::{Row, change_pct, source_notes};
 use chrono::{DateTime, Local, NaiveDate};
 use rust_decimal::Decimal;
@@ -16,6 +16,7 @@ use stockwise_engine::insights::{
     self, Changes, Day, HoldingFact, IndexMove, Insight, PriceFact, Rate, RateGap, TestFact,
     Trouble, Unpriced, Verdict, movement,
 };
+use stockwise_engine::shell_quote;
 use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Position, Price, fmt_age};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
@@ -66,6 +67,11 @@ pub(super) struct View {
     pub changes: Changes,
     pub attention: Vec<Insight>,
     pub paper: Account,
+    /// The name of the paper account, when there are several, and those of the others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_accounts: Vec<String>,
     pub test: Option<Tested>,
     pub next: Vec<Next>,
     /// What the broker holds, apart from everything else here.
@@ -250,6 +256,8 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         fact,
     });
     View {
+        account: None,
+        other_accounts: Vec::new(),
         state,
         prices_at,
         checked: clock(from.now, from.now),
@@ -382,6 +390,7 @@ fn first_run(moves: &[IndexMove], base: Currency) -> Changes {
             currency: base,
             bars: Vec::new(),
         }],
+        percents: String::new(),
     }
 }
 

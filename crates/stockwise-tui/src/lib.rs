@@ -3,13 +3,17 @@
 pub mod app;
 mod feeds;
 mod fit;
+mod marks;
 pub mod runner;
+mod search;
 mod status;
 pub mod totals;
 pub mod ui;
 
 pub use app::{DeskCommand, DeskState, DeskTab, OrderTicket, SortOrder, WatchGroupState, WatchRow};
+pub use marks::ChartTrade;
 pub use runner::{handle_submit_order, run_desk};
+pub use search::SearchLine;
 pub use totals::{FxRates, Total, Totals};
 pub use ui::draw;
 
@@ -354,6 +358,8 @@ mod tests {
                 side: Side::Sell,
                 qty: dec!(1.5),
                 limit: Some(dec!(65000)),
+                stop: None,
+                note: None,
             })
         );
         state.handle_key(key(KeyCode::Esc));
@@ -436,6 +442,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// With several paper accounts, every tab says where an order goes.
+    #[test]
+    fn the_header_names_the_paper_account() {
+        let mut state = DeskState::new(Vec::new(), Currency::USD, 1_000);
+        state.account = Some("trend-following".into());
+        for tab in DeskTab::ALL {
+            state.tab = tab;
+            for width in [80, 160] {
+                let screen = render_text(&state, width, 24);
+                let header = screen.lines().next().unwrap();
+                assert!(header.contains("PAPER: trend"), "{width}: {header:?}");
+            }
+        }
+        state.tab = DeskTab::Execution;
+        let screen = render_text(&state, 120, 30);
+        assert!(
+            screen.contains("Paper Cash, account trend-following"),
+            "{screen}"
+        );
+        state.kill_switch_armed = true;
+        assert!(render_text(&state, 80, 24).contains("HALTED"));
     }
 
     #[test]

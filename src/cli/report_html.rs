@@ -1,5 +1,6 @@
 //! The page `backtest --report` saves: one file, no scripts, nothing loaded from the network.
 
+use crate::cli::exchange_time::local_date;
 use crate::cli::report::{self, BacktestOutput, GENERATOR, Line, Run};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate};
@@ -8,15 +9,20 @@ use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands, timing_sentence};
-use stockwise_engine::{FillTiming, closed_results};
-use stockwise_types::{Currency, Side};
-use stockwise_venues::{history::unofficial_text, venue_label};
+use stockwise_engine::breakdown::Sale;
+use stockwise_engine::{FillTiming, ReasonKind, closed_results};
+use stockwise_types::{Currency, InstrumentId, Side};
+use stockwise_venues::{TimeFrame, history::unofficial_text, venue_label};
 
 const HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Rows shown in the trades table, to keep a minute-bar report openable.
 const MAX_ROWS: usize = 1_000;
+/// Price charts on one page.
+const MAX_CHARTS: usize = 20;
+/// Buys and sells drawn on one of them.
+const MAX_MARKS: usize = 1_000;
 /// Longest curve drawn as is; a longer one keeps the extremes of each stretch.
 const MAX_POINTS: usize = 1_600;
 
@@ -50,6 +56,7 @@ table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
 th,td{padding:6px 10px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
 th{color:var(--soft);font-weight:500;font-size:13px}
 .l{text-align:left}
+.months th,.months td{padding:6px 5px;font-size:13px}
 .wrap td{white-space:normal;overflow-wrap:anywhere;vertical-align:top}
 .wrap td:first-child{white-space:nowrap;color:var(--soft)}
 .legend{display:flex;flex-wrap:wrap;gap:4px 18px;margin:0 0 8px;padding:0;list-style:none}
@@ -60,6 +67,8 @@ svg text{fill:var(--soft);font-size:12px}
 .grid{stroke:var(--line);stroke-width:1}
 .zero{stroke:var(--soft);stroke-width:1}
 .c{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.mb,.ms{stroke:var(--card);stroke-width:1}.mb{fill:var(--s2)}.ms{fill:var(--s1)}.buy{color:var(--s2)}.sell{color:var(--s1)}
+summary{cursor:pointer;padding:6px 0;font-weight:600}
 .c0{stroke:var(--s0)}.c1{stroke:var(--s1)}.c2{stroke:var(--s2)}
 pre{margin:0 0 10px;padding:12px;background:var(--page);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 ul{margin:0 0 10px;padding-left:20px}
@@ -174,8 +183,27 @@ fn time_ticks(from: f64, to: f64) -> Vec<(f64, String)> {
         .collect()
 }
 
+/// A buy or a sale on a price chart.
+struct Mark {
+    at: f64,
+    price: f64,
+    buy: bool,
+}
+
+/// What the numbers on the left are.
+#[derive(Clone, Copy, PartialEq)]
+enum Axis {
+    /// Zero is always in sight.
+    Percent,
+    Price,
+}
+
 /// A line chart of percentages. Series keep their colour by position.
 fn chart(label: &str, series: &[Vec<(f64, f64)>]) -> String {
+    draw(label, series, &[], Axis::Percent)
+}
+
+fn draw(label: &str, series: &[Vec<(f64, f64)>], marks: &[Mark], axis: Axis) -> String {
     const W: f64 = 900.0;
     const H: f64 = 300.0;
     const LEFT: f64 = 58.0;
@@ -191,11 +219,16 @@ fn chart(label: &str, series: &[Vec<(f64, f64)>]) -> String {
             })
     };
     let (from, to) = bounds(|p| p.0);
-    let (low, high) = bounds(|p| p.1);
+    let (low, high) =
+        (marks.iter()).fold(bounds(|p| p.1), |b, m| (b.0.min(m.price), b.1.max(m.price)));
     if to <= from {
         return "<p class=\"soft\">Not enough data to draw.</p>".into();
     }
-    let (low, high) = (low.min(0.0), high.max(0.0));
+    let (low, high) = match axis {
+        Axis::Percent => (low.min(0.0), high.max(0.0)),
+        // Room for the marks.
+        Axis::Price => (low - (high - low) * 0.05, high + (high - low) * 0.05),
+    };
     let step = nice_step(if high > low { high - low } else { 1.0 });
     let (floor, ceil) = ((low / step).floor(), (high / step).ceil());
     let ceil = if ceil > floor { ceil } else { floor + 1.0 };
@@ -215,10 +248,11 @@ fn chart(label: &str, series: &[Vec<(f64, f64)>]) -> String {
         let k = floor + n as f64;
         let py = y(k * step);
         let class = if k == 0.0 { "zero" } else { "grid" };
+        let unit = if axis == Axis::Percent { "%" } else { "" };
         let text = group_thousands(&format!("{:.decimals$}", k * step));
         let _ = write!(
             out,
-            "<line class=\"{class}\" x1=\"{LEFT}\" x2=\"{:.0}\" y1=\"{py:.1}\" y2=\"{py:.1}\"/><text x=\"{:.0}\" y=\"{:.1}\" text-anchor=\"end\">{text}%</text>",
+            "<line class=\"{class}\" x1=\"{LEFT}\" x2=\"{:.0}\" y1=\"{py:.1}\" y2=\"{py:.1}\"/><text x=\"{:.0}\" y=\"{:.1}\" text-anchor=\"end\">{text}{unit}</text>",
             W - RIGHT,
             LEFT - 8.0,
             py + 4.0
@@ -245,6 +279,19 @@ fn chart(label: &str, series: &[Vec<(f64, f64)>]) -> String {
         let _ = write!(out, "<polyline class=\"c c{i}\" points=\"");
         for (ts, v) in line {
             let _ = write!(out, "{:.1},{:.1} ", x(*ts), y(*v));
+        }
+        out.push_str("\"/>");
+    }
+    // The tip is at the price: a buy points up to it, a sale down.
+    for (buy, class, way) in [(true, "mb", 9), (false, "ms", -9)] {
+        let own: Vec<&Mark> = marks.iter().filter(|m| m.buy == buy).collect();
+        if own.is_empty() {
+            continue;
+        }
+        let _ = write!(out, "<path class=\"{class}\" d=\"");
+        for mark in own {
+            let (at, price) = (x(mark.at), y(mark.price));
+            let _ = write!(out, "M{at:.1} {price:.1}l5 {way}h-10z");
         }
         out.push_str("\"/>");
     }
@@ -277,8 +324,7 @@ fn years_table(lines: &[Line<'_>], start: Decimal, run: &Run) -> String {
     for (i, line) in lines.iter().enumerate() {
         let mut ends: BTreeMap<i32, Decimal> = BTreeMap::new();
         for (ts, value) in line.curve {
-            let year = DateTime::from_timestamp_nanos(run.opened(*ts)).year();
-            ends.insert(year, *value);
+            ends.insert(run.year(*ts), *value);
         }
         let mut before = start;
         for (year, end) in ends {
@@ -302,6 +348,114 @@ fn years_table(lines: &[Line<'_>], start: Decimal, run: &Run) -> String {
     out + "</table></div>"
 }
 
+/// With its sign, so that a gain and a loss differ without any colour.
+fn with_sign(pct: f64) -> String {
+    let text = signed(pct);
+    if pct > 0.0 && text != "0.00%" {
+        format!("+{text}")
+    } else {
+        text
+    }
+}
+
+fn money_with_sign(amount: Decimal, currency: Currency) -> String {
+    let text = display_money(amount, currency);
+    if amount > Decimal::ZERO && !text.trim_matches(['0', '.']).is_empty() {
+        format!("+{text}")
+    } else {
+        text
+    }
+}
+
+fn months_table(output: &BacktestOutput) -> String {
+    const NAMES: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let years = &output.breakdown.years;
+    let mut out = String::from(
+        "<section><h2>Return by month</h2><div class=\"scroll\"><table class=\"months\"><tr><th class=\"l\">Year</th>",
+    );
+    for name in NAMES {
+        let _ = write!(out, "<th>{name}</th>");
+    }
+    out.push_str("<th>Year</th></tr>");
+    for year in years {
+        let _ = write!(out, "<tr><td class=\"l\">{}</td>", year.year);
+        for month in (1..).take(NAMES.len()) {
+            let found = year.months.iter().find(|m| m.month == month);
+            let text = found.map_or_else(String::new, |m| {
+                with_sign(m.return_pct) + if m.whole { "" } else { "*" }
+            });
+            let _ = write!(out, "<td>{text}</td>");
+        }
+        let _ = write!(out, "<td><b>{}</b></td></tr>", with_sign(year.return_pct));
+    }
+    out.push_str("</table></div><p class=\"soft\">Of the strategy, after costs. The months of a year multiply to the year; they do not add up to it.");
+    if years.iter().flat_map(|y| &y.months).any(|m| !m.whole) {
+        out.push_str(" * The test does not cover every weekday of this month.");
+    }
+    out + "</p></section>"
+}
+
+fn shares_table(output: &BacktestOutput) -> String {
+    let currency = output.result.initial_cash.currency;
+    let sum = |amount: Decimal| money_with_sign(amount, currency);
+    let mut out = String::from(
+        "<section><h2>Result by share</h2><div class=\"scroll\"><table><tr><th class=\"l\">Share</th><th>Closed trades</th><th>Result of closed</th><th>Still held</th><th>Result of those</th><th>Part of the return</th></tr>",
+    );
+    let shares = &output.breakdown.shares;
+    for share in shares {
+        let held = if share.open_qty.is_zero() {
+            [String::new(), String::new()]
+        } else {
+            let qty = group_thousands(&share.open_qty.normalize().to_string());
+            [qty, sum(share.open)]
+        };
+        let _ = write!(
+            out,
+            "<tr><td class=\"l\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&report::short(&share.instrument.to_string())),
+            share.trades,
+            sum(share.closed),
+            held[0],
+            held[1],
+            with_sign(share.return_pct)
+        );
+    }
+    let _ = write!(
+        out,
+        "<tr><td class=\"l\"><b>Together</b></td><td>{}</td><td>{}</td><td></td><td>{}</td><td>{}</td></tr></table></div>\
+         <p class=\"soft\">After charges, in the order of the symbols, so not the best first. What is still held is counted at the last price, without the cost of selling it. Both results together are the change of the account.</p></section>",
+        shares.iter().map(|s| s.trades).sum::<usize>(),
+        sum(shares.iter().map(|s| s.closed).sum()),
+        sum(shares.iter().map(|s| s.open).sum()),
+        with_sign(output.result.total_return_pct)
+    );
+    out
+}
+
+fn falls_table(output: &BacktestOutput) -> String {
+    let falls = &output.breakdown.falls;
+    let mut out = String::from("<section><h2>The deepest falls</h2>");
+    if falls.is_empty() {
+        return out + "<p>The account was never below an earlier high.</p></section>";
+    }
+    out.push_str("<div class=\"scroll\"><table><tr><th class=\"l\">First day below the high</th><th class=\"l\">Lowest day</th><th class=\"l\">Back at the high</th><th>Depth</th><th>Days</th></tr>");
+    for fall in falls {
+        let _ = write!(
+            out,
+            "<tr><td class=\"l\">{}</td><td class=\"l\">{}</td><td class=\"l\">{}</td><td>{}</td><td>{}</td></tr>",
+            fall.from,
+            fall.lowest,
+            fall.recovered
+                .map_or_else(|| "not recovered".into(), |day| day.to_string()),
+            signed(-fall.depth_pct),
+            fall.days
+        );
+    }
+    out + "</table></div><p class=\"soft\">Days are calendar days, for one that has not recovered up to the end of the test. The account is valued at the end of each bar.</p></section>"
+}
+
 fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
     let r = &output.result;
     let currency = r.initial_cash.currency;
@@ -312,21 +466,42 @@ fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
         "<p>{}. Fees: {}. {}</p>",
         esc(&report::trades_text(output)),
         esc(&display_money(r.total_fees, currency)),
-        if r.dividend_payments.is_empty() {
+        if r.short.is_some() {
+            "Results are on the purchase and include the fees of both sides, the cost of borrowing and the \
+             dividends paid to the lender."
+        } else if r.dividend_payments.is_empty() {
             "Sold results include the fees of both sides."
         } else {
             "Sold results include the fees of both sides and the dividends of the shares sold."
         }
     );
-    out.push_str("<div class=\"scroll\"><table><tr><th class=\"l\">Date (UTC)</th><th class=\"l\">Symbol</th><th class=\"l\">Side</th><th>Quantity</th><th>Price</th><th>Fee</th><th>Result</th></tr>");
-    let results = closed_results(&r.fills, &r.dividend_payments, currency)?;
-    for (fill, realized) in r.fills.iter().zip(results).take(MAX_ROWS) {
+    out.push_str("<div class=\"scroll\"><table><tr><th class=\"l\">Date (UTC)</th><th class=\"l\">Symbol</th><th class=\"l\">Side</th><th>Quantity</th><th>Price</th><th>Fee</th><th>Result</th><th class=\"l\">Why</th><th>Furthest up</th><th>Furthest down</th></tr>");
+    let results = closed_results(&r.fills, &r.payments(), currency)?;
+    // What is known of a sale stands beside its last fill.
+    let last: BTreeMap<&str, usize> = (r.fills.iter().enumerate())
+        .map(|(n, fill)| (fill.client_order_id.as_str(), n))
+        .collect();
+    let sales: BTreeMap<usize, &Sale> = (output.breakdown.sales.iter())
+        .filter_map(|sale| Some((*last.get(sale.client_order_id.as_str())?, sale)))
+        .collect();
+    for (n, (fill, realized)) in r.fills.iter().zip(results).take(MAX_ROWS).enumerate() {
+        let why = r.reasons.get(&fill.client_order_id);
+        let mut why = why.map_or("", |reason| reason.text.as_str());
+        let [mut best, mut worst] = [String::new(), String::new()];
+        if let Some(sale) = sales.get(&n) {
+            why = sale
+                .reason
+                .as_ref()
+                .map_or("", |reason| reason.text.as_str());
+            [best, worst] =
+                [sale.best_pct, sale.worst_pct].map(|pct| with_sign(pct.to_f64().unwrap_or(0.0)));
+        }
         let result = realized
             .map(|r| display_money(r, currency))
             .unwrap_or_default();
         let _ = write!(
             out,
-            "<tr><td class=\"l\">{}</td><td class=\"l\">{}</td><td class=\"l\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{result}</td></tr>",
+            "<tr><td class=\"l\">{}</td><td class=\"l\">{}</td><td class=\"l\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{result}</td><td class=\"l\">{}</td><td>{best}</td><td>{worst}</td></tr>",
             run.when(fill.ts_ns),
             esc(&report::short(&fill.instrument.to_string())),
             if fill.side == Side::Buy {
@@ -337,9 +512,10 @@ fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
             group_thousands(&fill.fill_qty.as_decimal().normalize().to_string()),
             price(fill.fill_price.as_decimal(), currency),
             display_money(fill.fee.amount, currency),
+            esc(why),
         );
     }
-    out.push_str("</table></div>");
+    out.push_str("</table></div><p class=\"soft\">Furthest up and down: how far the closing prices went from the average purchase price while the position was held, before the sale. For a short sale, up is a gain too.</p>");
     if r.fills.len() > MAX_ROWS {
         let _ = write!(
             out,
@@ -350,10 +526,135 @@ fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
     Ok(out)
 }
 
+/// What the reasons for closing a position led to.
+fn reasons_table(output: &BacktestOutput) -> String {
+    let currency = output.result.initial_cash.currency;
+    let b = &output.breakdown;
+    let open: Vec<_> = b.shares.iter().filter(|s| !s.open_qty.is_zero()).collect();
+    if b.reasons.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "<section><h2>Why positions were closed</h2><div class=\"scroll\"><table><tr><th class=\"l\">Reason</th><th>Sales</th><th>With a gain</th><th>Result after charges</th></tr>",
+    );
+    for reason in &b.reasons {
+        let part = reason.with_gain as f64 / reason.sales as f64 * 100.0;
+        let _ = write!(
+            out,
+            "<tr><td class=\"l\">{}</td><td>{}</td><td>{part:.0}%</td><td>{}</td></tr>",
+            reason.kind.map_or("not known", ReasonKind::label),
+            reason.sales,
+            money_with_sign(reason.result, currency)
+        );
+    }
+    if !open.is_empty() {
+        let _ = write!(
+            out,
+            "<tr><td class=\"l\">still open at the end</td><td>{}</td><td></td><td>{}</td></tr>",
+            open.len(),
+            money_with_sign(open.iter().map(|s| s.open).sum(), currency)
+        );
+    }
+    out + "</table></div><p class=\"soft\">One order counts once, however many bars it took. When a stop and the exit rule meet on one bar, the stop is named. Few sales say little about a reason."
+        + if output.result.short.is_some() {
+            " For shares that were sold short, the purchase that closes the position counts here."
+        } else {
+            ""
+        }
+        + "</p></section>"
+}
+
+/// One chart for each traded share: its closing prices with the buys and sells.
+fn price_charts(output: &BacktestOutput, run: &Run) -> String {
+    let fills = &output.result.fills;
+    // Prices of the second source must not be passed on, and a chart has all of them.
+    let second = |id: &InstrumentId| {
+        let id = id.to_string();
+        output.instead.iter().any(|one| one.symbol == id)
+    };
+    let (private, traded): (Vec<_>, Vec<_>) = (run.prices.iter())
+        .filter(|(id, _)| fills.iter().any(|f| f.instrument == *id))
+        .partition(|(id, _)| second(id));
+    if traded.is_empty() && private.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<section><h2>Buys and sells on the price</h2>");
+    if !private.is_empty() {
+        let names: Vec<String> = (private.iter())
+            .map(|(id, _)| report::short(&id.to_string()))
+            .collect();
+        let _ = write!(
+            out,
+            "<p>No chart for {}: the prices are from the second source, whose terms do not allow passing them on.</p>",
+            esc(&names.join(", "))
+        );
+    }
+    for (id, prices) in traded.iter().take(MAX_CHARTS) {
+        let name = report::short(&id.to_string());
+        let own = || fills.iter().filter(|f| f.instrument == *id);
+        let left_out = own().count().saturating_sub(MAX_MARKS);
+        let marks: Vec<Mark> = own()
+            .skip(left_out)
+            .map(|fill| Mark {
+                at: run.opened(fill.ts_ns) as f64,
+                price: fill.fill_price.as_decimal().to_f64().unwrap_or(0.0),
+                buy: fill.side == Side::Buy,
+            })
+            .collect();
+        let line = points(
+            prices
+                .iter()
+                .map(|(ts, close)| (*ts, close.to_f64().unwrap_or(0.0))),
+        );
+        let buys = marks.iter().filter(|m| m.buy).count();
+        let mut chart = format!(
+            "<ul class=\"legend\"><li><span class=\"key k0\"></span>Closing price</li><li><span class=\"buy\">\u{25b2}</span> Buy <span class=\"soft\">{buys}</span></li><li><span class=\"sell\">\u{25bc}</span> Sell <span class=\"soft\">{}</span></li></ul>",
+            marks.len() - buys
+        );
+        let label = format!(
+            "Closing price of {name} with {buys} buys and {} sells",
+            marks.len() - buys
+        );
+        chart += &draw(&label, &[line], &marks, Axis::Price);
+        if left_out > 0 {
+            let _ = write!(
+                chart,
+                "<p>The first {left_out} buys and sells are not drawn, only the newest {MAX_MARKS}.</p>"
+            );
+        }
+        if traded.len() == 1 {
+            out += &chart;
+        } else {
+            let _ = write!(
+                out,
+                "<details><summary>{}</summary>{chart}</details>",
+                esc(&name)
+            );
+        }
+    }
+    if traded.len() > MAX_CHARTS {
+        let names: Vec<String> = (traded[MAX_CHARTS..].iter())
+            .map(|(id, _)| report::short(&id.to_string()))
+            .collect();
+        let _ = write!(
+            out,
+            "<p>Drawn are the first {MAX_CHARTS} of {} traded shares. Without a chart: {}.</p>",
+            traded.len(),
+            esc(&names.join(", "))
+        );
+    }
+    if traded.is_empty() {
+        return out + "</section>";
+    }
+    out + "<p class=\"soft\">The tip of a mark is at the price that was paid or got. Prices are those of the test, adjusted for splits. This page contains prices of a data source, so keep it for your own use.</p></section>"
+}
+
 fn refused_section(output: &BacktestOutput, run: &Run) -> String {
     let r = &output.result;
     let a = &output.assessment;
-    let volume = report::volume_notes(output, run);
+    let mut volume = report::volume_notes(output, run);
+    let limit = output.loss_limit.as_ref().map(report::loss_limit_text);
+    volume.extend(limit.map(|text| format!("Loss limit: {text}")));
     if r.rejected_orders == 0 && r.open_orders.is_empty() && volume.is_empty() {
         return String::new();
     }
@@ -394,6 +695,9 @@ fn refused_section(output: &BacktestOutput, run: &Run) -> String {
 
 fn checks_section(output: &BacktestOutput) -> String {
     let mut out = String::new();
+    if let Some(text) = (output.tested_before.as_ref()).and_then(report::tested_text) {
+        let _ = write!(out, "<p><b>Tested before:</b> {}</p>", esc(&text));
+    }
     if let Some(c) = &output.cpcv {
         let _ = write!(
             out,
@@ -410,6 +714,10 @@ fn checks_section(output: &BacktestOutput) -> String {
                 .map(|v| format!(", deflated Sharpe {v:.2} (the chance that it is better than the luckiest of these tries without skill)"))
                 .unwrap_or_default()
         );
+        let note = c
+            .note
+            .as_ref()
+            .map(|note| format!("<p>Note: {}.</p>", esc(note)));
         for t in &c.trials {
             let _ = write!(
                 out,
@@ -421,6 +729,7 @@ fn checks_section(output: &BacktestOutput) -> String {
             );
         }
         out.push_str("</table></div>");
+        out.push_str(&note.unwrap_or_default());
     }
     if let Some(w) = &output.walk_forward {
         let _ = write!(
@@ -450,12 +759,11 @@ fn checks_section(output: &BacktestOutput) -> String {
 }
 
 /// Where the prices are from, for a reader.
-pub(super) fn source(run: &Run) -> String {
+pub(super) fn source(output: &BacktestOutput, run: &Run) -> String {
     if let Some(label) = run.args.query.source_label() {
         return label.into();
     }
-    let names = report::source_name(&run.args.query, &run.ids);
-    let labels: Vec<&str> = names.split(',').map(venue_label).collect();
+    let labels: Vec<&str> = output.source.split(',').map(venue_label).collect();
     labels.join(" and ")
 }
 
@@ -487,6 +795,10 @@ fn costs_text(run: &Run) -> String {
         if !pct.is_zero() {
             parts.push(format!("{name} {pct}%"));
         }
+    }
+    if let Some(new) = c.exchange_change {
+        let day = local_date(&run.ids[0], new.from_ns).format("%-d %B %Y");
+        parts.push(format!("exchange charge {}% from {day} on", new.pct));
     }
     if !c.dp_per_sell.is_zero() {
         parts.push(format!("depository charge {} a sale", c.dp_per_sell));
@@ -533,8 +845,8 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
             format!(
                 "{} {} bars from {}, saved in the local vault{}",
                 group_thousands(&output.bars.to_string()),
-                if run.is_daily() { "daily" } else { "1-minute" },
-                source(run),
+                run.frame.adjective(),
+                source(output, run),
                 if output.unofficial_closes.is_empty() {
                     ""
                 } else {
@@ -573,7 +885,8 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
         ),
         (
             "Short selling",
-            if run.config.allow_short { "on" } else { "off" }.into(),
+            report::short_text(output)
+                .map_or("off".into(), |text| format!("on, borrowing cost {text}")),
         ),
         ("Version", format!("StockWise {VERSION}")),
     ];
@@ -602,7 +915,7 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
     } else {
         format!(
             "Prices are free data from {}. They can be wrong, late or incomplete.",
-            source(run)
+            source(output, run)
         )
     }];
     items.extend(
@@ -611,6 +924,7 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
             .iter()
             .map(|m| format!("This test has {}.", m.text())),
     );
+    items.extend(output.instead.iter().map(|one| one.text() + "."));
     items.extend(output.unofficial_closes.iter().map(|bar| {
         let text = unofficial_text(bar);
         text[..1].to_uppercase() + &text[1..] + "."
@@ -764,16 +1078,30 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
         legend(&names(|l| -l.drawdown_pct)),
         chart("Percent below the previous high", &falls)
     );
-    if run.is_daily() {
+    if run.by_date() {
         let _ = writeln!(
             out,
-            "<section><h2>Return by year</h2>{}<p class=\"soft\">The first and last year can be partial.</p></section>",
-            years_table(&lines, start, run)
+            "<section><h2>Return by year</h2>{}<p class=\"soft\">The first and last year can be partial.{}</p></section>",
+            years_table(&lines, start, run),
+            if run.frame == TimeFrame::W1 {
+                " A year ends with the last week that closed in it."
+            } else {
+                ""
+            }
         );
+    }
+    if !output.breakdown.years.is_empty() {
+        let _ = writeln!(out, "{}", months_table(output));
+    }
+    let _ = writeln!(out, "{}", falls_table(output));
+    if output.breakdown.shares.len() > 1 {
+        let _ = writeln!(out, "{}", shares_table(output));
     }
     let _ = write!(
         out,
-        "<section><h2>Trades</h2>{}</section>\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n<section><h2>Trades</h2>{}</section>\n{}\n{}\n{}\n{}\n",
+        price_charts(output, run),
+        reasons_table(output),
         trades_table(output, run)?,
         refused_section(output, run),
         checks_section(output),

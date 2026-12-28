@@ -8,7 +8,7 @@ StockWise watches, backtests and paper-trades US and Indian shares in your termi
 
 ![The StockWise desk with live US and Indian share prices, a candle chart, then a backtest compared with buy and hold and the S&P 500](assets/demo.gif)
 
-Live prices on 23 December 2026, with made-up holdings. Waiting for downloads is cut.
+Live prices on 28 December 2026, with made-up holdings. Waiting for downloads is cut.
 
 ## Why StockWise
 
@@ -68,19 +68,21 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 |---|---|---|
 | Watch prices | `stockwise watch`, the desk, `stockwise statusbar` | [Commands](docs/commands.md) |
 | See your portfolio's value | `stockwise watch --portfolio` | [Commands](docs/commands.md#watch) |
-| Import your shares and trades from Groww | `stockwise holdings import`, `stockwise holdings trades` | [Commands](docs/commands.md#holdings) |
+| Import your shares and trades from Groww, Zerodha or a CSV file | `stockwise holdings import`, `stockwise holdings trades` | [Commands](docs/commands.md#holdings) |
 | See your day in one page | `stockwise dashboard` | [Commands](docs/commands.md#dashboard) |
 | See what your shares earned, next to the Nifty 50 | `stockwise holdings returns` | [Returns](docs/returns.md) |
 | Get one page a month: shares, paper strategies, index | `stockwise report` | [Commands](docs/commands.md#report) |
-| Get alerts | `stockwise watch --stream --alert`, `stockwise alert` | [Commands](docs/commands.md#alerts) |
+| Get alerts | `stockwise watch --stream --alert`, `stockwise alert check` | [Commands](docs/commands.md#alerts) |
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
 | See what your rule says today, and how good it has been | `stockwise signal check`, `stockwise signal list` | [Commands](docs/commands.md#signal) |
 | See how your rule's signals turned out | `stockwise signal score` | [Commands](docs/commands.md#how-saved-signals-turned-out) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
 | Compare several strategies | `stockwise backtest sma-cross breakout` | [Compare](docs/backtesting.md#compare-several-strategies) |
+| See what you have tested | `stockwise tested` | [What you tested before](docs/backtesting.md#what-you-tested-before) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
 | Place a paper order | `stockwise order buy`, `stockwise order sell` | [Paper trading](docs/paper.md) |
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
+| Pause a paper strategy, so that it only sells | `stockwise pause`, `stockwise resume` | [Paper trading](docs/paper.md#pause-a-strategy) |
 | Check a paper run against its backtest | `stockwise compare` | [Paper trading](docs/paper.md#compare-run-with-its-backtest) |
 | Test on your own prices | `stockwise vault import` | [Data](docs/data.md#your-own-prices) |
 | Check an order from Zerodha's Kite CLI | `stockwise order check` | [Commands](docs/commands.md#check-a-kite-order-before-you-send-it) |
@@ -91,7 +93,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 
 - It does not trade with real money. The only orders it can send to a broker go to an Alpaca practice account, and you confirm each one in a terminal.
 - The broker connectors are unverified. That includes the one for the Alpaca practice account.
-- Backtests do not sell short.
+- Backtests can [sell short](docs/backtesting.md#selling-short). `run` cannot.
 - The free price feeds can be late, wrong or unavailable. When one fails, `watch` shows the last price it saw with its age, and orders are refused.
 - The full list is under [current limits](docs/backtesting.md#current-limits). Plans are in the [roadmap](ROADMAP.md).
 

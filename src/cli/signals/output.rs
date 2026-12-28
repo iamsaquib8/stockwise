@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use stockwise_engine::benchmark::{Benchmark, index_name, timing_sentence};
 use stockwise_engine::{Answer, MIN_TRADES, Saved, ShareSignal, StrategyKind, TomlStrategySpec};
 use stockwise_types::{Bar, Side};
+use stockwise_venues::Instead;
 
 /// Widest line. The fixed sentences are up to this long.
 const WIDTH: usize = 90;
@@ -22,7 +23,7 @@ const INDENT: usize = 15;
 const UNOFFICIAL: &str = "not official yet, using Yahoo's last price";
 const OPENED: &str = "the market has opened since, so the price the rule would get is gone";
 const NO_ANSWER: &str = "NO ANSWER";
-const NOT_USED: &str = "Your [risk] limits and the size in the file are not used here.";
+pub(super) const NOT_USED: &str = "Your [risk] limits and the size in the file are not used here.";
 const NOT_ADVICE: &str = "  Output of a rule you chose. Not advice.\n";
 
 pub(super) fn emit(
@@ -52,7 +53,7 @@ pub(super) fn human(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Stri
 
 /// `start`, then `text` wrapped under its own first word. Line breaks and other control characters
 /// in `text`, such as in the name of a strategy, count as spaces.
-pub(super) fn wrapped(start: &str, text: &str) -> String {
+pub(in crate::cli) fn wrapped(start: &str, text: &str) -> String {
     let indent = start.chars().count();
     let mut out = start.to_string();
     let mut used = indent;
@@ -184,8 +185,14 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     let mut out = wrapped(&start(signal.answer.word()), &headline(signal));
     let rule = format!("{}, on daily prices up to {last}", rule(spec));
     out.push_str(&line("Rule", &rule));
+    if let Some(instead) = &row.instead {
+        out.push_str(&line("Prices", &instead.text()));
+    }
     if row.unofficial {
         out.push_str(&line("Close", UNOFFICIAL));
+    }
+    if let Some(holiday) = &row.holiday {
+        out.push_str(&line("Note", &format!("market closed today for {holiday}")));
     }
     if open_is_gone(row, signal) {
         out.push_str(&line("Note", OPENED));
@@ -275,7 +282,15 @@ fn headline(signal: &ShareSignal) -> String {
         Answer::Enter => format!("your rule gave a buy signal on {since}{}", waiting("buy")),
         Answer::Exit => format!("your rule gave a sell signal on {since}{}", waiting("sale")),
         Answer::Hold => format!("your rule bought on {since}. Not a signal to buy now"),
-        Answer::Out | Answer::NoAnswer(_) => format!("your rule sold on {since}"),
+        Answer::Out | Answer::NoAnswer(_) => match signal.waits {
+            Some(1) => format!(
+                "your rule sold on {since}, and waits until 1 more day has ended before it buys again"
+            ),
+            Some(days) => format!(
+                "your rule sold on {since}, and waits until {days} more days have ended before it buys again"
+            ),
+            None => format!("your rule sold on {since}"),
+        },
     }
 }
 
@@ -509,7 +524,22 @@ fn notes(answered: &[(&Row, &ShareSignal)]) -> String {
         wrapped("  ", &format!("{}: {text}", names.join(", ")))
     };
     let mut out = named(&|row, _| row.unofficial, &format!("close {UNOFFICIAL}"));
+    let mut by_holiday: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for (row, _) in answered {
+        if let Some(holiday) = row.holiday.as_deref() {
+            by_holiday.entry(holiday).or_default().push(name(row));
+        }
+    }
+    for (holiday, names) in by_holiday {
+        out.push_str(&wrapped(
+            "  ",
+            &format!("{}: market closed today for {holiday}", names.join(", ")),
+        ));
+    }
     out.push_str(&named(&open_is_gone, OPENED));
+    for instead in answered.iter().filter_map(|(row, _)| row.instead.as_ref()) {
+        out.push_str(&wrapped("  ", &instead.text()));
+    }
     for (row, signal) in answered {
         let warnings = warnings(signal);
         if !warnings.is_empty() {
@@ -538,7 +568,7 @@ pub(super) fn json(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Value
 
 /// The keys of a share in JSON, which are the columns in CSV. Without an answer only the first three
 /// have a value, the share is not counted, and there are no warnings.
-fn fields(row: &Row) -> [(&'static str, Value); 23] {
+fn fields(row: &Row) -> [(&'static str, Value); 26] {
     let tested = row.tested();
     let signal = tested.ok();
     let of = |value: &dyn Fn(&ShareSignal) -> Value| signal.map_or(Value::Null, value);
@@ -608,6 +638,12 @@ fn fields(row: &Row) -> [(&'static str, Value); 23] {
         ),
         ("saved_signal", json!(in_log)),
         ("not_saved", json!(not_saved)),
+        ("source", of(&|_| json!(row.source()))),
+        (
+            "source_note",
+            of(&|_| json!(row.instead.as_ref().map(Instead::text))),
+        ),
+        ("waits_days", of(&|s| json!(s.waits))),
     ]
 }
 
@@ -623,7 +659,7 @@ pub(super) fn csv(rows: &[Row]) -> String {
     out
 }
 
-pub(super) fn csv_line(values: &[Value]) -> String {
+pub(in crate::cli) fn csv_line(values: &[Value]) -> String {
     let cells = values.iter().map(|value| match value {
         Value::Null => String::new(),
         Value::String(text) => csv_escape(text),

@@ -3,8 +3,8 @@
 
 use super::groww::{self, TradesFile};
 use super::{
-    Broker, FORMAT, SYMBOLS, Snapshot, agreed, alone, day, folder, load, outcome, read_json, table,
-    write_json, zerodha,
+    Broker, FORMAT, SYMBOLS, Snapshot, agreed, alone, day, folder, load, outcome, own, read_json,
+    table, write_json, zerodha,
 };
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, csv_escape};
@@ -76,9 +76,27 @@ mod side {
 
 impl Trade {
     /// The symbol without its exchange, as in the broker's file.
-    fn stem(&self) -> &str {
+    pub(in crate::cli) fn stem(&self) -> &str {
         stem(&self.symbol)
     }
+}
+
+/// `trade` as the desk marks it. Quantity and price stay those of the day.
+pub(super) fn for_chart(trade: &Trade) -> Result<stockwise_tui::ChartTrade> {
+    let at = trade
+        .date
+        .and_time(trade.time.unwrap_or_default())
+        .and_utc();
+    Ok(stockwise_tui::ChartTrade {
+        instrument: trade.symbol.parse()?,
+        day: i64::from(trade.date.to_epoch_days()),
+        // Only for the order within a day.
+        at_ns: at.timestamp_nanos_opt().unwrap_or(0),
+        side: trade.side,
+        qty: trade.quantity,
+        price: trade.price,
+        who: "you".into(),
+    })
 }
 
 fn stem(symbol: &str) -> &str {
@@ -172,19 +190,7 @@ pub(super) fn merge(
         all.insert(trade.id.clone(), trade);
     }
     let mut all: Vec<Trade> = all.into_values().collect();
-    // One share can be traded on both exchanges. It is one holding, under its NSE symbol.
-    let on_nse: BTreeSet<String> = all
-        .iter()
-        .filter(|t| t.exchange == "NSE")
-        .map(|t| t.stem().to_string())
-        .collect();
-    for trade in &mut all {
-        trade.symbol = match known.get(&trade.isin) {
-            Some(symbol) => symbol.clone(),
-            None if on_nse.contains(trade.stem()) => format!("{}.NS", trade.stem()),
-            None => format!("{}.BO", trade.stem()),
-        };
-    }
+    name_shares(&mut all, known);
     all.sort_by(|a, b| (a.date, a.time, &a.id).cmp(&(b.date, b.time, &b.id)));
     Ok(Merged {
         all,
@@ -194,8 +200,34 @@ pub(super) fn merge(
     })
 }
 
+/// Give each trade the symbol of its share. One share can be traded on both exchanges, and is one holding, under
+/// its NSE symbol. `known` has the symbol of each ISIN that the holdings import matched.
+pub(super) fn name_shares(trades: &mut [Trade], known: &BTreeMap<String, String>) {
+    let on_nse: BTreeSet<String> = trades
+        .iter()
+        .filter(|t| t.exchange == "NSE")
+        .map(|t| t.stem().to_string())
+        .collect();
+    // A split of the face value changes the end of an ISIN. The start names the company.
+    let company = |isin: &str| isin.get(..7).map(str::to_string);
+    let of_company: BTreeMap<_, &String> = known
+        .iter()
+        .map(|(isin, symbol)| ((company(isin), stem(symbol).to_string()), symbol))
+        .collect();
+    // A share of another country has neither ending and keeps its name.
+    for trade in trades.iter_mut().filter(|t| t.stem() != t.symbol) {
+        let own = (company(&trade.isin), trade.stem().to_string());
+        let found = known.get(&trade.isin).or(of_company.get(&own).copied());
+        trade.symbol = match found {
+            Some(symbol) => symbol.clone(),
+            None if on_nse.contains(trade.stem()) => format!("{}.NS", trade.stem()),
+            None => format!("{}.BO", trade.stem()),
+        };
+    }
+}
+
 /// The day in India at a moment.
-fn india(ns: i64) -> NaiveDate {
+pub(super) fn india(ns: i64) -> NaiveDate {
     let zone = FixedOffset::east_opt(19_800).expect("5:30 is a valid offset");
     DateTime::from_timestamp_nanos(ns)
         .with_timezone(&zone)
@@ -297,7 +329,12 @@ pub(super) fn compare(
         .holdings
         .iter()
         .map(|h| (h.symbol.as_str(), h.quantity));
-    let listed: BTreeMap<&str, Decimal> = listed.chain(left_out).collect();
+    // Two rows can be of one symbol, as after a rename.
+    let mut sums: BTreeMap<&str, Decimal> = BTreeMap::new();
+    for (symbol, quantity) in listed.chain(left_out) {
+        *sums.entry(symbol).or_default() += quantity;
+    }
+    let listed = sums;
     let traded = trades.iter().map(|t| t.symbol.as_str());
     let shares: BTreeSet<&str> = traded.chain(listed.keys().copied()).collect();
     shares
@@ -340,16 +377,33 @@ async fn look(
     now_ns: i64,
 ) -> Result<Found> {
     let tables = table::read(file)?;
+    let mut known = None;
     let read = match broker {
         Broker::Groww => groww::trades(&tables),
         Broker::Zerodha => zerodha::trades(&tables),
+        Broker::Csv => {
+            let map = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+            let read = own::trades(&tables, &map);
+            known = Some(map);
+            read
+        }
     };
     let read = match read {
         Ok(read) => read,
         Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
     };
+    if let Some(late) = read.trades.iter().find(|t| t.date > india(now_ns)) {
+        bail_invalid!(
+            "cannot use `{}`: it has a trade of {}, which is in the future",
+            file.display(),
+            late.date
+        );
+    }
     let saved = saved(folder, broker)?;
-    let known = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    let known = match known {
+        Some(known) => known,
+        None => read_json(&folder.join(SYMBOLS))?.unwrap_or_default(),
+    };
     let merged = match merge(&saved, read.trades.clone(), &known) {
         Ok(merged) => merged,
         Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
@@ -413,7 +467,25 @@ fn preview(found: &Found, broker: Broker) -> String {
     for (segment, count) in &found.file.other_segments {
         out += &format!("\nLeft out, not shares: {count} in the segment {segment}");
     }
-    if trades.iter().any(|t| t.charges.is_none()) {
+    let missing_charges = trades.iter().filter(|t| t.charges.is_none()).count();
+    if broker == Broker::Csv {
+        if missing_charges == trades.len() && missing_charges > 0 {
+            out += "\nCharges: not in this file, so they are not known. `stockwise holdings returns` \
+                    estimates them only if `charges` is set in your settings.";
+        } else if missing_charges > 0 {
+            out += &format!(
+                "\nCharges: not known for {missing_charges} of {} trades. `stockwise holdings returns` \
+                 estimates those only if `charges` is set in your settings.",
+                trades.len()
+            );
+        } else if !trades.is_empty()
+            && let Some(sum) = trades
+                .iter()
+                .try_fold(Decimal::ZERO, |sum, t| sum.checked_add(t.charges?))
+        {
+            out += &format!("\nCharges: {:.2} INR from this file.", sum.round_dp(2));
+        }
+    } else if missing_charges > 0 {
         out += &format!(
             "\nCharges: not in this file, so they are not known. They are not counted as zero: \
              `stockwise holdings returns` estimates them with {}'s price list.",
@@ -486,6 +558,8 @@ fn save_agreed(folder: &Path, broker: Broker, found: &Found) -> Result<()> {
                 broker.name()
             );
         }
+        let trades = found.merged.all.iter();
+        super::check_symbols(folder, trades.map(|t| (&t.isin, &t.symbol)))?;
         save(folder, broker, &found.merged.all)
     })
 }
@@ -529,6 +603,18 @@ pub(super) async fn run(
         }
         OutputFormat::Csv => {
             println!("{}", csv(&found.file.trades));
+            let missing_charges = found
+                .file
+                .trades
+                .iter()
+                .filter(|t| t.charges.is_none())
+                .count();
+            if broker == Broker::Csv && missing_charges > 0 {
+                eprintln!(
+                    "note: charges are not known for {missing_charges} of {} trades",
+                    found.file.trades.len()
+                );
+            }
             for (segment, count) in &found.file.other_segments {
                 eprintln!("note: left out, not shares: {count} in the segment {segment}");
             }

@@ -1,6 +1,7 @@
 //! End-to-end runtime handlers wiring `stockwise-vault`, `stockwise-venues`, and
 //! `stockwise-engine` into the StockWise CLI.
 
+use crate::cli::account;
 use crate::cli::compare::{self, Comparison};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
@@ -12,6 +13,7 @@ use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbol_file::SymbolFile;
 use crate::cli::symbols;
+use crate::cli::tested;
 use crate::cli::{
     OutputFormat, VaultCommand, broker, csv_escape, output, own, paper, statusbar, vault_check,
 };
@@ -20,16 +22,19 @@ use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillTiming, ReplayConfig, TomlStrategySpec,
-    benchmark::assess, benchmark::is_crypto, cold_symbols, lead_bars, monte_carlo_bootstrap,
-    period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all, run_replay_after,
-    run_walk_forward, split_warmup,
+    benchmark::assess, benchmark::is_crypto, breakdown, calendar::bars_per_year, cold_symbols,
+    lead_bars, loss_limit_effect, monte_carlo_bootstrap, period_count, resolve_strategy_spec,
+    run_cpcv, run_cpcv_all, run_replay_after, run_walk_forward, split_warmup,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty};
 use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
+use stockwise_venues::feeds::massive;
+use stockwise_venues::frames::Known;
 use stockwise_venues::history::{saved_dividends, unofficial_text};
 use stockwise_venues::{
-    BrokerQuotes, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, VenueError,
-    build_venue_catalog, ensure_supported, open_execution_venue, session, venue_account_key,
+    Backup, BrokerQuotes, Instead, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, TimeFrame,
+    VenueError, build_venue_catalog, ensure_supported, open_execution_venue, session,
+    venue_account_key,
 };
 
 pub(super) fn default_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
@@ -453,7 +458,8 @@ fn bars_of(id: &InstrumentId, events: &[MarketEvent]) -> Vec<Bar> {
 fn load_strategies(
     args: &report::BacktestArgs,
     ids: &[InstrumentId],
-    risk: &RiskLimits,
+    cfg: &WorkspaceConfig,
+    frame: TimeFrame,
 ) -> Result<Vec<TomlStrategySpec>> {
     let mut specs: Vec<TomlStrategySpec> = Vec::new();
     // Read a strategy file once, so every part of the report describes the same settings.
@@ -465,8 +471,14 @@ fn load_strategies(
                 .with_size(size)
                 .with_context(|| format!("cannot use `--size {size}`"))?;
         }
-        spec = spec.with_symbols(ids);
-        spec.check_limits(risk)
+        spec = spec
+            .with_max_drawdown(cfg.max_drawdown_pct)
+            .with_context(|| format!("failed to load strategy `{name}`"))?
+            .with_symbols(ids)
+            .on_bars(frame.bar_size())
+            .for_backtest();
+        spec.check_symbols()
+            .and_then(|()| spec.check_limits(&cfg.risk))
             .and_then(|()| spec.reference_symbols())
             .with_context(|| format!("failed to load strategy `{name}`"))?;
         if specs.iter().any(|s| s.name.trim() == spec.name.trim()) {
@@ -514,7 +526,11 @@ async fn backtest(
         .collect();
     // What the symbols alone settle is refused before anything is downloaded.
     let vault = Vault::open(&paper::vault_dir())?;
-    let kind = history::bar_kind(&query.resolution)?;
+    let frame = history::time_frame(&query.resolution)?;
+    let kind = frame.base();
+    for id in &ids {
+        history::ensure_frame(frame, id)?;
+    }
     let market = one_market(&ids, cfg);
     // A name that is no symbol looks like a share in another currency.
     match ids.iter().find(|id| symbols::names_no_market(id)) {
@@ -530,17 +546,18 @@ async fn backtest(
     // The symbols are of one market, but a coin can be quoted in its currency too.
     let starts = ids.iter().map(|id| history::range_of(id, asked).0);
     let first_ns = starts.min().flatten();
-    if kind != SegmentKind::Bars1d {
+    if frame == TimeFrame::M1 {
         eprintln!("warning: annualised ratios (Sharpe, Sortino) assume daily bars, not 1m");
     }
-    let mut specs = load_strategies(args, &ids, &cfg.risk)?;
+    let mut specs = load_strategies(args, &ids, cfg, frame)?;
     // Earlier bars get the indicators ready, so that the first day asked for can already trade. Several
     // strategies start on the day that suits the slowest of them.
     let warmups = specs.iter().map(TomlStrategySpec::warmup_bars);
     let warmup = warmups.max().unwrap_or(0);
-    let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
-    let router = KeylessRouter::new()?;
+    let lead_ns = frame.lead_ns(lead_bars(warmup));
+    let router = KeylessRouter::new()?.with_backup(Backup::new(vault.root()));
     let mut events = Vec::new();
+    let mut instead: Vec<Instead> = Vec::new();
     let mut missing_days = Vec::new();
     let mut unofficial_closes = Vec::new();
     let mut not_adjusted = Vec::new();
@@ -549,24 +566,31 @@ async fn backtest(
         let (from_ns, to_ns) = history::range_of(id, asked);
         let (bars, unofficial) = if query.own {
             let (bars, adjusted) = own::load_bars(vault.root(), id, kind, from_ns, to_ns, lead_ns)?;
+            let known = Known::of(frame, None, to_ns).at_the_end_of(&bars);
+            let bars = history::build(frame, bars, known)?;
             not_adjusted.extend((!adjusted).then(|| own::not_adjusted_text(id)));
             (bars, None)
         } else {
-            let loaded = history::load_next(
+            let loaded = history::load_frame(
                 loading.next(id),
                 query.source,
                 &router,
                 &vault,
                 id,
-                kind,
+                frame,
                 from_ns,
                 to_ns,
                 lead_ns,
             )
             .await;
-            symbols::suggest(id, loaded).await?
+            let loaded = symbols::suggest(id, loaded).await?;
+            instead.extend(loaded.instead);
+            (loaded.bars, loaded.unofficial)
         };
         unofficial_closes.extend(unofficial);
+        if let Err(why) = frame.check_history(id, &bars, from_ns, warmup) {
+            bail_invalid!("{why}");
+        }
         let asked = bars
             .iter()
             .filter(|b| from_ns.is_none_or(|from| b.open_ts_ns >= from))
@@ -587,6 +611,12 @@ async fn backtest(
     // Again, now that the price feed has named the currencies the symbols leave open.
     let (base_cost_model, base_currency) =
         one_market(&ids, cfg)?.context("the currency of the symbols is not known")?;
+    // Each share has the dividends of the source of its prices.
+    let vault_of = |id: &InstrumentId| {
+        let took_over = instead.iter().any(|i| i.symbol == id.to_string());
+        let backup = router.backup();
+        backup.map_or(&vault, |backup| backup.vault_of(&vault, took_over))
+    };
     // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit other files.
     let has_dividends = query.no_dividends().is_none();
     let mut dividends =
@@ -600,27 +630,31 @@ async fn backtest(
     let (earlier, events) = split_warmup(events, first_ns, warmup);
     if dividends.counted {
         for id in &ids {
-            let (known, complete) = saved_dividends(&vault, id, kind, &bars_of(id, &events))?;
+            let (known, complete) = saved_dividends(vault_of(id), id, kind, &bars_of(id, &events))?;
             dividends.add(id, known, complete);
         }
     }
-    let mut about_references = Vec::new();
+    let (mut about_references, mut kept) = (Vec::new(), Vec::new());
     for (spec, name) in specs.iter_mut().zip(args.strategies()) {
-        let (ready, late, about) = references::load(spec.clone(), &router, &vault, kind, &events)
+        let loaded = references::load(spec.clone(), &router, &vault, frame, &events)
             .await
             .with_context(|| format!("failed to load strategy `{name}`"))?;
-        *spec = ready;
-        for bar in late {
+        kept.push(loaded.may_be_saved(&instead));
+        *spec = loaded.spec;
+        for bar in loaded.unofficial {
             // Several strategies can look at the same symbol.
             if !unofficial_closes.contains(&bar) {
                 unofficial_closes.push(bar);
             }
         }
-        about_references.push(about);
+        about_references.push(loaded.warnings);
     }
     let ready = period_count(&earlier);
     let replay_cfg = ReplayConfig {
-        initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
+        initial_cash: match args.cash {
+            Some(cash) => Money::new(cash, base_currency),
+            None => cfg.starting_cash.of(base_currency),
+        },
         cost_model: base_cost_model,
         risk_limits: cfg.risk,
         allow_short: false,
@@ -632,7 +666,7 @@ async fn backtest(
         &router,
         &vault,
         &ids,
-        kind,
+        frame,
         &events,
         replay_cfg.dividends.is_total_return(),
         &mut unofficial_closes,
@@ -643,6 +677,9 @@ async fn backtest(
         for bar in &unofficial_closes {
             eprintln!("note: {}", unofficial_text(bar));
         }
+        for one in &instead {
+            eprintln!("note: {}", one.text());
+        }
     }
     let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
     let mut outputs = Vec::with_capacity(specs.len());
@@ -650,15 +687,25 @@ async fn backtest(
         let ground = (&earlier[..], &events[..], &replay_cfg);
         let mut output = test_strategy(spec, name, ground, args, index.clone())?;
         output.symbol = symbols.join(",");
-        output.source = report::source_name(query, &ids);
-        output.last_bar = report::last_bar(kind, &events);
+        output.breakdown = breakdown(&output.result, &ids, &events)?;
+        output.source = report::source_name(query, &ids, &instead);
+        output.instead.clone_from(&instead);
+        output.last_bar = report::last_bar(frame, &events);
         output.missing_days.clone_from(&missing_days);
         output.unofficial_closes.clone_from(&unofficial_closes);
         output.assessment.warnings.extend(not_adjusted.clone());
         output.assessment.warnings.extend(about);
         outputs.push(output);
     }
-    let run = |spec| report::Run::new(args, ids, spec, replay_cfg.clone(), kind, &events);
+    let now = chrono::Utc::now().timestamp();
+    let yearly = bars_per_year(&events).sqrt();
+    let config = specs[0].config(&replay_cfg)?;
+    let run = report::Run::new(args, ids, specs[0].clone(), config, frame, &events);
+    let note = |outputs: &[BacktestOutput], cold| {
+        let scale = (cold, yearly);
+        let noted = || tested::note(&tested::log(), &specs, outputs, &kept, &run, scale, now);
+        cfg.test_log.then(noted).flatten()
+    };
     if !args.others.is_empty() {
         let cv = if args.cpcv {
             let tried = run_cpcv_all(&specs, &earlier, &events, &replay_cfg);
@@ -666,14 +713,17 @@ async fn backtest(
         } else {
             None
         };
-        let comparison = Comparison::new(outputs, warmup.saturating_sub(ready), cv);
-        return compare::emit(&comparison, &run(specs.swap_remove(0)), format);
+        let cold = warmup.saturating_sub(ready);
+        let before = note(&outputs, cold);
+        let mut comparison = Comparison::new(outputs, cold, cv);
+        comparison.tested_before = before;
+        return compare::emit(&comparison, &run, format);
     }
-    let (output, spec) = (outputs.swap_remove(0), specs.swap_remove(0));
-    let run = run(spec);
+    let before = note(&outputs, 0);
+    let mut output = outputs.swap_remove(0);
+    output.tested_before = before;
     report::emit(&output, &run, format)?;
-    let now = chrono::Utc::now().timestamp();
-    last_test::save(&last_test::path(), &output, &run, now);
+    last_test::save(&last_test::path(), &output, kept[0], &run, now);
     Ok(())
 }
 
@@ -687,12 +737,14 @@ fn test_strategy(
     index: Result<Vec<Bar>, String>,
 ) -> Result<BacktestOutput> {
     let alone = args.others.is_empty();
+    let replay_cfg = &spec.config(replay_cfg)?;
     let mut strat = spec
         .build_warm(earlier, replay_cfg.initial_cash)
         .with_context(|| format!("failed to load strategy `{name}`"))?;
     let result = run_replay_after(strat.as_mut(), earlier, events, replay_cfg)
         .with_context(|| format!("backtest replay failed for `{name}`"))?;
-    for warning in strat.warnings() {
+    let warnings = [strat.warnings(), strat.left_out()].concat();
+    for warning in &warnings {
         if alone {
             eprintln!("warning: {warning}");
         } else {
@@ -741,7 +793,7 @@ fn test_strategy(
         index,
         warmup,
         period_count(earlier),
-        strat.warnings(),
+        warnings,
     )?;
     let cold = cold_symbols(earlier, events, warmup);
     assessment.warnings.extend(cold.iter().map(|(id, bars)| {
@@ -753,10 +805,13 @@ fn test_strategy(
     if let Some(why) = args.query.no_dividends() {
         report::explain_no_dividends(&mut assessment, &why);
     }
+    let loss_limit = loss_limit_effect(spec, &result, earlier, events, replay_cfg)
+        .with_context(|| format!("the test of `{name}` without its loss limit failed"))?;
     Ok(BacktestOutput {
         symbol: String::new(),
         symbols_file: args.query.file.as_ref().map(|f| f.name().to_string()),
         source: String::new(),
+        instead: Vec::new(),
         last_bar: String::new(),
         missing_days: Vec::new(),
         unofficial_closes: Vec::new(),
@@ -765,6 +820,9 @@ fn test_strategy(
         walk_forward: wf,
         monte_carlo: mc,
         cpcv: cv,
+        tested_before: None,
+        breakdown: Default::default(),
+        loss_limit,
         assessment,
     })
 }
@@ -777,11 +835,12 @@ pub fn run_venue_login(
 ) -> Result<()> {
     let id = venue_id.trim().to_ascii_lowercase();
     let catalog = build_venue_catalog();
-    let meta = catalog
-        .iter()
-        .find(|m| m.id == id)
-        .with_context(|| format!("unknown venue `{venue_id}`"))?;
-    if !meta.requires_auth {
+    // Not a venue of the catalog, which the MCP server lists: AI apps have nothing to do with it.
+    let meta = catalog.iter().find(|m| m.id == id);
+    if meta.is_none() && id != massive::ID {
+        bail!("unknown venue `{venue_id}`");
+    }
+    if meta.is_some_and(|m| !m.requires_auth) {
         println!("venue `{id}` is keyless and requires no login credentials.");
         return Ok(());
     }
@@ -811,7 +870,16 @@ pub fn run_venue_login(
         None => trimmed,
     };
     // Validate venue-specific credential schema offline before overwriting OS keyring.
-    if meta.supports_execution || openalgo_url.is_some() {
+    if id == massive::ID {
+        let mem = stockwise_venues::MemoryKeyring::new();
+        mem.set(&venue_account_key(&id), trimmed)?;
+        let read: stockwise_venues::MassiveCredentials =
+            stockwise_venues::load_credentials(&id, &mem)?;
+        if !read.api_key.is_real() {
+            bail_invalid!("credentials must be a JSON object such as {{\"api_key\": \"...\"}}");
+        }
+    }
+    if let Some(meta) = meta.filter(|m| m.supports_execution || openalgo_url.is_some()) {
         let mem = stockwise_venues::MemoryKeyring::new();
         mem.set(&venue_account_key(&id), trimmed)?;
         open_execution_venue(&id, &mem, meta.supports_paper)
@@ -841,6 +909,13 @@ pub async fn run_venue_test(
                 Err(e) => (false, format!("probe failed: {e}")),
             }
         }
+        massive::ID => match Backup::new(&paper::vault_dir()).check().await {
+            Ok((day, close)) => (
+                true,
+                format!("authenticated `massive`: AAPL closed at {close} on {day}"),
+            ),
+            Err(e) => (false, format!("{e}")),
+        },
         "openalgo" => return super::openalgo::test(config, format).await,
         "coinbase" => {
             let sym: InstrumentId = "COINBASE:BTC-USD".parse()?;
@@ -888,6 +963,7 @@ pub async fn run_tui(
     cfg: &WorkspaceConfig,
     config: Option<&std::path::Path>,
     symbols: &[String],
+    changes: Vec<String>,
 ) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         bail_invalid!(
@@ -895,9 +971,14 @@ pub async fn run_tui(
         );
     }
     let mut state = desk_state(cfg, symbols)?;
-    let mut held_note = None;
+    // One line is all there is. The other command lists the rest.
+    let mut held_note = changes.first().map(|first| match changes.len() {
+        1 => first.clone(),
+        n => format!("{n} notes on splits, see `stockwise watch --portfolio`: {first}"),
+    });
     match broker::quantities(cfg).await {
         Some(Ok(held)) if !held.is_empty() => state.add_broker_group("OpenAlgo", held),
+        Some(Ok(_)) if held_note.is_some() => {}
         Some(Ok(_)) => held_note = Some("OpenAlgo reports no holdings".to_string()),
         Some(Err(why)) => held_note = Some(format!("OpenAlgo holdings are not shown: {why}")),
         None => {}
@@ -905,11 +986,26 @@ pub async fn run_tui(
     if let Some(note) = held_note {
         state.status_line = note;
     }
+    add_trades(&mut state);
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let paper_path = paper::db_path();
+    state.account = account::label();
     // Ensure default paper cash is seeded before opening the desk.
-    let _ = paper::open_account(cfg.currency)?;
-    stockwise_tui::run_desk(state, router, super::risk::live(cfg, config), paper_path).await
+    let _ = paper::open_account(cfg)?;
+    let risk = super::risk::live(cfg, config);
+    stockwise_tui::run_desk(state, router, risk, paper_path, cfg.starting_cash.clone()).await
+}
+
+/// Give the chart the imported trades and the names of the strategies. A damaged file must not keep the desk
+/// from opening: it is told instead.
+fn add_trades(state: &mut stockwise_tui::DeskState) {
+    match super::holdings::folder().and_then(|folder| super::holdings::chart_trades(&folder)) {
+        Ok(trades) => state.own_trades = trades,
+        Err(e) => state.status_line = format!("Your imported trades are not on the chart: {e:#}"),
+    }
+    let runs = super::run_log::read_all(&super::run_log::dir_beside(&paper::db_path()));
+    let names = runs.into_iter().flatten().map(|run| run.settings.name);
+    state.strategies = names.collect();
 }
 
 /// The desk as it opens, before any quote. `symbols` holds the configured symbols unless
@@ -947,18 +1043,21 @@ pub(super) fn desk_state(
     state.risk_limits = Some(cfg.risk);
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
+    state.holidays = cfg.holidays.clone();
     Ok(state)
 }
 
-/// Launch the 16-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
+/// Launch the 20-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
 ///
-/// `config` is the `--config` file, which is read again for each order.
+/// `config` is the `--config` file, which is read again for each order. `real` is the settings file in use, if
+/// this server may show the user's real shares when that says so.
 pub async fn run_mcp(
     cfg: &WorkspaceConfig,
-    config: Option<&std::path::Path>,
+    (config, real): (Option<&std::path::Path>, Option<std::path::PathBuf>),
     watch: &[String],
     transport: &str,
     port: Option<u16>,
+    read_only: bool,
 ) -> Result<()> {
     let (settings, file) = (cfg.clone(), config.map(std::path::Path::to_path_buf));
     let compare = move |asked| -> stockwise_mcp::Compared {
@@ -970,19 +1069,59 @@ pub async fn run_mcp(
             compared.map_err(|e| super::error::for_ai(&e))
         })
     };
+    let (settings, file) = (cfg.clone(), config.map(std::path::Path::to_path_buf));
+    let signals = move |asked| -> stockwise_mcp::Compared {
+        let now = super::load_config(file.as_deref());
+        let settings = now.unwrap_or_else(|_| settings.clone());
+        Box::pin(async move {
+            let answer = super::signals::answer_ai(&settings, asked).await;
+            answer.map_err(|e| super::error::for_ai(&e))
+        })
+    };
     let mut server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))
         .comparing_runs(std::sync::Arc::new(compare))
+        .reading_signals(std::sync::Arc::new(signals))
+        .in_account(account::label())
         .streaming(stockwise_mcp::StreamSettings {
             watch: parse_ids(&default_symbols_or_fallback(watch))?,
             ..Default::default()
         });
-    if cfg.practice_orders.alpaca && transport == "stdio" {
+    // `order confirm` knows of no paper account, so orders for it are prepared in the usual one only.
+    let usual = account::current().name.is_none();
+    if cfg.practice_orders.alpaca && transport == "stdio" && usual {
         server = server.staging();
+    }
+    if let Some(file) = real.filter(|_| cfg.ai_apps.real_holdings) {
+        if WorkspaceConfig::shows_real_holdings(&file) {
+            server = server.showing_real_shares(real_shares(cfg, file));
+        } else {
+            eprintln!(
+                "note: `real_holdings` under `[ai_apps]` counts only in the `config.toml` of your settings folder, \
+                 so it is off here"
+            );
+        }
+    }
+    if read_only {
+        server = server.reading_only();
     }
     match transport {
         "stdio" => stockwise_mcp::serve_stdio(server).await,
         "http" => stockwise_mcp::serve_http(server, port.unwrap_or(8787)).await,
         other => bail_invalid!("unsupported MCP transport `{other}`: expected `stdio` or `http`"),
+    }
+}
+
+/// The user's real shares for an AI app, for as long as `file` allows it.
+fn real_shares(cfg: &WorkspaceConfig, file: std::path::PathBuf) -> stockwise_mcp::RealShares {
+    let (cfg, used) = (cfg.clone(), file.clone());
+    stockwise_mcp::RealShares {
+        allowed: std::sync::Arc::new(move || WorkspaceConfig::shows_real_holdings(&file)),
+        read: std::sync::Arc::new(move |asked| -> stockwise_mcp::Compared {
+            // Holdings can be typed in the settings, so those of now.
+            let now = WorkspaceConfig::load_from_path(&used);
+            let cfg = now.unwrap_or_else(|_| cfg.clone());
+            Box::pin(async move { super::real_for_ai::answer(&cfg, asked).await })
+        }),
     }
 }
 
@@ -997,10 +1136,13 @@ pub(super) fn mcp_context(
         vault_dir: paper::vault_dir(),
         paper_db_path: paper::db_path(),
         default_currency: cfg.currency,
+        starting_cash: cfg.starting_cash.clone(),
         charges: cfg.charges,
         risk_limits: cfg.risk,
         risk_source: Some(std::sync::Arc::new(move || risk.current())),
+        test_log: cfg.test_log.then(tested::log),
         allow_short: false,
+        max_drawdown_pct: cfg.max_drawdown_pct,
         router,
     }
 }

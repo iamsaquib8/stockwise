@@ -24,7 +24,7 @@ fn sources() -> Vec<(String, String)> {
 }
 
 /// A folder chosen anywhere else would not follow the setting, and a test of a strategy would touch
-/// the real data. Use `stockwise_types::folders` instead, or a path beside `paper::db_path()`.
+/// the real data. Use `stockwise_types::folders` instead, or `account::shared`.
 #[test]
 fn no_other_code_chooses_a_folder() {
     const FOLDERS: &str = "crates/stockwise-types/src/folders.rs";
@@ -83,6 +83,21 @@ fn no_other_code_chooses_a_folder() {
 }
 
 /// Somebody who has the setting in their shell must not see tests write there.
+/// What stands beside the paper account in use belongs to that account alone. A file that all accounts share, such as
+/// the saved signals, goes by `account::shared`, or `--account` would hide it.
+#[test]
+fn a_shared_file_is_not_looked_for_beside_the_account_in_use() {
+    let wrong: Vec<String> = sources()
+        .into_iter()
+        .filter(|(_, text)| text.contains(concat!("db_path()", ".with_file_name(")))
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "use account::shared, or a type that takes the account: {wrong:#?}"
+    );
+}
+
 #[test]
 fn tests_that_start_the_program_take_the_setting_away() {
     for (name, text) in sources() {
@@ -391,6 +406,7 @@ mod unix {
             ("paper_account", "paper.db"),
             ("saved_prices", "vault"),
             ("signal_log", "signals.db"),
+            ("alert_notes", "alerts.db"),
             ("holdings", "holdings"),
             ("cache", "cache"),
         ] {
@@ -453,6 +469,31 @@ mod unix {
         let wanted = format!("--data-dir {}", place.data().display());
         assert!(said.contains(&wanted), "{said}");
         assert!(!connect(&mut place.plain(&args)).contains("--data-dir"));
+    }
+
+    /// Claude Code keeps its own settings, so they are read to know what the entry was before.
+    #[test]
+    fn connecting_claude_code_again_says_that_it_can_do_more() {
+        let place = Place::new("claude-reads");
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-bin");
+        let connect = |options: &[&str]| {
+            let args = [&["connect", "claude-code"], options].concat();
+            let mut command = place.plain(&args);
+            command.env_remove("CLAUDE_CONFIG_DIR");
+            command.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            let out = command.env("ENTRY", place.0.join("entry")).output();
+            let out = out.unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("Until now this app could only read")
+        };
+        assert!(!connect(&[]));
+        let settings =
+            r#"{"mcpServers":{"stockwise":{"command":"stockwise","args":["mcp","--read-only"]}}}"#;
+        std::fs::write(place.0.join("home/.claude.json"), settings).unwrap();
+        assert!(!connect(&["--read-only"]));
+        assert!(connect(&[]));
     }
 
     /// An AI app starts the server with an environment of its own, so the entry names the folder.

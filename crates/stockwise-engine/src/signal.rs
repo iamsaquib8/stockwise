@@ -3,8 +3,9 @@
 use crate::benchmark::{Assessment, assess};
 use crate::costs::PriceList;
 use crate::dividends::DividendSet;
+use crate::reason::Reasons;
 use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
-use crate::sim::FillTiming;
+use crate::sim::{FillTiming, OpenOrder};
 use crate::strategy::{Strategy, StrategyContext};
 use crate::toml_strategy::TomlStrategySpec;
 use crate::validation::{cold_symbols, period_count, split_warmup};
@@ -32,6 +33,14 @@ const MAX_ACCOUNT: Decimal = dec!(1_000_000_000_000);
 /// When more than this much of what a rule wanted to buy did not fill, its record cannot be compared with
 /// holding, which is bought whole.
 const MAX_UNFILLED_PCT: Decimal = dec!(10);
+
+/// What to know about a rule with `max_positions`.
+const ALONE: &str = "each share is looked at alone, so `max_positions` is not counted: your rule may have no room \
+                     for it";
+
+/// What to know about a rule with `max_drawdown_pct`.
+const UNLIMITED: &str =
+    "`max_drawdown_pct` is not counted here: `run` and `backtest` stop buying after such a loss";
 
 /// What the rule says about one share after its last finished day.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -101,6 +110,7 @@ impl LastDay {
     }
 }
 
+// `loss_limit` is not passed on: a signal says what the rule says today, whatever it lost before.
 impl Strategy for LastDay {
     fn name(&self) -> &str {
         self.inner.name()
@@ -120,6 +130,22 @@ impl Strategy for LastDay {
         intents
     }
 
+    fn reasons(&self) -> Reasons {
+        self.inner.reasons()
+    }
+
+    fn on_bars_end(
+        &mut self,
+        now_ns: i64,
+        waiting: &[OpenOrder],
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let intents = self.inner.on_bars_end(now_ns, waiting, ctx);
+        let ids = intents.iter().map(|i| i.client_order_id().to_string());
+        self.ordered.extend(ids);
+        intents
+    }
+
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
         if let ExecutionEvent::Rejected {
             client_order_id,
@@ -136,8 +162,16 @@ impl Strategy for LastDay {
         self.inner.set_order_prefix(prefix);
     }
 
+    fn bars_to_wait(&self, instrument: &InstrumentId) -> Option<usize> {
+        self.inner.bars_to_wait(instrument)
+    }
+
     fn warnings(&self) -> Vec<String> {
         self.inner.warnings()
+    }
+
+    fn left_out(&self) -> Vec<String> {
+        self.inner.left_out()
     }
 
     fn clear_warnings(&mut self) {
@@ -201,6 +235,9 @@ pub struct ShareSignal {
     pub answer: Answer,
     /// Open of the bar the answer dates from, as [`read_answer`] gives it.
     pub since_ns: Option<i64>,
+    /// While the rule waits after a sale (`wait_after_exit`): how many more days have to end until a signal
+    /// to buy counts.
+    pub waits: Option<usize>,
     /// The last finished day.
     pub last_bar: Bar,
     /// Open time of the first tested bar.
@@ -290,8 +327,12 @@ pub fn test_share(
     index: Result<Vec<Bar>, String>,
     charges: PriceList,
 ) -> Result<ShareSignal, String> {
-    // Sized before the warm-up is counted, so that the size in the file changes nothing.
-    let spec = spec.clone().with_size("100%").map_err(|e| e.to_string())?;
+    // Sized before the warm-up is counted, so that the size in the file changes nothing. The same goes for a
+    // limit on the number of shares, as each is looked at alone.
+    let mut spec = spec.clone().with_size("100%").map_err(|e| e.to_string())?;
+    let limited = spec.leave_out_max_positions();
+    // A stop that lasts would hide what the rule says today.
+    let loss_limited = spec.max_drawdown_pct.take().is_some();
     let warmup = spec.warmup_bars();
     let needed = warmup.saturating_add(MIN_BARS_AFTER_WARMUP);
     let Some(first) = bars.first().filter(|_| bars.len() >= needed) else {
@@ -354,7 +395,7 @@ pub fn test_share(
         index,
         warmup,
         period_count(&earlier),
-        last_day.warnings(),
+        [last_day.warnings(), last_day.left_out()].concat(),
     )
     .map_err(|e| e.to_string())?;
     let cold = cold_symbols(&earlier, &events, warmup);
@@ -364,8 +405,16 @@ pub fn test_share(
              the test, so its averages start cold and its signals can come late"
         )
     }));
+    if limited {
+        assessment.warnings.push(ALONE.into());
+    }
+    if loss_limited {
+        assessment.warnings.push(UNLIMITED.into());
+    }
     let (answer, since_ns) = read_answer(&last_day, &result, &tested);
+    let waits = last_day.bars_to_wait(&instrument);
     Ok(ShareSignal {
+        waits: waits.filter(|_| answer == Answer::Out),
         instrument,
         answer,
         since_ns,
@@ -939,5 +988,33 @@ mod tests {
             ..whole
         };
         assert!(!young.is_counted());
+    }
+
+    /// A stop that lasts would answer OUT for years, and nobody would know why.
+    #[test]
+    fn a_limit_on_losses_changes_no_signal_and_is_named() {
+        let plain = TomlStrategySpec::from_toml(
+            "name = 'x'\nkind = 'rules'\norder_qty = '1'\nentry = ['close > sma(3)']\nexit = ['close < sma(3)']",
+        )
+        .unwrap();
+        let limited = TomlStrategySpec {
+            max_drawdown_pct: Some("0.1".into()),
+            ..plain.clone()
+        };
+        for days in 60..80 {
+            let [free, stopped] =
+                [&plain, &limited].map(|spec| share(spec, waves(days), 0).unwrap());
+            assert!(free.result.fills.len() > 3);
+            assert_eq!(free.result.fills, stopped.result.fills);
+            assert_eq!(
+                (&free.answer, free.since_ns),
+                (&stopped.answer, stopped.since_ns)
+            );
+            let said = |share: &ShareSignal| {
+                let warnings = share.assessment.warnings.iter();
+                warnings.filter(|w| w.contains("max_drawdown_pct")).count()
+            };
+            assert_eq!((said(&free), said(&stopped)), (0, 1));
+        }
     }
 }

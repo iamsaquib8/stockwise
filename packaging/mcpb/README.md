@@ -1,6 +1,6 @@
 # MCP registry entry and Claude Desktop extension
 
-`stockwise mcp` is the MCP server: 16 tools for market data, the local vault,
+`stockwise mcp` is the MCP server: 20 tools for market data, the local vault,
 backtests and paper trading. Orders placed over MCP are paper only; it has no
 tool that sends a live broker order. This folder and the repository's
 [`server.json`](../../server.json) make it easy to find and install.

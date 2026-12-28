@@ -1,4 +1,4 @@
-//! 16-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
+//! 20-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
 //!
 //! All tools return deterministic market data, local `.swv` vault records,
 //! historical backtest simulations, or paper-account operations. No live
@@ -9,10 +9,15 @@
 use crate::ToolError;
 use crate::orders::{self, Notes, Order};
 use crate::paper_run::RunComparer;
+use crate::ranges::{self, Part};
+use crate::real::RealShares;
 use crate::sessions::{self, Calls, HttpSessions};
+use crate::signals::SignalReader;
 use crate::staged::Store;
+use crate::strategy_text::Source;
 use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
-use crate::tool_error::{plain, saying, whole};
+use crate::tested::Finished;
+use crate::tool_error::{error_answer, plain, saying, whole};
 use anyhow::{Context, Result};
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
@@ -35,17 +40,20 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    Candidate, CostModel, DividendSet, FillModel, FillTiming, MonteCarloSummary, PaperBackplane,
-    PriceList, ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
+    Candidate, CostModel, DividendSet, FillModel, FillTiming, LossLimitEffect, MonteCarloSummary,
+    PaperBackplane, PriceList, ReplayConfig, ReplayResult, StrategyKind, TestCommand, TestLog,
+    TomlStrategySpec, WalkForwardReport,
     benchmark::{Assessment, assess, covers_window, is_crypto, market_index, total_return_index},
-    cold_symbols, compare_candidates, lead_bars, monte_carlo_bootstrap, period_count,
-    resolve_strategy_spec, run_cpcv_all, run_replay_after, run_walk_forward, split_warmup,
+    cold_symbols, compare_candidates, lead_bars, loss_limit_effect, monte_carlo_bootstrap,
+    period_count, run_cpcv_all, run_replay_after, run_walk_forward, split_warmup,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, Price, Qty,
-    RiskLimits, Side,
+    RiskLimits, Side, StartingCash,
 };
 use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::TimeFrame;
+use stockwise_venues::frames::{self, Known};
 use stockwise_venues::history;
 use stockwise_venues::references::{Needed, name, no_prices_text};
 use stockwise_venues::{
@@ -59,19 +67,23 @@ operations for educational and research purposes only. Not financial advice, not
 recommendation, and not a SEBI-registered investment advisory or research analyst service. \
 No price targets or forecasts.";
 
-/// Canonical names of all 16 MCP tools exposed by [`StockWiseMcpServer`].
+/// Canonical names of all 20 MCP tools exposed by [`StockWiseMcpServer`].
 pub const TOOL_NAMES: &[&str] = &[
     "get_quote",
     "get_bars",
     "get_orderbook",
+    "find_symbol",
     "list_venues",
     "vault_list",
     "vault_pull",
     "vault_verify",
     "vault_export",
     "list_strategies",
+    "check_strategy",
     "run_backtest",
     "compare_paper_run",
+    "check_signals",
+    "get_saved_signals",
     "get_paper_positions",
     "get_paper_fills",
     "preview_order",
@@ -95,12 +107,18 @@ pub struct McpContext {
     pub paper_db_path: PathBuf,
     /// Default settlement currency for paper execution and backtests.
     pub default_currency: Currency,
+    /// What each currency of a new paper account, and a backtest, begins with.
+    pub starting_cash: StartingCash,
     /// Whose charges paper orders and backtests pay.
     pub charges: PriceList,
     /// Risk limits at the start. The tools use [`Self::limits`].
     pub risk_limits: RiskLimits,
     /// Reads the limits again for each paper order and backtest (`None` keeps `risk_limits`).
     pub risk_source: Option<RiskSource>,
+    /// Where finished backtests are noted for later ones to count (`None` notes and counts nothing).
+    pub test_log: Option<TestLog>,
+    /// `[risk] max_drawdown_pct`, for strategies without a stricter one of their own.
+    pub max_drawdown_pct: Option<Decimal>,
     /// Whether short selling is permitted in backtest replays.
     pub allow_short: bool,
     /// Optional live keyless market-data router (`None` keeps execution strictly offline).
@@ -116,16 +134,33 @@ impl McpContext {
     }
 }
 
-/// `rmcp` [`ServerHandler`] exposing StockWise's 16 trading, vault, backtest, and paper-order tools.
+/// `rmcp` [`ServerHandler`] exposing StockWise's 20 trading, vault, backtest, and paper-order tools.
 #[derive(Clone)]
 pub struct StockWiseMcpServer {
     ctx: Arc<McpContext>,
     hub: Arc<Hub>,
     session: Arc<Session>,
     compare_run: Option<RunComparer>,
+    signals: Option<SignalReader>,
     /// Where orders for the Alpaca practice account wait; `None` unless the user turned that on.
     staged: Option<Store>,
+    /// See [`Self::reading_only`].
+    read_only: bool,
+    /// See [`Self::showing_real_shares`].
+    real: Option<RealShares>,
+    /// See [`Self::in_account`].
+    account: Option<String>,
 }
+
+/// The tools that work on the paper account.
+const PAPER_TOOLS: [&str; 6] = [
+    "compare_paper_run",
+    "get_paper_positions",
+    "get_paper_fills",
+    "preview_order",
+    "place_paper_order",
+    "cancel_paper_order",
+];
 
 /// The subscriptions of one connection, by URI. They end with it.
 #[derive(Default)]
@@ -170,7 +205,26 @@ impl StockWiseMcpServer {
             hub,
             session: Arc::default(),
             compare_run: None,
+            signals: None,
             staged: None,
+            read_only: false,
+            real: None,
+            account: None,
+        }
+    }
+
+    /// The person who started the server has several paper accounts, and chose this one. The app hears its name with
+    /// each answer about it, and cannot ask for another.
+    #[must_use]
+    pub fn in_account(mut self, name: Option<String>) -> Self {
+        self.account = name;
+        self
+    }
+
+    /// Say in `answer` which paper account it is about.
+    fn name_account(&self, answer: &mut Value) {
+        if let (Some(account), Value::Object(map)) = (&self.account, answer) {
+            map.insert("account".to_string(), json!(account));
         }
     }
 
@@ -178,6 +232,13 @@ impl StockWiseMcpServer {
     #[must_use]
     pub fn comparing_runs(mut self, compare: RunComparer) -> Self {
         self.compare_run = Some(compare);
+        self
+    }
+
+    /// Let `check_signals` and `get_saved_signals` work, with `read`.
+    #[must_use]
+    pub fn reading_signals(mut self, read: SignalReader) -> Self {
+        self.signals = Some(read);
         self
     }
 
@@ -190,10 +251,39 @@ impl StockWiseMcpServer {
         self
     }
 
+    /// Offer the tools that read the user's real shares. Only when the user has switched them on, and only for
+    /// a connection that no other user or program can use.
+    #[must_use]
+    pub fn showing_real_shares(mut self, real: RealShares) -> Self {
+        self.real = Some(real);
+        self
+    }
+
+    /// The user's real shares, while this connection may read them.
+    fn real(&self) -> Option<&RealShares> {
+        self.real.as_ref().filter(|real| (real.allowed)())
+    }
+
+    /// Offer no tool that changes the paper account or prepares an order, also not those of
+    /// [`Self::staging`]. Price history can still be downloaded, because a backtest needs it. It is about what an
+    /// app can change: what [`Self::showing_real_shares`] offers only reads, so it stays.
+    #[must_use]
+    pub fn reading_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
     fn tools(&self) -> Vec<Tool> {
-        let mut tools = all_tools();
-        if self.staged.is_some() {
+        let mut tools = if self.read_only {
+            crate::read_only::tools()
+        } else {
+            all_tools()
+        };
+        if self.staged.is_some() && !self.read_only {
             tools.extend(crate::staged::tools());
+        }
+        if self.real().is_some() {
+            tools.extend(crate::real::tools());
         }
         tools
     }
@@ -206,13 +296,15 @@ impl StockWiseMcpServer {
     }
 
     /// The same server for another HTTP connection: shared feeds, its own subscriptions. Every
-    /// program on this computer can connect, so it never offers the tools of [`Self::staging`].
+    /// program on this computer can connect, so it never offers the tools of [`Self::staging`] or
+    /// [`Self::showing_real_shares`].
     fn for_new_connection(&self, http: Arc<HttpSessions>) -> Self {
         let mut session = Session::default();
         session.http = Some(http);
         Self {
             session: Arc::new(session),
             staged: None,
+            real: None,
             ..self.clone()
         }
     }
@@ -284,14 +376,41 @@ impl StockWiseMcpServer {
         name: &str,
         args: &Map<String, Value>,
     ) -> Result<Value, DispatchError> {
+        // First, so that no code of a tool that is not offered runs.
+        if self.read_only
+            && let Some(refused) = crate::read_only::refusal(name)
+        {
+            return Err(DispatchError::Tool(refused));
+        }
         crate::arguments::check(&self.tools(), name, args).map_err(DispatchError::Tool)?;
+        if self.read_only && name == "get_paper_positions" {
+            let mut answer = crate::read_only::positions(&self.ctx).map_err(DispatchError::Tool)?;
+            self.name_account(&mut answer);
+            return Ok(answer);
+        }
         if let Some(store) = &self.staged
             && crate::staged::TOOL_NAMES.contains(&name)
         {
             let answer = crate::staged::call(&self.ctx, store, name, args).await;
+            return match answer {
+                Ok(value) => Ok(value),
+                Err(why) => Err(DispatchError::Tool(
+                    crate::symbols::enrich_error(&self.ctx, name, args, why).await,
+                )),
+            };
+        }
+        if let Some(real) = self.real()
+            && crate::real::TOOL_NAMES.contains(&name)
+        {
+            let answer = crate::real::call(real, name, args).await;
             return answer.map_err(DispatchError::Tool);
         }
         let mut answer = self.run_tool(name, args).await;
+        if let Err(DispatchError::Tool(why)) = answer {
+            answer = Err(DispatchError::Tool(
+                crate::symbols::enrich_error(&self.ctx, name, args, why).await,
+            ));
+        }
         if let Some(what) = orders::take_format_change(&self.ctx) {
             match &mut answer {
                 Ok(Value::Object(map)) => {
@@ -303,6 +422,11 @@ impl StockWiseMcpServer {
                 Err(DispatchError::Tool(why)) => why.message.push_str(&format!("; {what}")),
                 _ => {}
             }
+        }
+        if let Ok(answer) = &mut answer
+            && PAPER_TOOLS.contains(&name)
+        {
+            self.name_account(answer);
         }
         answer
     }
@@ -322,6 +446,9 @@ impl StockWiseMcpServer {
             "get_orderbook" => tool_get_orderbook(&self.ctx, args)
                 .await
                 .map_err(DispatchError::Tool),
+            "find_symbol" => crate::symbols::tool_find_symbol(&self.ctx, args)
+                .await
+                .map_err(DispatchError::Tool),
             "list_venues" => Ok(list_venues_with_backend(&OsKeyring)),
             "vault_list" => tool_vault_list(&self.ctx, args).map_err(DispatchError::Tool),
             "vault_pull" => tool_vault_pull(&self.ctx, args)
@@ -330,10 +457,19 @@ impl StockWiseMcpServer {
             "vault_verify" => tool_vault_verify(&self.ctx, args).map_err(DispatchError::Tool),
             "vault_export" => tool_vault_export(&self.ctx, args).map_err(DispatchError::Tool),
             "list_strategies" => Ok(tool_list_strategies()),
+            "check_strategy" => {
+                crate::strategy_text::check_strategy(args).map_err(DispatchError::Tool)
+            }
             "run_backtest" => tool_run_backtest(&self.ctx, args)
                 .await
                 .map_err(DispatchError::Tool),
             "compare_paper_run" => crate::paper_run::compare(self.compare_run.as_ref(), args)
+                .await
+                .map_err(DispatchError::Tool),
+            "check_signals" => crate::signals::check(self.signals.as_ref(), args, self.read_only)
+                .await
+                .map_err(DispatchError::Tool),
+            "get_saved_signals" => crate::signals::saved(self.signals.as_ref(), args)
                 .await
                 .map_err(DispatchError::Tool),
             "get_paper_positions" => tool_settled_positions(&self.ctx)
@@ -367,13 +503,29 @@ pub enum DispatchError {
 #[allow(deprecated)]
 impl ServerHandler for StockWiseMcpServer {
     fn get_info(&self) -> ServerConfig {
-        let broker = if self.staged.is_some() {
+        let broker = if self.read_only {
+            "The user connected this app for reading only: no tool places, prepares or cancels an order, \
+             and none changes the paper account. Do not do it another way, such as with `stockwise order` \
+             in a terminal."
+        } else if self.staged.is_some() {
             "You can prepare an order for the user's Alpaca practice account (no real money) with \
              stage_practice_order, but only the user can send it, in their own terminal. Never run \
              `stockwise order confirm` or type its code yourself."
         } else {
             "No tool sends an order to a broker."
         };
+        let real = if self.real().is_some() {
+            " The user allows you to read their real shares with the get_real_ tools. Use them only when the \
+             user asks about those, and never advise on them."
+        } else {
+            ""
+        };
+        let account = self.account.as_ref().map(|name| {
+            format!(
+                " The user has several paper accounts and gave you the one named `{name}`. You cannot see or use the \
+                 others, and results of several accounts must not be added together."
+            )
+        });
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -386,7 +538,8 @@ impl ServerHandler for StockWiseMcpServer {
             "StockWise local algorithmic trading MCP server. All outputs are deterministic \
                  market data, historical backtest simulations, or paper-account operations for \
                  educational and research use only — never buy/sell recommendations or price \
-                 targets. {broker}"
+                 targets. {broker}{real}{}",
+            account.unwrap_or_default()
         ))
     }
 
@@ -428,9 +581,17 @@ impl ServerHandler for StockWiseMcpServer {
         let answer = match crate::streams::parse(&request.uri, &self.hub.settings.watch) {
             Some(topic) => {
                 let topic = topic.map_err(|e| ErrorData::invalid_params(e, None))?;
-                crate::resources::contents(&request.uri, &self.hub.read(&topic).await)
+                let mut value = self.hub.read(&topic).await;
+                if [crate::streams::RISK_URI, crate::streams::RUNS_URI].contains(&&*request.uri) {
+                    self.name_account(&mut value);
+                }
+                crate::resources::contents(&request.uri, &value)
             }
-            None => crate::resources::read(&self.ctx, &request.uri)?,
+            None => {
+                let mut value = crate::resources::read(&self.ctx, &request.uri)?;
+                self.name_account(&mut value);
+                crate::resources::contents(&request.uri, &value)
+            }
         };
         // Asked again: the app may have unsubscribed meanwhile, and then nothing would remove it.
         let following = &self.session.following;
@@ -548,21 +709,14 @@ impl ServerHandler for StockWiseMcpServer {
             Err(DispatchError::UnknownTool) => {
                 Err(ErrorData::method_not_found::<CallToolRequestMethod>())
             }
-            // `error` is what apps read before there was a `code`.
-            Err(DispatchError::Tool(ToolError { code, message })) => {
-                Ok(CallToolResult::structured_error(json!({
-                    "error": message,
-                    "code": code,
-                    "message": message,
-                    "disclaimer": DISCLAIMER,
-                }))
-                .into())
+            Err(DispatchError::Tool(why)) => {
+                Ok(CallToolResult::structured_error(error_answer(why.code, &why.message)).into())
             }
         }
     }
 }
 
-/// Serve the 16-tool StockWise MCP server over stdin/stdout.
+/// Serve the 20-tool StockWise MCP server over stdin/stdout.
 pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     let running = rmcp::serve_server(server, rmcp::transport::io::stdio())
         .await
@@ -574,7 +728,7 @@ pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     Ok(())
 }
 
-/// Serve the 16-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
+/// Serve the 20-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
 pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
     let config = StreamableHttpServerConfig::default().with_allowed_hosts([
         "localhost".to_string(),
@@ -637,17 +791,17 @@ fn read_only_local() -> ToolAnnotations {
     annotations(true, false, true, false)
 }
 
-fn read_only_remote() -> ToolAnnotations {
+pub(crate) fn read_only_remote() -> ToolAnnotations {
     annotations(true, false, true, true)
 }
 
-/// Build the complete list of all 16 MCP [`Tool`] definitions.
+/// Build the complete list of all 20 MCP [`Tool`] definitions.
 #[must_use]
 pub fn all_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "get_quote",
-            "Only reads: fetches the last price and any bid/ask spread. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
+            "Only reads: fetches the last price and, where the source has them, the best bid, best ask and spread, also of coins. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier (e.g. AAPL, BTCUSDT, BINANCE:BTCUSDT, RELIANCE.NS)." }
@@ -658,12 +812,16 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "get_bars",
-            "Only reads: returns the latest OHLCV bars, from the local .swv vault when it is up to date, else from the live feed. If `note` is set, the bars are old: say so. Informational data only.",
+            "Only reads: returns OHLCV prices, saved or from the live feed. Without dates: the newest bars. For certain days give `from` and `to`; for a long period add `summary`, which gives the first and last close, the highest and the lowest price instead of rows. `cut` says what is left out and how to get it. If `note` is set, say it. Informational data only.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier." },
                     "resolution": { "type": "string", "description": "Bar resolution (e.g. 1m, 5m, 15m, 1h, 1d). Default: 1d." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Maximum bars to return. Default: 100." }
+                    "from": { "type": "string", "description": "First day, YYYY-MM-DD." },
+                    "to": { "type": "string", "description": "Last day, YYYY-MM-DD. Default: today." },
+                    "summary": { "type": "boolean", "description": "One summary of the period instead of its bars. Needs `from`. Default: false." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Most bars in the answer. More than 200 can be too long for a chat. Default: 100." },
+                    "skip": { "type": "integer", "minimum": 0, "description": "For the next part of a cut answer: the number that `cut` names. Needs `from`." }
                 }),
                 &["symbol"],
             ),
@@ -671,7 +829,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "get_orderbook",
-            "Only reads: fetches a live L2 order book snapshot (bids, asks, spread, mid). Informational market data only.",
+            "Only reads: fetches the live order book of a coin: how much is on offer at each price level. For the price or the bid/ask spread alone use get_quote. Informational market data only.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier." },
@@ -681,6 +839,7 @@ pub fn all_tools() -> Vec<Tool> {
             ),
         )
         .with_annotations(read_only_remote()),
+        crate::symbols::tool_def(),
         Tool::new(
             "list_venues",
             format!(
@@ -692,7 +851,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "vault_list",
-            "Only reads: lists the .swv segments stored in the local market-data vault.",
+            "Only reads: lists the .swv segments stored in the local market-data vault, with the number of records (`record_count`) and the dates of each. For how much is saved use this, not vault_export.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Optional instrument filter." }
@@ -728,12 +887,16 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "vault_export",
-            "Only reads: returns local .swv records for a symbol as JSON or CSV (exact Decimal strings).",
+            "Only reads: returns records saved in the local vault as JSON or CSV, oldest first, for certain days with `from` and `to`. Use it for CSV and for recorded prices (`ticks`), and get_bars for all other questions about prices. `cut` says what is left out and how to get it.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier." },
                     "kind": { "type": "string", "enum": ["bars_1d", "bars_1m", "ticks"], "description": "Segment kind. Default: bars_1d." },
-                    "format": { "type": "string", "enum": ["json", "csv"], "description": "Export format. Default: json." }
+                    "format": { "type": "string", "enum": ["json", "csv"], "description": "Export format. Default: json." },
+                    "from": { "type": "string", "description": "First day, YYYY-MM-DD. Default: the first saved one." },
+                    "to": { "type": "string", "description": "Last day, YYYY-MM-DD. Default: the last saved one." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Most records in the answer. More than 200 can be too long for a chat. Default: 200." },
+                    "skip": { "type": "integer", "minimum": 0, "description": "For the next part of a cut answer: the number that `cut` names." }
                 }),
                 &["symbol"],
             ),
@@ -746,24 +909,36 @@ pub fn all_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only_local()),
         Tool::new(
-            "run_backtest",
-            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them, for one `symbol` or for several `symbols` in one account. To compare strategies, give all in one call with `compare_with`, not one call each: only then do the checks for luck count every try. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
+            "check_strategy",
+            "Only reads: checks the text of a strategy file that you wrote and says in plain words what the rule does: when it buys and sells, size and stops. Downloads and saves nothing. An error names the line to correct. Use it before run_backtest when the user describes a rule of their own.",
             schema_obj(
                 json!({
-                    "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or the path of a .toml strategy file (TOML v2); see list_strategies. A rebalance basket needs `symbols`." },
+                    "strategy": { "type": "string", "description": "The text of a TOML v2 strategy file, each setting on its own line, at most 16384 bytes; see list_strategies. Not a name or a path." }
+                }),
+                &["strategy"],
+            ),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "run_backtest",
+            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them, for one `symbol` or for several `symbols` in one account, and notes the test in the user's list of tests. To compare strategies, give all in one call with `compare_with`, not one call each: only then do the checks for luck count every try. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
+            schema_obj(
+                json!({
+                    "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout), the path of a .toml strategy file, or the text of one, each setting on its own line; see list_strategies. A text is not saved as a file. In `compare_with`, put a line with --- before and after the text of a strategy. A rebalance basket needs `symbols`." },
                     "symbol": { "type": "string", "description": "Instrument identifier. Give either `symbol` or `symbols`." },
                     "symbols": { "type": "string", "description": "Several instrument identifiers, separated by commas, such as AAPL,MSFT,JNJ,JPM. They share one account and must trade in one currency. An equal-weight basket needs enough of them to keep each below max_position_weight_pct (25% by default)." },
                     "compare_with": { "type": "string", "description": "More strategies to test on the same bars, cash and costs, separated by commas, such as breakout,rsi-reversion. The answer then has one report for each under `strategies`, and `highest_sharpe` says how far luck explains the best of them." },
-                    "initial_cash": { "type": "string", "description": "Exact decimal starting cash, for each strategy. Default: 100000." },
+                    "initial_cash": { "type": "string", "description": "Exact decimal starting cash, for each strategy. Default: the amount in the user's settings, else 100000." },
                     "qty": { "type": "string", "description": "Exact decimal per-trade quantity of a built-in strategy. Default: 1." },
                     "size": { "type": "string", "description": "Size of each buy: a share of the account such as 20%, or a quantity such as 10. Replaces the size in a strategy file. Not with `qty`, and not for a rebalance basket." },
-                    "resolution": { "type": "string", "enum": ["bars_1d", "bars_1m", "1d", "1m"], "description": "Vault bar resolution. Default: bars_1d." },
+                    "resolution": { "type": "string", "enum": ["bars_1d", "bars_1m", "1d", "1m", "5m", "15m", "30m", "1h", "1w"], "description": "Bar size. 5m to 1h reach back about a month only. Default: bars_1d." },
                     "from": { "type": "string", "description": "First day, YYYY-MM-DD. Default: what is already saved, else 5 years (1d) or 7 days (1m)." },
                     "to": { "type": "string", "description": "Last day, YYYY-MM-DD. Default: today." },
                     "walkforward": { "type": "boolean", "description": "Include walk-forward split validation report. Default: false." },
                     "dividends": { "type": "string", "enum": ["on", "off"], "description": "Count dividends of shares. Off gives the price return alone. Default: on." },
                     "slippage": { "type": "string", "enum": ["square-root", "fixed"], "description": "square-root costs more for larger orders and limits them to max_volume. fixed costs the same for any size and fills every order whole. Default: square-root." },
                     "max_volume": { "type": "string", "description": "Largest share of a bar's volume that orders may fill, such as 5%. Not with fixed slippage. Default: 10%." },
+                    "price_limits": { "type": "string", "enum": ["on", "off"], "description": "Leave orders unfilled on days when an Indian share was locked at its price limit. Default: on." },
                     "cpcv": { "type": "boolean", "description": "Cross-validate nearby parameter sets (CPCV) and report the probability of overfitting and deflated Sharpe. Needs a long history; use an earlier `from`. Default: false." },
                     "monte_carlo": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional deterministic bootstrap Monte Carlo iteration count." }
                 }),
@@ -778,7 +953,7 @@ pub fn all_tools() -> Vec<Tool> {
                 json!({
                     "strategy": { "type": "string", "description": "The strategy as given to `stockwise run`: a built-in name (sma-cross, rsi-reversion, breakout), the path of a .toml strategy file, or the name in that file." },
                     "symbols": { "type": "string", "description": "The symbols that `run` traded, separated by commas. Needed only when it traded the strategy with several lists: without it the last settings count." },
-                    "resolution": { "type": "string", "enum": ["1d", "1m"], "description": "The bar size of `run`. Default: that of its last start." },
+                    "resolution": { "type": "string", "enum": ["1d", "1m", "5m", "15m", "30m", "1h", "1w"], "description": "The bar size of `run`. Default: that of its last start." },
                     "size": { "type": "string", "description": "The --size given to `run`, such as 20%. Default: that of its last start." },
                     "from": { "type": "string", "description": "Leave out starts of `run` before this day, YYYY-MM-DD." }
                 }),
@@ -786,6 +961,36 @@ pub fn all_tools() -> Vec<Tool> {
             ),
         )
         .with_annotations(annotations(false, true, true, true)),
+        Tool::new(
+            "check_signals",
+            "Changes local data: downloads daily prices, then says what a rule that the user chose says about each share after its last finished day: `enter`, `hold`, `exit`, `out` or `no_answer` with the reason, and how the rule did on that share. Use it for questions such as \"what does my rule say today?\". The answers are saved in the user's signal log, once for each day, and nobody can delete them: set `save` to false when you only try something out. The output of a rule, not advice: never turn it into \"buy\" or \"sell\", and never rank shares by it.",
+            schema_obj(
+                json!({
+                    "strategy": { "type": "string", "description": "The user's rule: a built-in name (sma-cross, rsi-reversion, breakout) or the path of a .toml strategy file. If the user did not name one, ask." },
+                    "symbols": { "type": "string", "description": "Shares, separated by commas, such as AAPL,INFY.NS, at most 50. Give either `symbols` or `group`." },
+                    "group": { "type": "string", "description": "The name of a group of shares in the user's settings file." },
+                    "save": { "type": "boolean", "description": "Save the answers in the signal log. Default: true." }
+                }),
+                &["strategy"],
+            ),
+        )
+        .with_annotations(annotations(false, false, true, true)),
+        Tool::new(
+            "get_saved_signals",
+            "Changes local data: downloads prices, but only with `score`. Returns the signals that the user has saved, newest first, or with `score` how they turned out after 20 trading days. It never changes or deletes a signal. Say `verdict_text` with a score. The output of rules that the user chose, not advice.",
+            schema_obj(
+                json!({
+                    "score": { "type": "boolean", "description": "How the signals turned out, in place of the list. Default: false." },
+                    "strategy": { "type": "string", "description": "Only this rule with the settings it has now: a built-in name or the path of a .toml strategy file. Default: all rules." },
+                    "symbols": { "type": "string", "description": "Only these shares, separated by commas. Not with `score`." },
+                    "all": { "type": "boolean", "description": "Also signals that said HOLD or OUT, not only ENTER and EXIT. Not with `score`. Default: false." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Most signals in the answer. Default: 100." },
+                    "skip": { "type": "integer", "minimum": 0, "description": "For the next part of a cut answer: the number that `cut` names." }
+                }),
+                &[],
+            ),
+        )
+        .with_annotations(annotations(false, false, true, true)),
         Tool::new(
             "get_paper_positions",
             "Changes local data: first corrects all holdings and waiting PAPER orders for new share splits, and fills or ends waiting orders against current prices, then returns cash, positions and the orders still waiting.",
@@ -811,7 +1016,7 @@ pub fn all_tools() -> Vec<Tool> {
                 json!({
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
                     "symbol": { "type": "string", "description": "Instrument identifier." },
-                    "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
+                    "qty": { "type": "string", "description": "Exact positive decimal order quantity, as the user said it. If they did not say how many, ask them first and never choose a number yourself." },
                     "limit": { "type": "string", "description": "Optional exact positive decimal limit price, in the currency of the quote (pounds, not pence)." },
                     "intraday": { "type": "boolean", "description": "Use intraday instead of delivery charges. Indian symbols only, and only for orders that fill at once. Default: false." }
                 }),
@@ -821,12 +1026,12 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "place_paper_order",
-            "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order.",
+            "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits: `Accepted` in `event` means that it is open and not filled yet, so say so. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order.",
             schema_obj(
                 json!({
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
                     "symbol": { "type": "string", "description": "Instrument identifier." },
-                    "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
+                    "qty": { "type": "string", "description": "Exact positive decimal order quantity, as the user said it. If they did not say how many, ask them first and never choose a number yourself." },
                     "limit": { "type": "string", "description": "Optional exact positive decimal limit price, in the currency of the quote (pounds, not pence); a resting order if not marketable." },
                     "client_order_id": { "type": "string", "description": "Optional unique client order identifier." },
                     "intraday": { "type": "boolean", "description": "Use intraday instead of delivery charges. Indian symbols only, and only for orders that fill at once. Default: false." }
@@ -864,6 +1069,17 @@ pub(crate) fn required_str<'a>(
         .ok_or_else(|| ToolError::invalid(format!("missing or invalid string parameter `{key}`")))
 }
 
+/// A parameter that is "on" or "off". Without it, it is on.
+fn is_on(args: &Map<String, Value>, name: &str) -> Result<bool, ToolError> {
+    match args.get(name).map(Value::as_str) {
+        None | Some(Some("on")) => Ok(true),
+        Some(Some("off")) => Ok(false),
+        Some(_) => Err(ToolError::invalid(format!(
+            "parameter `{name}` must be \"on\" or \"off\""
+        ))),
+    }
+}
+
 pub(crate) fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
@@ -871,7 +1087,7 @@ pub(crate) fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Optio
         .filter(|s| !s.is_empty())
 }
 
-fn optional_usize(
+pub(crate) fn optional_usize(
     args: &Map<String, Value>,
     key: &str,
     default: usize,
@@ -931,6 +1147,13 @@ fn parse_bar_kind(resolution: &str) -> Result<SegmentKind, ToolError> {
             "unsupported bar vault resolution `{other}`: expected `1d`/`bars_1d` or `1m`/`bars_1m`"
         ))),
     }
+}
+
+/// The bar size of a test, which can also be given as a vault resolution.
+fn parse_time_frame(resolution: &str) -> Result<TimeFrame, ToolError> {
+    parse_bar_kind(resolution)
+        .map(TimeFrame::from)
+        .or_else(|_| TimeFrame::parse(resolution).map_err(ToolError::invalid))
 }
 
 fn parse_export_kind(raw: &str) -> Result<SegmentKind, ToolError> {
@@ -1027,7 +1250,13 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
     let symbol = required_str(args, "symbol")?;
     let instrument = parse_instrument(symbol)?;
     let resolution = optional_str(args, "resolution").unwrap_or("1d");
-    let limit = optional_usize(args, "limit", 100, 1, 5000)?;
+    ranges::ensure_offered(resolution)?;
+    let part = Part::of(args, 100)?;
+    let summary = args.get("summary") == Some(&json!(true));
+    if summary || part.skip > 0 || ["from", "to"].iter().any(|key| args.contains_key(*key)) {
+        return bars_of_days(ctx, args, &instrument, resolution, part).await;
+    }
+    let limit = part.limit;
 
     let now = stockwise_venues::http::now_ts_ns();
     let mut old = Vec::new();
@@ -1041,7 +1270,8 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             "first_day": bars.first().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
             "last_day": bars.last().map(|b| history::session_date(&b.instrument, b.open_ts_ns)),
             "note": note,
-            "bars": bars.iter().map(bar_to_json).collect::<Vec<_>>(),
+            "cut": (bars.len() == limit).then(|| ranges::newest_only(limit)),
+            "bars": bars.iter().map(dated_bar).collect::<Vec<_>>(),
             "disclaimer": DISCLAIMER,
         })
     };
@@ -1107,6 +1337,66 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             }),
         }),
     }
+}
+
+/// A bar with its day, which a model cannot work out from nanoseconds.
+fn dated_bar(bar: &Bar) -> Value {
+    let mut row = bar_to_json(bar);
+    row["day"] = json!(history::session_date(&bar.instrument, bar.open_ts_ns));
+    row
+}
+
+/// `get_bars` for the days between `from` and `to`.
+async fn bars_of_days(
+    ctx: &McpContext,
+    args: &Map<String, Value>,
+    instrument: &InstrumentId,
+    resolution: &str,
+    part: Part,
+) -> Result<Value, ToolError> {
+    let summary = ranges::wants_summary(args)?;
+    let range = history::range_of(instrument, date_args(args)?);
+    if range.0.is_none() && part.skip > 0 {
+        return Err(ToolError::invalid(
+            "`skip` needs `from`, the first day of the period",
+        ));
+    }
+    let kind = parse_bar_kind(resolution).ok();
+    let found = ranges::bars(ctx, instrument, resolution, kind, range, part.limit).await?;
+    let (mut bars, mut notes) = (found.bars, found.notes);
+    notes.extend(ranges::what_is_missing(
+        instrument, resolution, range, &bars,
+    ));
+    let currency = bars
+        .first()
+        .and_then(|bar| Some(bar.instrument.quote_currency().ok()?.code().to_string()));
+    let mut answer = json!({
+        "symbol": instrument.to_string(),
+        "resolution": resolution,
+        "source": found.source,
+        "currency": currency,
+        "disclaimer": DISCLAIMER,
+    });
+    if summary {
+        answer["total"] = json!(bars.len());
+        answer["summary"] = json!(ranges::summary(&bars));
+    } else {
+        let cut = if range.0.is_some() {
+            answer["total"] = json!(bars.len());
+            let (rows, cut) = part.take(bars)?;
+            bars = rows;
+            cut
+        } else {
+            let more = bars.len() >= part.limit;
+            bars.drain(..bars.len().saturating_sub(part.limit));
+            more.then(|| ranges::newest_only(part.limit))
+        };
+        answer["count"] = json!(bars.len());
+        answer["cut"] = json!(cut);
+        answer["bars"] = bars.iter().map(dated_bar).collect();
+    }
+    answer["note"] = json!((!notes.is_empty()).then(|| notes.join(". ")));
+    Ok(answer)
 }
 
 async fn tool_get_orderbook(
@@ -1207,7 +1497,8 @@ fn tool_vault_list(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value,
 
 fn date_args(args: &Map<String, Value>) -> Result<(Option<i64>, Option<i64>), ToolError> {
     history::date_range(optional_str(args, "from"), optional_str(args, "to"))
-        .map_err(ToolError::invalid)
+        // It names the options of the commands.
+        .map_err(|why| ToolError::invalid(why.replace("`--", "`")))
 }
 
 async fn tool_vault_pull(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
@@ -1289,13 +1580,18 @@ fn tool_vault_export(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
             "unsupported export format `{format}`: expected `json` or `csv`"
         )));
     }
+    let part = Part::of(args, 200)?;
+    let (from, to) = history::range_of(&instrument, date_args(args)?);
+    let (from, to) = (from.unwrap_or(i64::MIN), to.unwrap_or(i64::MAX));
 
     let vault = Vault::open(&ctx.vault_dir).map_err(saying("failed to open vault"))?;
     match kind {
         SegmentKind::Bars1d | SegmentKind::Bars1m => {
             let bars = vault
-                .read_bars(&instrument, kind, i64::MIN, i64::MAX)
+                .read_bars(&instrument, kind, from, to)
                 .map_err(saying("failed to read vault bars"))?;
+            let total = bars.len();
+            let (bars, cut) = part.take(bars)?;
             let data = if format == "csv" {
                 let mut csv =
                     String::from("instrument,open_ts_ns,close_ts_ns,open,high,low,close,volume\n");
@@ -1321,13 +1617,17 @@ fn tool_vault_export(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
                 "kind": kind.as_str(),
                 "format": format,
                 "record_count": bars.len(),
+                "total": total,
+                "cut": cut,
                 "data": data,
             }))
         }
         SegmentKind::Ticks => {
             let ticks = vault
-                .read_ticks(&instrument, i64::MIN, i64::MAX)
+                .read_ticks(&instrument, from, to)
                 .map_err(saying("failed to read vault ticks"))?;
+            let total = ticks.len();
+            let (ticks, cut) = part.take(ticks)?;
             let data = if format == "csv" {
                 let mut csv = String::from("instrument,ts_ns,last,size,bid,ask,session\n");
                 for t in &ticks {
@@ -1359,6 +1659,8 @@ fn tool_vault_export(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
                 "kind": kind.as_str(),
                 "format": format,
                 "record_count": ticks.len(),
+                "total": total,
+                "cut": cut,
                 "data": data,
             }))
         }
@@ -1407,13 +1709,20 @@ fn tool_list_strategies() -> Value {
                 "lookback": "usize (breakout, > 0)",
                 "order_qty": "string, a fixed quantity such as \"10\"",
                 "size": "string, share of account equity per buy, such as \"20%\"",
-                "risk_per_trade": "string, share of equity lost if the first stop is hit, such as \"1%\"; needs trailing_stop_pct or atr_stop_mult",
+                "risk_per_trade": "string, share of equity lost if the first stop is hit, such as \"1%\"; needs trailing_stop_pct, stop_loss_pct or atr_stop_mult",
                 "trailing_stop_pct": "string, sell this many percent below the highest close since entry",
                 "atr_stop_mult": "f64, sell this many ATRs below the highest close since entry",
                 "atr_period": "usize (atr_stop_mult, default 14)",
+                "stop_loss_pct, take_profit_pct": "strings such as \"8\" and \"20\", sell when a close is this many percent below or above the average price paid; at the next open, so not a limit order (not for rebalance)",
                 "exit_after_bars": "usize, sell after the shares were held for this many bars (> 0, not for rebalance)",
+                "max_drawdown_pct": "string, buy no more once the strategy's money is this many percent below its highest value at a close, such as \"15\"; it still sells",
+                "wait_after_exit": "usize, ignore buy signals of this many bars after a sale, the bar of the sale included (> 0, not for rebalance)",
+                "max_positions": "usize, hold at most this many symbols at once (> 0, not for rebalance). When more give a signal on one bar, the highest rank_by comes first, such as rank_by = \"return(126)\", else the order of the symbols",
+                "side": "\"long\" (default), or \"short\" to sell borrowed shares first and buy them back later. In backtests only, not for rebalance, not for Indian shares. Signals and stops are turned around; for rules, entry says when to sell short and exit when to buy back",
+                "borrow_rate": "string, what borrowing the shares costs in a year, such as \"3%\" (required with side = \"short\"; ask the user for the rate of their broker)",
                 "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
                 "of SYMBOL": "in a condition or rank_by, looks at another symbol that is not traded, such as \"close of ^NSEI > sma(200) of ^NSEI\"; its bar counts once it has ended",
+                "on SIZE": "in a condition or rank_by, looks at larger bars than those of the test, such as \"close on 1w > sma(30) on 1w\" on daily bars; a larger bar counts for the bars that begin after it is over. With another symbol: \"sma(40) on 1w of ^NSEI\"",
                 "every, drift": "when to rebalance: \"week\", \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
                 "weights, hold_if, top, rank_by, min_trade": "rebalance: target weights and which symbols to hold"
             },
@@ -1423,6 +1732,7 @@ fn tool_list_strategies() -> Value {
                 "sized_by_risk": "name = \"trend\"\nkind = \"breakout\"\nrisk_per_trade = \"1%\"\ntrailing_stop_pct = \"8\"\n",
                 "rebalance": "name = \"basket\"\nkind = \"rebalance\"\nevery = \"month\"\n"
             },
+            "text": "check_strategy checks the text of such a file, and run_backtest tests it without a file; `strategy_text` in the answer is the text to save for `stockwise run`",
             "baskets": "give run_backtest several `symbols`, such as AAPL,MSFT,NVDA,AMZN, or run `stockwise backtest FILE --symbols AAPL,MSFT,NVDA,AMZN`"
         },
         "disclaimer": DISCLAIMER,
@@ -1434,17 +1744,18 @@ async fn backtest_bars(
     ctx: &McpContext,
     vault: &Vault,
     instrument: &InstrumentId,
-    kind: SegmentKind,
+    frame: TimeFrame,
     (from, to): (Option<i64>, Option<i64>),
     lead_ns: i64,
     notes: &Notes,
 ) -> Result<Vec<Bar>, ToolError> {
     if let Some(router) = &ctx.router {
         let range = (from, to);
-        return history::load_with_lead(router, vault, instrument, kind, range, lead_ns, notes)
+        return frames::load(router, vault, instrument, frame, range, lead_ns, notes)
             .await
             .map_err(whole);
     }
+    let kind = frame.base();
     let mut bars = vault
         .read_bars(
             instrument,
@@ -1461,7 +1772,9 @@ async fn backtest_bars(
         bars.drain(..history::without_hole(&bars, from, kind));
     }
     history::warn_of_hole(instrument, &bars, kind, notes);
-    Ok(bars)
+    // The vault can begin in the middle of a week.
+    let known = Known::of(frame, None, to).at_the_end_of(&bars);
+    frame.build(bars, known).map_err(ToolError::invalid)
 }
 
 /// Give the rules of `spec` the prices of the other `symbols` they look at, for a test over `events`.
@@ -1471,17 +1784,17 @@ async fn with_references(
     vault: &Vault,
     spec: TomlStrategySpec,
     symbols: &[InstrumentId],
-    kind: SegmentKind,
+    frame: TimeFrame,
     events: &[MarketEvent],
     notes: &Notes,
 ) -> Result<(TomlStrategySpec, Vec<String>), ToolError> {
     let (mut all, mut warnings) = (Vec::new(), Vec::new());
-    let Some(needed) = Needed::new(&spec, kind, events).filter(|_| !symbols.is_empty()) else {
+    let Some(needed) = Needed::new(&spec, frame, events).filter(|_| !symbols.is_empty()) else {
         return Ok((spec, warnings));
     };
     let range = (Some(needed.from), Some(needed.end));
     for id in symbols {
-        let bars = backtest_bars(ctx, vault, id, kind, range, needed.lead_ns, notes)
+        let bars = backtest_bars(ctx, vault, id, frame, range, needed.lead_ns, notes)
             .await
             .map_err(|e| e.reworded(|why| format!("{}: {why}", no_prices_text(id))))?;
         warnings.extend(needed.check(id, &bars).map_err(whole)?);
@@ -1511,40 +1824,46 @@ fn backtest_symbols(args: &Map<String, Value>) -> Result<(Vec<InstrumentId>, boo
 }
 
 /// `strategy`, then those of `compare_with`, and whether there are any.
-fn backtest_strategies(args: &Map<String, Value>) -> Result<(Vec<String>, bool), ToolError> {
-    let mut all = vec![crate::strategy_file::checked(required_str(
-        args, "strategy",
-    )?)?];
+fn backtest_strategies(args: &Map<String, Value>) -> Result<(Vec<Source>, bool), ToolError> {
+    let size = optional_str(args, "size");
+    let given = crate::strategy_text::given(args)?;
+    let mut all = vec![crate::strategy_text::one(given, size)?];
     let Some(others) = optional_str(args, "compare_with") else {
         return Ok((all, false));
     };
-    for other in others.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        all.push(crate::strategy_file::checked(other)?);
-    }
+    all.extend(crate::strategy_text::several(others, size)?);
     if all.len() == 1 {
         return Err(ToolError::invalid("no strategies in `compare_with`"));
     }
     Ok((all, true))
 }
 
-/// The strategies called `names`, ready for a test on `ids`. All are checked before anything is
+/// The strategies of `sources`, ready for a test on `ids`. All are checked before anything is
 /// downloaded.
 fn load_strategies(
-    names: &[String],
+    sources: &[Source],
     args: &Map<String, Value>,
     order_qty: Qty,
     ids: &[InstrumentId],
-    limits: Option<&RiskLimits>,
+    (limits, max_drawdown): (Option<&RiskLimits>, Option<Decimal>),
+    frame: TimeFrame,
 ) -> Result<Vec<TomlStrategySpec>, ToolError> {
     let mut specs: Vec<TomlStrategySpec> = Vec::new();
-    for strategy in names {
+    for source in sources {
+        let strategy = source.label();
         let failed = || saying(format!("failed to resolve strategy `{strategy}`"));
-        let mut spec = resolve_strategy_spec(strategy, order_qty).map_err(failed())?;
+        let mut spec = source.spec(order_qty).map_err(failed())?;
         if let Some(size) = optional_str(args, "size") {
             let refused = saying(format!("cannot use `size` {size} for `{strategy}`"));
             spec = spec.with_size(size).map_err(refused)?;
         }
-        spec = spec.with_symbols(ids);
+        spec = spec
+            .with_max_drawdown(max_drawdown)
+            .map_err(failed())?
+            .with_symbols(ids)
+            .on_bars(frame.bar_size())
+            .for_backtest();
+        spec.check_symbols().map_err(failed())?;
         if let Some(limits) = limits {
             spec.check_limits(limits).map_err(failed())?;
         }
@@ -1563,17 +1882,18 @@ async fn tool_run_backtest(
     ctx: &McpContext,
     args: &Map<String, Value>,
 ) -> Result<Value, ToolError> {
-    let (names, compared) = backtest_strategies(args)?;
+    let (sources, compared) = backtest_strategies(args)?;
+    let names: Vec<&str> = sources.iter().map(Source::label).collect();
     let (mut ids, listed) = backtest_symbols(args)?;
     // Only a test of one strategy on one `symbol` has some rules of its own.
     let several = listed || compared;
-    let initial_cash_raw = optional_str(args, "initial_cash").unwrap_or("100000");
     if args.contains_key("qty") && args.contains_key("size") {
         return Err(ToolError::invalid("give either `qty` or `size`"));
     }
     let qty_raw = optional_str(args, "qty").unwrap_or("1");
     let resolution = optional_str(args, "resolution").unwrap_or("bars_1d");
-    let kind = parse_bar_kind(resolution)?;
+    let frame = parse_time_frame(resolution)?;
+    let kind = frame.base();
     let walkforward = args
         .get("walkforward")
         .and_then(Value::as_bool)
@@ -1593,24 +1913,19 @@ async fn tool_run_backtest(
         })
         .transpose()?;
     let cpcv = crate::cpcv::requested(args)?;
-    let count_dividends = match args.get("dividends").map(|v| v.as_str()) {
-        None | Some(Some("on")) => true,
-        Some(Some("off")) => false,
-        Some(_) => {
-            return Err(ToolError::invalid(
-                "parameter `dividends` must be \"on\" or \"off\"",
-            ));
-        }
-    };
+    let count_dividends = is_on(args, "dividends")?;
 
     let fill_model = FillModel::from_options(
         optional_str(args, "slippage"),
         optional_str(args, "max_volume"),
         FillTiming::default(),
     )
-    .map_err(plain)?;
+    .map_err(plain)?
+    .with_price_limits(is_on(args, "price_limits")?);
 
-    let initial_cash = parse_positive_decimal(initial_cash_raw, "initial_cash")?;
+    let initial_cash = optional_str(args, "initial_cash")
+        .map(|raw| parse_positive_decimal(raw, "initial_cash"))
+        .transpose()?;
     let order_qty = Qty::new(parse_positive_decimal(qty_raw, "qty")?);
 
     // Exchange files are stored as traded: a split in them would look like a crash.
@@ -1623,7 +1938,11 @@ async fn tool_run_backtest(
         }
         return Err(ToolError::invalid(format!(
             "`{raw}` holds prices as traded, without splits; run `stockwise backtest {} --symbols {} --source {}` instead",
-            names.join(" "),
+            if sources.iter().any(|source| source.text().is_some()) {
+                "FILE".to_string()
+            } else {
+                names.join(" ")
+            },
             raw.symbol(),
             raw.venue().trim_end_matches("-RAW").to_ascii_lowercase()
         )));
@@ -1632,6 +1951,9 @@ async fn tool_run_backtest(
     ctx.charges
         .for_all(&ids, ctx.default_currency)
         .map_err(ToolError::invalid)?;
+    ids.iter()
+        .try_for_each(|id| frame.ensure(id))
+        .map_err(ToolError::invalid)?;
 
     let vault = Vault::open(&ctx.vault_dir).map_err(saying("failed to open vault"))?;
     let asked = date_args(args)?;
@@ -1639,7 +1961,7 @@ async fn tool_run_backtest(
     let starts = ids.iter().map(|id| history::range_of(id, asked).0);
     let first = starts.min().flatten();
     let notes = Notes::default();
-    if kind != SegmentKind::Bars1d {
+    if frame == TimeFrame::M1 {
         notes.push("annualised ratios (Sharpe, Sortino) assume daily bars, not 1m".into());
     }
     let limits = || {
@@ -1650,11 +1972,18 @@ async fn tool_run_backtest(
         })
     };
     let checked = several || args.contains_key("size") || {
-        let spec = resolve_strategy_spec(&names[0], order_qty);
+        let spec = sources[0].spec(order_qty);
         spec.is_ok_and(|spec| spec.kind == StrategyKind::Rebalance)
     };
     let checked = checked.then(limits).transpose()?;
-    let mut specs = load_strategies(&names, args, order_qty, &ids, checked.as_ref())?;
+    let mut specs = load_strategies(
+        &sources,
+        args,
+        order_qty,
+        &ids,
+        (checked.as_ref(), ctx.max_drawdown_pct),
+        frame,
+    )?;
     let mut looked_at = Vec::new();
     for (spec, strategy) in specs.iter().zip(&names) {
         let symbols = spec
@@ -1672,11 +2001,14 @@ async fn tool_run_backtest(
     // strategies start on the day that suits the slowest of them.
     let warmups = specs.iter().map(TomlStrategySpec::warmup_bars);
     let warmup = warmups.max().unwrap_or(0);
-    let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
+    let lead_ns = frame.lead_ns(lead_bars(warmup));
     let mut all_events: Vec<MarketEvent> = Vec::new();
     for id in &mut ids {
         let range = history::range_of(id, asked);
-        let bars = backtest_bars(ctx, &vault, id, kind, range, lead_ns, &notes).await?;
+        let bars = backtest_bars(ctx, &vault, id, frame, range, lead_ns, &notes).await?;
+        frame
+            .check_history(id, &bars, range.0, warmup)
+            .map_err(ToolError::invalid)?;
         if bars.is_empty() {
             return Err(ToolError::invalid(format!(
                 "no `{}` bars found in vault for {id}; run `vault_pull` first",
@@ -1759,12 +2091,15 @@ async fn tool_run_backtest(
     let mut about_references = Vec::new();
     for (spec, symbols) in specs.iter_mut().zip(&looked_at) {
         let (ready, about) =
-            with_references(ctx, &vault, spec.clone(), symbols, kind, &events, &notes).await?;
+            with_references(ctx, &vault, spec.clone(), symbols, frame, &events, &notes).await?;
         *spec = ready;
         about_references.push(about);
     }
     let cfg = ReplayConfig {
-        initial_cash: Money::new(initial_cash, currency),
+        initial_cash: match initial_cash {
+            Some(cash) => Money::new(cash, currency),
+            None => ctx.starting_cash.of(currency),
+        },
         cost_model,
         risk_limits: limits()?,
         allow_short: ctx.allow_short,
@@ -1783,13 +2118,20 @@ async fn tool_run_backtest(
                 MarketEvent::Bar(bar) => Some(bar.open_ts_ns),
                 _ => None,
             });
-            let range = (opens.min(), events.iter().map(MarketEvent::ts_ns).max());
+            let range = (opens.min(), frame.last_of(&events));
+            // The vault does not say whether its first week is whole. One that has a week before it is. What
+            // is from before the test is left out of the comparison.
+            let lead_ns = if frame == TimeFrame::W1 {
+                frame.lead_ns(1)
+            } else {
+                0
+            };
             let mut total = None;
             if let Some(better) =
                 total_return_index(symbol).filter(|_| cfg.dividends.is_total_return())
             {
                 let id = parse_instrument(better)?;
-                total = backtest_bars(ctx, &vault, &id, kind, range, 0, &notes)
+                total = backtest_bars(ctx, &vault, &id, frame, range, lead_ns, &notes)
                     .await
                     .ok()
                     .filter(|bars| covers_window(bars, &events));
@@ -1797,7 +2139,7 @@ async fn tool_run_backtest(
             let id = parse_instrument(symbol)?;
             let bars = match total {
                 Some(bars) => Ok(bars),
-                None => backtest_bars(ctx, &vault, &id, kind, range, 0, &notes).await,
+                None => backtest_bars(ctx, &vault, &id, frame, range, lead_ns, &notes).await,
             };
             match bars {
                 Ok(bars) if bars.is_empty() => Err(format!(
@@ -1832,7 +2174,7 @@ async fn tool_run_backtest(
         tested.push(one);
     }
 
-    let report = if compared {
+    let mut report = if compared {
         let candidates: Vec<Candidate<'_>> = tested
             .iter()
             .map(|one| Candidate {
@@ -1851,8 +2193,11 @@ async fn tool_run_backtest(
             report.insert("cpcv".into(), json!(tried));
         }
         let mut strategies = Vec::with_capacity(tested.len());
-        for one in &tested {
+        for (one, source) in tested.iter().zip(&sources) {
             let mut one = one.report(&checks)?;
+            if let Some(text) = source.text() {
+                one.insert("strategy_text".into(), text.into());
+            }
             // Those of several strategies are more than a model can read.
             one.remove("fills");
             if let Some(windows) = one.get_mut("walkforward") {
@@ -1869,14 +2214,54 @@ async fn tool_run_backtest(
     } else {
         let mut report = tested[0].report(&checks)?;
         let cpcv = cpcv
-            .then(|| crate::cpcv::report(&names[0], &specs[0], &earlier, &events, &cfg))
+            .then(|| crate::cpcv::report(names[0], &specs[0], &earlier, &events, &cfg))
             .transpose()?;
         report.insert("cpcv".into(), json!(cpcv));
+        if let Some(text) = sources[0].text() {
+            report.insert("strategy_text".into(), text.into());
+        }
         report
     };
+    if let Some(log) = &ctx.test_log {
+        let finished = Finished {
+            ids: &ids,
+            frame,
+            events: &events,
+            config: &cfg,
+            cold: if compared {
+                warmup.saturating_sub(period_count(&earlier))
+            } else {
+                0
+            },
+            options: TestCommand {
+                from: optional_str(args, "from").map(str::to_string),
+                fill_timing: cfg.fill_timing,
+                fill_model,
+                dividends: count_dividends,
+                size: optional_str(args, "size").map(str::to_string),
+                cash: initial_cash,
+                walkforward,
+                cpcv,
+                monte_carlo: monte_carlo_iters.and_then(|n| u32::try_from(n).ok()),
+                ..TestCommand::default()
+            },
+            qty: optional_str(args, "qty"),
+        };
+        let all = specs.iter().zip(&sources).zip(&tested);
+        let all: Vec<_> = all
+            .map(|((spec, source), one)| (spec, source, &one.result, &one.assessment))
+            .collect();
+        // A backtest must not fail because of the log.
+        match crate::tested::note(log, &finished, &all) {
+            Ok(before) => {
+                report.insert("tested_before".into(), json!(before));
+            }
+            Err(why) => notes.push(format!("later backtests will not count this one: {why}")),
+        }
+    }
     let mut answer = to_object(&json!({
         "symbol": symbols,
-        "resolution": kind.as_str(),
+        "resolution": if frame.is_built() { frame.name() } else { kind.as_str() },
         "bar_count": events.len(),
         "currency": currency.code(),
     }))?;
@@ -1911,6 +2296,7 @@ struct Tested {
     /// `Err` says why there are no windows.
     walk_forward: Option<Result<WalkForwardReport, Value>>,
     monte_carlo: Option<MonteCarloSummary>,
+    loss_limit: Option<LossLimitEffect>,
 }
 
 /// Take `keys` out of the results of each walk-forward window.
@@ -1945,6 +2331,9 @@ fn test_strategy(
         events,
         cfg,
     } = *ground;
+    let cfg = &spec
+        .config(cfg)
+        .map_err(saying(format!("failed to resolve strategy `{name}`")))?;
     let mut strategy = spec
         .build_warm(earlier, cfg.initial_cash)
         .map_err(saying(format!("failed to resolve strategy `{name}`")))?;
@@ -1973,12 +2362,15 @@ fn test_strategy(
         let returns = result.period_returns();
         monte_carlo_bootstrap(returns.get(1..).unwrap_or_default(), iters, 42)
     });
-    let warnings = strategy.warnings();
+    let warnings = [strategy.warnings(), strategy.left_out()].concat();
     drop(strategy);
     let (warmup, ready) = (spec.warmup_bars(), period_count(earlier));
     let assessment = assess(&result, events, cfg, index, warmup, ready, warnings)
         .map_err(|e| ToolError::new("error", format!("comparison failed: {e}")))?;
+    let loss_limit = loss_limit_effect(spec, &result, earlier, events, cfg)
+        .map_err(saying("replay without the loss limit failed"))?;
     Ok(Tested {
+        loss_limit,
         result,
         assessment,
         walk_forward,
@@ -2025,11 +2417,15 @@ impl Tested {
             "open_orders": result.open_orders,
             "fill_model": result.fill_model,
             "volume": result.volume,
+            "short": result.short,
             "volume_unfilled_pct": result.volume.unfilled_pct().map(|pct| pct.round_dp(4).to_string()),
             "walkforward": walkforward,
             "monte_carlo": monte_carlo,
         }))?;
         report.extend(to_object(&self.assessment)?);
+        if let Some(limit) = &self.loss_limit {
+            report.insert("loss_limit".into(), json!(limit));
+        }
         Ok(report)
     }
 }
@@ -2063,11 +2459,36 @@ pub(crate) fn saved_positions(paper: &PaperBackplane) -> Result<Value, ToolError
         .map_err(saying("failed to read waiting orders"))?;
     Ok(json!({
         "paper_only": true,
-        "open_orders": open_orders,
+        "open_orders": with_notes(paper, &open_orders)?,
         "cash_balances": cash_balances,
         "positions": positions,
         "disclaimer": DISCLAIMER,
     }))
+}
+
+/// `orders` with the user's `note` and the `reason` of a strategy, where there is one.
+fn with_notes<T: serde::Serialize>(
+    paper: &PaperBackplane,
+    orders: &[T],
+) -> Result<Vec<Value>, ToolError> {
+    let notes = paper
+        .order_notes()
+        .map_err(saying("failed to read the notes on paper orders"))?;
+    let mut rows = Vec::with_capacity(orders.len());
+    for order in orders {
+        let mut row = json!(order);
+        let found = row["client_order_id"].as_str().and_then(|id| notes.get(id));
+        for (key, text) in found
+            .into_iter()
+            .flat_map(|n| [("note", &n.note), ("reason", &n.reason)])
+        {
+            if let Some(text) = text {
+                row[key] = json!(text);
+            }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
@@ -2076,9 +2497,12 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     let paper = orders::look(ctx)?;
     let exists = paper.is_some();
     let fills = match paper {
-        Some(paper) => paper
-            .recent_fills_filtered(order_id, limit)
-            .map_err(saying("failed to read paper fills"))?,
+        Some(paper) => {
+            let fills = paper
+                .recent_fills_filtered(order_id, limit)
+                .map_err(saying("failed to read paper fills"))?;
+            with_notes(&paper, &fills)?
+        }
         None => Vec::new(),
     };
     Ok(json!({
@@ -2113,6 +2537,7 @@ pub(crate) fn parse_order(
         side,
         qty,
         limit,
+        stop: None,
         cost_model,
     })
 }
@@ -2277,11 +2702,21 @@ mod tests {
         ("200 OK", body)
     }
 
+    /// Wait when a new quarter of an hour is about to begin. A share can come back split with it, so a quote from
+    /// after that moment is not shown to an order until the next look, and a test of waiting orders would fail.
+    async fn clear_of_a_new_quarter() {
+        let since = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() % 900;
+        if since >= 895 {
+            tokio::time::sleep(std::time::Duration::from_secs(901 - since)).await;
+        }
+    }
+
     /// `ctx` with quotes from a local venue.
     async fn quoted(
         mut ctx: McpContext,
         prices: &[(&str, &str)],
     ) -> (McpContext, Arc<Mutex<Venue>>) {
+        clear_of_a_new_quarter().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let venue = Arc::new(Mutex::new(Venue {
@@ -2565,6 +3000,7 @@ mod tests {
             vault_dir: dir.0.join("vault"),
             paper_db_path: dir.0.join("paper.db"),
             default_currency: Currency::USD,
+            starting_cash: Default::default(),
             charges: stockwise_engine::PriceList::default(),
             risk_limits: RiskLimits {
                 max_order_notional: dec!(50000),
@@ -2573,7 +3009,9 @@ mod tests {
                 kill_switch_armed: false,
             },
             risk_source: None,
+            test_log: None,
             allow_short: false,
+            max_drawdown_pct: None,
             router: None,
         }
     }
@@ -2692,10 +3130,10 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exact_sixteen_tools_with_valid_schemas() {
-        assert_eq!(TOOL_NAMES.len(), 16);
+    fn exposes_exact_twenty_tools_with_valid_schemas() {
+        assert_eq!(TOOL_NAMES.len(), 20);
         let tools = all_tools();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 20);
 
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(names.as_slice(), TOOL_NAMES);
@@ -2816,6 +3254,22 @@ mod tests {
             .unwrap();
         assert_eq!(bars["source"], "vault");
         assert_eq!(bars["count"], 10);
+    }
+
+    #[tokio::test]
+    async fn run_backtest_begins_with_the_cash_of_the_settings_unless_told() {
+        let dir = TempDir::new("backtest-cash");
+        let mut ctx = test_ctx(&dir);
+        let chosen = Money::new(dec!(20000), Currency::USD);
+        ctx.starting_cash.choose(chosen).unwrap();
+        seed_bars(&ctx, "AAPL", 60);
+        let server = StockWiseMcpServer::new(ctx);
+        let mut params = args(json!({ "strategy": "sma-cross", "symbol": "AAPL" }));
+        let own = server.dispatch_tool("run_backtest", &params).await.unwrap();
+        assert_eq!(own["initial_cash"], json!(chosen));
+        params.insert("initial_cash".into(), json!("50000"));
+        let told = server.dispatch_tool("run_backtest", &params).await.unwrap();
+        assert_eq!(told["initial_cash"]["amount"], "50000");
     }
 
     #[tokio::test]

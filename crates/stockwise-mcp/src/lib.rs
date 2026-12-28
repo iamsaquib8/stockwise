@@ -8,13 +8,20 @@ pub mod evals;
 mod orders;
 mod paper_run;
 mod quote;
+mod ranges;
+mod read_only;
+pub mod real;
 mod resources;
 pub mod runs;
 pub mod server;
 mod sessions;
+mod signals;
 pub mod staged;
 mod strategy_file;
+mod strategy_text;
 mod streams;
+mod symbols;
+mod tested;
 mod tool_error;
 
 pub use connect::{
@@ -22,10 +29,12 @@ pub use connect::{
 };
 pub use orders::{Notes, Order, Outcome, SPLIT_IN_PREVIEW, ScratchLedger, preview_order};
 pub use paper_run::{CompareRun, Compared, RunComparer};
+pub use real::{AskReal, RealShares};
 pub use server::{
     DISCLAIMER, McpContext, RiskSource, StockWiseMcpServer, TOOL_NAMES, all_tools, serve_http,
     serve_stdio,
 };
+pub use signals::{AskSignals, SignalReader};
 pub use streams::StreamSettings;
 pub use tool_error::{ToolError, error_code, io_code};
 

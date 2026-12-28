@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::slice::from_ref;
 use std::sync::Mutex;
+use stockwise_bus::holidays::exchange_date;
+use stockwise_bus::hours;
 use stockwise_engine::benchmark::{index_name, is_crypto, market_index};
 use stockwise_engine::{CostModel, DividendSet, lead_bars};
 use stockwise_types::{Bar, InstrumentId, MarketEvent, exchange_suffix};
@@ -18,13 +20,14 @@ use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{
     Note, Reporter, load_with_lead, range_of, saved_dividends, warmup_lead_ns,
 };
-use stockwise_venues::{MarketFeed, VenueError, route_venue, sources, venue_label};
+use stockwise_venues::{Instead, MarketFeed, VenueError, route_venue, sources, venue_label};
 
 pub(super) const KIND: SegmentKind = SegmentKind::Bars1d;
 /// When the newest price of a market is older than this many days, none of its shares has an answer.
 const OLDEST_DAYS: i64 = 5;
-/// How long after its close a session counts as finished. Free Indian prices are about 15 minutes late,
-/// and the closing auction needs 5. Until then the price of a day can still change.
+/// How long after its close a session counts as finished. Free prices can be 15 minutes late, and a
+/// closing auction needs 5. Until then the price of a day can still change. India needs longer, see
+/// [`hours::is_final_day`].
 const SETTLED_NS: i64 = 20 * 60 * 1_000_000_000;
 /// How many days of an index to look at for the last trading day.
 const INDEX_DAYS: i64 = 15;
@@ -35,8 +38,13 @@ pub(super) struct Loaded {
     pub id: InstrumentId,
     /// Finished days, those that warm the rule up included.
     pub bars: Vec<Bar>,
+    /// Open time of a regular bar for today at the exchange from the source that answered,
+    /// including a day that has not finished yet.
+    pub today_open_ns: Option<i64>,
     /// The last of `bars`, when its official close is not published yet.
     pub unofficial: Option<Bar>,
+    /// Set when `bars` are from another source than usual.
+    pub instead: Option<Instead>,
     /// Those of the tested days. Coins have none.
     pub dividends: DividendSet,
 }
@@ -63,6 +71,20 @@ pub(super) struct Noted {
     /// Why the prices could not be updated, in plain words.
     pub stale: Option<String>,
     pub unofficial: Option<Bar>,
+    /// The source that took over.
+    instead: Option<Instead>,
+    /// Why no other source could.
+    not_instead: Option<String>,
+}
+
+impl Noted {
+    /// `why` the prices could not be had, and why another source did not help either.
+    fn reason(&self, why: String) -> String {
+        match &self.not_instead {
+            Some(other) => format!("{why}; no other source took over: {other}"),
+            None => why,
+        }
+    }
 }
 
 impl ForSignal {
@@ -109,7 +131,7 @@ pub(super) fn is_finished(bar: &Bar, now_ns: i64) -> bool {
     } else {
         SETTLED_NS
     };
-    bar.close_ts_ns.saturating_add(wait_ns) <= now_ns
+    bar.close_ts_ns.saturating_add(wait_ns) <= now_ns && hours::is_final_day(bar, now_ns)
 }
 
 /// How far a check of several shares is.
@@ -126,6 +148,8 @@ impl Reporter for ForSignal {
         match note {
             Note::Stale { id, error, .. } => noted.stale = Some(plain_error(id, error)),
             Note::Unofficial { bar } => noted.unofficial = Some(bar.clone()),
+            Note::Instead { instead, .. } => noted.instead = Some(instead.clone()),
+            Note::NotInstead { why, .. } => noted.not_instead = Some(why.into()),
             other => {
                 if self.counted {
                     clear_progress();
@@ -191,15 +215,14 @@ async fn load_share(
     let lead_ns = warmup_lead_ns(lead_bars(warmup), KIND);
     let start_ns = start_of_day(id, from_ns);
     let range = (Some(start_ns), Some(now_ns));
-    let mut bars = load_with_lead(feed, vault, id, KIND, range, lead_ns, &report)
-        .await
-        .map_err(|e| match plain_error(id, &e) {
-            why if matches!(venue_error(&e), Some(VenueError::NotFound(_))) => why,
-            why => format!("prices could not be loaded: {why}"),
-        })?;
+    let loaded = load_with_lead(feed, vault, id, KIND, range, lead_ns, &report).await;
     let noted = report.into_noted();
-    if let Some(error) = noted.stale {
-        return Err(format!("prices could not be updated: {error}"));
+    let mut bars = loaded.map_err(|e| match plain_error(id, &e) {
+        why if matches!(venue_error(&e), Some(VenueError::NotFound(_))) => why,
+        why => noted.reason(format!("prices could not be loaded: {why}")),
+    })?;
+    if let Some(error) = &noted.stale {
+        return Err(noted.reason(format!("prices could not be updated: {error}")));
     }
     // A long list takes minutes, and a session that ends meanwhile would be there for some shares only.
     bars.retain(|bar| is_finished(bar, now_ns));
@@ -214,16 +237,36 @@ async fn load_share(
         .map_or_else(|| id.clone(), |unit| id.clone().with_unit(unit));
     // Never tested without a known currency, so it must not decide about the days of others either.
     id.quote_currency()?;
+    let vault_used = match feed.backup() {
+        Some(backup) => backup.vault_of(vault, noted.instead.is_some()),
+        None => vault,
+    };
+    let today = exchange_date(&id, now_ns);
+    let from_today = |bar: &Bar| {
+        (bar.open_ts_ns <= now_ns && exchange_date(&id, bar.open_ts_ns) == today)
+            .then_some(bar.open_ts_ns)
+    };
+    // `load_saved` and the `is_finished` filter above drop an unfinished bar of today; read the
+    // vault of the source that answered so a regular price still wins over the holiday list.
+    let saved_today = vault_used
+        .read_bars(&id, KIND, now_ns.saturating_sub(2 * DAY_NS), now_ns)
+        .ok()
+        .and_then(|raw| raw.into_iter().rev().find_map(|bar| from_today(&bar)));
+    let today_open_ns = saved_today
+        .or_else(|| noted.unofficial.as_ref().and_then(from_today))
+        .or_else(|| bars.last().and_then(from_today));
     let mut dividends = DividendSet::new(!is_crypto(&CostModel::for_instrument(&id)));
     if dividends.counted {
-        let (known, complete) = saved_dividends(vault, &id, KIND, tested)
+        let (known, complete) = saved_dividends(vault_used, &id, KIND, tested)
             .map_err(|e| format!("its dividends could not be read: {}", plain_error(&id, &e)))?;
         dividends.add(&id, known, complete);
     }
     Ok(Loaded {
+        instead: noted.instead,
         unofficial: noted.unofficial.filter(|bar| bars.last() == Some(bar)),
         id,
         bars,
+        today_open_ns,
         dividends,
     })
 }

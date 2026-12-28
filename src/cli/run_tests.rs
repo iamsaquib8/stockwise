@@ -3,7 +3,7 @@ use super::*;
 use crate::cli::run_days::Days;
 use async_trait::async_trait;
 use rust_decimal_macros::dec;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use stockwise_engine::{
     CostModel, FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy,
     run_replay, run_replay_after,
@@ -12,6 +12,12 @@ use stockwise_types::{OrderType, RiskLimits, SessionState, Split, SplitRatio, Ti
 use stockwise_venues::ReconnectPolicy;
 use stockwise_venues::risk::ReadLimits;
 
+#[path = "run_frames_tests.rs"]
+mod frames;
+#[path = "run_loss_tests.rs"]
+mod losses;
+#[path = "run_pause_tests.rs"]
+mod paused;
 #[path = "same_charges_tests.rs"]
 mod same_charges;
 
@@ -53,8 +59,12 @@ struct Venue {
     daily: Vec<Bar>,
     /// Extra time before the bar that opened at the first value appears.
     late: Option<(i64, i64)>,
+    /// The bars of this share come so much later than they end.
+    late_share: Option<(InstrumentId, i64)>,
     /// What a finished day closes at while its official close is late.
     unofficial: Option<Bar>,
+    /// What the venue gives for the day of this bar until then, with the price before the closing auction.
+    before_final: Option<(Bar, i64)>,
     /// Given with every answer.
     odd: Vec<OddBar>,
     /// Nothing answers between these times.
@@ -72,7 +82,13 @@ struct Venue {
     no_quotes: bool,
     /// How long an answer with a quote is on its way.
     quotes_take: Option<Duration>,
+    /// A quote from after the close is not one of the regular session.
+    post_market: bool,
+    /// Happens while the venue is asked for a history.
+    meanwhile: Option<Meanwhile>,
 }
+
+type Meanwhile = Arc<dyn Fn() + Send + Sync>;
 
 /// Asked for the history of a share after a point in time, the venue does not answer the `times` given,
 /// counted from 0: it gives the bar, and says nothing about splits.
@@ -171,7 +187,11 @@ impl MarketFeed for Venue {
             size: Qty::new(dec!(1)),
             bid: None,
             ask: None,
-            session: SessionState::Regular,
+            session: if self.post_market && now > bar.close_ts_ns {
+                SessionState::PostMarket
+            } else {
+                SessionState::Regular
+            },
         })
     }
 
@@ -209,8 +229,9 @@ impl MarketFeed for Venue {
         } else {
             &self.bars
         };
-        let late = |b: &Bar| match self.late {
-            Some((open_ns, by)) if open_ns == b.open_ts_ns => by,
+        let late = |b: &Bar| match (self.late, &self.late_share) {
+            (Some((open_ns, by)), _) if open_ns == b.open_ts_ns => by,
+            (_, Some((share, by))) if *share == b.instrument => *by,
             _ => 0,
         };
         let asked = |b: &&Bar| b.instrument == *id && (from_ns..=to_ns).contains(&b.open_ts_ns);
@@ -226,9 +247,14 @@ impl MarketFeed for Venue {
         };
         let minutes = first_minutes.iter().filter(asked);
         let minutes = minutes.filter(|b| b.close_ts_ns <= now).cloned();
+        let early = self.before_final.as_ref().filter(|(_, until)| now < *until);
+        let shown = |b: Bar| match early {
+            Some((early, _)) if early.open_ts_ns == b.open_ts_ns => early.clone(),
+            _ => b,
+        };
         Ok(finished
             .chain(minutes)
-            .map(|b| as_of(&b, self.split.as_ref(), now))
+            .map(|b| as_of(&shown(b), self.split.as_ref(), now))
             .collect())
     }
 
@@ -239,6 +265,9 @@ impl MarketFeed for Venue {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<History, VenueError> {
+        if let Some(meanwhile) = &self.meanwhile {
+            meanwhile();
+        }
         if let Some(refusal) = &self.refuses
             && refusal.id == *id
             && refusal.after_ns <= self.clock.now_ns()
@@ -331,6 +360,13 @@ fn us_days(count: i64) -> Vec<Bar> {
     walk(AAPL, 7, opens, 13 * HOUR_NS / 2)
 }
 
+/// Weekday sessions in Mumbai from Monday 2 March 2026.
+fn indian_days(count: usize) -> Vec<Bar> {
+    let days = (0..).map(|d| at("2026-03-02T03:45:00Z") + d * DAY_NS);
+    let opens = days.filter(|open| (*open / DAY_NS + 3) % 7 < 5).take(count);
+    walk(RELIANCE, 7, opens, 25 * HOUR_NS / 4)
+}
+
 fn limits() -> RiskLimits {
     RiskLimits {
         max_order_notional: dec!(20000),
@@ -411,17 +447,25 @@ fn paid(side: Side, qty: i64, price: Price, before: &[Bar]) -> Option<Price> {
     costs.try_fill_price(side, price)
 }
 
-struct Db(PathBuf);
+/// The folder of an account, and what its currencies begin with.
+struct Db(PathBuf, StartingCash);
 
 impl Db {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("stockwise-run-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Self(dir)
+        Self(dir, StartingCash::default())
     }
 
     fn open(&self) -> PaperBackplane {
-        PaperBackplane::open(&self.0.join("paper.db")).unwrap()
+        let mut paper = PaperBackplane::open(&self.0.join("paper.db")).unwrap();
+        paper.set_starting_cash(self.1.clone());
+        paper
+    }
+
+    fn pauses(&self) -> Pauses {
+        std::fs::create_dir_all(&self.0).unwrap();
+        Pauses::beside(&self.0.join("paper.db"))
     }
 
     fn fills(&self) -> Vec<Fill> {
@@ -429,6 +473,11 @@ impl Db {
         fills.reverse();
         fills
     }
+}
+
+/// For a broker that no strategy uses.
+fn no_pauses() -> (&'static str, Pauses) {
+    ("none", Pauses::beside(Path::new("/nonexistent/paper.db")))
 }
 
 impl Drop for Db {
@@ -454,10 +503,15 @@ fn offline() -> LiveConfig {
 /// One start of the real loop, from `from_ns` to `to_ns`.
 struct Session1 {
     kind: SegmentKind,
+    /// The size the strategy sees, when it is built from bars of `kind`.
+    frame: Option<TimeFrame>,
     bars: Vec<Bar>,
     daily: Vec<Bar>,
     late: Option<(i64, i64)>,
+    late_share: Option<(InstrumentId, i64)>,
     unofficial: Option<Bar>,
+    /// What the venue gives for the day of this bar until then, with the price before the closing auction.
+    before_final: Option<(Bar, i64)>,
     /// Given with every answer.
     odd: Vec<OddBar>,
     down: Option<(i64, i64)>,
@@ -477,6 +531,7 @@ struct Session1 {
     ended: std::sync::Mutex<BTreeMap<InstrumentId, i64>>,
     sleep: Option<(i64, i64)>,
     basket: bool,
+    picks: bool,
     /// Bars of symbols that the rules only look at.
     references: Vec<Bar>,
     /// Bars of a share that is only held.
@@ -498,7 +553,13 @@ struct Session1 {
     /// Seconds between two quotes, if not the usual ones.
     poll_secs: Option<u64>,
     quotes_take: Option<Duration>,
+    /// A quote from after the close is not one of the regular session.
+    post_market: bool,
+    /// Happens while the venue is asked for a history.
+    meanwhile: Option<Meanwhile>,
     charges: PriceList,
+    /// User-added holidays and special sessions for tests.
+    holidays: ExtraDays,
     /// What `compare` would find.
     kept: std::cell::RefCell<Vec<Line>>,
 }
@@ -507,10 +568,13 @@ impl Session1 {
     fn daily(bars: &[Bar]) -> Self {
         Self {
             kind: SegmentKind::Bars1d,
+            frame: None,
             bars: bars.to_vec(),
             daily: bars.to_vec(),
             late: None,
+            late_share: None,
             unofficial: None,
+            before_final: None,
             odd: Vec::new(),
             down: None,
             hours: None,
@@ -525,6 +589,7 @@ impl Session1 {
             ended: std::sync::Mutex::default(),
             sleep: None,
             basket: false,
+            picks: false,
             references: Vec::new(),
             only_held: Vec::new(),
             closes: false,
@@ -536,9 +601,25 @@ impl Session1 {
             label: "test",
             poll_secs: None,
             quotes_take: None,
+            post_market: false,
+            meanwhile: None,
             charges: PriceList::default(),
+            holidays: ExtraDays::default(),
             kept: Default::default(),
         }
+    }
+
+    /// The bars that the strategy sees of saved ones, as the command loads them.
+    fn built(&self, bars: Vec<Bar>, now: i64) -> Vec<Bar> {
+        let Some(frame) = self.frame else {
+            return bars;
+        };
+        let known = Known {
+            from: None,
+            to: i64::MAX,
+            now,
+        };
+        frame.build(bars, known).unwrap()
     }
 
     async fn run(
@@ -574,7 +655,9 @@ impl Session1 {
             },
             daily: [&self.daily[..], &self.references, &self.only_held].concat(),
             late: self.late,
+            late_share: self.late_share.clone(),
             unofficial: self.unofficial.clone(),
+            before_final: self.before_final.clone(),
             odd: self.odd.clone(),
             down: self.down,
             hours: self.hours,
@@ -585,6 +668,8 @@ impl Session1 {
             early: self.early,
             no_quotes: self.no_quotes,
             quotes_take: self.quotes_take,
+            post_market: self.post_market,
+            meanwhile: self.meanwhile.clone(),
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -600,9 +685,19 @@ impl Session1 {
         let history: Vec<_> = self
             .bars
             .iter()
-            .filter(|b| b.close_ts_ns < from_ns)
+            .filter(|b| {
+                let late = self.late.filter(|(open_ns, _)| *open_ns == b.open_ts_ns);
+                let late = late.filter(|_| self.frame.is_some());
+                let share = self.late_share.iter().find(|(id, _)| *id == b.instrument);
+                let by = late.map_or(0, |(_, by)| by) + share.map_or(0, |(_, by)| *by);
+                b.close_ts_ns + by < from_ns
+            })
             .map(|b| as_of(b, self.split.as_ref(), if self.stale { 0 } else { from_ns }))
             .collect();
+        let history = self.built(history, from_ns);
+        for bars in known.values_mut() {
+            *bars = self.built(std::mem::take(bars), from_ns);
+        }
         let mut account = db.open();
         account
             .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
@@ -631,7 +726,7 @@ impl Session1 {
         });
         let settings = Settings {
             symbols,
-            kind: self.kind,
+            frame: self.frame.unwrap_or(self.kind.into()),
             fallback: Currency::USD,
             live: LiveConfig {
                 // Not in step with the loop, so that a quote can be what wakes it.
@@ -652,7 +747,11 @@ impl Session1 {
             once,
             charges: self.charges,
             basket: self.basket,
+            picks: self.picks,
             references: known.into_iter().collect(),
+            pauses: db.pauses(),
+            best_days: BestDays::beside(&db.0.join("paper.db")),
+            holidays: self.holidays.clone(),
         };
         let mut said = Vec::new();
         let mut report = |r: Report<'_>| {
@@ -721,11 +820,17 @@ async fn daily_bars_trade_as_in_the_backtest() {
     }
 }
 
+// What was told on this thread. The process has one listener for all tests.
+thread_local!(static TOLD: RefCell<Vec<Notice>> = const { RefCell::new(Vec::new()) });
+
+fn listen() {
+    notice::listen(Box::new(|one| TOLD.with_borrow_mut(|told| told.push(one))));
+    TOLD.take();
+}
+
 #[tokio::test(start_paused = true)]
 async fn each_fill_of_a_run_is_told_once_with_the_time_the_account_gives_it() {
-    use stockwise_bus::{Kind, Notice, notice};
-    thread_local!(static TOLD: std::cell::RefCell<Vec<Notice>> = Default::default());
-    notice::listen(Box::new(|one| TOLD.with_borrow_mut(|told| told.push(one))));
+    listen();
     let bars = us_days(30);
     let db = Db::new("alerts");
     notice::watch_account(&db.0.join("paper.db"));
@@ -1116,7 +1221,9 @@ async fn an_indian_day_without_trading_is_no_bar() {
     // An order waits over the holiday, a holding is counted over it, and the first bar comes after it.
     for first in [friday, friday - 1, friday + 1] {
         let db = Db::new(&format!("idle-{first}"));
-        let (from, to) = (after(&bars, first - 1), after(&bars, bars.len() - 1));
+        // Half an hour after normal trading the day before is over.
+        let from = after(&bars, first - 1) + 30 * MINUTE_NS;
+        let to = after(&bars, bars.len() - 1);
         let said = session.run(&db, three_bars(), from, to).await;
         let want = backtest_from(three_bars(), &bars, first);
         assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
@@ -1124,11 +1231,86 @@ async fn an_indian_day_without_trading_is_no_bar() {
             !said.iter().any(|s| s.starts_with("2026-01-26")),
             "{said:#?}"
         );
+        let closed = said
+            .iter()
+            .filter(|s| s.contains("is closed on 2026-01-26 (Republic Day)"));
+        assert_eq!(closed.count(), 1, "{said:#?}");
         let missing = said
             .iter()
             .filter(|s| s.contains("no closing price for AUTO:RELIANCE.NS on 2026-01-26"));
-        assert_eq!(missing.count(), 2, "awaited, then passed over: {said:#?}");
+        assert_eq!(missing.count(), 0, "{said:#?}");
     }
+    // After 2027 (list ended), an unlisted Indian idle day is still awaited and passed over.
+    let open = |day: i64| at("2028-01-17T03:45:00Z") + day * DAY_NS;
+    let opens = (0..14).filter(|d| d % 7 < 5 && *d != 7).map(open);
+    let bars = walk(RELIANCE, 7, opens, 25 * HOUR_NS / 4);
+    let friday = bars.iter().rposition(|b| b.open_ts_ns < open(7)).unwrap();
+    let close = bars[friday].close;
+    let idle = Bar {
+        open_ts_ns: open(7),
+        close_ts_ns: open(7) + 25 * HOUR_NS / 4 - 1,
+        open: close,
+        high: close,
+        low: close,
+        volume: Decimal::ZERO,
+        ..bars[friday].clone()
+    };
+    let mut session = Session1::daily(&bars);
+    session.daily.insert(friday + 1, idle);
+    let db = Db::new("idle-2028");
+    let from = after(&bars, friday - 1) + 30 * MINUTE_NS;
+    let to = after(&bars, bars.len() - 1);
+    let said = session.run(&db, three_bars(), from, to).await;
+    let missing = said
+        .iter()
+        .filter(|s| s.contains("no closing price for AUTO:RELIANCE.NS on 2028-01-24"));
+    assert_eq!(missing.count(), 2, "awaited, then passed over: {said:#?}");
+}
+
+/// The close of an Indian day can come from an auction after normal trading.
+#[tokio::test(start_paused = true)]
+async fn an_indian_day_is_decided_on_after_the_closing_auction() {
+    let bars = indian_days(25);
+    let want = backtest(sma(), &bars);
+    let fill_bar = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    let end = bars[fill_bar - 1].close_ts_ns;
+    // Until the auction is over, Yahoo has a close with which there would be no signal.
+    let mut session = Session1::daily(&bars);
+    let mut early = bars[fill_bar - 1].clone();
+    early.close = px(bars[fill_bar - 2].close.as_decimal() - dec!(100));
+    early.low = early.close;
+    session.before_final = Some((early, end + 16 * MINUTE_NS));
+    let db = Db::new("auction");
+    let from = after(&bars, 4) + HOUR_NS;
+    let said = session.run(&db, sma(), from, end + 29 * MINUTE_NS).await;
+    let day = bar_time(SegmentKind::Bars1d, bars[fill_bar - 1].open_ts_ns);
+    let head = format!("{day} AUTO:{RELIANCE} close");
+    assert!(!said.iter().any(|s| s.contains(&head)), "{said:#?}");
+    let told = said.iter().filter(|s| s.contains("at 16:00 there"));
+    assert_eq!(told.count(), 1, "{said:#?}");
+
+    let db = Db::new("auction-over");
+    let said = session.run(&db, sma(), from, end + 31 * MINUTE_NS).await;
+    assert!(said.iter().any(|s| s.contains(&head)), "{said:#?}");
+    assert_eq!(db.open().open_orders().unwrap().len(), 1, "{said:#?}");
+    // Started again while the auction runs, it is still in time for the day. After that it is too late.
+    for (minutes, orders) in [(15, 1), (29, 1), (31, 0)] {
+        let db = Db::new(&format!("auction-again-{minutes}"));
+        let again = end + minutes * MINUTE_NS;
+        let said = session.run(&db, sma(), again, end + HOUR_NS).await;
+        let waiting = db.open().open_orders().unwrap().len();
+        assert_eq!(waiting, orders, "{minutes}: {said:#?}");
+        let next = said
+            .iter()
+            .find(|s| s.contains("The first bar to trade on ends"));
+        let today = next.unwrap().contains(&format!("ends at {day} 10:30 UTC"));
+        assert_eq!(today, orders == 1, "{said:#?}");
+    }
+    // It fills at the next open, as in the backtest, and not at the price of the auction.
+    let db = Db::new("auction-fill");
+    let to = bars[fill_bar].close_ts_ns;
+    let said = session.run(&db, sma(), from, to).await;
+    assert_eq!(trades(&db.fills(), &bars), want[..1], "{said:#?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1440,7 +1622,14 @@ fn orders_due_at_one_open_do_not_know_the_closes_of_that_bar() {
     paper
         .deposit(Money::new(dec!(100000), Currency::USD))
         .unwrap();
-    let mut broker = RunBroker::new(paper, fixed(limits()), Currency::USD, "run-1".into(), false);
+    let mut broker = RunBroker::new(
+        paper,
+        fixed(limits()),
+        Currency::USD,
+        "run-1".into(),
+        no_pauses(),
+        false,
+    );
     broker.trading = true;
     let bars = |day: i64, prices: [(i64, i64); 2]| -> Vec<Bar> {
         let bars = [AAPL, "MSFT"].into_iter().zip(prices);
@@ -1739,26 +1928,34 @@ fn sessions_follow_the_clocks_of_their_exchange() {
         };
         Session::from_daily(&inst(id), &daily).unwrap()
     };
+    let (extra, open) = (ExtraDays::default(), BTreeSet::new());
+    let (aapl, vod, bhp, btc) = (inst("AAPL"), inst("VOD.L"), inst("BHP.AX"), inst("BTC-USD"));
     let us = daily("AAPL", "2026-03-06T14:30:00Z", 390);
-    assert!(us.contains(at("2026-03-06T20:59:59Z")));
-    assert!(!us.contains(at("2026-03-06T21:00:00Z")));
-    assert!(!us.contains(at("2026-03-07T15:00:00Z")));
+    assert!(us.contains_for(&aapl, at("2026-03-06T20:59:59Z"), &extra, &open));
+    assert!(!us.contains_for(&aapl, at("2026-03-06T21:00:00Z"), &extra, &open));
+    assert!(!us.contains_for(&aapl, at("2026-03-07T15:00:00Z"), &extra, &open));
     // Summer time began on the 8th.
-    assert!(us.contains(at("2026-03-09T13:30:00Z")));
-    assert!(!us.contains(at("2026-03-09T20:00:00Z")));
+    assert!(us.contains_for(&aapl, at("2026-03-09T13:30:00Z"), &extra, &open));
+    assert!(!us.contains_for(&aapl, at("2026-03-09T20:00:00Z"), &extra, &open));
     let friday = Some((at("2026-03-06T14:30:00Z"), at("2026-03-06T21:00:00Z")));
     let sunday = at("2026-03-08T12:00:00Z");
-    assert_eq!(us.newest_bar(SegmentKind::Bars1d, sunday), friday);
+    assert_eq!(
+        us.newest_bar_for(&aapl, SegmentKind::Bars1d, sunday, &extra, &open),
+        friday
+    );
     let last_minute = Some((at("2026-03-06T20:59:00Z"), at("2026-03-06T21:00:00Z")));
-    assert_eq!(us.newest_bar(SegmentKind::Bars1m, sunday), last_minute);
+    assert_eq!(
+        us.newest_bar_for(&aapl, SegmentKind::Bars1m, sunday, &extra, &open),
+        last_minute
+    );
 
     let london = daily("VOD.L", "2026-03-27T08:00:00Z", 510);
-    assert!(london.contains(at("2026-03-30T07:00:00Z")));
+    assert!(london.contains_for(&vod, at("2026-03-30T07:00:00Z"), &extra, &open));
     // Sydney opens on Monday while it is Sunday in UTC.
     let sydney = daily("BHP.AX", "2026-03-05T23:00:00Z", 360);
-    assert!(sydney.contains(at("2026-03-08T23:30:00Z")));
-    assert!(!sydney.contains(at("2026-03-06T23:30:00Z")));
-    assert!(Session::ALWAYS.contains(at("2026-03-07T03:00:00Z")));
+    assert!(sydney.contains_for(&bhp, at("2026-03-08T23:30:00Z"), &extra, &open));
+    assert!(!sydney.contains_for(&bhp, at("2026-03-06T23:30:00Z"), &extra, &open));
+    assert!(Session::ALWAYS.contains_for(&btc, at("2026-03-07T03:00:00Z"), &extra, &open));
 }
 
 /// Trades AAPL by what `other` does, on bars of `other` given later or, for a backtest, now.
@@ -2237,6 +2434,7 @@ fn the_fill_of_another_run_does_not_free_the_cash_of_a_waiting_buy() {
             fixed(limits),
             Currency::USD,
             prefix.into(),
+            no_pauses(),
             false,
         );
         broker.trading = true;
@@ -2435,6 +2633,7 @@ async fn a_basket_does_not_trade_on_a_close_in_another_unit() {
         bars.push(bar);
     }
     let text = "name = \"basket\"\nkind = \"rebalance\"\ndrift = \"1%\"\n\
+                max_drawdown_pct = \"5\"\n\
                 [weights]\n\"CSPX.L\" = \"15%\"\nMSFT = \"15%\"\n";
     let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
     let strategy = spec.with_symbols(&[inst("CSPX.L"), inst("MSFT")]);
@@ -2454,6 +2653,12 @@ async fn a_basket_does_not_trade_on_a_close_in_another_unit() {
     assert!(fills.iter().all(|f| f.side == Side::Buy));
     let told = said.iter().filter(|s| s.contains("now quotes it in EUR"));
     assert_eq!(told.count(), 1, "{said:#?}");
+    // The number would be a loss of 13% of the account, which is over the limit.
+    assert_eq!(db.pauses().of("basket").unwrap(), [], "{said:#?}");
+    let unchecked = said
+        .iter()
+        .filter(|s| s.contains("holds CSPX.L and there is no price"));
+    assert_eq!(unchecked.count(), 1, "{said:#?}");
 }
 
 #[test]
@@ -2467,6 +2672,7 @@ fn a_price_in_another_unit_values_nothing_and_its_order_leaves_no_cash_behind() 
         fixed(limits()),
         Currency::USD,
         "run-1".into(),
+        no_pauses(),
         false,
     );
     broker.trading = true;
@@ -2708,7 +2914,9 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         bars: listed.clone(),
         daily: listed,
         late: None,
+        late_share: None,
         unofficial: None,
+        before_final: None,
         down,
         hours: None,
         slow: None,
@@ -2718,6 +2926,8 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         early: None,
         no_quotes: false,
         quotes_take: None,
+        post_market: false,
+        meanwhile: None,
     };
     // In the prices of old shares, before a split and before the smallest reverse split there is.
     let before = |new: i64, old: i64, bar: &Bar| {
@@ -2737,9 +2947,15 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
             }
             let loaded = (saved.clone(), vec![(inst(AAPL), saved)]);
             let feed = venue(None, bars.clone());
-            let (history, looked_at) = at_current_prices(&feed, loaded, kind, clock.as_ref())
-                .await
-                .unwrap();
+            let (history, looked_at) = at_current_prices(
+                &feed,
+                loaded,
+                kind.into(),
+                clock.as_ref(),
+                &ExtraDays::default(),
+            )
+            .await
+            .unwrap();
             assert_eq!(history, bars[..11]);
             assert_eq!(looked_at[0].1, bars[..11]);
         }
@@ -2754,14 +2970,27 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
     let mut feed = venue(None, listed.clone());
     feed.unofficial = Some(bars[11].clone());
     let loaded = (saved, Vec::new());
-    let (history, _) = at_current_prices(&feed, loaded, kind, clock.as_ref())
-        .await
-        .unwrap();
+    let (history, _) = at_current_prices(
+        &feed,
+        loaded,
+        kind.into(),
+        clock.as_ref(),
+        &ExtraDays::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(history, [&listed[..], &bars[11..]].concat());
     // It does not answer, or not about these days.
     for (down, listed) in [(Some((0, i64::MAX)), bars.clone()), (None, Vec::new())] {
         let loaded = (bars[..11].to_vec(), Vec::new());
-        let result = at_current_prices(&venue(down, listed), loaded, kind, clock.as_ref()).await;
+        let result = at_current_prices(
+            &venue(down, listed),
+            loaded,
+            kind.into(),
+            clock.as_ref(),
+            &ExtraDays::default(),
+        )
+        .await;
         assert!(result.unwrap_err().to_string().contains("no prices for"));
     }
 }
@@ -2911,7 +3140,16 @@ async fn only_the_first_load_looks_for_other_names() {
     for (ids, looked_at) in [(&hdfc[..], &[][..]), (&[][..], &hdfc[..])] {
         for first in [true, false] {
             let kind = SegmentKind::Bars1d;
-            let loaded = load_bars(&feed, ids, looked_at, kind, &clock, first).await;
+            let loaded = load_bars(
+                &feed,
+                ids,
+                looked_at,
+                kind.into(),
+                &clock,
+                first,
+                &ExtraDays::default(),
+            )
+            .await;
             let text = format!("{:#}", loaded.unwrap_err());
             assert_eq!(text.contains("did you mean"), first, "{text}");
             assert!(text.contains("404"), "{text}");
@@ -3011,8 +3249,502 @@ async fn a_split_of_a_share_that_is_only_held_is_no_loss() {
     }
 }
 
+/// Weekday US bars for `symbol` starting Monday `start_monday`, skipping listed `skip_dates`.
+fn us_bars_from(symbol: &str, start_monday: &str, count: i64, skip_dates: &[&str]) -> Vec<Bar> {
+    let base = at(&format!("{start_monday}T13:30:00Z"));
+    let opens = (0..)
+        .filter(|d| d % 7 < 5)
+        .map(|d| base + d * DAY_NS)
+        .filter(|ts| {
+            let date = DateTime::from_timestamp_nanos(*ts)
+                .format("%Y-%m-%d")
+                .to_string();
+            !skip_dates.contains(&date.as_str())
+        })
+        .take(usize::try_from(count).unwrap());
+    walk(symbol, 11, opens, 13 * HOUR_NS / 2)
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_does_not_wait_or_retry_on_a_known_holiday_and_moves_on() {
+    let bars = us_bars_from("NYSE:IBM", "2027-06-21", 15, &["2027-07-05"]);
+    let fri = bars
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-02")
+        .unwrap();
+    let asked_on_holiday = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clock_start = after(&bars, fri);
+    let holiday_start = at("2027-07-05T00:00:00Z");
+    let holiday_end = at("2027-07-06T00:00:00Z");
+    let mut session = Session1::daily(&bars);
+    let asked_clone = Arc::clone(&asked_on_holiday);
+    let base_instant = tokio::time::Instant::now();
+    session.meanwhile = Some(Arc::new(move || {
+        let now = clock_start + i64::try_from(base_instant.elapsed().as_nanos()).unwrap();
+        if (holiday_start..holiday_end).contains(&now) {
+            asked_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }));
+    let db = Db::new("known-holiday-no-retry");
+    let said = session
+        .run(&db, sma(), clock_start, after(&bars, fri + 2))
+        .await;
+    let closed: Vec<_> = said
+        .iter()
+        .filter(|s| s.contains("is closed on 2027-07-05 (Independence Day (observed))"))
+        .collect();
+    assert_eq!(closed.len(), 1, "{said:#?}");
+    assert!(
+        !said
+            .iter()
+            .any(|s| s.contains("no closing price for NYSE:IBM on 2027-07-05")),
+        "{said:#?}"
+    );
+    assert!(
+        asked_on_holiday.load(std::sync::atomic::Ordering::Relaxed) <= 1,
+        "asked {} times on known holiday: {said:#?}",
+        asked_on_holiday.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("2027-07-06 NYSE:IBM close")),
+        "{said:#?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_trades_budget_and_muhurat_sunday_sessions_like_a_backtest() {
+    use stockwise_bus::holidays::{ExtraDays, session_window_ns};
+    // Budget Sunday 2026-02-01 (09:15-15:30 IST = 03:45-10:00 UTC) and Muhurat Sunday 2026-11-08
+    // (14:20-15:30 IST = 08:50-10:00 UTC), plus Diwali Laxmi Pujan 2027-10-29 (timings TBA).
+    let extra = ExtraDays::default();
+    let infy = inst("INFY.NS");
+    let muhurat =
+        session_window_ns(&infy, NaiveDate::from_ymd_opt(2026, 11, 8).unwrap(), &extra).unwrap();
+    assert_eq!(
+        (muhurat.start, muhurat.end),
+        (at("2026-11-08T08:50:00Z"), at("2026-11-08T10:00:00Z"))
+    );
+    let regular_session = Session::from_daily(
+        &infy,
+        &History {
+            hours: Some((at("2027-10-28T03:45:00Z"), at("2027-10-28T10:00:00Z"))),
+            ..History::default()
+        },
+    )
+    .unwrap();
+    let empty = BTreeSet::new();
+    let muhurat_27 = NaiveDate::from_ymd_opt(2027, 10, 29).unwrap();
+    assert_eq!(
+        regular_session.on_day_for(&infy, i64::from(muhurat_27.to_epoch_days()), &extra, &empty),
+        Some((at("2027-10-29T03:45:00Z"), at("2027-10-29T10:00:00Z")))
+    );
+
+    // Full loop across Budget Sunday 2026-02-01 (trades on Sunday, matches backtest).
+    let mut opens: Vec<i64> = (0..18)
+        .filter(|d| d % 7 < 5 && *d != 7) // skip Republic Day 2026-01-26
+        .map(|d| at("2026-01-19T03:45:00Z") + d * DAY_NS)
+        .collect();
+    opens.push(at("2026-02-01T03:45:00Z")); // Budget Sunday
+    opens.sort();
+    let bars = walk("INFY.NS", 9, opens.into_iter(), 25 * HOUR_NS / 4);
+    let budget = bars
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2026-02-01")
+        .unwrap();
+    let db = Db::new("budget-sunday");
+    let session = Session1::daily(&bars);
+    let from = bars[budget - 3].close_ts_ns + 40 * MINUTE_NS;
+    let to = bars[bars.len() - 1].close_ts_ns + 45 * MINUTE_NS;
+    let said = session.run(&db, three_bars(), from, to).await;
+    let want = backtest_from(three_bars(), &bars, budget - 2);
+    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("2026-02-01 AUTO:INFY.NS close")),
+        "{said:#?}"
+    );
+}
+
+/// Muhurat Trading is open for 70 minutes in the afternoon. The Monday after it opens at the usual time.
+#[tokio::test(start_paused = true)]
+async fn the_hours_of_a_special_session_do_not_hold_on_the_next_day() {
+    let days = (0..19).filter(|d| d % 7 < 5 && *d != 15); // Tuesday 2026-11-10 is a holiday.
+    let mut bars: Vec<Bar> = walk(
+        "INFY.NS",
+        9,
+        days.map(|d| at("2026-10-26T03:45:00Z") + d * DAY_NS),
+        25 * HOUR_NS / 4,
+    );
+    let sunday = Bar {
+        open_ts_ns: at("2026-11-08T08:50:00Z"),
+        close_ts_ns: at("2026-11-08T10:00:00Z") - 1,
+        ..bars[9].clone()
+    };
+    bars.insert(10, sunday);
+    let db = Db::new("muhurat-sunday");
+    let (from, to) = (
+        bars[9].close_ts_ns + 40 * MINUTE_NS,
+        bars[bars.len() - 1].close_ts_ns + 45 * MINUTE_NS,
+    );
+    let said = Session1::daily(&bars)
+        .run(&db, three_bars(), from, to)
+        .await;
+    let want = backtest_from(three_bars(), &bars, 10);
+    assert_eq!(want[0].0, at("2026-11-09T03:45:00Z"));
+    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+    let first = db.fills()[0].ts_ns;
+    assert!(first < at("2026-11-09T04:15:00Z"), "{first}: {said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn price_always_wins_over_a_wrongly_listed_holiday_in_run() {
+    // Include Monday 2027-07-05 (Independence Day observed) as a real trading day with bars & quotes.
+    let bars = us_bars_from("NYSE:IBM", "2027-06-21", 15, &[]);
+    let mon = bars
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-05")
+        .unwrap();
+    let db = Db::new("price-wins-run");
+    let session = Session1::daily(&bars);
+    let from = after(&bars, mon - 3);
+    let to = after(&bars, bars.len() - 1);
+    let said = session.run(&db, three_bars(), from, to).await;
+    let want = backtest_from(three_bars(), &bars, mon - 2);
+    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("2027-07-05 NYSE:IBM close")),
+        "{said:#?}"
+    );
+    assert!(
+        !said.iter().any(|s| s.contains("is closed on 2027-07-05")),
+        "{said:#?}"
+    );
+}
+
+/// Monday 2027-07-05 is in the list as a holiday, and here its market is open.
+#[tokio::test(start_paused = true)]
+async fn a_late_or_failed_answer_does_not_close_a_listed_holiday() {
+    let bars = us_bars_from("NYSE:IBM", "2027-06-21", 15, &[]);
+    let mon = bars
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-05")
+        .unwrap();
+    let (from, to) = (after(&bars, mon - 1), after(&bars, bars.len() - 1));
+    // The first quote of the day comes 20 minutes after the open.
+    let mut session = Session1::daily(&bars);
+    session.slow = Some((inst("NYSE:IBM"), 20 * MINUTE_NS));
+    // Friday's order would otherwise be placed before this start.
+    let db = Db::new("holiday-late-quote");
+    let said = session
+        .run(&db, three_bars(), after(&bars, mon - 2), to)
+        .await;
+    let want = backtest_from(three_bars(), &bars, mon - 1);
+    assert_eq!(want[0].0, bars[mon].open_ts_ns);
+    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+    // Nothing answers from before the open until after the close.
+    let mut session = Session1::daily(&bars);
+    session.down = Some((
+        bars[mon].open_ts_ns - HOUR_NS,
+        bars[mon].close_ts_ns + HOUR_NS,
+    ));
+    let db = Db::new("holiday-no-answer");
+    let said = session.run(&db, three_bars(), from, to).await;
+    let decided = said
+        .iter()
+        .any(|s| s.starts_with("2027-07-05 NYSE:IBM close") && s.contains("BUY"));
+    assert!(decided, "{said:#?}");
+    assert!(!said.iter().any(|s| s.contains("is closed")), "{said:#?}");
+}
+
+/// After the close a venue can need some minutes for the bar, and its quote is no longer a regular one.
+#[tokio::test(start_paused = true)]
+async fn a_late_bar_after_the_close_still_opens_a_listed_holiday() {
+    let bars = us_bars_from("NYSE:IBM", "2027-06-21", 13, &[]);
+    let mon = bars
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-05")
+        .unwrap();
+    let mut session = Session1::daily(&bars);
+    session.post_market = true;
+    session.late = Some((bars[mon].open_ts_ns, 20 * MINUTE_NS));
+    // Nothing answers while the market is open.
+    session.down = Some((bars[mon].open_ts_ns - HOUR_NS, bars[mon].close_ts_ns));
+    let db = Db::new("holiday-late-bar");
+    let (from, to) = (after(&bars, mon - 1), bars[mon].close_ts_ns + 2 * HOUR_NS);
+    let said = session.run(&db, three_bars(), from, to).await;
+    let decided = |s: &String| s.starts_with("2027-07-05 NYSE:IBM close");
+    assert!(said.iter().any(decided), "{said:#?}");
+    assert!(!said.iter().any(|s| s.contains("is closed")), "{said:#?}");
+}
+
+/// NSE is closed on 14 and 15 April 2027. The last bar before them is the newest on both days.
+#[test]
+fn the_newest_short_bar_is_found_over_two_holidays() {
+    let id = inst("INFY.NS");
+    let daily = History {
+        hours: Some((at("2027-04-13T03:45:00Z"), at("2027-04-13T10:00:00Z"))),
+        ..History::default()
+    };
+    let session = Session::from_daily(&id, &daily).unwrap();
+    let newest = |frame, now| {
+        let (extra, open) = (ExtraDays::default(), BTreeSet::new());
+        let (_, end) = session.newest_for(&id, frame, at(now), &extra, &open)?;
+        Some(end)
+    };
+    for frame in [TimeFrame::M5, TimeFrame::M15, TimeFrame::H1] {
+        let end = Some(at("2027-04-13T10:00:00Z"));
+        assert_eq!(newest(frame, "2027-04-14T12:00:00Z"), end, "{frame:?}");
+        assert_eq!(newest(frame, "2027-04-15T12:00:00Z"), end, "{frame:?}");
+    }
+}
+
+/// The prices that are there at the start show that the market is open.
+#[tokio::test(start_paused = true)]
+async fn minutes_from_before_the_start_open_a_listed_holiday() {
+    let days = us_bars_from("NYSE:IBM", "2027-06-21", 11, &[]);
+    let open = at("2027-07-05T13:30:00Z");
+    let minutes = walk(
+        "NYSE:IBM",
+        5,
+        (0..90).map(|n| open + n * MINUTE_NS),
+        MINUTE_NS,
+    );
+    let mut session = Session1::daily(&minutes);
+    session.kind = SegmentKind::Bars1m;
+    session.daily = days;
+    session.no_quotes = true;
+    let db = Db::new("holiday-minutes");
+    let (from, to) = (open + 60 * MINUTE_NS, open + 80 * MINUTE_NS);
+    let said = session.run(&db, three_bars(), from, to).await;
+    let decided = said
+        .iter()
+        .filter(|s| s.contains(" NYSE:IBM close "))
+        .count();
+    assert!(decided >= 15, "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_respects_user_added_holiday_and_weekend_session() {
+    use stockwise_bus::holidays::{ExtraDay, HolidayScope, SpecialSession};
+    let mut bars = us_bars_from("NASDAQ:AAPL", "2027-04-05", 14, &["2027-04-14"]);
+    let sat_open = at("2027-04-17T14:00:00Z");
+    let sat_bar = Bar {
+        open_ts_ns: sat_open,
+        close_ts_ns: sat_open + 2 * HOUR_NS - 1,
+        ..bars.last().unwrap().clone()
+    };
+    bars.push(sat_bar);
+    bars.sort_by_key(|b| b.open_ts_ns);
+    let mut session = Session1::daily(&bars);
+    session.holidays = ExtraDays::new(vec![
+        ExtraDay {
+            scope: HolidayScope::Nasdaq,
+            date: NaiveDate::from_ymd_opt(2027, 4, 14).unwrap(),
+            name: "User Holiday".into(),
+            session: None,
+        },
+        ExtraDay {
+            scope: HolidayScope::Nasdaq,
+            date: NaiveDate::from_ymd_opt(2027, 4, 17).unwrap(),
+            name: "User Saturday".into(),
+            session: Some(SpecialSession {
+                name: "User Saturday".into(),
+                open_minute: Some(10 * 60),
+                close_minute: Some(12 * 60),
+            }),
+        },
+    ]);
+    let db = Db::new("user-holidays-run");
+    let from = after(&bars, 4);
+    let to = after(&bars, bars.len() - 1);
+    let said = session.run(&db, three_bars(), from, to).await;
+    assert_eq!(
+        said.iter()
+            .filter(|s| s.contains("is closed on 2027-04-14 (User Holiday)"))
+            .count(),
+        1,
+        "{said:#?}"
+    );
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("2027-04-17 NASDAQ:AAPL close")),
+        "{said:#?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_weekly_bar_ends_on_thursday_when_friday_is_a_known_holiday() {
+    let days = us_bars_from("NYSE:IBM", "2027-03-01", 25, &["2027-03-26"]);
+    let db = Db::new("weekly-good-friday-2027");
+    let mut session = frames::by_week(&days);
+    session.bars = days.clone();
+    session.daily = days.clone();
+    let thu_idx = days
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-03-25")
+        .unwrap();
+    let from = after(&days, thu_idx - 5);
+    let thu_evening = at("2027-03-25T21:00:00Z");
+    let said = session.run(&db, three_bars(), from, thu_evening).await;
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("week to 2027-03-25 NYSE:IBM close")),
+        "{said:#?}"
+    );
+    assert!(
+        !said.iter().any(|s| s.contains("no closing price for")),
+        "{said:#?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_keeps_crypto_open_and_two_markets_separate() {
+    use stockwise_bus::holidays::{ExtraDay, HolidayScope};
+    // Crypto trades every day despite a user-added US holiday.
+    let btc_opens = (0..10).map(|d| at("2027-07-01T00:00:00Z") + d * DAY_NS);
+    let btc = walk("BTC-USD", 5, btc_opens, DAY_NS);
+    let mut btc_session = Session1::daily(&btc);
+    btc_session.holidays = ExtraDays::new(vec![ExtraDay {
+        scope: HolidayScope::Us,
+        date: NaiveDate::from_ymd_opt(2027, 7, 5).unwrap(),
+        name: "US Closure".into(),
+        session: None,
+    }]);
+    let db = Db::new("crypto-untouched");
+    let said = btc_session
+        .run(&db, sma(), after(&btc, 2), after(&btc, 8))
+        .await;
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("2027-07-05 AUTO:BTC-USD close")),
+        "{said:#?}"
+    );
+    assert!(!said.iter().any(|s| s.contains("is closed")), "{said:#?}");
+
+    // NASDAQ:AAPL trades on 2027-07-05 while reference NYSE:IBM is closed; it does not wait.
+    let nq = us_bars_from("NASDAQ:AAPL", "2027-06-21", 15, &[]);
+    let ibm = us_bars_from("NYSE:IBM", "2027-06-21", 15, &["2027-07-05"]);
+    let mon = nq
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-05")
+        .unwrap();
+    let mut session = Session1::daily(&nq);
+    session.references = ibm;
+    let db = Db::new("two-markets");
+    let said = session
+        .run(
+            &db,
+            sma(),
+            after(&nq, mon - 1),
+            nq[mon].close_ts_ns + 5 * MINUTE_NS,
+        )
+        .await;
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("2027-07-05 NASDAQ:AAPL close")),
+        "{said:#?}"
+    );
+    assert!(
+        said.iter()
+            .any(|s| s.contains("NYSE:IBM is closed on 2027-07-05")),
+        "{said:#?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_after_2027_behaves_as_today_and_notes_list_ended_once() {
+    let ibm = us_bars_from("NYSE:IBM", "2028-01-03", 10, &[]);
+    let mut session = Session1::daily(&ibm);
+    session.references = us_bars_from("INFY.NS", "2028-01-03", 10, &[])
+        .into_iter()
+        .map(|b| Bar {
+            open_ts_ns: b.open_ts_ns - 9 * HOUR_NS - 45 * MINUTE_NS,
+            close_ts_ns: b.close_ts_ns - 10 * HOUR_NS,
+            ..b
+        })
+        .collect();
+    let db = Db::new("ended-2028");
+    let said = session
+        .run(&db, sma(), after(&ibm, 3), after(&ibm, 6))
+        .await;
+    assert_eq!(
+        said.iter()
+            .filter(|s| s.contains("NSE holiday list ended after 2027"))
+            .count(),
+        1,
+        "{said:#?}"
+    );
+    assert_eq!(
+        said.iter()
+            .filter(|s| s.contains("NYSE holiday list ended after 2027"))
+            .count(),
+        1,
+        "{said:#?}"
+    );
+}
+
+#[test]
+fn run_uses_exchange_date_under_new_york_and_sydney_tz() {
+    let extra = ExtraDays::default();
+    let empty = BTreeSet::new();
+    let infy = inst("INFY.NS");
+    let ibm = inst("NYSE:IBM");
+    let india = Session::from_daily(
+        &infy,
+        &History {
+            hours: Some((at("2026-01-23T03:45:00Z"), at("2026-01-23T10:00:00Z"))),
+            ..History::default()
+        },
+    )
+    .unwrap();
+    let us = Session::from_daily(
+        &ibm,
+        &History {
+            hours: Some((at("2027-07-02T13:30:00Z"), at("2027-07-02T20:00:00Z"))),
+            ..History::default()
+        },
+    )
+    .unwrap();
+    // 2026-01-25T19:00Z is Mon 2026-01-26 00:30 IST (Republic Day), Sun in NY, Mon in Sydney.
+    assert_eq!(
+        india.on_day_for(
+            &infy,
+            i64::from(
+                NaiveDate::from_ymd_opt(2026, 1, 26)
+                    .unwrap()
+                    .to_epoch_days()
+            ),
+            &extra,
+            &empty
+        ),
+        None
+    );
+    assert!(india.contains_for(&infy, at("2026-02-01T04:00:00Z"), &extra, &empty));
+    assert!(!us.contains_for(&ibm, at("2027-07-05T15:00:00Z"), &extra, &empty));
+    if std::env::var_os("STOCKWISE_RUN_TZ_CHILD").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        for tz in ["America/New_York", "Australia/Sydney"] {
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "cli::run::tests::run_uses_exchange_date_under_new_york_and_sydney_tz",
+                ])
+                .env("TZ", tz)
+                .env("STOCKWISE_RUN_TZ_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "failed under TZ={tz}");
+        }
+    }
+}
+
 #[path = "run_once_tests.rs"]
 mod once_tests;
+
+#[path = "run_rename_open_tests.rs"]
+mod renamed_meanwhile;
 
 #[path = "run_loop_compare_tests.rs"]
 mod compared;

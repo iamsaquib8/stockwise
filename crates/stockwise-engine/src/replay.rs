@@ -1,11 +1,15 @@
 //! Deterministic historical `ReplayBackplane` running the exact [`Strategy`] contract.
 
+use crate::calendar::bars_per_year;
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
-use crate::session::step;
+use crate::loss_limit::{StoppedBuying, Watch};
+use crate::reason::Reason;
+use crate::session::{end_bars, ends_of_time, step, tell_all};
+use crate::short::{ShortSummary, why_no_short};
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 use crate::stats::{deflated_sharpe, probabilistic_sharpe};
 use crate::strategy::Strategy;
@@ -13,10 +17,11 @@ use crate::volume::{FillModel, VolumeEffects};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use stockwise_bus::{BusEvent, ReplayQueue, SimulatedClock};
+use std::collections::{BTreeMap, BTreeSet};
+use stockwise_bus::{BusEvent, Clock, ReplayQueue, SimulatedClock};
 use stockwise_types::{Bar, Currency, Fill, InstrumentId, MarketEvent, Money, RiskLimits};
 
+/// Daily bars of a year. [`bars_per_year`] has the other sizes.
 pub(crate) const TRADING_DAYS_PER_YEAR: f64 = 252.0;
 
 /// Configuration for a deterministic historical replay simulation.
@@ -98,6 +103,29 @@ pub struct ReplayResult {
     /// What the volume of the bars did to the orders.
     #[serde(default)]
     pub volume: VolumeEffects,
+    /// What selling short did. `None` for a strategy that does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<ShortSummary>,
+    /// Why each order that filled was sent, by its `client_order_id`.
+    #[serde(default, skip)]
+    pub reasons: BTreeMap<String, Reason>,
+    /// The price at which orders filled.
+    #[serde(default, skip)]
+    pub fill_timing: FillTiming,
+    /// When `max_drawdown_pct` ended the purchases, if it did. [`crate::LossLimitEffect`] is for readers.
+    #[serde(skip)]
+    pub stopped_buying: Option<StoppedBuying>,
+}
+
+/// Dividends and the cost of borrowed shares in the order they were booked, for [`dividends::closed_results`].
+fn all_payments(
+    dividends: &[DividendPayment],
+    short: Option<&ShortSummary>,
+) -> Vec<DividendPayment> {
+    let borrowed = short.into_iter().flat_map(|short| &short.payments);
+    let mut all: Vec<_> = dividends.iter().chain(borrowed).cloned().collect();
+    all.sort_by_key(|payment| payment.fills_before);
+    all
 }
 
 /// Closed trades, worked out from the fills and dividends.
@@ -232,6 +260,21 @@ pub fn run_replay_on(
     )?
     .with_dividends(cfg.dividends.payable())
     .with_fill_model(fill_model, earlier);
+    if let Some(terms) = cfg.cost_model.short {
+        let mut traded = events.iter().map(MarketEvent::instrument);
+        if let Some(refused) = traded.find_map(why_no_short) {
+            return Err(EngineError::InvalidStrategySpec(refused));
+        }
+        // It takes one share after the other, so the account's value at a close would mix two days.
+        if cfg.fill_timing == FillTiming::SameClose {
+            return Err(EngineError::InvalidStrategySpec(
+                "a strategy with side = \"short\" cannot be tested with fills at the close of the signal \
+                 (`--fill close`); leave that out"
+                    .into(),
+            ));
+        }
+        broker = broker.with_short_terms(terms);
+    }
 
     let clock = SimulatedClock::new(events.iter().map(MarketEvent::ts_ns).min().unwrap_or(0));
     let mut queue = ReplayQueue::new();
@@ -245,10 +288,29 @@ pub fn run_replay_on(
     let mut opens = &opens[..];
     let mut equity_curve: Vec<(i64, Decimal)> = Vec::with_capacity(events.len());
     let mut seq = 0;
+    let (mut reasons, mut most_reasons) = (BTreeMap::new(), MOST_REASONS);
+    let mut watch = strategy
+        .loss_limit()
+        .map(|limit| Watch::new(limit, cfg.initial_cash.amount, clock.now_ns()));
+    let mut stopped_buying = None;
+    let mut in_order: Vec<&MarketEvent> = events.iter().collect();
+    in_order.sort_by_key(|event| event.ts_ns());
+    let mut ends = ends_of_time(in_order).into_iter();
     while let Some(env) = queue.pop_next(&clock) {
+        let last = ends.next() == Some(true);
         let BusEvent::Market(event) = env.payload else {
             continue;
         };
+        // Every price of the last period is in. An order decided on it has not filled yet.
+        if let Some(&(at_ns, value)) = equity_curve.last()
+            && !same_period(&event, at_ns)
+            && let Some(watching) = &mut watch
+            && let Some(stopped) = watching.see(value, at_ns)
+        {
+            let ended = broker.stop_buying(watching.limit);
+            tell_all(strategy, &broker, &clock, &mut seq, (at_ns, &ended));
+            (stopped_buying, watch) = (Some(stopped), None);
+        }
         while let Some(&(now, _)) = opens.first()
             && now < env.ts_ns
         {
@@ -257,14 +319,34 @@ pub fn run_replay_on(
             opens = later;
         }
         step(strategy, &mut broker, &event, &clock, &mut seq)?;
+        if last {
+            end_bars(strategy, &mut broker, env.ts_ns, &clock, &mut seq)?;
+        }
+        reasons.extend(strategy.reasons());
+        // A strategy can ask again on every bar for what is refused, so only what filled or waits is kept.
+        if reasons.len() > most_reasons {
+            keep_reasons(&mut reasons, &broker);
+            most_reasons = MOST_REASONS.max(2 * reasons.len());
+        }
         let equity = broker.ledger.equity(currency, &broker.last_prices)?;
         push_value(&mut equity_curve, &event, equity);
+    }
+
+    keep_reasons(&mut reasons, &broker);
+    // The last period counts too.
+    if let (Some(watching), Some(&(at_ns, value))) = (&mut watch, equity_curve.last())
+        && let Some(stopped) = watching.see(value, at_ns)
+    {
+        let ended = broker.stop_buying(watching.limit);
+        tell_all(strategy, &broker, &clock, &mut seq, (at_ns, &ended));
+        stopped_buying = Some(stopped);
     }
 
     let open_orders = broker.open_orders();
     let reject_reasons = broker.rejections().clone();
     let volume = broker.volume_effects();
     let dividend_payments = broker.dividend_payments().to_vec();
+    let short = broker.short_summary()?;
     let total_dividends = dividends::total(&dividend_payments)?;
     let fills = broker.ledger.fills;
     let TradeStats {
@@ -273,7 +355,11 @@ pub fn run_replay_on(
         gross_profit,
         gross_loss,
         total_fees,
-    } = trade_stats(&fills, &dividend_payments, currency)?;
+    } = trade_stats(
+        &fills,
+        &all_payments(&dividend_payments, short.as_ref()),
+        currency,
+    )?;
 
     let final_equity = equity_curve
         .last()
@@ -291,8 +377,8 @@ pub fn run_replay_on(
     };
 
     let max_drawdown_pct = compute_max_drawdown(cfg.initial_cash.amount, &equity_curve);
-    let (sharpe, sortino, psr, dsr) =
-        compute_return_ratios(&period_returns(cfg.initial_cash.amount, &equity_curve));
+    let returns = period_returns(cfg.initial_cash.amount, &equity_curve);
+    let (sharpe, sortino, psr, dsr) = compute_return_ratios(&returns, bars_per_year(events).sqrt());
 
     let win_rate = (trades > 0).then(|| (winning_trades as f64 / trades as f64).clamp(0.0, 1.0));
     let profit_factor = if gross_loss > Decimal::ZERO {
@@ -327,7 +413,28 @@ pub fn run_replay_on(
         total_dividends,
         fill_model,
         volume,
+        short,
+        reasons,
+        fill_timing: cfg.fill_timing,
+        stopped_buying,
     })
+}
+
+/// So many reasons are kept before those of refused orders are forgotten.
+const MOST_REASONS: usize = 10_000;
+
+/// Forget the reasons of orders that neither filled nor wait.
+fn keep_reasons(reasons: &mut BTreeMap<String, Reason>, broker: &SimBroker) {
+    let waiting = broker.open_orders();
+    let filled = broker
+        .ledger
+        .fills
+        .iter()
+        .map(|f| f.client_order_id.as_str());
+    let known: BTreeSet<&str> = filled
+        .chain(waiting.iter().map(|o| o.client_order_id.as_str()))
+        .collect();
+    reasons.retain(|id, _| known.contains(id.as_str()));
 }
 
 /// One return per point of the equity curve, starting from `initial_cash`.
@@ -347,6 +454,12 @@ pub(crate) fn period_returns(initial_cash: Decimal, equity_curve: &[(i64, Decima
 }
 
 impl ReplayResult {
+    /// Dividends and the cost of borrowed shares in the order they were booked.
+    #[must_use]
+    pub fn payments(&self) -> Vec<DividendPayment> {
+        all_payments(&self.dividend_payments, self.short.as_ref())
+    }
+
     /// Portfolio return at each timestamp (not each event), starting from the initial cash.
     #[must_use]
     pub fn period_returns(&self) -> Vec<f64> {
@@ -416,7 +529,11 @@ pub(crate) fn return_moments(returns: &[f64]) -> Option<ReturnMoments> {
     })
 }
 
-fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+/// Sharpe and Sortino ratio, times `yearly`, then PSR and DSR.
+fn compute_return_ratios(
+    returns: &[f64],
+    yearly: f64,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
     let Some(ReturnMoments {
         mean,
         sharpe: per_period_sr,
@@ -428,7 +545,7 @@ fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f
     };
     let n = returns.len();
     let nf = n as f64;
-    let sharpe = Some(per_period_sr * TRADING_DAYS_PER_YEAR.sqrt());
+    let sharpe = Some(per_period_sr * yearly);
 
     let downside_var = returns
         .iter()
@@ -439,7 +556,7 @@ fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f
         .sum::<f64>()
         / nf;
     let sortino = (downside_var.is_finite() && downside_var > 0.0)
-        .then(|| (mean / downside_var.sqrt()) * TRADING_DAYS_PER_YEAR.sqrt());
+        .then(|| (mean / downside_var.sqrt()) * yearly);
 
     let psr = probabilistic_sharpe(per_period_sr, 0.0, n, skew, kurt);
     let dsr = deflated_sharpe(per_period_sr, 0.0, 1, n, skew, kurt);

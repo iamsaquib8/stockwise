@@ -11,12 +11,13 @@ use super::broker::{self, Held};
 use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
 use super::statusbar::{self, Row};
-use super::{OutputFormat, holdings, last_test, load_config, paper};
+use super::{OutputFormat, account, holdings, last_test, load_config, paper};
 use anyhow::Result;
 use facts::{Sources, View, view, wanted};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use stockwise_engine::insights::{Insight, Kind};
 use stockwise_types::InstrumentId;
 use tokio::sync::Mutex;
 
@@ -30,6 +31,8 @@ type Fetched = Pin<Box<dyn Future<Output = Result<Vec<Row>>> + Send>>;
 type Fetch = Arc<dyn Fn(WorkspaceConfig, Vec<InstrumentId>, i64) -> Fetched + Send + Sync>;
 type Reading = Pin<Box<dyn Future<Output = Option<Held>> + Send>>;
 type Read = Arc<dyn Fn(WorkspaceConfig, i64) -> Reading + Send + Sync>;
+/// Asks whether imported shares were split, for the settings at this path.
+type Look = Arc<dyn Fn(Option<PathBuf>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
 
 /// Everything behind the page. It holds the last settings that could be read.
@@ -38,6 +41,7 @@ struct App {
     fetch: Fetch,
     /// Reads what the broker holds, if the settings say so.
     read: Read,
+    look: Look,
     saved: Saved,
     /// Where `backtest` keeps its latest result.
     last_test: PathBuf,
@@ -52,6 +56,8 @@ struct App {
 struct Last {
     cfg: WorkspaceConfig,
     config_error: Option<String>,
+    /// What there is to say about splits of the holdings.
+    splits: Vec<String>,
     ids: Vec<InstrumentId>,
     rows: Vec<Row>,
     asked_at: Option<i64>,
@@ -72,6 +78,14 @@ impl App {
                     Ok(statusbar::load_quietly(router, &ids, &path, now).await?.0)
                 })
             }),
+            look: Arc::new(|config| {
+                Box::pin(async move {
+                    // Reading the answers again says what is wrong.
+                    if let Ok(cfg) = load_config(config.as_deref()) {
+                        let _ = holdings::imported(&cfg, true).await;
+                    }
+                })
+            }),
             saved: Arc::new(|ids| statusbar::saved(&statusbar::cache_path(ids))),
             last_test: last_test::path(),
             paper: paper::db_path(),
@@ -79,6 +93,7 @@ impl App {
             last: Mutex::new(Last {
                 cfg,
                 config_error: None,
+                splits: Vec::new(),
                 ids: Vec::new(),
                 rows: Vec::new(),
                 asked_at: None,
@@ -94,7 +109,8 @@ impl App {
     async fn at_once(self: Arc<Self>) -> View {
         let view = {
             let mut last = self.last.lock().await;
-            self.reload(&mut last);
+            let looked = last.asked_at.is_some();
+            self.reload(&mut last, looked);
             self.view(&last, last.asked_at.is_none())
         };
         tokio::spawn(async move { self.refresh().await });
@@ -110,10 +126,11 @@ impl App {
 
     async fn refresh(&self) {
         let _asking = self.asking.lock().await;
+        (self.look)(self.config.clone()).await;
         let now = (self.now)();
         let (ids, cfg, read) = {
             let mut last = self.last.lock().await;
-            self.reload(&mut last);
+            self.reload(&mut last, true);
             let fresh = |t| (0..FRESH_SECS).contains(&(now - t));
             if last.asked_at.is_some_and(fresh) {
                 return;
@@ -147,10 +164,16 @@ impl App {
     }
 
     /// Read the settings again. Holdings start from the newest price known for them.
-    fn reload(&self, last: &mut Last) {
-        match load_config(self.config.as_deref()).and_then(|cfg| holdings::with_imported(&cfg)) {
-            Ok(cfg) => {
-                last.cfg = cfg;
+    /// `looked` says whether somebody has asked for splits yet: before that, what is not known says nothing.
+    fn reload(&self, last: &mut Last, looked: bool) {
+        match load_config(self.config.as_deref()).and_then(|cfg| holdings::imported_so_far(&cfg)) {
+            Ok(shown) => {
+                last.splits = if looked {
+                    shown.changes(None)
+                } else {
+                    shown.splits
+                };
+                last.cfg = shown.cfg;
                 last.config_error = None;
             }
             Err(err) => last.config_error = Some(format!("{err:#}")),
@@ -176,7 +199,7 @@ impl App {
     }
 
     fn view(&self, last: &Last, loading: bool) -> View {
-        view(&Sources {
+        let mut view = view(&Sources {
             cfg: &last.cfg,
             config_error: last.config_error.clone(),
             rows: &last.rows,
@@ -185,7 +208,23 @@ impl App {
             paper: limits::account(&self.paper, &last.cfg, &last.rows, (self.now)()),
             loading,
             now: (self.now)(),
-        })
+        });
+        view.account = account::label();
+        if let Some(own) = &view.account {
+            let all = account::all().unwrap_or_default();
+            let ids = all.iter().map(|a| a.id().to_string());
+            view.other_accounts = ids.filter(|id| id != own).collect();
+        }
+        view.attention
+            .extend(last.splits.iter().map(|said| Insight {
+                id: format!("split:{}", said.split(':').next().unwrap_or_default()),
+                kind: Kind::Look,
+                fact: "The number of some shares changed, or can have changed.".into(),
+                compare: String::new(),
+                age: String::new(),
+                detail: said.clone(),
+            }));
+        view
     }
 }
 
@@ -212,7 +251,7 @@ pub(super) async fn run(
     let url = format!("http://127.0.0.1:{port}/k/{key}/");
     println!("Dashboard: {url}");
     println!("It only reads, and only this computer can open it. Press Ctrl+C to stop.");
-    let door = paper::db_path().with_file_name(format!("dashboard-open-{port}.html"));
+    let door = account::shared(&format!("dashboard-open-{port}.html"));
     if open {
         match server::open_browser(&door, &url) {
             Ok(()) if cfg!(target_os = "linux") => {

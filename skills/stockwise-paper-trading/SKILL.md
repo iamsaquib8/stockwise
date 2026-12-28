@@ -19,6 +19,11 @@ ledger. Preview before placing. `get_paper_positions` changes the ledger: it
 first fills or ends waiting orders. In `get_paper_fills`, `ledger_exists: false`
 means that there is no paper account yet.
 
+If `place_paper_order` is missing or refused with `--read-only`, the user connected you
+for reading only, often because a strategy trades in this account. Then
+`get_paper_positions` only reads, and `as_of` says how old it is: say so. Do not place
+or cancel orders with the CLI instead.
+
 Resources, which only read:
 
 - `stockwise://risk/state`: the risk limits and kill switch the server enforces
@@ -66,11 +71,14 @@ stockwise order status
   and only the rest goes on waiting.
 - `intraday` (`--intraday`) uses intraday charges, for NSE and BSE orders that
   fill at once.
-- Each currency has its own paper cash, created on first use. Pence are pounds: a
+- Each currency has its own paper cash, created on first use: 100,000, or the
+  amount under `[paper] cash` in the user's settings. Pence are pounds: a
   London share at 126.7 pence costs 1.267 GBP, and its limit price is in GBP.
 - When the price feed names another currency for a share than it was booked in,
   orders in it are refused. Only the user may accept the change, with
   `stockwise order currency`.
+- A share with a new symbol has no price under the old one. Only the user can move a
+  holding to the new symbol, with `stockwise order rename`.
 
 ## Risk Limits and Kill Switch
 

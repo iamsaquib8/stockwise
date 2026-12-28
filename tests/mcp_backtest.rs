@@ -33,19 +33,24 @@ impl Home {
         let home = std::env::temp_dir().join(format!("stockwise-mcp-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        let data = if cfg!(target_os = "macos") {
-            "Library/Application Support"
-        } else {
-            ".local/share"
-        };
-        let vault = Vault::open(&home.join(data).join("stockwise/vault")).unwrap();
+        let home = Self(home);
+        let vault = Vault::open(&home.vault()).unwrap();
         for (n, symbol) in ["AAPL", "MSFT", "JNJ", "JPM", "INFY.NS", "^GSPC", "^SP500TR"]
             .into_iter()
             .enumerate()
         {
             save_history(&vault, symbol, i64::try_from(n).unwrap());
         }
-        Self(home)
+        home
+    }
+
+    fn vault(&self) -> PathBuf {
+        let data = if cfg!(target_os = "macos") {
+            "Library/Application Support"
+        } else {
+            ".local/share"
+        };
+        self.0.join(data).join("stockwise/vault")
     }
 
     /// A strategy file of `rules`.
@@ -70,10 +75,20 @@ impl Home {
     }
 
     fn cli(&self, strategy: &str, symbols: &str, options: &[&str]) -> Result<Value, String> {
+        self.cli_between((FROM, TO), strategy, symbols, options)
+    }
+
+    fn cli_between(
+        &self,
+        (from, to): (&str, &str),
+        strategy: &str,
+        symbols: &str,
+        options: &[&str],
+    ) -> Result<Value, String> {
         let out = self
             .command()
             .args(["--json", "backtest", strategy, "--symbols", symbols])
-            .args(["--from", FROM, "--to", TO])
+            .args(["--from", from, "--to", to])
             .args(options)
             .output()
             .unwrap();
@@ -120,6 +135,39 @@ fn save_history(vault: &Vault, symbol: &str, n: i64) {
     vault
         .replace_dividends(&id, kind, all, &dividends, all)
         .unwrap();
+}
+
+/// The minutes of the weekdays of eight weeks from 3 June 2024 on.
+fn save_minutes(home: &Home, symbol: &str, n: i64) {
+    const MINUTE_NS: i64 = DAY_NS / 1_440;
+    const MONDAY: i64 = 19_877;
+    let vault = Vault::open(&home.vault()).unwrap();
+    let id: InstrumentId = symbol.parse().unwrap();
+    let price = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+    let bars: Vec<Bar> = (0..40 * 390)
+        .map(|minute| {
+            let day = MONDAY + minute / 390 / 5 * 7 + minute / 390 % 5;
+            // New York opens at 13:30 UTC in summer.
+            let open_ts_ns = day * DAY_NS + (13 * 60 + 30 + minute % 390) * MINUTE_NS;
+            let length = 1_100 + 90 * n;
+            let close = 500 + (minute % length - length / 2).abs() / 10 + minute % 3;
+            Bar {
+                instrument: id.clone(),
+                open_ts_ns,
+                close_ts_ns: open_ts_ns + MINUTE_NS - 1,
+                open: price(close - 1),
+                high: price(close + 2),
+                low: price(close - 2),
+                close: price(close),
+                volume: Decimal::from(2_000 + minute % 7),
+            }
+        })
+        .collect();
+    let kind = SegmentKind::Bars1m;
+    let all = ((MONDAY - 200) * DAY_NS, (MONDAY + 60) * DAY_NS);
+    vault.write_bars(&id, kind, &bars).unwrap();
+    vault.add_coverage(&id, kind, all.0, all.1).unwrap();
+    vault.replace_dividends(&id, kind, all, &[], all).unwrap();
 }
 
 /// `stockwise mcp`, as an AI app starts it.
@@ -194,6 +242,62 @@ fn example(name: &str) -> String {
     file.join(name).to_str().unwrap().into()
 }
 
+/// A signal shows what a rule says. It is no try that a later test has to count.
+#[test]
+fn a_look_at_signals_adds_nothing_to_the_list_of_tests() {
+    let home = Home::new("signals-list");
+    let list = home.vault().with_file_name("tested.jsonl");
+    let mut server = Server::start(&home);
+    let mut call = |name: &str, arguments: Value| {
+        let answer = server.ask(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        assert_ne!(answer["result"]["isError"], true, "{answer}");
+        answer["result"]["structuredContent"].clone()
+    };
+    let checked = call(
+        "check_signals",
+        json!({ "strategy": "sma-cross", "symbols": "AAPL,MSFT" }),
+    );
+    assert_eq!(checked["shares"].as_array().unwrap().len(), 2, "{checked}");
+    call("get_saved_signals", json!({ "score": true }));
+    assert!(!list.exists());
+    let test = json!({ "strategy": "sma-cross", "symbol": "AAPL", "from": FROM, "to": TO });
+    call("run_backtest", test);
+    assert_eq!(std::fs::read_to_string(&list).unwrap().lines().count(), 1);
+}
+
+/// A rule that sells short, as a file for the command and as a text for the AI app.
+#[test]
+fn a_short_rule_from_the_chat_gives_the_numbers_of_the_command() {
+    let home = Home::new("short-text");
+    let mut server = Server::start(&home);
+    let text = "name = 'down'\nkind = 'rules'\nsize = '20%'\nside = 'short'\nborrow_rate = '6%'\n\
+                entry = ['close < sma(20)']\nexit = ['close > sma(20)']\ntrailing_stop_pct = '9'\n";
+    let path = home.0.join("down.toml");
+    std::fs::write(&path, text).unwrap();
+    let path = path.to_str().unwrap();
+    for (symbols, options, more) in [
+        ("AAPL,MSFT", &[][..], json!({ "symbols": "AAPL,MSFT" })),
+        (
+            "JPM,JNJ",
+            &["--resolution", "1w"][..],
+            json!({ "symbols": "JPM,JNJ", "resolution": "1w" }),
+        ),
+    ] {
+        let cli = home.cli(path, symbols, options).unwrap();
+        let tool = server.backtest(text, more).unwrap();
+        assert!(cli["result"]["short"].is_object(), "{cli}");
+        assert!(tool["fill_count"].as_u64().unwrap() > 4, "{tool}");
+        assert_same(&cli, &tool);
+    }
+    let cli = home.cli(path, "INFY.NS", &[]).unwrap_err();
+    let tool = server.backtest(text, json!({ "symbol": "INFY.NS" }));
+    let why = tool.unwrap_err();
+    assert!(cli.contains("INFY") && why.contains("INFY"), "{cli} {why}");
+}
+
 /// `report` without `key` in its walk-forward windows, all of which have it.
 fn without(report: &Value, key: &str) -> Value {
     let mut report = report.clone();
@@ -218,8 +322,8 @@ fn assert_same(cli: &Value, tool: &Value) {
     let mut want: Map<String, Value> = cli.as_object().unwrap().clone();
     let result = want.remove("result").unwrap();
     want.extend(result.as_object().unwrap().clone());
-    // The tool leaves these out: one is too long for an AI app, the other is `refused` in short.
-    for left_out in ["equity_curve", "reject_reasons"] {
+    // The tool leaves these out: two are too long for an AI app, and the last is `refused` in short.
+    for left_out in ["equity_curve", "breakdown", "reject_reasons"] {
         assert!(want.remove(left_out).is_some(), "{left_out}");
     }
     // The tool does not name the source of its prices and the last bar yet (issue 338).
@@ -277,6 +381,8 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
         "off",
         "--max-volume",
         "2%",
+        "--price-limits",
+        "off",
     ];
     // One share under two names is one share.
     let cli = home
@@ -289,11 +395,13 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
         "monte_carlo": 50,
         "dividends": "off",
         "max_volume": "2%",
+        "price_limits": "off",
     });
     let tool = server.backtest(&sma, options).unwrap();
     assert!(tool["cpcv"]["pbo"].is_object(), "{}", tool["cpcv"]);
     assert!(tool["walkforward"]["folds"].is_array());
     assert_same(&cli, &tool);
+    assert_eq!(tool["fill_model"]["price_limits"], false, "{tool}");
 
     for (strategy, symbols, why) in [
         (&sma, "AAPL,INFY.NS", "cannot mix instruments"),
@@ -552,4 +660,257 @@ fn a_gap_in_the_saved_prices_is_named_as_by_the_command() {
         assert!(said.contains(words), "{said}");
         assert!(notes.contains(words), "{notes}");
     }
+}
+
+/// On weeks and on hours too, with the nights that borrowing costs in each.
+#[test]
+fn a_short_strategy_on_other_bar_sizes_gives_the_numbers_of_the_command() {
+    let home = Home::new("short-sizes");
+    for (symbol, n) in ["AAPL", "MSFT", "^GSPC", "^SP500TR"].iter().zip(0..) {
+        save_minutes(&home, symbol, n);
+    }
+    let mut server = Server::start(&home);
+    let file = home.file(
+        "short.toml",
+        "entry = ['sma(3) crosses below sma(8)']\nexit = ['sma(3) crosses above sma(8)']\n\
+         side = 'short'\nborrow_rate = '40%'",
+    );
+    for (size, dates) in [
+        ("1w", ("2024-03-01", TO)),
+        ("1h", ("2024-06-17", "2024-07-12")),
+    ] {
+        let options = ["--resolution", size, "--walkforward"];
+        let cli = home
+            .cli_between(dates, &file, "AAPL,MSFT", &options)
+            .unwrap();
+        let options = json!({
+            "symbols": "AAPL,MSFT", "resolution": size, "walkforward": true,
+            "from": dates.0, "to": dates.1,
+        });
+        let tool = server.backtest(&file, options).unwrap();
+        assert_same(&cli, &tool);
+        assert_eq!(tool["fills"][0]["side"], "Sell", "{size} {tool}");
+        let cost = tool["short"]["borrow_cost"].as_str().unwrap();
+        let cost: rust_decimal::Decimal = cost.parse().unwrap();
+        assert!(cost > rust_decimal::Decimal::ZERO, "{size}");
+    }
+}
+
+#[test]
+fn a_strategy_that_sells_short_gives_the_numbers_of_the_command() {
+    let home = Home::new("short");
+    let mut server = Server::start(&home);
+    let short = |name: &str, more: &str| {
+        let rules = "entry = ['rsi(14) > 55']\nexit = ['rsi(14) < 45']\nside = 'short'";
+        home.file(name, &format!("{rules}\n{more}"))
+    };
+    let file = short("short.toml", "borrow_rate = '4%'\ntrailing_stop_pct = '8'");
+    let cli = home
+        .cli(&file, "MSFT,AAPL", &["--walkforward", "--cpcv"])
+        .unwrap();
+    let options = json!({ "symbols": "MSFT,AAPL", "walkforward": true, "cpcv": true });
+    let tool = server.backtest(&file, options).unwrap();
+    assert_same(&cli, &tool);
+    assert_eq!(tool["fills"][0]["side"], "Sell", "{tool}");
+    let cost: rust_decimal::Decimal = tool["short"]["borrow_cost"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(cost > rust_decimal::Decimal::ZERO);
+    assert!(tool["warnings"].to_string().contains("sells short"));
+    // One that buys has nothing of it.
+    let sma = server
+        .backtest(&example("sma.toml"), json!({ "symbol": "AAPL" }))
+        .unwrap();
+    assert!(sma["short"].is_null());
+
+    let unpriced = short("unpriced.toml", "");
+    for (file, symbol, why) in [
+        (&file, "INFY.NS", "same day"),
+        (&unpriced, "AAPL", "needs borrow_rate"),
+    ] {
+        let cli = home.cli(file, symbol, &[]).unwrap_err();
+        assert!(cli.contains(why), "{cli}");
+        let tool = server
+            .backtest(file, json!({ "symbol": symbol }))
+            .unwrap_err();
+        assert!(tool.contains(why), "{tool}");
+    }
+}
+
+#[test]
+fn bars_of_other_sizes_give_the_numbers_of_the_command() {
+    let home = Home::new("sizes");
+    for (n, symbol) in ["AAPL", "MSFT", "^GSPC", "^SP500TR"]
+        .into_iter()
+        .enumerate()
+    {
+        save_minutes(&home, symbol, i64::try_from(n).unwrap());
+    }
+    let mut server = Server::start(&home);
+    let sma = example("sma.toml");
+    let quick = home.file(
+        "quick.toml",
+        "entry = ['sma(3) crosses above sma(8)']\nexit = ['sma(3) crosses below sma(8)']",
+    );
+    let filter = home.file(
+        "filter.toml",
+        "entry = ['close > sma(5)', 'close of MSFT > sma(5) of MSFT']\nexit = ['close < sma(5)']",
+    );
+    let weeks = ("2024-03-01", TO);
+    let hours = ("2024-06-17", "2024-07-12");
+    for (size, dates, symbols, count) in [
+        // 65 weeks are whole between these days.
+        ("1w", weeks, "AAPL,MSFT", 2 * 65),
+        // Four weeks of five sessions of seven hours each.
+        ("1h", hours, "AAPL", 140),
+        ("30m", hours, "AAPL", 260),
+        ("5m", hours, "AAPL,MSFT", 2 * 1_560),
+    ] {
+        for strategy in [&quick, &filter] {
+            let options = ["--resolution", size, "--walkforward"];
+            let cli = home
+                .cli_between(dates, strategy, symbols, &options)
+                .unwrap();
+            let options = json!({
+                "symbols": symbols, "resolution": size, "walkforward": true,
+                "from": dates.0, "to": dates.1,
+            });
+            let tool = server.backtest(strategy, options).unwrap();
+            assert_eq!(tool["bar_count"], count, "{size}");
+            assert_eq!(tool["resolution"], size);
+            assert!(tool["fill_count"].as_u64().unwrap() > 1, "{size} {tool}");
+            assert!(tool["index"].is_object(), "{size} {}", tool["index_note"]);
+            assert_same(&cli, &tool);
+        }
+    }
+    // Both refuse what there are no minutes for, and a size that nobody has.
+    for (size, from, why) in [
+        ("1h", "2024-05-01", "the test was to begin on 2024-05-01"),
+        ("1h", "2024-06-04", "hourly bars of"),
+        ("4h", "2024-06-17", "4h"),
+    ] {
+        let dates = (from, hours.1);
+        let options = ["--resolution", size];
+        let cli = home.cli_between(dates, &sma, "AAPL", &options).unwrap_err();
+        assert!(cli.contains(why), "{cli}");
+        let options = json!({ "symbols": "AAPL", "resolution": size, "from": from, "to": hours.1 });
+        let tool = server.backtest(&sma, options).unwrap_err();
+        assert!(tool.contains(why), "{tool}");
+    }
+}
+
+#[test]
+fn a_loss_limit_of_the_settings_or_of_the_file_does_the_same_in_both() {
+    let home = Home::new("loss");
+    let rules = "entry = ['close > 1']\nexit = ['close < 1']\nexit_after_bars = 20\nmax_drawdown_pct = '0.5'\n";
+    let own = home.file("own.toml", &rules.replace("order_qty", ""));
+    std::fs::write(
+        home.0.join("stockwise.toml"),
+        "[risk]\nmax_drawdown_pct = \"0.05\"\n",
+    )
+    .unwrap();
+    let mut server = Server::start(&home);
+    for (strategy, pct) in [("sma-cross", "0.05"), (own.as_str(), "0.05")] {
+        let cli = home.cli(strategy, "AAPL", &["--size", "20%"]).unwrap();
+        let tool = json!({ "symbol": "AAPL", "size": "20%" });
+        let tool = server.backtest(strategy, tool).unwrap();
+        assert_same(&cli, &tool);
+        let limit = &cli["loss_limit"];
+        assert_eq!(limit["max_drawdown_pct"], pct, "{limit}");
+        assert!(
+            limit["reached_on"].is_string() && limit["best_day"].is_string(),
+            "{limit}"
+        );
+        // Beside it is the result without the limit, which is that of the test without the setting.
+        std::fs::rename(home.0.join("stockwise.toml"), home.0.join("off")).unwrap();
+        if strategy == "sma-cross" {
+            let free = home.cli(strategy, "AAPL", &["--size", "20%"]).unwrap();
+            assert!(free.get("loss_limit").is_none());
+            let without = &limit["without_limit"];
+            assert_eq!(
+                without["total_return_pct"],
+                free["result"]["total_return_pct"]
+            );
+            assert_ne!(free["result"]["fills"], cli["result"]["fills"]);
+        }
+        std::fs::rename(home.0.join("off"), home.0.join("stockwise.toml")).unwrap();
+    }
+    let days = ["--from", FROM, "--to", TO, "--size", "20%"];
+    let args = [&["backtest", "sma-cross", "--symbols", "AAPL"], &days[..]].concat();
+    let text = home.command().args(args).output().unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("Loss limit : reached on "), "{text}");
+    assert!(flat.contains("Without the limit the return is "), "{text}");
+    assert!(
+        flat.contains("do not pick the number that fits best"),
+        "{text}"
+    );
+}
+
+#[test]
+fn tests_of_an_ai_app_and_of_the_command_count_together() {
+    let home = Home::new("log");
+    let mut server = Server::start(&home);
+    let options = json!({ "symbol": "AAPL", "qty": "3", "max_volume": "5%" });
+    let tool = server.backtest("breakout", options).unwrap();
+    assert_eq!(tool["tested_before"]["settings"], 0);
+    let cli = home.cli("sma-cross", "AAPL", &[]).unwrap();
+    assert_eq!(cli["tested_before"]["settings"], 1);
+    let both = json!({ "symbol": "AAPL", "compare_with": "rsi-reversion" });
+    let both = server.backtest("breakout", both).unwrap();
+    // `breakout` with another size is another try.
+    assert_eq!(both["tested_before"]["settings"], 2);
+    assert_eq!(both["tested_before"]["tries"], 4);
+
+    let list = home.command().args(["--json", "tested"]).output().unwrap();
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let tests = list["tests"].as_array().unwrap();
+    let by: Vec<&str> = tests.iter().map(|t| t["by"].as_str().unwrap()).collect();
+    assert_eq!(by, ["mcp", "mcp", "cli", "mcp"]);
+    // The command gives what the AI app got.
+    let command = tests[3]["command"].as_str().unwrap();
+    assert!(command.contains("--max-volume 5% --size 3"), "{command}");
+    let words = command.split(' ').skip(1);
+    let again = home.command().arg("--json").args(words).output().unwrap();
+    let again: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again["result"]["fills"], tool["fills"]);
+    assert_eq!(again["result"]["final_equity"], tool["final_equity"]);
+}
+
+/// A rule from the chat has no file, so no command can repeat it. As a file with the same settings it is no other try.
+#[test]
+fn a_rule_from_the_chat_is_in_the_list_without_a_command() {
+    let home = Home::new("log-chat");
+    let mut server = Server::start(&home);
+    let text = "name = 'my rule'\nkind = 'rules'\nsize = '20%'\nentry = ['close > sma(20)']\n\
+                exit = ['close < sma(20)']\n";
+    let tool = server.backtest(text, json!({ "symbol": "AAPL" })).unwrap();
+    assert_eq!(tool["tested_before"]["settings"], 0);
+    let path = home.0.join("mine.toml");
+    std::fs::write(&path, text).unwrap();
+    let cli = home.cli(path.to_str().unwrap(), "AAPL", &[]).unwrap();
+    assert_eq!(cli["tested_before"]["settings"], 0);
+
+    let list = home.command().args(["--json", "tested"]).output().unwrap();
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list["different_settings"], 1, "{list:#}");
+    let [file, chat] = [0, 1].map(|n| &list["tests"][n]);
+    assert!(
+        chat["command"].is_null() && file["command"].is_string(),
+        "{list:#}"
+    );
+    assert!(
+        chat["settings"].as_str().unwrap().contains("sma(20)"),
+        "{chat:#}"
+    );
+    let shown = home.command().arg("tested").output().unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    let words = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("no command, because the rule was only in a chat"),
+        "{shown}"
+    );
 }

@@ -5,15 +5,15 @@ use crate::ToolError;
 use crate::server::McpContext;
 use crate::tool_error::{plain, saying, whole};
 use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use stockwise_bus::{Clock, WallClock};
+use stockwise_engine::fill::{order_type_of, stop_mistake};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane};
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
+    Currency, ExecutionEvent, InstrumentId, OrderIntent, OrderType, Position, Price, Qty,
     RiskLimits, Side, TimeInForce, private_fs,
 };
 use stockwise_venues::history::{
@@ -23,9 +23,6 @@ use stockwise_venues::risk::ForWaiting;
 use stockwise_venues::{ensure_bookable, ensure_supported, waiting, with_currency};
 
 const OFFLINE: &str = "live quotes are not enabled (offline mode)";
-
-/// Starting paper cash of each currency, the same as the `stockwise order` command's.
-const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
 
 /// Download messages, returned to the caller in the tool result.
 #[derive(Default)]
@@ -67,6 +64,8 @@ impl Reporter for Notes {
             )),
             Note::NoLead { id, from_ns, error } => self.push(no_lead_text(id, from_ns, error)),
             Note::Unofficial { bar } => self.push(unofficial_text(bar)),
+            // The server asks no second source.
+            Note::Instead { .. } | Note::NotInstead { .. } | Note::Waiting { .. } => {}
             Note::Odd { id, odd } => odd_texts(id, odd).into_iter().for_each(|t| self.push(t)),
         }
     }
@@ -89,8 +88,9 @@ pub(crate) fn take_format_change(ctx: &McpContext) -> Option<String> {
 
 /// Open the paper account. See [`take_format_change`].
 pub(crate) fn open(ctx: &McpContext) -> Result<PaperBackplane, ToolError> {
-    let paper =
+    let mut paper =
         PaperBackplane::open(&ctx.paper_db_path).map_err(saying("failed to open paper ledger"))?;
+    paper.set_starting_cash(ctx.starting_cash.clone());
     if let Some(what) = paper.format_change() {
         let mut changes = FORMAT_CHANGES
             .lock()
@@ -191,16 +191,17 @@ pub struct Order {
     pub qty: Qty,
     /// Worst price to accept; `None` trades at the market.
     pub limit: Option<Price>,
+    /// Wait until the price is there. The AI tools do not offer it.
+    pub stop: Option<Price>,
     /// Charges and slippage. What the size of a market order costs is looked up when it is sent.
     pub cost_model: CostModel,
 }
 
 impl Order {
-    pub(crate) fn order_type(&self) -> OrderType {
-        match self.limit {
-            Some(price) => OrderType::Limit { price },
-            None => OrderType::Market,
-        }
+    /// Its type, from the prices.
+    #[must_use]
+    pub const fn order_type(&self) -> OrderType {
+        order_type_of(self.limit, self.stop)
     }
 }
 
@@ -284,7 +285,10 @@ async fn send(
         })
     })?;
     let reference_price = tick.last;
-    let mut cost_model = order.cost_model.clone();
+    if let Some(why) = stop_mistake(order.order_type(), order.side, reference_price) {
+        return Err(ToolError::rejected(why));
+    }
+    let mut cost_model = order.cost_model.at(now_ns);
     if let (None, Some(router)) = (order.limit, &ctx.router) {
         match waiting::order_size(router, id, now_ns).await {
             Ok(size) => cost_model.size = Some(size),
@@ -320,8 +324,10 @@ async fn send(
     let changed = paper.currency_conflict(id).map_err(plain)?;
     if changed.is_none() {
         paper
-            .ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))
+            .begin_currency(currency)
             .map_err(saying("failed to seed paper cash"))?;
+        let unused = paper.starting_cash_note(currency).map_err(failed())?;
+        unused.into_iter().for_each(|note| notes.push(note));
     }
 
     let mut quotes = waiting::Quotes::default();
@@ -431,19 +437,13 @@ impl ScratchLedger {
         ));
         private_fs::create_dir_all(&dir).map_err(saying("preview failed"))?;
         let copy = Self(dir);
-        if path.exists() {
-            // A plain file copy would miss what is still in the write-ahead log.
-            let target = copy.path().to_string_lossy().into_owned();
-            rusqlite::Connection::open(path)
-                .and_then(|db| db.execute("VACUUM INTO ?1", [target]))
-                .map_err(|e| {
-                    ToolError::new(
-                        "error",
-                        format!("preview could not copy the paper ledger: {e}"),
-                    )
-                })?;
-            PaperBackplane::update_scratch(&copy.path())
-                .map_err(saying("preview could not use the paper ledger"))?;
+        // A plain file copy would miss what is still in the write-ahead log. Opening the account as
+        // usual would move that log into it.
+        let look = PaperBackplane::look(path)
+            .map_err(saying("preview could not read the paper ledger"))?;
+        if let Some(look) = look {
+            look.save_scratch(&copy.path())
+                .map_err(saying("preview could not copy the paper ledger"))?;
         }
         Ok(copy)
     }

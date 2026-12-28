@@ -40,6 +40,11 @@ fn what_it_cannot_do_is_refused_before_anything_is_read() {
             &["holdings", "returns", "--to", "March"],
             "2026-12-31",
         ),
+        (
+            "from-date",
+            &["holdings", "returns", "--from", "April"],
+            "2026-04-01",
+        ),
     ] {
         let out = run(tag, args);
         let err = String::from_utf8_lossy(&out.stderr);

@@ -210,6 +210,17 @@ pub enum EngineError {
         supported: i64,
     },
 
+    /// The notes of `alert check` were written by a newer version.
+    #[error(
+        "the notes about alerts have format {found}, but this version reads up to {supported}; update stockwise"
+    )]
+    NewerAlertNotes {
+        /// Format found in the file.
+        found: i64,
+        /// Newest format this version knows.
+        supported: i64,
+    },
+
     /// The paper ledger was written by an older version. Only commands that write it update it.
     #[error(
         "the paper ledger has format {found}, and this version reads {current}; \
@@ -285,7 +296,7 @@ pub enum EngineError {
 
     /// A holding has no price, so the loss and weight limits cannot be checked.
     #[error(
-        "{instrument} is held but has no price, so orders that add risk in its currency are refused. If its symbol no longer exists, `stockwise order {close} {typed} {qty} --limit PRICE` closes it at your own price"
+        "{instrument} is held but has no price, so orders that add risk in its currency are refused. If its symbol no longer exists, `stockwise order {close} {typed} {qty} --limit PRICE` closes it at your own price, and if it has a new symbol, `stockwise order rename` moves it there"
     )]
     UnpricedHolding {
         /// The holding.

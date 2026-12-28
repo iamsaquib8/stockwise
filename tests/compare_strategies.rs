@@ -115,6 +115,9 @@ fn each_strategy_does_what_it_does_alone_and_the_checks_count_all() {
         let mut alone = home.json(&[name], &CHECKS);
         // Alone, the settings around one strategy are the whole choice.
         let own = alone.as_object_mut().unwrap().remove("cpcv").unwrap();
+        // It was tested with the others before, which is said once for all when they are compared.
+        let before = alone.as_object_mut().unwrap().remove("tested_before");
+        assert_eq!(before.unwrap()["settings"], 2, "{name}");
         sets += own["trials"].as_array().unwrap().len();
         assert_eq!(&alone, together, "{name}");
         assert!(
@@ -225,7 +228,9 @@ fn a_comparison_on_own_prices_names_them_and_not_the_download() {
         assert!(together["index"].is_object(), "{}", together["index_note"]);
         assert!(together["last_bar"].is_string(), "{together}");
         assert_eq!(together["dividends"]["counted"], false);
-        assert_eq!(together, &home.json(&[name], &["--own-prices"]), "{name}");
+        let mut alone = home.json(&[name], &["--own-prices"]);
+        alone.as_object_mut().unwrap().remove("tested_before");
+        assert_eq!(together, &alone, "{name}");
         let price = &together["result"]["fills"][0]["fill_price"];
         assert!(
             price.as_str().unwrap().parse::<f64>().unwrap() > 4_000.0,
@@ -277,4 +282,92 @@ fn a_comparison_that_cannot_work_is_refused() {
     assert!(!home.0.join("both.html").exists());
     let missing = refused(&["breakout", "nothing.toml"], &[]);
     assert!(missing.contains("`nothing.toml`"), "{missing}");
+}
+
+/// A strategy that sells short beside one that buys: each keeps its own terms.
+#[test]
+fn a_short_strategy_can_be_compared_and_works_nowhere_else() {
+    let home = Home::new("short");
+    let file = "name = 'down'\nkind = 'breakout'\nlookback = 10\nsize = '20%'\nside = 'short'\n\
+                borrow_rate = '6%'\n";
+    std::fs::write(home.0.join("down.toml"), file).unwrap();
+    let compared = home.json(&["breakout", "down.toml"], &CHECKS);
+    let strategies = compared["strategies"].as_array().unwrap();
+    for (name, together) in ["breakout", "down.toml"].iter().zip(strategies) {
+        let mut alone = home.json(&[name], &CHECKS);
+        alone.as_object_mut().unwrap().remove("cpcv");
+        alone.as_object_mut().unwrap().remove("tested_before");
+        assert_eq!(&alone, together, "{name}");
+    }
+    let first = |n: usize| &strategies[n]["result"]["fills"][0]["side"];
+    assert_eq!(
+        (first(0).as_str(), first(1).as_str()),
+        (Some("Buy"), Some("Sell"))
+    );
+    assert!(strategies[0]["result"].get("short").is_none());
+
+    let text = home
+        .backtest(&[], &["down.toml"], &["--report", "down.html"])
+        .unwrap();
+    assert!(
+        text.contains("Borrowing") && text.contains("at 6% a year"),
+        "{text}"
+    );
+    let page = std::fs::read_to_string(home.0.join("down.html")).unwrap();
+    assert!(page.contains("on, borrowing cost"));
+    // The page has the file as it is, of a strategy that buys as well.
+    assert!(
+        page.contains("side = &#39;short&#39;") || page.contains("side = 'short'"),
+        "{page}"
+    );
+    home.backtest(&[], &["dip.toml"], &["--report", "dip.html"])
+        .unwrap();
+    let page = std::fs::read_to_string(home.0.join("dip.html")).unwrap();
+    assert!(page.contains("rsi(14) &lt; 45") && !page.contains("changed or removed"));
+
+    let why = home
+        .run(&["run", "./down.toml", "--symbols", "AAPL"])
+        .unwrap_err();
+    assert!(why.contains("backtests only"), "{why}");
+}
+
+#[test]
+fn the_starting_cash_comes_from_the_option_or_the_settings() {
+    let home = Home::new("cash");
+    let began = |options: &[&str]| -> Decimal {
+        let out = home.json(&["dip.toml"], options);
+        let result = &out["result"];
+        let number = |v: &Value| v.as_str().unwrap().parse::<Decimal>().unwrap();
+        let cash = number(&result["initial_cash"]["amount"]);
+        let gain = number(&result["final_equity"]) / cash - Decimal::ONE;
+        let shown = result["total_return_pct"].as_f64().unwrap();
+        let shown = Decimal::try_from(shown).unwrap();
+        assert!((gain * Decimal::ONE_HUNDRED - shown).abs() < Decimal::new(1, 4));
+        cash
+    };
+    let account = || -> Value {
+        let text = home.run(&["--json", "order", "positions"]).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    assert_eq!(began(&[]), Decimal::from(100_000));
+    assert_eq!(began(&["--cash", "500000"]), Decimal::from(500_000));
+
+    let settings = home.0.join("stockwise.toml");
+    std::fs::write(&settings, "[paper]\ncash = { USD = \"20000\" }\n").unwrap();
+    assert_eq!(began(&[]), Decimal::from(20_000));
+    assert_eq!(began(&["--cash", "500000"]), Decimal::from(500_000));
+    let text = home.backtest(&[], &["dip.toml"], &[]).unwrap();
+    assert!(text.contains("20,000"), "{text}");
+
+    // A view shows what a new account would have; the first command that opens it gives it that.
+    let new = account();
+    assert!(new.to_string().contains("20000"), "{new}");
+    std::fs::write(&settings, "[paper]\ncash = { USD = \"30000\" }\n").unwrap();
+    assert_eq!(account(), new, "an account that has begun changed");
+
+    for wrong in ["0", "-5", "lots"] {
+        let option = format!("--cash={wrong}");
+        let err = home.backtest(&[], &["dip.toml"], &[&option]).unwrap_err();
+        assert!(err.contains("--cash"), "{err}");
+    }
 }

@@ -14,6 +14,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::Value;
 use std::time::Duration;
+use stockwise_bus::hours;
 use stockwise_types::{
     Bar, Dividend, InstrumentId, Price, Qty, SessionState, Split, SplitRatio, Tick,
 };
@@ -23,6 +24,23 @@ const DAY_SECS: i64 = 86_400;
 /// Yahoo serves 1-minute bars for the last 30 days only, at most 8 days per request.
 const MINUTE_HISTORY_SECS: i64 = 29 * DAY_SECS;
 const MINUTE_PAGE_SECS: i64 = 7 * DAY_SECS;
+const MAX_SEARCH_SYMBOL_CHARS: usize = 32;
+const MAX_SEARCH_NAME_CHARS: usize = 80;
+const MAX_SEARCH_EXCHANGE_CHARS: usize = 40;
+const MAX_SEARCH_CURRENCY_CHARS: usize = 16;
+
+/// A listed instrument returned by Yahoo Finance's `/v1/finance/search`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Yahoo ticker symbol (e.g. `INFY.NS`, `AAPL`).
+    pub symbol: String,
+    /// Company or fund name, if Yahoo returned one.
+    pub name: Option<String>,
+    /// Exchange display name or code, if Yahoo returned one.
+    pub exchange: Option<String>,
+    /// Currency code, if Yahoo returned one.
+    pub currency: Option<String>,
+}
 
 /// Default Yahoo Finance public chart API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://query1.finance.yahoo.com";
@@ -103,6 +121,60 @@ fn parse_search_json(body: &str) -> Result<Vec<(String, String)>, VenueError> {
                 .or_else(|| text(quote, "longname"))
                 .unwrap_or_else(|| symbol.clone());
             Some((symbol, name))
+        })
+        .collect())
+}
+
+/// Shares, funds and indices from a `/v1/finance/search` reply, keeping exchange and currency
+/// when Yahoo includes them. Text fields from outside are stripped of control characters and
+/// capped in length; oversized or control-containing symbols are dropped rather than altered.
+fn parse_search_matches(body: &str) -> Result<Vec<SearchMatch>, VenueError> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("yahoo search: {e}")))?;
+    let quotes = root["quotes"]
+        .as_array()
+        .ok_or_else(|| VenueError::Parse("yahoo search: no quotes list".into()))?;
+    let clean = |quote: &Value, key: &str, max_chars: usize| -> Option<String> {
+        let raw = quote.get(key)?.as_str()?;
+        let text: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(max_chars)
+            .collect();
+        let text = text.trim().to_string();
+        (!text.is_empty()).then_some(text)
+    };
+    Ok(quotes
+        .iter()
+        .filter(|quote| {
+            matches!(
+                quote["quoteType"].as_str(),
+                Some("EQUITY" | "ETF" | "INDEX" | "MUTUALFUND")
+            )
+        })
+        .filter_map(|quote| {
+            let raw_symbol = quote.get("symbol")?.as_str()?;
+            if raw_symbol.chars().any(char::is_control) {
+                return None;
+            }
+            let symbol = raw_symbol.trim();
+            if symbol.is_empty() || symbol.chars().count() > MAX_SEARCH_SYMBOL_CHARS {
+                return None;
+            }
+            let name = clean(quote, "shortname", MAX_SEARCH_NAME_CHARS)
+                .or_else(|| clean(quote, "longname", MAX_SEARCH_NAME_CHARS));
+            let exchange = clean(quote, "exchDisp", MAX_SEARCH_EXCHANGE_CHARS)
+                .or_else(|| clean(quote, "exchange", MAX_SEARCH_EXCHANGE_CHARS));
+            let currency = clean(quote, "currency", MAX_SEARCH_CURRENCY_CHARS);
+            Some(SearchMatch {
+                symbol: symbol.to_string(),
+                name,
+                exchange,
+                currency,
+            })
         })
         .collect())
 }
@@ -531,6 +603,16 @@ fn parse_history_page(
     })
 }
 
+/// Leave out the day whose closing price can still change, as if its session were still running.
+fn keep_final_days(history: &mut History, instrument: &InstrumentId, now_ns: i64) {
+    history.bars.retain(|b| hours::is_final_day(b, now_ns));
+    let unofficial = history.unofficial.take();
+    history.unofficial = unofficial.filter(|b| hours::is_final_day(b, now_ns));
+    let is_final =
+        |o: &OddBar| hours::close_final_ns(instrument, o.open_ts_ns, o.close_ts_ns) <= now_ns;
+    history.odd.retain(is_final);
+}
+
 fn interval_secs(interval: &str) -> i64 {
     match interval {
         "1m" => 60,
@@ -622,23 +704,33 @@ impl YahooFeed {
         self.search_within(query, Duration::from_secs(3)).await
     }
 
+    /// Detailed matches from Yahoo's `/v1/finance/search` for `query`, best first.
+    /// Gives up after two tries of three seconds.
+    pub async fn search_matches(&self, query: &str) -> Result<Vec<SearchMatch>, VenueError> {
+        parse_search_matches(
+            &self
+                .search_body_within(query, Duration::from_secs(3))
+                .await?,
+        )
+    }
+
     async fn search_within(
         &self,
         query: &str,
         limit: Duration,
     ) -> Result<Vec<(String, String)>, VenueError> {
+        parse_search_json(&self.search_body_within(query, limit).await?)
+    }
+
+    async fn search_body_within(&self, query: &str, limit: Duration) -> Result<String, VenueError> {
         // Yahoo answers in about a second or, now and then, not at all on that connection.
-        match self.search_once(query, limit).await {
-            Err(VenueError::Timeout(_)) => self.search_once(query, limit).await,
+        match self.search_body_once(query, limit).await {
+            Err(VenueError::Timeout(_)) => self.search_body_once(query, limit).await,
             answered => answered,
         }
     }
 
-    async fn search_once(
-        &self,
-        query: &str,
-        limit: Duration,
-    ) -> Result<Vec<(String, String)>, VenueError> {
+    async fn search_body_once(&self, query: &str, limit: Duration) -> Result<String, VenueError> {
         let resp = self
             .client
             .get(format!("{}/v1/finance/search", self.base_url))
@@ -647,7 +739,7 @@ impl YahooFeed {
             .send()
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
-        parse_search_json(&read_checked_body(self.id(), resp).await?)
+        read_checked_body(self.id(), resp).await
     }
 }
 
@@ -783,14 +875,18 @@ impl MarketFeed for YahooFeed {
         dividends.dedup_by_key(|d| d.ex_ns);
         splits.retain(|s| (from_ns..=to_ns).contains(&s.ex_ns));
         splits.dedup();
-        Ok(History {
+        let mut history = History {
             bars: finished_in_range(bars, from_ns, to_ns),
             dividends,
             splits,
             unofficial: finished_in_range(unofficial.into_iter().collect(), from_ns, to_ns).pop(),
             hours,
             odd: finished_odd_in_range(odd, from_ns, to_ns),
-        })
+        };
+        if interval == "1d" {
+            keep_final_days(&mut history, instrument, now_ts_ns());
+        }
+        Ok(history)
     }
 }
 
@@ -803,6 +899,42 @@ mod tests {
         assert_eq!(parse_search_json(r#"{"quotes":[]}"#).unwrap(), []);
         assert!(parse_search_json(r#"{"quotes":null}"#).is_err());
         assert!(parse_search_json("{}").is_err());
+        assert_eq!(parse_search_matches(r#"{"quotes":[]}"#).unwrap(), []);
+        assert!(parse_search_matches(r#"{"quotes":null}"#).is_err());
+        assert!(parse_search_matches("{}").is_err());
+    }
+
+    #[test]
+    fn search_matches_sanitize_and_keep_exchange_and_currency() {
+        let long_name = "B".repeat(100);
+        let long_exchange = "E".repeat(60);
+        let long_symbol = format!("{}.NS", "Z".repeat(33));
+        let body = format!(
+            r#"{{"quotes":[
+                {{"symbol":"INFY.NS","shortname":"Infosys\u0007 {long_name}","exchDisp":"NSE\n","exchange":"NSI","currency":"INR\u0007","quoteType":"EQUITY"}},
+                {{"symbol":"INFY.BO","longname":"Infosys BSE","exchange":"{long_exchange}","quoteType":"EQUITY"}},
+                {{"symbol":"BAD\u0007SYM","shortname":"Drop Me","quoteType":"EQUITY"}},
+                {{"symbol":"{long_symbol}","shortname":"Too Long","quoteType":"EQUITY"}},
+                {{"symbol":"EURUSD=X","shortname":"FX","quoteType":"CURRENCY"}},
+                {{"symbol":"PLAIN","quoteType":"ETF"}}
+            ]}}"#
+        );
+        let matches = parse_search_matches(&body).unwrap();
+        // 6 input quotes - 1 control symbol - 1 oversized symbol - 1 CURRENCY = 3 matches.
+        assert_eq!(matches.len(), 3);
+        assert_eq!(matches[0].symbol, "INFY.NS");
+        assert_eq!(matches[0].name.as_deref().unwrap().chars().count(), 80);
+        assert!(!matches[0].name.as_deref().unwrap().contains('\u{7}'));
+        assert_eq!(matches[0].exchange.as_deref(), Some("NSE"));
+        assert_eq!(matches[0].currency.as_deref(), Some("INR"));
+        assert_eq!(matches[1].symbol, "INFY.BO");
+        assert_eq!(matches[1].name.as_deref(), Some("Infosys BSE"));
+        assert_eq!(matches[1].exchange.as_deref().unwrap().chars().count(), 40);
+        assert_eq!(matches[1].currency, None);
+        assert_eq!(matches[2].symbol, "PLAIN");
+        assert_eq!(matches[2].name, None);
+        assert_eq!(matches[2].exchange, None);
+        assert_eq!(matches[2].currency, None);
     }
 
     #[tokio::test]
@@ -1079,6 +1211,50 @@ mod tests {
         assert!(text.contains("on 2026-12-23 is not"), "{text}");
         // Without the row at its open, nobody knows which session the last trade belongs to.
         assert_eq!(day(&page("", "")), None);
+    }
+
+    /// 24 December 2026 in Mumbai. The hours are Yahoo's, which know nothing of the closing auction; its last
+    /// price came at 15:38.
+    #[test]
+    fn an_indian_day_waits_for_the_closing_auction_and_the_delay_of_the_prices() {
+        const OPEN: i64 = 1_798_083_900;
+        const END: i64 = OPEN + 22_500;
+        let page = |symbol: &str, close: &str, priced: i64, start: i64| {
+            let body = format!(
+                r#"{{"chart":{{"result":[{{"meta":{{"gmtoffset":19800,"regularMarketTime":{priced},"regularMarketPrice":104,
+                "currentTradingPeriod":{{"regular":{{"start":{start},"end":{}}}}}}},"timestamp":[{},{OPEN}],
+                "indicators":{{"quote":[{{"open":[100,101],"high":[110,111],"low":[90,91],"close":[102,{close}],"volume":[5,5]}}]}}}}]}}}}"#,
+                start + 22_500,
+                OPEN - DAY_SECS
+            );
+            parse_history_page(&body, &symbol.parse().unwrap(), "1d").unwrap()
+        };
+        let evening = OPEN + 10 * 3_600;
+        for (now, close, priced, start, kept) in [
+            // 15:31, 15:39 and 15:59: the price of normal trading, or one of the auction that may not be the last.
+            (END + 60, "103", END - 1, OPEN, false),
+            (END + 60, "null", END, OPEN, false),
+            (END + 540, "103.5", END + 480, OPEN, false),
+            (END + 1_740, "null", END + 480, OPEN, false),
+            // 16:01 and the evening, when Yahoo already names the next session.
+            (END + 1_860, "104", END + 480, OPEN, true),
+            (END + 1_860, "null", END + 480, OPEN, true),
+            (evening, "104", END + 480, OPEN + DAY_SECS, true),
+            (evening, "null", END + 480, OPEN + DAY_SECS, true),
+        ] {
+            for symbol in ["INFY.NS", "INFY.BO", "^NSEI"] {
+                let mut page = page(symbol, close, priced, start);
+                keep_final_days(&mut page, &symbol.parse().unwrap(), now * 1_000_000_000);
+                assert_eq!(page.bars[0].close.as_decimal(), dec!(102), "the day before");
+                let day = page.bars.get(1).or(page.unofficial.as_ref());
+                let day = day.map(|b| b.close.as_decimal());
+                assert_eq!(day, kept.then_some(dec!(104)), "{symbol} {now} {close}");
+            }
+        }
+        // New York has its close at once, as before.
+        let mut page = page("AAPL", "103", END, OPEN);
+        keep_final_days(&mut page, &"AAPL".parse().unwrap(), END * 1_000_000_000);
+        assert_eq!(page.bars.len(), 2);
     }
 
     #[test]

@@ -1,0 +1,696 @@
+//! The log of finished backtests: what was tested and what came of it, without prices or trades. The more
+//! somebody has tried, the better the best try looks by luck, so a new test counts the earlier ones.
+//!
+//! One JSON object per line, which is only ever added to. Deleting the file forgets the tests.
+
+use crate::benchmark::Assessment;
+use crate::replay::{ReplayConfig, ReplayResult, return_moments};
+use crate::sim::FillTiming;
+use crate::stats::deflated_sharpe;
+use crate::toml_strategy::TomlStrategySpec;
+use crate::volume::{DEFAULT_MAX_VOLUME_PCT, FillModel};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use stockwise_types::{InstrumentId, private_fs};
+
+/// The number in each line. A line with a higher one is left alone.
+const FORMAT: u32 = 1;
+
+/// What the count cannot know.
+pub const ONLY_THIS_LOG: &str = "Tests made elsewhere are not known.";
+
+/// The options of `stockwise backtest`, to write the command that repeats a test.
+#[derive(Debug, Clone, Default)]
+pub struct TestCommand {
+    /// A built-in name or a strategy file.
+    pub strategy: String,
+    pub symbols: Vec<String>,
+    /// None when no day says where the test began.
+    pub from: Option<String>,
+    pub to: String,
+    pub resolution: String,
+    /// The exchange whose files were asked for.
+    pub source: Option<String>,
+    pub own_prices: bool,
+    pub fill_timing: FillTiming,
+    pub fill_model: FillModel,
+    /// Whether dividends were asked for.
+    pub dividends: bool,
+    pub size: Option<String>,
+    /// The starting cash, when it has to be named.
+    pub cash: Option<Decimal>,
+    pub walkforward: bool,
+    pub cpcv: bool,
+    pub monte_carlo: Option<u32>,
+}
+
+impl TestCommand {
+    /// The command as a person types it.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut words = vec![
+            "stockwise".to_string(),
+            "backtest".into(),
+            self.strategy.clone(),
+        ];
+        words.extend(["--symbols".into(), self.symbols.join(",")]);
+        if let Some(from) = &self.from {
+            words.extend(["--from".into(), from.clone()]);
+        }
+        words.extend(["--to".into(), self.to.clone()]);
+        words.extend(["--resolution".into(), self.resolution.clone()]);
+        if let Some(source) = &self.source {
+            words.extend(["--source".into(), source.clone()]);
+        }
+        if self.own_prices {
+            words.push("--own-prices".into());
+        }
+        if self.fill_timing == FillTiming::SameClose {
+            words.extend(["--fill".into(), "close".into()]);
+        } else {
+            match self.fill_model {
+                FillModel::Fixed => words.extend(["--slippage".into(), "fixed".into()]),
+                FillModel::SquareRoot {
+                    max_volume_pct,
+                    price_limits,
+                } => {
+                    if max_volume_pct != DEFAULT_MAX_VOLUME_PCT {
+                        words.extend(["--max-volume".into(), format!("{max_volume_pct}%")]);
+                    }
+                    if !price_limits {
+                        words.extend(["--price-limits".into(), "off".into()]);
+                    }
+                }
+            }
+        }
+        if !self.dividends {
+            words.extend(["--dividends".into(), "off".into()]);
+        }
+        if let Some(size) = &self.size {
+            words.extend(["--size".into(), size.clone()]);
+        }
+        if let Some(cash) = &self.cash {
+            words.extend(["--cash".into(), cash.normalize().to_string()]);
+        }
+        if self.walkforward {
+            words.push("--walkforward".into());
+        }
+        if self.cpcv {
+            words.push("--cpcv".into());
+        }
+        if let Some(runs) = self.monte_carlo {
+            words.extend(["--monte-carlo".into(), runs.to_string()]);
+        }
+        let quoted: Vec<String> = words.iter().map(|w| shell_quote(w)).collect();
+        quoted.join(" ")
+    }
+}
+
+/// `word` as one word of a shell command.
+#[must_use]
+pub fn shell_quote(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./,:%".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// What only the caller of a test knows about it.
+#[derive(Debug, Clone)]
+pub struct TestedAs<'a> {
+    /// Unix time in seconds.
+    pub at: i64,
+    /// `cli`, or `mcp` for an AI app.
+    pub by: &'a str,
+    pub symbols: &'a [InstrumentId],
+    /// First and last day tested.
+    pub period: (String, String),
+    /// Bar size, such as `1d`.
+    pub resolution: &'a str,
+    /// Where the prices are from.
+    pub source: &'a str,
+    /// `None` for a rule that has no name to give to a command.
+    pub command: Option<String>,
+}
+
+/// What came of a test.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TestResults {
+    pub return_pct: f64,
+    /// Return of buying and holding the same symbols. `None` when that could not buy any.
+    pub hold_pct: Option<f64>,
+    /// Sharpe ratio by the year. `None` when nothing was traded.
+    pub sharpe: Option<f64>,
+    /// Closed trades.
+    pub trades: usize,
+}
+
+/// One finished test.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestEntry {
+    format: u32,
+    /// Unix time in seconds.
+    pub tested_at: i64,
+    /// `cli`, or `mcp` for an AI app.
+    pub by: String,
+    /// The name of the strategy, which is not part of its settings.
+    pub strategy: String,
+    /// The settings in effect and their hash, from [`TomlStrategySpec::test_settings`].
+    pub settings: String,
+    pub settings_hash: String,
+    /// Size of each buy, as in a strategy file.
+    pub size: String,
+    /// The symbols under their canonical names.
+    pub symbols: Vec<String>,
+    /// First and last day tested, `YYYY-MM-DD`.
+    pub from: String,
+    pub to: String,
+    /// Bar size, such as `1d`.
+    pub resolution: String,
+    /// Where the prices were from.
+    pub source: String,
+    /// Name of the charges.
+    pub charges: String,
+    /// When orders filled, the slippage, the volume limit and whether price limits counted.
+    pub fill_timing: FillTiming,
+    pub fill_model: FillModel,
+    /// Whether dividends were counted.
+    pub dividends: bool,
+    pub currency: String,
+    pub initial_cash: String,
+    /// What came of it. `None` when nothing made from its prices is kept: such a test still counts.
+    #[serde(default)]
+    pub results: Option<TestResults>,
+    /// The command that tests it again. `None` for a rule from a chat, which has no file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// The version of StockWise that made the test.
+    pub version: String,
+}
+
+impl TestEntry {
+    /// The line for a test of `spec`.
+    #[must_use]
+    pub fn new(
+        spec: &TomlStrategySpec,
+        result: &ReplayResult,
+        assessment: &Assessment,
+        config: &ReplayConfig,
+        tested: TestedAs<'_>,
+    ) -> Self {
+        let (settings, settings_hash) = spec.test_settings();
+        let held = &assessment.buy_and_hold;
+        let bought = held.symbol.split(',').count() > held.not_bought.len();
+        Self {
+            format: FORMAT,
+            tested_at: tested.at,
+            by: tested.by.into(),
+            strategy: result.strategy.clone(),
+            settings,
+            settings_hash,
+            size: spec.size_label(),
+            symbols: tested.symbols.iter().map(share).collect(),
+            from: tested.period.0,
+            to: tested.period.1,
+            resolution: tested.resolution.into(),
+            source: tested.source.into(),
+            charges: config.cost_model.name.clone(),
+            fill_timing: config.fill_timing,
+            fill_model: config.fill_model,
+            dividends: config.dividends.counted,
+            currency: config.initial_cash.currency.code().into(),
+            initial_cash: config.initial_cash.amount.normalize().to_string(),
+            results: Some(TestResults {
+                return_pct: result.total_return_pct,
+                hold_pct: bought.then_some(held.total_return_pct),
+                sharpe: result.sharpe,
+                trades: result.trades,
+            }),
+            command: tested.command,
+            version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+
+    /// The line without its results, for prices of which nothing is kept outside their own folder. The return of
+    /// holding a share between two dates is the ratio of two prices.
+    #[must_use]
+    pub fn without_results(mut self) -> Self {
+        self.results = None;
+        self
+    }
+
+    /// What makes two tests the same try: the rules, the size and the bars. Not the costs, which are no
+    /// choice of a strategy, and not the name.
+    fn try_key(&self) -> (&str, &str, &str) {
+        (&self.settings_hash, &self.size, &self.resolution)
+    }
+
+    fn sorted_symbols(&self) -> Vec<&str> {
+        let mut symbols: Vec<&str> = self.symbols.iter().map(String::as_str).collect();
+        symbols.sort_unstable();
+        symbols.dedup();
+        symbols
+    }
+
+    /// Whether `other` was on the same symbols and shares a day with this.
+    fn meets(&self, other: &Self) -> bool {
+        self.sorted_symbols() == other.sorted_symbols()
+            && self.from <= other.to
+            && other.from <= self.to
+    }
+}
+
+/// A share under one name, however it was typed.
+#[must_use]
+pub fn share(id: &InstrumentId) -> String {
+    id.canonical().to_string()
+}
+
+/// How many different entries `entries` has, when the same settings again count once.
+#[must_use]
+pub fn different(entries: &[&TestEntry]) -> usize {
+    let mut keys: Vec<_> = entries
+        .iter()
+        .map(|e| (e.try_key(), e.sorted_symbols()))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys.len()
+}
+
+/// The tests in a log.
+#[derive(Debug, Default)]
+pub struct SavedTests {
+    /// In the order they were made.
+    pub entries: Vec<TestEntry>,
+    /// Lines that are damaged or from a newer version.
+    pub unreadable: usize,
+}
+
+/// The file with the finished tests.
+#[derive(Debug, Clone)]
+pub struct TestLog {
+    path: PathBuf,
+}
+
+impl TestLog {
+    /// The log beside the paper account `account`.
+    #[must_use]
+    pub fn beside(account: &Path) -> Self {
+        Self {
+            path: account.with_file_name("tested.jsonl"),
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// All tests. A missing file has none.
+    pub fn read(&self) -> io::Result<SavedTests> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SavedTests::default()),
+            Err(e) => return Err(e),
+        };
+        let mut saved = SavedTests::default();
+        for line in bytes.split(|b| *b == b'\n') {
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            match serde_json::from_slice::<TestEntry>(line) {
+                Ok(entry) if entry.format <= FORMAT => saved.entries.push(entry),
+                _ => saved.unreadable += 1,
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Add `entries`. The file is created if needed, readable only by its owner.
+    pub fn add(&self, entries: &[TestEntry]) -> io::Result<()> {
+        if let Some(folder) = self.path.parent() {
+            private_fs::create_dir_all(folder)?;
+        }
+        let mut text = Vec::new();
+        // A line that was cut off must not take the next one with it.
+        if cut_off(&self.path)? {
+            text.push(b'\n');
+        }
+        for entry in entries {
+            serde_json::to_writer(&mut text, entry)?;
+            text.push(b'\n');
+        }
+        private_fs::append(&self.path, &text)
+    }
+}
+
+/// Whether the file at `path` ends in the middle of a line.
+fn cut_off(path: &Path) -> io::Result<bool> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if file.seek(SeekFrom::End(0))? == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
+}
+
+/// How much was tested before a test, and what that leaves of its result.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct TestedBefore {
+    /// Other settings tested before on the same symbols and an overlapping period.
+    pub settings: usize,
+    /// Those and the ones tested now.
+    pub tries: usize,
+    /// The chance that the test, or the one with the highest Sharpe ratio of several, is better than the
+    /// luckiest of `tries` without skill. `None` when it did not trade, or when the other tests cannot
+    /// be measured against it.
+    pub deflated_sharpe: Option<f64>,
+    /// [`ONLY_THIS_LOG`].
+    pub note: &'static str,
+}
+
+/// Count the tests in `saved` that belong to the ones made `now`, whose `returns` are for each period.
+/// `yearly` turns a Sharpe ratio of one period into one by the year.
+#[must_use]
+pub fn tested_before(
+    saved: &[TestEntry],
+    now: &[TestEntry],
+    returns: &[Vec<f64>],
+    yearly: f64,
+) -> TestedBefore {
+    let mut others: BTreeMap<_, &TestEntry> = BTreeMap::new();
+    for entry in saved {
+        let again = now.iter().any(|n| n.try_key() == entry.try_key());
+        if !again && now.first().is_some_and(|n| n.meets(entry)) {
+            // The newest test of the same settings counts.
+            others.insert(entry.try_key(), entry);
+        }
+    }
+    let tries = now.len() + others.len();
+    TestedBefore {
+        settings: others.len(),
+        tries,
+        deflated_sharpe: deflated(others.values().copied(), now, returns, yearly, tries),
+        note: ONLY_THIS_LOG,
+    }
+}
+
+fn deflated<'a>(
+    others: impl Iterator<Item = &'a TestEntry>,
+    now: &[TestEntry],
+    returns: &[Vec<f64>],
+    yearly: f64,
+    tries: usize,
+) -> Option<f64> {
+    // The yearly figures of one-minute bars are on a scale of their own.
+    let minutes = |entry: &TestEntry| entry.resolution == "1m";
+    let scale = now.first().map(minutes)?;
+    let moments: Vec<_> = returns.iter().map(|r| return_moments(r)).collect();
+    let best = moments
+        .iter()
+        .zip(returns)
+        .filter_map(|(m, r)| m.as_ref().map(|m| (m, r.len())))
+        .reduce(|best, one| {
+            if one.0.sharpe > best.0.sharpe {
+                one
+            } else {
+                best
+            }
+        })?;
+    // A test that never traded still counts as a try.
+    let mut ratios: Vec<f64> = moments
+        .iter()
+        .map(|m| m.as_ref().map_or(0.0, |m| m.sharpe))
+        .collect();
+    ratios.extend(
+        others
+            .filter(|entry| minutes(entry) == scale)
+            .filter_map(|entry| Some(entry.results?.sharpe.unwrap_or(0.0) / yearly)),
+    );
+    // Without a second ratio the luckiest of several tries is not known.
+    if tries > 1 && ratios.len() < 2 {
+        return None;
+    }
+    let mean = ratios.iter().sum::<f64>() / ratios.len() as f64;
+    let spread = (ratios.iter().map(|s| (s - mean).powi(2)).sum::<f64>()
+        / (ratios.len().max(2) - 1) as f64)
+        .sqrt();
+    let (m, periods) = best;
+    deflated_sharpe(m.sharpe, spread, tries, periods, m.skew, m.kurt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validation::best_of;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(tag: &str) -> Self {
+            let name = format!("stockwise-test-log-{tag}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        fn log(&self) -> TestLog {
+            TestLog::beside(&self.0.join("paper.db"))
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn entry(settings: &str) -> TestEntry {
+        TestEntry {
+            format: FORMAT,
+            tested_at: 1_798_000_000,
+            by: "cli".into(),
+            strategy: "quick".into(),
+            settings: settings.into(),
+            settings_hash: settings.into(),
+            size: "1".into(),
+            symbols: vec!["AAPL".into(), "MSFT".into()],
+            from: "2024-01-02".into(),
+            to: "2024-12-31".into(),
+            resolution: "1d".into(),
+            source: "yahoo".into(),
+            charges: "us-zero".into(),
+            fill_timing: FillTiming::default(),
+            fill_model: FillModel::default(),
+            dividends: true,
+            currency: "USD".into(),
+            initial_cash: "100000".into(),
+            results: Some(TestResults {
+                return_pct: 1.5,
+                hold_pct: None,
+                sharpe: Some(0.5),
+                trades: 3,
+            }),
+            command: Some("stockwise backtest quick.toml".into()),
+            version: "0.9.0".into(),
+        }
+    }
+
+    fn returns(drift: f64) -> Vec<f64> {
+        let noise = |i: i32| f64::from(i * i * 7 % 23 - 11) / 1_000.0;
+        (0..250).map(|i| drift + noise(i)).collect()
+    }
+
+    fn count(saved: &[TestEntry]) -> TestedBefore {
+        tested_before(saved, &[entry("now")], &[returns(0.001)], 252_f64.sqrt())
+    }
+
+    #[test]
+    fn tests_come_back_in_the_order_they_were_made() {
+        let folder = Folder::new("back");
+        let log = folder.log();
+        assert!(log.read().unwrap().entries.is_empty());
+        assert!(!log.path().exists(), "looking made a file");
+        log.add(&[entry("a"), entry("b")]).unwrap();
+        log.add(&[entry("c")]).unwrap();
+        let saved = log.read().unwrap();
+        assert_eq!(saved.entries, [entry("a"), entry("b"), entry("c")]);
+        assert_eq!(saved.unreadable, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(log.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_or_newer_line_costs_only_itself() {
+        let folder = Folder::new("damaged");
+        let log = folder.log();
+        log.add(&[entry("a")]).unwrap();
+        let mut newer = entry("newer");
+        newer.format = FORMAT + 1;
+        log.add(&[newer]).unwrap();
+        // The computer went off in the middle of a line.
+        private_fs::append(log.path(), b"{\"format\":1,\"tested_at\":17\xff").unwrap();
+        log.add(&[entry("b")]).unwrap();
+        let saved = log.read().unwrap();
+        assert_eq!(saved.entries, [entry("a"), entry("b")]);
+        assert_eq!(saved.unreadable, 2);
+    }
+
+    #[test]
+    fn the_same_settings_again_count_once_and_not_against_themselves() {
+        assert_eq!(count(&[]).settings, 0);
+        assert_eq!(count(&[entry("now"), entry("now")]).tries, 1);
+        let other = [entry("a"), entry("a"), entry("b"), entry("now")];
+        assert_eq!(count(&other).settings, 2);
+        assert_eq!(count(&other).tries, 3);
+        // A new name or other costs do not make it another try. A new size or bar size does.
+        let mut same = entry("now");
+        same.strategy = "renamed".into();
+        same.fill_model = FillModel::Fixed;
+        same.dividends = false;
+        assert_eq!(count(&[same]).settings, 0);
+        // Nor does it whether orders fill at a price limit: that is how the test fills, and no rule of the strategy.
+        let mut limits = entry("now");
+        limits.fill_model = limits.fill_model.with_price_limits(false);
+        assert_eq!(count(&[limits]).settings, 0);
+        let mut size = entry("now");
+        size.size = "2".into();
+        let mut bars = entry("now");
+        bars.resolution = "1w".into();
+        assert_eq!(count(&[size, bars]).settings, 2);
+    }
+
+    #[test]
+    fn only_the_same_symbols_and_an_overlapping_period_count() {
+        let with = |change: fn(&mut TestEntry)| {
+            let mut other = entry("a");
+            change(&mut other);
+            count(&[other]).settings
+        };
+        assert_eq!(with(|e| e.symbols.reverse()), 1);
+        assert_eq!(with(|e| e.symbols.truncate(1)), 0);
+        assert_eq!(with(|e| e.symbols.push("JNJ".into())), 0);
+        assert_eq!(with(|e| e.to = "2024-01-02".into()), 1);
+        assert_eq!(with(|e| e.from = "2024-12-31".into()), 1);
+        assert_eq!(with(|e| e.to = "2024-01-01".into()), 0);
+        assert_eq!(with(|e| e.from = "2025-01-01".into()), 0);
+    }
+
+    #[test]
+    fn earlier_tests_weigh_as_much_as_strategies_compared_in_one_command() {
+        let yearly = 252_f64.sqrt();
+        let all = [
+            returns(0.001),
+            returns(0.0004),
+            returns(-0.0005),
+            vec![0.0; 250],
+        ];
+        let together = best_of(&all).unwrap().deflated_sharpe.unwrap();
+        let saved: Vec<TestEntry> = ["a", "b", "never traded"]
+            .iter()
+            .zip(&all[1..])
+            .map(|(name, returns)| {
+                let mut entry = entry(name);
+                let sharpe = return_moments(returns).map(|m| m.sharpe * yearly);
+                entry.results.as_mut().unwrap().sharpe = sharpe;
+                entry
+            })
+            .collect();
+        let before = count(&saved);
+        assert_eq!(before.tries, 4);
+        assert!((before.deflated_sharpe.unwrap() - together).abs() < 1e-12);
+        assert!(together < count(&[]).deflated_sharpe.unwrap());
+        // Two strategies now and two before are four tries as well.
+        let now = [entry("now"), entry("a")];
+        let two = tested_before(&saved, &now, &all[..2], yearly);
+        assert_eq!((two.settings, two.tries), (2, 4));
+        assert!((two.deflated_sharpe.unwrap() - together).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_figure_that_cannot_be_worked_out_is_left_out() {
+        // The yearly ratio of one-minute bars has another scale, so it says nothing about the spread.
+        let mut minutes = entry("a");
+        minutes.resolution = "1m".into();
+        let before = count(&[minutes]);
+        assert_eq!((before.settings, before.deflated_sharpe), (1, None));
+        // Nor does a test whose results were not kept. It is a try all the same.
+        let before = count(&[entry("a").without_results()]);
+        assert_eq!(
+            (before.settings, before.tries, before.deflated_sharpe),
+            (1, 2, None)
+        );
+        let known = [entry("a"), entry("b")];
+        let more = [entry("a"), entry("b"), entry("c").without_results()];
+        let [two, three] = [&known[..], &more].map(|saved| count(saved).deflated_sharpe.unwrap());
+        assert!(three < two, "{three} {two}");
+        let idle = tested_before(&[entry("a")], &[entry("now")], &[vec![0.0; 250]], 1.0);
+        assert_eq!((idle.settings, idle.deflated_sharpe), (1, None));
+    }
+
+    #[test]
+    fn the_command_names_how_orders_filled_when_that_is_not_the_usual_way() {
+        let command = |fill_model: FillModel, fill_timing| {
+            let command = TestCommand {
+                fill_model,
+                fill_timing,
+                dividends: true,
+                ..TestCommand::default()
+            };
+            let text = command.text();
+            text.split_once(" --resolution '' ")
+                .map_or("", |(_, rest)| rest)
+                .to_string()
+        };
+        let usual = FillModel::default();
+        let next = FillTiming::NextOpen;
+        assert_eq!(command(usual, next), "");
+        let off = usual.with_price_limits(false);
+        assert_eq!(command(off, next), "--price-limits off");
+        let less = FillModel::from_options(None, Some("5%"), next).unwrap();
+        assert_eq!(
+            command(less.with_price_limits(false), next),
+            "--max-volume 5% --price-limits off"
+        );
+        assert_eq!(command(FillModel::Fixed, next), "--slippage fixed");
+        // Fills at the close never look at limits.
+        assert_eq!(command(off, FillTiming::SameClose), "--fill close");
+    }
+
+    #[test]
+    fn a_name_cannot_break_out_of_the_command() {
+        let command = TestCommand {
+            strategy: "my $(rm x)'s.toml".into(),
+            symbols: vec!["AAPL".into()],
+            from: Some("2024-01-02".into()),
+            to: "2024-12-31".into(),
+            resolution: "1h".into(),
+            dividends: true,
+            size: Some("5%".into()),
+            cash: Some(Decimal::from(50_000)),
+            ..TestCommand::default()
+        };
+        assert_eq!(
+            command.text(),
+            "stockwise backtest 'my $(rm x)'\\''s.toml' --symbols AAPL --from 2024-01-02 \
+             --to 2024-12-31 --resolution 1h --size 5% --cash 50000"
+        );
+    }
+}

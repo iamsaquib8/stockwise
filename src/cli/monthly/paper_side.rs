@@ -2,6 +2,7 @@
 
 use super::watch::{Days, Runs, day_of};
 use super::{Kind, Part, Row, month_name, signed};
+use crate::cli::pause::{Pause, Pauses};
 use crate::cli::returns::show::{fund_note, long_day, so_far, yearly, yearly_note};
 use crate::cli::returns::{self, FUND, FUND_NAME, Prices};
 use anyhow::{Context, Result};
@@ -17,7 +18,8 @@ use stockwise_engine::returns::{
 };
 use stockwise_engine::verdict::{Judged, Verdict};
 use stockwise_types::{Currency, Fill, InstrumentId, Side};
-use stockwise_venues::{MarketFeed, waiting};
+use stockwise_venues::MarketFeed;
+use stockwise_venues::waiting::strategy_of;
 
 /// How often the account is read again when another program writes it meanwhile.
 const TRIES: usize = 3;
@@ -30,6 +32,10 @@ pub(in crate::cli) struct PaperFacts {
     /// In the order in which they were booked. A late one can be of an earlier day.
     pub(super) fills: Vec<Fill>,
     pub(super) runs: Runs,
+    /// When a strategy in `runs` was paused, by its name.
+    pub(super) pauses: BTreeMap<String, Vec<Pause>>,
+    /// Why that is not known.
+    pub(super) pauses_unknown: Option<String>,
 }
 
 impl PaperFacts {
@@ -45,9 +51,19 @@ impl PaperFacts {
 
 /// Read the account at `account` and the notes beside it.
 pub(in crate::cli) fn read(account: &Path) -> Result<PaperFacts> {
+    let runs = Runs::read(account)?;
+    let paused = Pauses::beside(account);
+    let of = |name: String| Ok((name.clone(), paused.of(&name)?));
+    let pauses: Result<BTreeMap<_, _>> = runs.names().into_iter().map(of).collect();
+    let (pauses, pauses_unknown) = match pauses {
+        Ok(pauses) => (pauses, None),
+        Err(why) => (BTreeMap::new(), Some(format!("{why:#}"))),
+    };
     let mut facts = PaperFacts {
         fills: fills(account)?,
-        runs: Runs::read(account)?,
+        pauses,
+        pauses_unknown,
+        runs,
     };
     facts.forget_lost_runs();
     Ok(facts)
@@ -67,19 +83,23 @@ fn fills(account: &Path) -> Result<Vec<Fill>> {
     anyhow::bail!("another program is changing the paper account right now; try again")
 }
 
-/// The strategy that asked for the order `id`: `run-<time>-<name>-<number>`, or `-stop-<number>` for its stop.
-/// A name in `known` can end in `-stop` itself.
-pub(super) fn strategy_of<'a>(id: &'a str, known: &BTreeSet<String>) -> Option<&'a str> {
-    let (name, number) = waiting::strategy_order_id(id)?.rsplit_once('-')?;
-    let numbered = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
-    let shorter = || name.strip_suffix("-stop").unwrap_or(name);
-    numbered.then(|| {
-        if known.contains(name) {
-            name
-        } else {
-            shorter()
-        }
-    })
+/// Each pause of the strategy `name` that had begun by the day `until`, in a sentence.
+fn paused_text(facts: &PaperFacts, name: &str, until: NaiveDate) -> Vec<String> {
+    if let Some(why) = &facts.pauses_unknown {
+        return vec![format!("It is not known whether it was paused: {why}.")];
+    }
+    let begun = facts.pauses.get(name).into_iter().flatten();
+    let begun = begun.filter(|pause| day_of(pause.from_ns) <= until);
+    begun
+        .map(|pause| {
+            let from = long_day(day_of(pause.from_ns));
+            let end = pause.to_ns.map(day_of).filter(|end| *end <= until);
+            match end {
+                Some(end) => format!("It was paused from {from} to {}, so it bought nothing then.", long_day(end)),
+                None => format!("It is paused since {from}, so it buys nothing. It still sells, unless it is a basket."),
+            }
+        })
+        .collect()
 }
 
 /// A verdict on a strategy needs it to be on. `days` are the market days it was on and off since it began, or
@@ -289,19 +309,15 @@ pub(super) async fn parts(
             over: end.is_some(),
             later,
         };
-        parts.push(part(
-            strategy,
-            &prices,
-            index.zip(history),
-            &facts.runs,
-            &when,
-        )?);
+        parts.push(part(strategy, &prices, index.zip(history), facts, &when)?);
     }
     for name in &known {
         let runs = facts.runs.runs.iter().filter(|r| r.name == *name);
         let began = runs.map(|r| r.started).min().filter(|day| *day <= until);
         if let Some(began) = began.filter(|_| strategies.iter().all(|s| s.name != *name)) {
-            let said = format!("On since {}, with no trade yet.", long_day(began));
+            let mut said = vec![format!("On since {}, with no trade yet.", long_day(began))];
+            said.extend(paused_text(facts, name, until));
+            let said = said.join(" ");
             parts.push(Part::empty(Kind::Paper, name.clone(), said));
         }
     }
@@ -324,9 +340,10 @@ fn part(
     strategy: &Strategy,
     prices: &Prices,
     index: Option<Index<'_>>,
-    runs: &Runs,
+    facts: &PaperFacts,
     when: &When,
 ) -> Result<Part> {
+    let runs = &facts.runs;
     let as_of = when.as_of;
     let mut own: BTreeMap<InstrumentId, NaiveDate> = BTreeMap::new();
     for trade in &strategy.trades {
@@ -380,6 +397,7 @@ fn part(
         .iter()
         .map(|l| format!("{} is not in these numbers: {}", l.share, l.why))
         .collect();
+    unsure.extend(paused_text(facts, &strategy.name, as_of));
     unsure.extend(days_note(days.as_ref(), when));
     if changed {
         unsure.push(

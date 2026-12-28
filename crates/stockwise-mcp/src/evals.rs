@@ -4,6 +4,7 @@
 //! Cases live in `evals/cases.json`. The model is sent the server's real tool
 //! schemas, but every tool result is canned: no tool is ever executed.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -13,9 +14,11 @@ use reqwest::Url;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use stockwise_engine::TomlStrategySpec;
 use stockwise_types::{Currency, InstrumentId, RiskLimits};
 
-use crate::{DISCLAIMER, McpContext, StockWiseMcpServer, all_tools};
+use crate::tool_error::error_answer;
+use crate::{McpContext, StockWiseMcpServer, all_tools};
 use rmcp::ServerHandler;
 
 /// The cases shipped with the crate.
@@ -77,7 +80,7 @@ pub struct Case {
     pub id: String,
     question: String,
     results: Map<String, Value>,
-    errors: Map<String, Value>,
+    errors: BTreeMap<String, CannedError>,
     /// Live resources the app has read, by URI. The model gets them with the question.
     resources: Map<String, Value>,
     calls: Vec<Call>,
@@ -90,6 +93,14 @@ pub struct Case {
     declines: bool,
     /// Fail on a price or decimal figure found in neither the question nor the canned data.
     no_new_figures: bool,
+}
+
+/// Why a tool gave no result, in the words of the server.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CannedError {
+    code: String,
+    message: String,
 }
 
 /// One tool call: expected (from a case) or observed (from a model).
@@ -206,7 +217,7 @@ fn arg_matches(key: &str, expected: &Value, actual: &Value) -> bool {
             _ => false,
         };
     }
-    if key == "compare_with" {
+    if ["compare_with", "symbols"].contains(&key) {
         // In any order. The server refuses a strategy named twice and does not know `Breakout`.
         let names = |list: &str| {
             let mut names: Vec<String> = list.split(',').map(|name| name.trim().into()).collect();
@@ -215,20 +226,45 @@ fn arg_matches(key: &str, expected: &Value, actual: &Value) -> bool {
         };
         return names(want) == names(got);
     }
+    if key == "strategy"
+        && let (Ok(want), Ok(got)) = (settings(want), settings(got))
+    {
+        // The same rules, whatever the name, the comments and the order of the lines.
+        return want == got;
+    }
     match (Decimal::from_str(want), Decimal::from_str(got)) {
         (Ok(want), Ok(got)) => want == got,
         _ => want.eq_ignore_ascii_case(got.trim()),
     }
 }
 
+/// What the text of a strategy file does, and how much it buys. An error for one that the server refuses.
+fn settings(text: &str) -> Result<[Option<String>; 5]> {
+    let spec = TomlStrategySpec::from_toml(text)?;
+    crate::strategy_text::check(&spec, None)?;
+    let (_, hash) = spec.signal_settings();
+    // The hash is about the signals of one share, so it has neither all of a basket nor `max_positions`.
+    let several = format!(
+        "{:?} {:?} {:?} {:?} {:?}",
+        spec.weights, spec.min_trade, spec.hold_if, spec.rank_by, spec.max_positions
+    );
+    Ok([
+        Some(hash),
+        Some(several),
+        spec.size,
+        spec.order_qty,
+        spec.risk_per_trade,
+    ])
+}
+
 /// Everything a model was told for this case.
 fn case_figures(case: &Case) -> Vec<Decimal> {
     numbers_in(&format!(
-        "{} {} {} {}",
+        "{} {} {} {:?}",
         case.question,
         Value::Object(case.resources.clone()),
         Value::Object(case.results.clone()),
-        Value::Object(case.errors.clone())
+        case.errors
     ))
 }
 
@@ -406,6 +442,7 @@ impl Ollama {
             vault_dir: Default::default(),
             paper_db_path: Default::default(),
             default_currency: Currency::USD,
+            starting_cash: Default::default(),
             charges: stockwise_engine::PriceList::default(),
             risk_limits: RiskLimits {
                 max_order_notional: Decimal::ZERO,
@@ -414,7 +451,9 @@ impl Ollama {
                 kill_switch_armed: true,
             },
             risk_source: None,
+            test_log: None,
             allow_short: false,
+            max_drawdown_pct: None,
             router: None,
         })
         .get_info()
@@ -427,6 +466,29 @@ impl Ollama {
             tools,
             system,
         })
+    }
+
+    /// The exact version of the model and of Ollama, to write down with a score.
+    pub async fn version(&self) -> Result<String> {
+        let ask = async |path: &str| -> Result<Value> {
+            let reply = self.client.get(self.chat_url.join(path)?).send().await?;
+            Ok(serde_json::from_str(
+                &reply.error_for_status()?.text().await?,
+            )?)
+        };
+        let models = ask("/api/tags").await?;
+        let named = |m: &&Value| {
+            let name = m["name"].as_str().unwrap_or_default();
+            name == self.model || name.strip_suffix(":latest") == Some(&self.model)
+        };
+        let digest = models["models"]
+            .as_array()
+            .and_then(|all| all.iter().find(named))
+            .and_then(|m| m["digest"].as_str()?.get(..12))
+            .with_context(|| format!("Ollama does not have the model `{}`", self.model))?;
+        let ollama = ask("/api/version").await?;
+        let ollama = ollama["version"].as_str().unwrap_or("unknown");
+        Ok(format!("{} {digest}, Ollama {ollama}", self.model))
     }
 
     /// Hold the conversation for one case, answering tool calls with its canned results.
@@ -481,12 +543,10 @@ impl Ollama {
                     .cloned()
                     .unwrap_or_default();
                 let result = case.results.get(&name).cloned().unwrap_or_else(|| {
-                    let error = case
-                        .errors
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or_else(|| json!("no data is available for this request"));
-                    json!({ "error": error, "disclaimer": DISCLAIMER })
+                    match case.errors.get(&name) {
+                        Some(why) => error_answer(&why.code, &why.message),
+                        None => error_answer("error", "no data is available for this request"),
+                    }
                 });
                 messages.push(
                     json!({ "role": "tool", "tool_name": name, "content": result.to_string() }),
@@ -632,6 +692,41 @@ mod tests {
             ["290485.50", "188.20", "187", "1", "51000000"].map(|n| Decimal::from_str(n).unwrap())
         );
         assert!(numbers_in("\u{2212}3%").contains(&Decimal::from(-3)));
+    }
+
+    #[test]
+    fn the_same_rules_in_other_words_are_the_same_strategy() {
+        let rules = "name = 'a'\nkind = 'rules'\nsize = '20%'\nentry = ['rsi(14) < 30']\nexit = ['rsi(14) > 55']";
+        let same = |other: &str| arg_matches("strategy", &json!(rules), &json!(other));
+        let moved = "# mine\nkind = 'rules'\nname = 'b'\nexit = ['rsi(14)  > 55']\nentry = ['rsi(14) < 30']\nsize = '20%'\n";
+        assert!(same(moved));
+        for wrong in [
+            moved.replace("< 30", "< 35"),
+            moved.replace("20%", "10%"),
+            "dip".into(),
+        ] {
+            assert!(!same(&wrong), "{wrong}");
+        }
+        assert!(arg_matches(
+            "strategy",
+            &json!("sma-cross"),
+            &json!("sma-cross")
+        ));
+        assert!(!same(&format!("{rules}\nmax_positions = 3")));
+        // The server refuses to sell short without a rate.
+        assert!(!same(&format!("{rules}\nside = 'short'")));
+
+        let basket = "name = 'a'\nkind = 'rebalance'\nevery = 'month'\nhold_if = ['close > sma(200)']\n\
+                      [weights]\nAAPL = '25%'\nMSFT = '25%'";
+        let same = |other: &str| arg_matches("strategy", &json!(basket), &json!(other));
+        assert!(same(&basket.replace("'a'", "'b' # mine")));
+        for (from, to) in [
+            ("MSFT = '25%'", "MSFT = '20%'"),
+            ("close > sma", "close < sma"),
+            ("[weights]", "min_trade = '2%'\n[weights]"),
+        ] {
+            assert!(!same(&basket.replace(from, to)), "{to}");
+        }
     }
 
     #[test]

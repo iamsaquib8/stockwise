@@ -5,17 +5,19 @@
 use crate::cli::error::bail_invalid;
 use crate::cli::runtime::parse_ids;
 use anyhow::{Context, Result};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use stockwise_engine::{
-    DEFAULT_ORDER_QTY, PortfolioLedger, PriceList, TomlStrategySpec, resolve_strategy_spec,
+    DEFAULT_ORDER_QTY, PortfolioLedger, PriceList, Reason, TomlStrategySpec, resolve_strategy_spec,
 };
 use stockwise_types::{InstrumentId, Qty, RiskLimits, Side, private_fs};
+use stockwise_venues::TimeFrame;
 use stockwise_venues::history::now_ns;
 
 /// How often a run notes that it is still on, for one that ends without a word.
@@ -46,9 +48,18 @@ pub(super) struct Settings {
     /// Whose charges its orders paid. A file without it is from before there was a choice.
     #[serde(default)]
     pub(super) charges: PriceList,
+    /// The `max_drawdown_pct` it kept to: that of the strategy or of the settings.
+    #[serde(default)]
+    pub(super) max_drawdown_pct: Option<Decimal>,
     /// The volume limited its orders, as in a backtest. A file without it is from before that.
     #[serde(default)]
     pub(super) by_volume: bool,
+    /// Whether its orders waited while an Indian share was locked at its price limit, as in a backtest.
+    #[serde(default)]
+    pub(super) price_limits: bool,
+    /// Symbols that changed after this start, for what the text in `file` names. That stays as it was.
+    #[serde(skip)]
+    pub(super) renamed: Vec<(InstrumentId, InstrumentId)>,
 }
 
 fn read_spec(strategy: &str, file: Option<&str>) -> Result<TomlStrategySpec> {
@@ -83,6 +94,9 @@ impl Settings {
             last_fill: None,
             charges: PriceList::default(),
             by_volume: true,
+            price_limits: true,
+            renamed: Vec::new(),
+            max_drawdown_pct: spec.max_drawdown().unwrap_or_default(),
         }
     }
 
@@ -118,7 +132,20 @@ impl Settings {
                 spec.params_label()
             );
         }
-        Ok(spec.with_symbols(&self.ids()?))
+        let spec = self
+            .of_today(spec)
+            .with_max_drawdown(self.max_drawdown_pct)?
+            .with_symbols(&self.ids()?);
+        Ok(match TimeFrame::parse(&self.resolution) {
+            Ok(frame) => spec.on_bars(frame.bar_size()),
+            Err(_) => spec,
+        })
+    }
+
+    /// `spec`, which is from that time, with the symbols that its shares have now.
+    pub(super) fn of_today(&self, spec: TomlStrategySpec) -> TomlStrategySpec {
+        let changes = self.renamed.iter();
+        changes.fold(spec, |spec, (old, new)| spec.renamed(old, new))
     }
 
     /// Whether `other` is the same strategy with the same settings. The risk limits and the charges can differ.
@@ -133,7 +160,19 @@ impl Settings {
             )
         };
         let symbols = || Some(self.ids().ok()? == other.ids().ok()?);
-        key(self) == key(other) && symbols() == Some(true)
+        // The text of one can name a share by the symbol that it had, and that of the other by the new one.
+        let changed = || self.renamed.iter().chain(&other.renamed);
+        let as_now = |s: &Self| {
+            // Written alike in both.
+            let names = changed().map(|(_, new)| new.canonical());
+            let spec = names.fold(s.spec().ok()?, |spec, id| spec.renamed(&id, &id));
+            Some((spec, s.size.clone(), s.resolution.clone()))
+        };
+        let alike = || key(self) == key(other);
+        let alike_now = || {
+            changed().next().is_some() && as_now(self).is_some_and(|now| Some(now) == as_now(other))
+        };
+        symbols() == Some(true) && (alike() || alike_now())
     }
 }
 
@@ -144,6 +183,9 @@ pub(super) struct Asked {
     pub(super) id: String,
     pub(super) symbol: String,
     pub(super) side: Side,
+    /// Why the strategy asked for it. Older versions did not note it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<Reason>,
 }
 
 /// A bar the strategy saw while `run` was on.
@@ -161,8 +203,12 @@ pub(super) struct Seen {
 /// One line of the file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one line at a time, and `Start` is the first of each file"
+)]
 pub(super) enum Line {
-    Start(Settings),
+    Start(Box<Settings>),
     Bar(Seen),
     /// An order filled, at least in part.
     Filled {
@@ -224,7 +270,7 @@ impl RunLog {
         private_fs::create_dir_all(dir)?;
         let name = format!("{}-{}.jsonl", settings.started_ns, std::process::id());
         let mut file = private_fs::create_new(&dir.join(name))?;
-        write_line(&mut file, &Line::Start(settings))?;
+        write_line(&mut file, &Line::Start(Box::new(settings)))?;
         let inner = Arc::new(Inner(Mutex::new(Some(file))));
         let beating = Arc::clone(&inner);
         let beat = tokio::spawn(async move {
@@ -274,7 +320,7 @@ impl Past {
         };
         let mut past = Self {
             last_ns: settings.started_ns,
-            settings,
+            settings: *settings,
             bars: Vec::new(),
             filled: BTreeSet::new(),
             ended: BTreeMap::new(),
@@ -318,6 +364,42 @@ impl Past {
         })
     }
 
+    /// Use the symbols of today for the shares that got a new one after this start.
+    fn rename(&mut self, renames: &[Rename]) {
+        let since = self.settings.started_ns;
+        let later: Vec<_> = renames.iter().filter(|r| r.at_ns > since).collect();
+        if later.is_empty() {
+            return;
+        }
+        // Those that this run names, also by a rule that only looks at the share.
+        let mut names = self.settings.ids().unwrap_or_default();
+        let text = self.settings.file.as_deref();
+        let mut spec = text.and_then(|text| toml::from_str::<TomlStrategySpec>(text).ok());
+        for rename in &later {
+            let after = (spec.clone()).map(|spec| spec.renamed(&rename.old, &rename.new));
+            if names.contains(&rename.old) || after != spec {
+                names.push(rename.new.clone());
+                let pair = (rename.old.clone(), rename.new.clone());
+                self.settings.renamed.push(pair);
+            }
+            spec = after;
+        }
+        let bars = self.bars.iter_mut().flat_map(|bar| {
+            let asked = bar.orders.iter_mut().map(|o| &mut o.symbol);
+            std::iter::once(&mut bar.symbol).chain(asked)
+        });
+        for symbol in self.settings.symbols.iter_mut().chain(bars) {
+            for rename in &later {
+                if symbol
+                    .parse()
+                    .is_ok_and(|id: InstrumentId| id == rename.old)
+                {
+                    *symbol = rename.new.to_string();
+                }
+            }
+        }
+    }
+
     /// Ids of the orders it asked for.
     pub(super) fn order_ids(&self) -> impl Iterator<Item = &str> {
         let orders = self.bars.iter().flat_map(|b| &b.orders);
@@ -325,8 +407,107 @@ impl Past {
     }
 }
 
+/// A share that has another symbol since `at_ns`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Rename {
+    old: InstrumentId,
+    new: InstrumentId,
+    at_ns: i64,
+}
+
+/// One JSON object per line. The files of the runs stay as they were written.
+fn renames_in(dir: &Path) -> PathBuf {
+    dir.join("renames.log")
+}
+
+/// A line of `renames.log` that can still be taken back.
+pub(super) struct Noted {
+    file: File,
+    before: u64,
+}
+
+impl Noted {
+    /// The rename was not done after all. Only for the one who keeps other renames away.
+    pub(super) fn take_back(self) -> io::Result<()> {
+        self.file.set_len(self.before)?;
+        self.file.sync_all()
+    }
+}
+
+/// Note that `old` is called `new` from now on, so that earlier runs are found under the new symbol.
+pub(super) fn note_rename(
+    dir: &Path,
+    old: &InstrumentId,
+    new: &InstrumentId,
+    at_ns: i64,
+) -> Result<Noted> {
+    let path = renames_in(dir);
+    let (old, new) = (old.canonical(), new.canonical());
+    let add = || -> io::Result<Noted> {
+        private_fs::create_dir_all(dir)?;
+        let mut file = match private_fs::create_new(&path) {
+            // Windows shortens a file only for a program that may write anywhere in it.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                File::options().read(true).write(true).open(&path)?
+            }
+            created => created?,
+        };
+        let text = std::fs::read(&path)?;
+        let before = file.seek(io::SeekFrom::End(0))?;
+        let mut line = Vec::new();
+        // The rest of a line that was cut off must not take this one with it.
+        if text.last().is_some_and(|b| *b != b'\n') {
+            line.push(b'\n');
+        }
+        serde_json::to_writer(&mut line, &Rename { old, new, at_ns })?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        file.sync_all()?;
+        Ok(Noted { file, before })
+    };
+    add().with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Whether [`note_rename`] was called for these two.
+pub(super) fn was_renamed(dir: &Path, old: &InstrumentId, new: &InstrumentId) -> Result<bool> {
+    let all = renames(dir)?;
+    Ok(all.iter().any(|r| r.old == *old && r.new == *new))
+}
+
+fn renames(dir: &Path) -> Result<Vec<Rename>> {
+    let path = renames_in(dir);
+    match std::fs::read(&path) {
+        Ok(text) => {
+            let lines = text.split(|b| *b == b'\n');
+            Ok(lines
+                .filter_map(|line| serde_json::from_slice(line).ok())
+                .collect())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// The name of the strategy that was started at `started_ns`, by the notes in `dir`. `None` when they are gone.
+pub(super) fn strategy_at(dir: &Path, started_ns: &str) -> Option<String> {
+    let of_start = format!("{started_ns}-");
+    let entries = std::fs::read_dir(dir).ok()?.flatten();
+    let mut paths = entries.map(|entry| entry.path()).filter(|path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| name.starts_with(&of_start) && name.ends_with(".jsonl"))
+    });
+    let mut first = String::new();
+    BufReader::new(File::open(paths.next()?).ok()?)
+        .read_line(&mut first)
+        .ok()?;
+    match serde_json::from_str(&first).ok()? {
+        Line::Start(settings) => Some(settings.name),
+        _ => None,
+    }
+}
+
 /// Every start in `dir`, the oldest first. A line that cannot be read, such as one cut off by a crash, is
-/// skipped.
+/// skipped. Shares have the symbols of today, see [`note_rename`].
 pub(super) fn read_all(dir: &Path) -> Result<Vec<Past>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -348,6 +529,10 @@ pub(super) fn read_all(dir: &Path) -> Result<Vec<Past>> {
         ));
     }
     all.sort_by_key(|p| p.settings.started_ns);
+    let renames = renames(dir)?;
+    for past in &mut all {
+        past.rename(&renames);
+    }
     Ok(all)
 }
 
@@ -355,7 +540,7 @@ pub(super) fn read_all(dir: &Path) -> Result<Vec<Past>> {
 mod tests {
     use super::*;
     use crate::cli::config::WorkspaceConfig;
-    use stockwise_engine::resolve_strategy_source;
+    use stockwise_engine::{ReasonKind, resolve_strategy_source};
 
     /// What `run` saves when `meanwhile` happens while it loads the prices.
     fn settings_after(strategy: &str, size: Option<&str>, meanwhile: impl FnOnce()) -> Settings {
@@ -395,6 +580,7 @@ mod tests {
                 id: "run-5-sma-cross-1".into(),
                 symbol: "AUTO:AAPL".into(),
                 side: Side::Buy,
+                reason: Some(Reason::new(ReasonKind::Entry, "close > sma(20)")),
             }],
         };
         log.add(&Line::Bar(bar.clone()));
@@ -439,14 +625,14 @@ mod tests {
         let risk = WorkspaceConfig::default().risk;
         let new = Settings::of(5, "sma-cross", None, None, &spec, "1d", risk);
         let new = new.paying(PriceList::Zerodha);
-        let mut line = serde_json::to_value(Line::Start(new.clone())).unwrap();
+        let mut line = serde_json::to_value(Line::Start(Box::new(new.clone()))).unwrap();
         assert_eq!(line["start"]["charges"], "zerodha");
         assert_eq!(
             serde_json::from_value::<Line>(line.clone()).unwrap(),
-            Line::Start(new.clone())
+            Line::Start(Box::new(new.clone()))
         );
         line["start"].as_object_mut().unwrap().remove("charges");
-        let old = Line::Start(new.paying(PriceList::Usual));
+        let old = Line::Start(Box::new(new.paying(PriceList::Usual)));
         assert_eq!(serde_json::from_value::<Line>(line).unwrap(), old);
     }
 
@@ -486,5 +672,100 @@ mod tests {
         };
         let err = other.spec().unwrap_err().to_string();
         assert!(err.contains("cannot be compared"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_older_run_goes_by_the_symbol_that_its_share_has_now() {
+        let dir = dir("renamed");
+        let id = |symbol: &str| symbol.parse::<InstrumentId>().unwrap();
+        for (started_ns, symbol) in [(10, "A.NS"), (25, "B.NS"), (40, "A.NS")] {
+            let spec = resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+            let spec = spec.with_symbols(&[id(symbol), id("KEPT.NS")]);
+            let risk = WorkspaceConfig::default().risk;
+            let settings = Settings::of(started_ns, "sma-cross", None, None, &spec, "1d", risk);
+            let log = RunLog::start(&dir, settings).unwrap();
+            log.add(&Line::Bar(Seen {
+                symbol: id(symbol).to_string(),
+                open_ns: 1,
+                close_ns: 2,
+                traded: true,
+                orders: vec![Asked {
+                    id: "run-1".into(),
+                    symbol: id(symbol).to_string(),
+                    side: Side::Buy,
+                    reason: None,
+                }],
+            }));
+        }
+        // Renamed twice, and then another share got the first symbol.
+        note_rename(&dir, &id("NSE:A"), &id("B.NS"), 20).unwrap();
+        let mut log = File::options().append(true).open(renames_in(&dir));
+        log.as_mut().unwrap().write_all(b"{\"old\":").unwrap();
+        // The program was killed while it wrote that line.
+        // One that was not done after all leaves nothing.
+        let cut = std::fs::read(renames_in(&dir)).unwrap();
+        let undone = note_rename(&dir, &id("A.NS"), &id("WRONG.NS"), 25).unwrap();
+        undone.take_back().unwrap();
+        assert_eq!(std::fs::read(renames_in(&dir)).unwrap(), cut);
+        note_rename(&dir, &id("B.NS"), &id("C.NS"), 30).unwrap();
+        let now: Vec<_> = read_all(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|past| {
+                let bar = &past.bars[0];
+                assert_eq!(bar.symbol, past.settings.symbols[0]);
+                assert_eq!(bar.orders[0].symbol, bar.symbol);
+                assert_eq!(past.settings.symbols[1], "AUTO:KEPT.NS");
+                bar.symbol.clone()
+            })
+            .collect();
+        assert_eq!(now, ["AUTO:C.NS", "AUTO:C.NS", "AUTO:A.NS"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The text of the strategy stays as it was then, and is read with the symbol of today.
+    #[tokio::test]
+    async fn the_weights_and_rules_of_an_older_run_follow_a_new_symbol() {
+        let dir = dir("weights");
+        let id = |symbol: &str| symbol.parse::<InstrumentId>().unwrap();
+        let text = |first: &str| {
+            format!(
+                "name = 'mine'\nkind = 'rebalance'\nevery = 'week'\n\
+                 hold_if = ['close of {first} > sma(3) of {first}', {{ any_of = ['close > 1', 'close of NSE:SEEN > 2'] }}]\n\
+                 [weights]\n'{first}' = '40%'\n'KEPT.NS' = '20%'\n"
+            )
+        };
+        let start = |started_ns, first: &str| {
+            let spec: TomlStrategySpec = toml::from_str(&text(first)).unwrap();
+            let spec = spec.with_symbols(&[id(first), id("KEPT.NS")]);
+            let risk = WorkspaceConfig::default().risk;
+            let file = Some(text(first));
+            let settings = Settings::of(started_ns, "mine.toml", file, None, &spec, "1d", risk);
+            drop(RunLog::start(&dir, settings).unwrap());
+        };
+        start(10, "NSE:OLD");
+        note_rename(&dir, &id("OLD.NS"), &id("NEW.NS"), 20).unwrap();
+        note_rename(&dir, &id("SEEN.NS"), &id("LATER.NS"), 21).unwrap();
+        // The user has changed the strategy file as well.
+        start(30, "NEW.NS");
+        let past = read_all(&dir).unwrap();
+        let settings: Vec<_> = past.iter().map(|p| &p.settings).collect();
+        assert!(settings[0].file.as_ref().unwrap().contains("NSE:OLD"));
+        let spec = settings[0].spec().unwrap();
+        let looks_at = spec.reference_symbols().unwrap();
+        spec.with_references(Vec::new()).build().unwrap();
+        assert_eq!(looks_at, [id("NEW.NS"), id("LATER.NS")]);
+        // The rule that looks at the other share names its old symbol in the new run, which was not renamed.
+        assert!(!settings[0].same(settings[1]));
+        assert_ne!(settings[0].spec().unwrap(), settings[1].spec().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        start(10, "NSE:OLD");
+        note_rename(&dir, &id("OLD.NS"), &id("NEW.NS"), 20).unwrap();
+        start(30, "NEW.NS");
+        let past = read_all(&dir).unwrap();
+        assert!(past[0].settings.same(&past[1].settings));
+        assert!(past[1].settings.same(&past[0].settings));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
