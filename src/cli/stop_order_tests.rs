@@ -200,3 +200,199 @@ async fn a_stop_with_a_limit_that_was_jumped_over_gets_no_older_price_in_both() 
         assert_eq!(waiting[0].order_type, OrderType::Limit { price: limit });
     }
 }
+
+/// Across a known holiday (2027-07-05, Independence Day observed), waiting stop, limit and stop-limit orders
+/// neither fill, end nor drop. On Tuesday 2027-07-06 they meet the first real price, never Friday's old one.
+#[tokio::test(start_paused = true)]
+async fn a_holiday_keeps_waiting_stop_and_limit_orders_until_the_first_real_price() {
+    let ibm = inst("NYSE:IBM");
+    let mut bars = us_bars_from("NYSE:IBM", "2027-06-21", 15, &["2027-07-05"]);
+    let fri = bars
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-02")
+        .unwrap();
+    let tue = fri + 1;
+    assert_eq!(
+        bar_time(SegmentKind::Bars1d, bars[tue].open_ts_ns),
+        "2027-07-06"
+    );
+    for (n, bar) in bars.iter_mut().enumerate() {
+        let prices = match n {
+            n if n < tue => [100, 101, 99, 100],
+            n if n == tue => [80, 84, 78, 82],
+            _ => [82, 83, 81, 82],
+        };
+        [bar.open, bar.high, bar.low, bar.close] = prices.map(|p| px(p.into()));
+        bar.volume = dec!(100000000);
+    }
+
+    let seed = |db: &Db, side: Side, order_type: OrderType, hold_first: bool| {
+        let (free, marks) = (
+            CostModel::none(),
+            BTreeMap::from([(ibm.clone(), px(dec!(100)))]),
+        );
+        let mut paper = db.open();
+        paper
+            .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
+            .unwrap();
+        if hold_first {
+            let buy = OrderIntent::Submit {
+                client_order_id: "cli-1".into(),
+                instrument: ibm.clone(),
+                side: Side::Buy,
+                qty: Qty::new(dec!(10)),
+                order_type: OrderType::Market,
+                tif: TimeInForce::Gtc,
+            };
+            paper
+                .submit_for_next_price(
+                    &buy,
+                    px(dec!(100)),
+                    Currency::USD,
+                    &free,
+                    &limits(),
+                    &marks,
+                    bars[fri - 1].open_ts_ns,
+                )
+                .unwrap();
+            paper
+                .on_market(
+                    &MarketEvent::Bar(bars[fri - 1].clone()),
+                    &limits(),
+                    &marks,
+                    bars[fri - 1].close_ts_ns,
+                )
+                .unwrap();
+        }
+        let waiting = OrderIntent::Submit {
+            client_order_id: "cli-2".into(),
+            instrument: ibm.clone(),
+            side,
+            qty: Qty::new(dec!(10)),
+            order_type,
+            tif: TimeInForce::Gtc,
+        };
+        paper
+            .submit_for_next_price(
+                &waiting,
+                px(dec!(100)),
+                Currency::USD,
+                &free,
+                &limits(),
+                &marks,
+                after(&bars, fri),
+            )
+            .unwrap();
+        paper
+            .on_market(
+                &MarketEvent::Bar(bars[fri].clone()),
+                &limits(),
+                &marks,
+                bars[fri].close_ts_ns,
+            )
+            .unwrap();
+    };
+
+    for once in [false, true] {
+        for (name, side, order_type, hold_first, want_fill) in [
+            (
+                "stop",
+                Side::Sell,
+                OrderType::Stop {
+                    trigger: px(dec!(90)),
+                },
+                true,
+                Some(px(dec!(80))),
+            ),
+            (
+                "limit",
+                Side::Buy,
+                OrderType::Limit {
+                    price: px(dec!(85)),
+                },
+                false,
+                Some(px(dec!(80))),
+            ),
+            (
+                "stoplimit",
+                Side::Sell,
+                OrderType::StopLimit {
+                    trigger: px(dec!(90)),
+                    limit: px(dec!(88)),
+                },
+                true,
+                None,
+            ),
+        ] {
+            let db = Db::new(&format!("holiday-wait-{name}-{once}"));
+            seed(&db, side, order_type, hold_first);
+            let before_fills = db.fills().len();
+            let mut session = Session1::daily(&bars);
+            let mon_noon = at("2027-07-05T16:00:00Z");
+            if once {
+                evenings(&db, &mut session, IDLE, &[mon_noon]).await;
+            } else {
+                start(
+                    &db,
+                    &session,
+                    IDLE,
+                    after(&bars, fri),
+                    at("2027-07-06T12:00:00Z"),
+                )
+                .await;
+            }
+            // Nothing filled, ended or dropped on the holiday.
+            assert_eq!(db.fills().len(), before_fills, "{name} once={once}");
+            let open = db.open().open_orders().unwrap();
+            assert_eq!(open.len(), 1, "{name} once={once}");
+            assert_eq!(open[0].order_type, order_type, "{name} once={once}");
+
+            if once {
+                evenings(&db, &mut session, IDLE, &[after(&bars, tue)]).await;
+            } else {
+                start(
+                    &db,
+                    &session,
+                    IDLE,
+                    at("2027-07-06T12:00:00Z"),
+                    after(&bars, tue + 1),
+                )
+                .await;
+            }
+            match want_fill {
+                Some(price) => {
+                    let fills = db.fills();
+                    assert_eq!(
+                        fills.len(),
+                        before_fills + 1,
+                        "{name} once={once}: {fills:?}"
+                    );
+                    let last = fills.last().unwrap();
+                    assert_eq!(last.client_order_id, "cli-2", "{name} once={once}");
+                    assert_eq!(last.fill_price, price, "{name} once={once}");
+                    assert_eq!(
+                        local_date(&ibm, last.ts_ns),
+                        NaiveDate::from_ymd_opt(2027, 7, 6).unwrap(),
+                        "{name} once={once}"
+                    );
+                    assert!(
+                        db.open().open_orders().unwrap().is_empty(),
+                        "{name} once={once}"
+                    );
+                }
+                None => {
+                    assert_eq!(db.fills().len(), before_fills, "{name} once={once}");
+                    let waiting = db.open().open_orders().unwrap();
+                    assert_eq!(waiting.len(), 1, "{name} once={once}");
+                    assert_eq!(
+                        waiting[0].order_type,
+                        OrderType::Limit {
+                            price: px(dec!(88))
+                        },
+                        "{name} once={once}"
+                    );
+                }
+            }
+        }
+    }
+}

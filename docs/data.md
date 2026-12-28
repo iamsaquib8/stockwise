@@ -156,8 +156,8 @@ stockwise vault check --file my-list.txt --csv
 It needs no connection and changes nothing. Without a symbol it checks everything that is saved, and with `--own`
 the prices from your own files. For each symbol you see the first and last day, the number of days, and:
 
-- **Days without a price** on which another saved symbol of the same market traded. StockWise has no
-  calendar of holidays, so with nothing to compare with it only counts the weekdays without a price. Two
+- **Days without a price** on which another saved symbol of the same market traded. This check does
+  not use the list of holidays, so with nothing to compare with it only counts the weekdays without a price. Two
   shares that miss the same day hide it from each other, so it says how many were compared. NSE and BSE
   count as one market, and so do the US exchanges, each with its indices. Coins trade every day. Your own prices are
   compared with downloaded ones too.

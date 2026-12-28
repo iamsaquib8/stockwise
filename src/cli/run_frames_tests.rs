@@ -358,7 +358,13 @@ fn the_newest_week_ends_on_friday_and_that_of_a_coin_on_sunday() {
     .unwrap();
     let newest = |session: &Session, symbol: &str, now: &str| {
         let (open, end) = session
-            .newest(&inst(symbol), TimeFrame::W1, at(now))
+            .newest_for(
+                &inst(symbol),
+                TimeFrame::W1,
+                at(now),
+                &ExtraDays::default(),
+                &BTreeSet::new(),
+            )
             .unwrap();
         let text = |ns| {
             DateTime::from_timestamp_nanos(ns)

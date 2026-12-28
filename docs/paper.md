@@ -441,9 +441,19 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
   comes, for example because nothing trades, `run` waits half an hour. Yahoo gives some exchanges 15 to 20 minutes
   late, London and Sydney among them, so the decision comes that much later than in a backtest.
 - **A weekly run** must be on when Friday's closing price comes, soon after the close and in India at 16:00. Its
-  orders fill at the next open. When Friday is a holiday, the week counts as over on Saturday at 12:00 UTC, so
-  leave `run` on until then. That is for shares. A week of coins ends with Sunday, on Monday at 00:00 UTC.
+  orders fill at the next open. When Friday is a known holiday (from the built-in list or `[[holidays]]` in
+  `stockwise.toml`), the week is over after its last listed session. When Friday is not in the list, the week
+  counts as over on Saturday at 12:00 UTC, so leave `run` on until then. That is for shares. A week of coins
+  ends with Sunday, on Monday at 00:00 UTC.
 - **It does not start** when the free source has fewer bars of that size than the strategy needs.
+- **Known holidays and weekend sessions** use the built-in list (NSE and BSE 2026–2027, including the 2026
+  Budget Sunday and Muhurat sessions and the 2027 Muhurat day; NYSE 2027, also used for plain US symbols such
+  as `AAPL`) plus days added under `[[holidays]]` in `stockwise.toml`. `run` does not wait or retry on a known
+  holiday: it notes once which day is closed and why, and moves on to the next session. Listed weekend and
+  holiday sessions are traded (the 2027 Muhurat day has no announced hours yet, so none are guessed). A regular
+  price always wins over the list, including when a bar is not finished yet. Unlisted days behave as before.
+  Crypto trades every day. After a market's last listed year, StockWise behaves as before and notes once per
+  market that the list has ended.
 
 ### The closing price in India
 
@@ -472,7 +482,8 @@ stockwise run sma-cross --symbols AAPL,MSFT --once
 With `--once` nothing has to stay open. Each start fills the orders of the day before, decides on the
 day that has just finished, places the orders for the next open and ends. Start it once between each close
 and the next open, at any time. It then makes the same orders as a `run` that stayed on, also over weekends
-and holidays.
+and holidays. On a known holiday it names the holiday and decides on the day before without warning that it
+is not clear whether the market opens, and waiting orders stay open; a regular price still wins over the list.
 
 - **A second start in the same evening does nothing.** Neither does one next to a `run` of the same strategy
   that is on, or two at the same moment. A strategy is known by its name, so give two rule files that
@@ -524,7 +535,11 @@ Name a strategy, as in `stockwise run sma-cross --status`, to see only that one:
   this is so until the next start of `--once`, or for some minutes with a `run` that is on. The output says
   until when a start of `--once` still counts.
 
-There is no list of holidays. A day counts when the share has a price of it, so a holiday is not a missed day.
+Known holidays (NSE and BSE 2026–2027, NYSE 2027 including plain US symbols such as `AAPL`, and
+`[[holidays]]` in `stockwise.toml`) are not missed days, and listed weekend sessions are counted. A regular
+price always wins over the list: a day with a price (or an unfinished session quote) still counts. Unlisted
+days count only when the share has a price of them, so an unlisted holiday is not a missed day either. After
+a market's last listed year, `run --status` works as before and notes once per market that the list has ended.
 In India a day counts [from 16:00 there](#the-closing-price-in-india), when `run` decides on it.
 Without a connection, or when a closing price is late, the output says that it is not known.
 

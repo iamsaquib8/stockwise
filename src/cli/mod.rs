@@ -1277,7 +1277,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             strategy,
             status: true,
             ..
-        }) => run_status::show(strategy.as_deref(), format).await,
+        }) => run_status::show(strategy.as_deref(), format, &cfg.holidays).await,
         Some(Command::Run {
             strategy,
             symbols,

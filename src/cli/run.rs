@@ -13,13 +13,16 @@ use crate::cli::run_log::{self, Asked, Line, RunLog, Seen};
 use crate::cli::runtime::{default_backtest_symbols_or_fallback, parse_ids};
 use crate::cli::{OutputFormat, account, history, orders, paper, references, symbols};
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Datelike, NaiveDate, Weekday};
+use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
+use stockwise_bus::holidays::{
+    DayStatus, ExtraDays, closed_holiday, day_status, list_ended_notes, session_window_ns,
+};
 use stockwise_bus::hours::{self, Hours, session_day};
 use stockwise_bus::notice::{self, Kind, Notice};
 use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
@@ -217,7 +220,8 @@ pub(super) async fn paper(
     let clock = WallClock::new();
     let started_ns = clock.now_ns();
     let (mut loaded_ns, mut decided, mut current) = (started_ns, BTreeMap::new(), false);
-    let load = async || load_bars(&*feed, &ids, &looked_at, frame, &clock, true).await;
+    let load =
+        async || load_bars(&*feed, &ids, &looked_at, frame, &clock, true, &cfg.holidays).await;
     let (mut history, mut references) = if once {
         once::patiently(&clock, load).await?
     } else {
@@ -339,6 +343,7 @@ pub(super) async fn paper(
             basket,
             picks,
             references,
+            holidays: cfg.holidays.clone(),
         };
         let ended = run(
             settings,
@@ -365,8 +370,17 @@ pub(super) async fn paper(
         let mut told = false;
         (history, references) = loop {
             let loading = async {
-                let loaded = load_bars(&*feed, &ids, &looked_at, frame, &clock, false).await?;
-                at_current_prices(&*feed, loaded, frame, &clock).await
+                let loaded = load_bars(
+                    &*feed,
+                    &ids,
+                    &looked_at,
+                    frame,
+                    &clock,
+                    false,
+                    &cfg.holidays,
+                )
+                .await?;
+                at_current_prices(&*feed, loaded, frame, &clock, &cfg.holidays).await
             };
             let loaded = tokio::select! {
                 () = &mut stop => return Ok(()),
@@ -411,6 +425,7 @@ async fn load_bars(
     frame: TimeFrame,
     clock: &dyn Clock,
     first: bool,
+    holidays: &ExtraDays,
 ) -> Result<(Vec<Bar>, References)> {
     let vault = Vault::open(&paper::vault_dir())?;
     let mut loading = history::Loading::new("prices", ids.len() + looked_at.len());
@@ -427,7 +442,10 @@ async fn load_bars(
         if let Some(bar) = drop_unsettled(bars, loaded.unofficial, clock.now_ns()) {
             eprintln!("note: {}", unofficial_text(&bar));
         }
-        history::build(frame, loaded.bars, known)
+        match frame.build_with(loaded.bars, known, holidays) {
+            Ok(bars) => Ok(bars),
+            Err(message) => bail_invalid!("{message}"),
+        }
     };
     let explain = async |id: &InstrumentId, loaded: Result<Vec<Bar>>| match loaded {
         Err(err) if first => Err(symbols::explained(id, err).await),
@@ -457,6 +475,7 @@ async fn at_current_prices(
     (history, references): (Vec<Bar>, References),
     frame: TimeFrame,
     clock: &dyn Clock,
+    holidays: &ExtraDays,
 ) -> Result<(Vec<Bar>, References)> {
     let resolution = TimeFrame::from(frame.base()).name();
     let current = async |id: &InstrumentId, saved: Vec<Bar>| -> Result<Vec<Bar>> {
@@ -473,7 +492,10 @@ async fn at_current_prices(
                 now: clock.now_ns(),
                 ..Known::of(frame, Some(from_ns), None)
             };
-            now.bars = history::build(frame, now.bars, known)?;
+            now.bars = match frame.build_with(now.bars, known, holidays) {
+                Ok(bars) => bars,
+                Err(message) => bail_invalid!("{message}"),
+            };
         } else {
             history::say_odd(id, &odd_changes(&saved, &now));
         }
@@ -637,6 +659,8 @@ struct Settings {
     pauses: Pauses,
     /// What each strategy had on its best day.
     best_days: BestDays,
+    /// User-added holidays and special sessions from `stockwise.toml`.
+    holidays: ExtraDays,
 }
 
 /// Regular trading hours of one instrument, taken from the session the venue names, else from its
@@ -669,54 +693,119 @@ impl Session {
         })
     }
 
+    /// The usual hours of `id`, when these are those of a special session with times of its own, such as
+    /// Muhurat Trading. They hold on that day alone, and `on_day_for` knows them.
+    fn usual(self, id: &InstrumentId, extra: &ExtraDays) -> Self {
+        let special = session_window_ns(id, local_date(id, self.open_ns), extra).is_some();
+        let Some(hours) = Hours::of(id).filter(|_| special) else {
+            return self;
+        };
+        let day = self.local(self.open_ns).div_euclid(DAY_NS);
+        // `Hours` has none on a weekend.
+        let Some((open, end)) = (0..3).find_map(|back| hours.on_day(day - back)) else {
+            return self;
+        };
+        Self {
+            open_ns: open,
+            len_ns: end - open,
+            ..self
+        }
+    }
+
     fn local(&self, ts_ns: i64) -> i64 {
         let offset = self.tz.offset_at(DateTime::from_timestamp_nanos(ts_ns));
         ts_ns + i64::from(offset.local_minus_utc()) * SECOND_NS
     }
 
-    /// Start and end of the session on a local calendar day.
-    fn on_day(&self, day: i64) -> Option<(i64, i64)> {
-        let date = DateTime::from_timestamp_nanos(day * DAY_NS).date_naive();
-        if !self.weekends && matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
-            return None;
-        }
+    fn regular_on_day(&self, date: NaiveDate, day: i64) -> (i64, i64) {
         let offset = i64::from(self.tz.offset_on_local_date(date).local_minus_utc()) * SECOND_NS;
         let open = day * DAY_NS + self.local(self.open_ns).rem_euclid(DAY_NS) - offset;
-        Some((open, open + self.len_ns))
+        (open, open + self.len_ns)
+    }
+
+    /// Start and end of the session on a local calendar day, accounting for built-in and user holidays
+    /// and special weekend/holiday sessions. Crypto (`weekends`) is never affected by the list.
+    fn on_day_for(
+        &self,
+        id: &InstrumentId,
+        day: i64,
+        extra: &ExtraDays,
+        open_override: &BTreeSet<(InstrumentId, NaiveDate)>,
+    ) -> Option<(i64, i64)> {
+        let date = NaiveDate::from_epoch_days(i32::try_from(day).ok()?)?;
+        if self.weekends || id.is_crypto_pair() {
+            return Some(self.regular_on_day(date, day));
+        }
+        match day_status(id, date, extra) {
+            DayStatus::SpecialSession { .. } => match session_window_ns(id, date, extra) {
+                Some(window) => Some((window.start, window.end)),
+                None => Some(self.regular_on_day(date, day)),
+            },
+            DayStatus::Holiday { .. } => open_override
+                .contains(&(id.canonical(), date))
+                .then(|| self.regular_on_day(date, day)),
+            DayStatus::Weekend => None,
+            DayStatus::Regular => Some(self.regular_on_day(date, day)),
+        }
     }
 
     /// The session running at `ts_ns`, or the next one.
-    fn next(&self, ts_ns: i64) -> Option<(i64, i64)> {
+    fn next_for(
+        &self,
+        id: &InstrumentId,
+        ts_ns: i64,
+        extra: &ExtraDays,
+        open_override: &BTreeSet<(InstrumentId, NaiveDate)>,
+    ) -> Option<(i64, i64)> {
         let day = self.local(ts_ns).div_euclid(DAY_NS);
-        (day - 1..day + 8)
-            .filter_map(|d| self.on_day(d))
+        (day - 1..day + 14)
+            .filter_map(|d| self.on_day_for(id, d, extra, open_override))
             .find(|(_, end)| *end > ts_ns)
     }
 
-    fn contains(&self, ts_ns: i64) -> bool {
+    fn contains_for(
+        &self,
+        id: &InstrumentId,
+        ts_ns: i64,
+        extra: &ExtraDays,
+        open_override: &BTreeSet<(InstrumentId, NaiveDate)>,
+    ) -> bool {
         let day = self.local(ts_ns).div_euclid(DAY_NS);
         [day - 1, day]
             .into_iter()
-            .filter_map(|d| self.on_day(d))
+            .filter_map(|d| self.on_day_for(id, d, extra, open_override))
             .any(|(open, end)| open <= ts_ns && ts_ns < end)
     }
 
-    /// Start and end of the newest bar of `id` that should have finished by `now_ns`, for any size. A
-    /// holiday on Friday makes a week end earlier, which is not known here.
-    fn newest(&self, id: &InstrumentId, frame: TimeFrame, now_ns: i64) -> Option<(i64, i64)> {
+    /// Start and end of the newest bar of `id` that should have finished by `now_ns`, for any size.
+    /// Known holidays (including a Friday holiday for weekly bars) are skipped unless a price proved
+    /// them open; unlisted holidays still behave as before.
+    fn newest_for(
+        &self,
+        id: &InstrumentId,
+        frame: TimeFrame,
+        now_ns: i64,
+        extra: &ExtraDays,
+        open_override: &BTreeSet<(InstrumentId, NaiveDate)>,
+    ) -> Option<(i64, i64)> {
         match frame {
-            TimeFrame::M1 | TimeFrame::D1 => self.newest_bar(frame.base(), now_ns),
+            TimeFrame::M1 | TimeFrame::D1 => {
+                self.newest_bar_for(id, frame.base(), now_ns, extra, open_override)
+            }
             TimeFrame::W1 => {
                 let today = self.local(now_ns).div_euclid(DAY_NS);
-                let (last, days) = if self.weekends {
-                    (Weekday::Sun, 6)
-                } else {
-                    (Weekday::Fri, 4)
-                };
-                (0..14)
-                    .map(|back| today - back)
-                    .filter(|day| weekday(*day) == last)
-                    .filter_map(|day| Some((self.on_day(day - days)?.0, self.on_day(day)?.1)))
+                (0..21)
+                    .filter_map(|back| {
+                        let day = today - back;
+                        if week_start(id, day) != day {
+                            return None;
+                        }
+                        let mut sessions = (day..day + 7)
+                            .filter_map(|d| self.on_day_for(id, d, extra, open_override));
+                        let first = sessions.next()?;
+                        let last = sessions.next_back().unwrap_or(first);
+                        Some((first.0, last.1))
+                    })
                     .find(|(_, end)| *end <= now_ns)
             }
             // After an early close no bar begins any more, and the last one before it stays the newest.
@@ -724,7 +813,7 @@ impl Session {
                 let newest = frame.newest(id, now_ns);
                 let mut bars =
                     std::iter::successors(newest, |(open, _)| frame.newest(id, *open)).take(100);
-                bars.find(|(open, _)| self.contains(*open))
+                bars.find(|(open, _)| self.contains_for(id, *open, extra, open_override))
             }
         }
     }
@@ -740,25 +829,29 @@ impl Session {
     }
 
     /// Start and end of the newest saved bar that should have finished by `now_ns`.
-    fn newest_bar(&self, kind: SegmentKind, now_ns: i64) -> Option<(i64, i64)> {
+    fn newest_bar_for(
+        &self,
+        id: &InstrumentId,
+        kind: SegmentKind,
+        now_ns: i64,
+        extra: &ExtraDays,
+        open_override: &BTreeSet<(InstrumentId, NaiveDate)>,
+    ) -> Option<(i64, i64)> {
         let minute = now_ns.div_euclid(MINUTE_NS) * MINUTE_NS;
-        if kind == SegmentKind::Bars1m && self.contains(minute - MINUTE_NS) {
+        if kind == SegmentKind::Bars1m
+            && self.contains_for(id, minute - MINUTE_NS, extra, open_override)
+        {
             return Some((minute - MINUTE_NS, minute));
         }
         let day = self.local(now_ns).div_euclid(DAY_NS);
-        let (open, end) = (0..10)
-            .filter_map(|back| self.on_day(day - back))
+        let (open, end) = (0..14)
+            .filter_map(|back| self.on_day_for(id, day - back, extra, open_override))
             .find(|(_, end)| *end <= now_ns)?;
         if kind == SegmentKind::Bars1m {
             return Some((end - MINUTE_NS, end));
         }
         Some((open, end))
     }
-}
-
-/// The weekday of a day counted from 1970-01-01.
-fn weekday(day: i64) -> Weekday {
-    DateTime::from_timestamp_nanos(day * DAY_NS).weekday()
 }
 
 /// What a strategy asked for on one bar, the answer when the order was sent, and why it was.
@@ -841,6 +934,10 @@ struct RunBroker {
     /// Newest quote per instrument.
     quotes: BTreeMap<InstrumentId, Tick>,
     sessions: BTreeMap<InstrumentId, Session>,
+    /// User-added holidays and special sessions from settings.
+    holidays: ExtraDays,
+    /// Listed holidays that had a regular price (a price always wins over the list).
+    holiday_open: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Executions that a quote caused. The strategy hears of them just before its next bar of that
     /// instrument, as in a backtest, so a trailing stop starts from the same price.
     untold: BTreeMap<InstrumentId, Vec<Untold>>,
@@ -954,6 +1051,8 @@ impl RunBroker {
             prices: BTreeMap::new(),
             quotes: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            holidays: ExtraDays::default(),
+            holiday_open: BTreeSet::new(),
             untold: BTreeMap::new(),
             told_fills: BTreeMap::new(),
             closed: Vec::new(),
@@ -1150,7 +1249,12 @@ impl RunBroker {
             let minute = now_ns.div_euclid(MINUTE_NS) * MINUTE_NS;
             return Some(part.map_or(minute, |(open, _)| open));
         }
-        let (open_ns, _) = self.sessions.get(instrument)?.next(now_ns)?;
+        let (open_ns, _) = self.sessions.get(instrument)?.next_for(
+            instrument,
+            now_ns,
+            &self.holidays,
+            &self.holiday_open,
+        )?;
         (open_ns <= now_ns).then_some(open_ns)
     }
 
@@ -1195,7 +1299,7 @@ impl RunBroker {
                 priced.insert(id);
             } else {
                 let session = self.sessions.get(&id).unwrap_or(&Session::ALWAYS);
-                *lacking |= session.contains(now_ns);
+                *lacking |= session.contains_for(&id, now_ns, &self.holidays, &self.holiday_open);
             }
         }
         let held = buys.into_values().filter(|(_, lacking)| *lacking);
@@ -1295,7 +1399,12 @@ impl RunBroker {
             // Not by the bar's length: before a half day Yahoo gives a full one the short length too,
             // and then the closing quote would look like a price from after the decision.
             next_local_day(instrument, *open_ns).max(decided_ns)
-        } else if !session.contains(decided_ns + 1) {
+        } else if !session.contains_for(
+            instrument,
+            decided_ns + 1,
+            &self.holidays,
+            &self.holiday_open,
+        ) {
             decided_ns + AFTER_CLOSE_NS
         } else {
             decided_ns
@@ -1593,6 +1702,12 @@ struct Runner<'a> {
     split: bool,
     /// Days of an instrument that the user knows were left out.
     left_out: BTreeSet<(InstrumentId, NaiveDate)>,
+    /// Listed holidays already checked and treated as closed (no regular price found).
+    holiday_closed: BTreeSet<(InstrumentId, NaiveDate)>,
+    /// Listed holidays whose session open was already probed once via `fetch_quote`.
+    holiday_quote_checked: BTreeSet<(InstrumentId, NaiveDate)>,
+    /// Listed holidays already announced as closed (so each is printed once).
+    holiday_noted: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Strategy warnings and notes on odd bars already shown.
     warned: BTreeSet<String>,
     /// How much the strategy may lose since its best day.
@@ -1665,6 +1780,7 @@ async fn run(
     broker.unjudged = loss_limit.and_then(|_| settings.best_days.problem());
     broker.charges = settings.charges;
     broker.limited_by = settings.frame.limited_by();
+    broker.holidays = settings.holidays.clone();
     let mut runner = Runner {
         settings,
         strategy,
@@ -1684,6 +1800,9 @@ async fn run(
         volume_due: BTreeMap::new(),
         split: false,
         left_out: BTreeSet::new(),
+        holiday_closed: BTreeSet::new(),
+        holiday_quote_checked: BTreeSet::new(),
+        holiday_noted: BTreeSet::new(),
         warned: BTreeSet::new(),
         loss_limit,
         closes: BTreeMap::new(),
@@ -1874,10 +1993,31 @@ impl Runner<'_> {
         }
     }
 
+    /// Emit a single holiday closure note per `(instrument, date)`.
+    fn note_holiday_closed(&mut self, id: &InstrumentId, day: NaiveDate, name: &str) {
+        if self.holiday_noted.insert((id.canonical(), day)) {
+            self.note(format!("note: {id} is closed on {day} ({name})"));
+        }
+    }
+
+    /// Emit once per market when its built-in holiday list has ended by `now_ns`.
+    fn note_list_ended(&mut self, now_ns: i64) {
+        let ids: Vec<_> = self.tracks.iter().map(|t| t.id.clone()).collect();
+        for note in list_ended_notes(&ids, now_ns) {
+            if self.warned.insert(note.clone()) {
+                self.note(format!("note: {note}"));
+            }
+        }
+    }
+
     /// Say which days between two daily bars the strategy never sees.
     fn note_missing_days(&mut self, id: &InstrumentId, before_ns: i64, after_ns: i64) {
         for day in days_between(before_ns, after_ns) {
             if self.left_out.contains(&(id.canonical(), day)) {
+                continue;
+            }
+            if let Some(name) = closed_holiday(id, day, &self.settings.holidays) {
+                self.note_holiday_closed(id, day, &name);
                 continue;
             }
             self.note(format!(
@@ -1912,6 +2052,7 @@ impl Runner<'_> {
         }
         self.refresh_sessions().await;
         let now_ns = self.clock.now_ns();
+        self.note_list_ended(now_ns);
         if self.broker.paper.clock_in_doubt() {
             self.note(format!("warning: {}", waiting::CLOCK_IN_DOUBT));
         }
@@ -2019,7 +2160,12 @@ impl Runner<'_> {
         // A bar that ended while the history was loading is still to be decided on.
         history.retain(|b| match self.settings.decided.get(&b.instrument) {
             Some(open_ns) => b.open_ts_ns <= *open_ns,
-            None => self.settings.frame.decidable_ns(b) <= self.settings.started_ns,
+            None => {
+                self.settings
+                    .frame
+                    .decidable_ns_with(b, &self.settings.holidays)
+                    <= self.settings.started_ns
+            }
         });
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
         let mut broker = WarmUp::default();
@@ -2157,6 +2303,7 @@ impl Runner<'_> {
         let kind = frame.base();
         let ends = self.settings.symbols.iter().filter_map(|id| {
             let session = self.session(id);
+            let (holidays, open_override) = (&self.settings.holidays, &self.broker.holiday_open);
             if frame.is_built() {
                 // The first end that comes after now, to the minute.
                 let step = if kind == SegmentKind::Bars1m {
@@ -2166,20 +2313,23 @@ impl Runner<'_> {
                 };
                 let begin = now_ns.div_euclid(step) * step;
                 let later = (1..=10 * DAY_NS / step).map(|n| begin + n * step);
-                let ended = later.filter_map(|ts| session.newest(id, frame, ts));
+                let ended = later
+                    .filter_map(|ts| session.newest_for(id, frame, ts, holidays, open_override));
                 let mut last = ended.map(|bar| session.final_ns(id, frame, bar));
                 return last.find(|ts| *ts > now_ns);
             }
-            if kind == SegmentKind::Bars1m && session.contains(now_ns) {
+            if kind == SegmentKind::Bars1m
+                && session.contains_for(id, now_ns, holidays, open_override)
+            {
                 return Some((now_ns.div_euclid(MINUTE_NS) + 1) * MINUTE_NS);
             }
-            let (open, end) = session.next(now_ns)?;
+            let (open, end) = session.next_for(id, now_ns, holidays, open_override)?;
             if kind == SegmentKind::Bars1m {
                 return Some(open + MINUTE_NS);
             }
             // One that has just ended can still be waited for.
             let wait_ns = session.final_ns(id, frame, (open, end)) - end;
-            let (_, end) = session.next(now_ns - wait_ns)?;
+            let (_, end) = session.next_for(id, now_ns - wait_ns, holidays, open_override)?;
             Some(end + wait_ns)
         });
         ends.min()
@@ -2215,13 +2365,18 @@ impl Runner<'_> {
             let known = self.broker.sessions.contains_key(&id);
             let due = match daily.ok().and_then(|d| Session::from_daily(&id, &d)) {
                 Some(session) => {
+                    let session = session.usual(&id, &self.settings.holidays);
                     self.broker.sessions.insert(id.clone(), session);
-                    let running_or_next = session.next(now_ns);
+                    let (holidays, open_override) =
+                        (&self.settings.holidays, &self.broker.holiday_open);
+                    let running_or_next = session.next_for(&id, now_ns, holidays, open_override);
                     let opens = running_or_next.and_then(|(open, end)| {
                         if open > now_ns {
                             return Some(open);
                         }
-                        session.next(end).map(|(open, _)| open)
+                        session
+                            .next_for(&id, end, holidays, open_override)
+                            .map(|(open, _)| open)
                     });
                     opens.unwrap_or(now_ns + DAY_NS)
                 }
@@ -2243,18 +2398,116 @@ impl Runner<'_> {
         *self.broker.sessions.get(id).unwrap_or(&Session::ALWAYS)
     }
 
+    /// Check each listed holiday since `track`'s last bar at most once per phase (open quote and
+    /// post-close bar). A regular price always wins over the list; otherwise the holiday is noted once
+    /// and never retried.
+    async fn probe_holiday(&mut self, i: usize, session: Session, now_ns: i64) {
+        let (id, last_open_ns) = (self.tracks[i].id.clone(), self.tracks[i].last_open_ns);
+        if session.weekends || id.is_crypto_pair() {
+            return;
+        }
+        let canon = id.canonical();
+        let last_day = session.local(last_open_ns).div_euclid(DAY_NS);
+        let today_day = session.local(now_ns).div_euclid(DAY_NS);
+        let start_day = (last_day + 1).max(today_day - 7);
+        for day in start_day..=today_day {
+            let Some(date) = NaiveDate::from_epoch_days(i32::try_from(day).unwrap_or_default())
+            else {
+                continue;
+            };
+            let key = (canon.clone(), date);
+            if self.broker.holiday_open.contains(&key) || self.holiday_closed.contains(&key) {
+                continue;
+            }
+            let Some(name) = closed_holiday(&id, date, &self.settings.holidays) else {
+                continue;
+            };
+            let (open_h, end_h) = session.regular_on_day(date, day);
+            let final_h = session.final_ns(&id, TimeFrame::D1, (open_h, end_h));
+            if now_ns < open_h {
+                continue;
+            }
+            if now_ns < final_h {
+                if !self.holiday_quote_checked.insert(key.clone()) {
+                    continue;
+                }
+                if let Ok(tick) = self.feed.fetch_quote(&id).await {
+                    if in_session(&tick) && local_date(&id, tick.ts_ns) == date {
+                        self.broker.holiday_open.insert(key);
+                    } else {
+                        self.note_holiday_closed(&id, date, &name);
+                    }
+                }
+                continue;
+            }
+            let mut from = if self.settings.frame.is_intraday() {
+                open_h - DAY_NS
+            } else {
+                last_open_ns + 1
+            };
+            if id.is_indian_market() {
+                from -= IDLE_CONTEXT_NS;
+            }
+            let answer = self.feed.fetch_history(&id, "1d", from, now_ns).await;
+            let (has_bar, has_later, ok) = match answer {
+                Ok(mut history) => {
+                    let odd = history.odd;
+                    let unofficial = history
+                        .unofficial
+                        .filter(|b| now_ns - b.close_ts_ns >= LAST_PRICE_SETTLED_NS);
+                    history.bars.extend(unofficial);
+                    leave_out_idle(&id, SegmentKind::Bars1d, &[], &odd, &mut history.bars);
+                    let has_bar = history
+                        .bars
+                        .iter()
+                        .any(|b| local_date(&id, b.open_ts_ns) == date);
+                    let has_later = history
+                        .bars
+                        .iter()
+                        .any(|b| local_date(&id, b.open_ts_ns) > date);
+                    (has_bar, has_later, true)
+                }
+                Err(_) => (false, false, false),
+            };
+            if has_bar {
+                self.broker.holiday_open.insert(key);
+                continue;
+            }
+            if ok
+                && !has_later
+                && self.holiday_quote_checked.insert(key.clone())
+                && let Ok(tick) = self.feed.fetch_quote(&id).await
+                && in_session(&tick)
+                && local_date(&id, tick.ts_ns) == date
+            {
+                self.broker.holiday_open.insert(key);
+                continue;
+            }
+            self.holiday_closed.insert(key);
+            self.note_holiday_closed(&id, date, &name);
+        }
+    }
+
     /// Ask for the bars that should have finished. Venues can be some seconds late with one, and
-    /// on a holiday there is none, so the pauses between attempts grow.
+    /// on an unlisted holiday there is none, so the pauses between attempts grow.
     async fn fetch_due(&mut self) -> Vec<Fetched> {
         self.refresh_sessions().await;
+        self.note_list_ended(self.clock.now_ns());
         let frame = self.settings.frame;
         let (kind, minutes) = (frame.base(), frame.is_intraday());
         let mut out = Vec::new();
         for i in 0..self.tracks.len() {
             let now_ns = self.clock.now_ns();
             let session = self.session(&self.tracks[i].id);
+            self.probe_holiday(i, session, now_ns).await;
             let track = &mut self.tracks[i];
-            let Some((open_ns, end_ns)) = session.newest(&track.id, frame, now_ns) else {
+            let Some((open_ns, end_ns)) = session.newest_for(
+                &track.id,
+                frame,
+                now_ns,
+                &self.settings.holidays,
+                &self.broker.holiday_open,
+            ) else {
                 continue;
             };
             if !is_newer(frame, &track.id, open_ns, track.last_open_ns) {
@@ -2316,7 +2569,13 @@ impl Runner<'_> {
                         // Yahoo stamps the minute still forming with its last trade, and adds the
                         // closing price as a minute after the session.
                         && (!minutes
-                            || (b.open_ts_ns % MINUTE_NS == 0 && session.contains(b.open_ts_ns)))
+                            || (b.open_ts_ns % MINUTE_NS == 0
+                                && session.contains_for(
+                                    &track.id,
+                                    b.open_ts_ns,
+                                    &self.settings.holidays,
+                                    &self.broker.holiday_open,
+                                )))
                 });
                 let mut unofficial = unofficial.filter(|b| bars.last() == Some(b));
                 if frame.is_built() {
@@ -2325,7 +2584,8 @@ impl Runner<'_> {
                         to: i64::MAX,
                         now: now_ns,
                     };
-                    let built = frame.build(std::mem::take(bars), known);
+                    let built =
+                        frame.build_with(std::mem::take(bars), known, &self.settings.holidays);
                     *bars = built.unwrap_or_default();
                     let last = frame.key(&track.id, track.last_open_ns);
                     bars.retain(|b| frame.key(&track.id, b.open_ts_ns) > last);
@@ -2449,7 +2709,10 @@ impl Runner<'_> {
                         // A signal is only worth its order while its bar is the latest.
                         let in_time = match &self.settings.once {
                             Some(once) => once.in_time.contains(&id),
-                            None => frame.decidable_ns(&bar) > self.settings.started_ns,
+                            None => {
+                                frame.decidable_ns_with(&bar, &self.settings.holidays)
+                                    > self.settings.started_ns
+                            }
                         };
                         let trade = n == newest && in_time;
                         due.push((i, trade, bar));
@@ -2634,9 +2897,13 @@ impl Runner<'_> {
         let mut waits = |bar: &Bar| {
             let mut waits = false;
             for (n, track) in self.tracks.iter().enumerate().filter(|(_, t)| t.reference) {
-                let newest = self
-                    .session(&track.id)
-                    .newest(&track.id, frame, bar.close_ts_ns + 1);
+                let newest = self.session(&track.id).newest_for(
+                    &track.id,
+                    frame,
+                    bar.close_ts_ns + 1,
+                    &self.settings.holidays,
+                    &self.broker.holiday_open,
+                );
                 match newest {
                     Some((open_ns, end_ns))
                         if is_newer(frame, &track.id, open_ns, track.last_open_ns) =>
@@ -2696,7 +2963,13 @@ impl Runner<'_> {
         for n in 0..self.tracks.len() {
             let track = &self.tracks[n];
             let session = self.session(&track.id);
-            let newest = session.newest(&track.id, frame, first_end_ns + apart_ns + 1);
+            let newest = session.newest_for(
+                &track.id,
+                frame,
+                first_end_ns + apart_ns + 1,
+                &self.settings.holidays,
+                &self.broker.holiday_open,
+            );
             let Some((open_ns, end_ns)) = newest.filter(|(open_ns, _)| *open_ns < first_end_ns)
             else {
                 continue;
@@ -3170,9 +3443,11 @@ impl Runner<'_> {
         ids.extend(self.settings.symbols.iter().cloned());
         ids.retain(|id| {
             let session = self.session(id);
+            let (holidays, open_override) = (&self.settings.holidays, &self.broker.holiday_open);
             // A minute early, so that the first price is not missed.
             ensure_supported(id).is_ok()
-                && (session.contains(now_ns) || session.contains(now_ns + MINUTE_NS))
+                && (session.contains_for(id, now_ns, holidays, open_override)
+                    || session.contains_for(id, now_ns + MINUTE_NS, holidays, open_override))
         });
         if self.quotes.as_ref().is_none_or(|q| q.ids != ids) {
             self.quotes = None;

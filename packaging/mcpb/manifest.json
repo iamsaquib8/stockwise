@@ -29,7 +29,7 @@
   "tools": [
     {
       "name": "get_quote",
-      "description": "Only reads: fetches the last price and any bid/ask spread. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice."
+      "description": "Only reads: fetches the last price and the best bid, best ask and spread, also of coins. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice."
     },
     {
       "name": "get_bars",
@@ -37,7 +37,7 @@
     },
     {
       "name": "get_orderbook",
-      "description": "Only reads: fetches a live L2 order book snapshot (bids, asks, spread, mid). Informational market data only."
+      "description": "Only reads: fetches the live order book of a coin: how much is on offer at each price level. For the price or the bid/ask spread alone use get_quote. Informational market data only."
     },
     {
       "name": "find_symbol",
@@ -49,7 +49,7 @@
     },
     {
       "name": "vault_list",
-      "description": "Only reads: lists the .swv segments stored in the local market-data vault."
+      "description": "Only reads: lists the .swv segments stored in the local market-data vault, with the number of records (`record_count`) and the dates of each. For how much is saved use this, not vault_export."
     },
     {
       "name": "vault_pull",
@@ -101,7 +101,7 @@
     },
     {
       "name": "place_paper_order",
-      "description": "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order."
+      "description": "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits: `Accepted` in `event` means that it is open and not filled yet, so say so. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order."
     },
     {
       "name": "cancel_paper_order",

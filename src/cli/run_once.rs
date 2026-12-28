@@ -379,10 +379,12 @@ enum Day {
 }
 
 impl Session {
-    /// The open of the first session on a later day than that of `ts_ns`, if no holiday comes in between.
-    fn open_after(&self, ts_ns: i64) -> Option<i64> {
+    /// The open of the first expected session on a later day than that of `ts_ns`, skipping known
+    /// holidays.
+    fn open_after_for(&self, id: &InstrumentId, ts_ns: i64, extra: &ExtraDays) -> Option<i64> {
         let day = self.local(ts_ns).div_euclid(DAY_NS);
-        let later = (day + 1..day + 9).filter_map(|d| self.on_day(d));
+        let empty = BTreeSet::new();
+        let later = (day + 1..day + 14).filter_map(|d| self.on_day_for(id, d, extra, &empty));
         later.map(|(open, _)| open).next()
     }
 }
@@ -570,7 +572,7 @@ impl Runner<'_> {
     }
 
     /// See which closing prices are still to come, and which days can be traded.
-    async fn judge(&self, fetched: &[Fetched]) -> Round {
+    async fn judge(&mut self, fetched: &[Fetched]) -> Round {
         let now_ns = self.clock.now_ns();
         let mut round = Round::default();
         let mut finished = Vec::new();
@@ -588,7 +590,13 @@ impl Runner<'_> {
                 continue;
             };
             let slack = 2 * HOUR_NS;
-            let expected = session.newest_bar(SegmentKind::Bars1d, now_ns);
+            let expected = session.newest_bar_for(
+                &track.id,
+                SegmentKind::Bars1d,
+                now_ns,
+                &self.settings.holidays,
+                &self.broker.holiday_open,
+            );
             let expected = expected.filter(|(open, _)| *open > track.last_open_ns + slack);
             let answer = fetched
                 .iter()
@@ -600,6 +608,13 @@ impl Runner<'_> {
                 continue;
             }
             let priced_ns = last_price_ns(&*self.feed, &track.id).await;
+            // A regular price on a listed holiday always wins over the holiday list.
+            if let Some(ts_ns) = priced_ns.filter(|ns| *ns > 0) {
+                let day = local_date(&track.id, ts_ns);
+                if closed_holiday(&track.id, day, &self.settings.holidays).is_some() {
+                    self.broker.holiday_open.insert((track.id.canonical(), day));
+                }
+            }
             if let Some((open_ns, _)) = expected
                 && newest.is_none_or(|newest| newest < open_ns - slack)
             {
@@ -625,19 +640,27 @@ impl Runner<'_> {
         }
         // The answers can take a while, and a market can open meanwhile.
         let now_ns = self.clock.now_ns();
+        let (holidays, open_override) = (&self.settings.holidays, &self.broker.holiday_open);
         for (id, session, newest, priced_ns) in finished {
             let traded = priced_ns.is_some_and(|ns| ns >= next_local_day(id, newest));
             let day = if traded {
                 Day::Over
-            } else if session.open_after(newest).is_none_or(|open| now_ns < open) {
+            } else if session
+                .open_after_for(id, newest, holidays)
+                .is_none_or(|open| now_ns < open)
+            {
                 Day::InTime
-            } else if priced_ns.is_none() || session.contains(now_ns) {
+            } else if priced_ns.is_none()
+                || session.contains_for(id, now_ns, holidays, open_override)
+            {
                 Day::Unclear
             } else {
                 // The session that should have been is over, without a price: it was a holiday.
                 Day::InTime
             };
-            let opens = session.next(now_ns).map(|(open, _)| open);
+            let opens = session
+                .next_for(id, now_ns, holidays, open_override)
+                .map(|(open, _)| open);
             let soon = opens.is_some_and(|open| open > now_ns && open - now_ns <= HURRY_NS);
             // A basket needs all of its shares.
             round.hurry |= soon && day == Day::InTime && !self.settings.basket;
@@ -826,6 +849,26 @@ impl Runner<'_> {
         // Nothing more comes, so a share without its close does not hold this up.
         self.look_at_losses();
         let now_ns = self.clock.now_ns();
+        let closed_today: Vec<_> = self
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                let today = local_date(&t.id, now_ns);
+                if self
+                    .broker
+                    .holiday_open
+                    .contains(&(t.id.canonical(), today))
+                {
+                    return None;
+                }
+                let name = closed_holiday(&t.id, today, &self.settings.holidays)?;
+                Some((t.id.clone(), today, name))
+            })
+            .collect();
+        for (id, today, name) in closed_today {
+            self.note_holiday_closed(&id, today, &name);
+        }
+        self.note_list_ended(now_ns);
         for (id, day) in &round.days {
             if *day == Day::Unclear {
                 self.note(format!(
