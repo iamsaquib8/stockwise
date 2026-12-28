@@ -135,6 +135,16 @@ struct Group<'a> {
     replaced: bool,
 }
 
+impl Group<'_> {
+    /// `share` as it was typed. A calendar knows `NASDAQ:AAPL`, whose one name is `AUTO:AAPL`.
+    fn typed(&self, share: &InstrumentId) -> InstrumentId {
+        let symbols = self.newest.settings.symbols.iter();
+        let mut ids = symbols.filter_map(|s| s.parse::<InstrumentId>().ok());
+        ids.find(|id| id.canonical() == *share)
+            .unwrap_or_else(|| share.clone())
+    }
+}
+
 fn time(ns: i64) -> String {
     DateTime::from_timestamp_nanos(ns).to_rfc3339_opts(SecondsFormat::Secs, true)
 }
@@ -356,11 +366,12 @@ async fn finished(
                         days.entry(traded).or_insert(end);
                     }
                 }
-                Ok(_) => {}
+                Ok(_) if lacks => doubt = Some(format!("there is no closing price for {newest}")),
                 Err(e) if lacks => {
                     doubt = Some(format!("there is no closing price for {newest}: {e}"));
                 }
-                Err(_) => {}
+                // The list counts.
+                Ok(_) | Err(_) => {}
             }
         }
     } else {
@@ -428,7 +439,7 @@ fn share(
             let Ok(of) = bar.symbol.parse::<InstrumentId>() else {
                 continue;
             };
-            if of.canonical() != *id {
+            if of.canonical() != id.canonical() {
                 continue;
             }
             let day = local_date(id, bar.open_ns);
@@ -507,7 +518,7 @@ fn share(
         Some(true)
     };
     Share {
-        symbol: id.to_string(),
+        symbol: id.canonical().to_string(),
         name: plain_name(id),
         last_decided_day: last,
         newest_finished_day: market.days.keys().next_back().copied(),
@@ -549,9 +560,10 @@ fn state(
     let shares = group.shares.iter().map(|id| {
         let starts: Vec<&Past> = found.with(newest, id).collect();
         let saved = saved.and_then(|s| s.shares.get(&run_days::key(id)));
-        let known = market.get(id).filter(|_| !weekly && !group.replaced);
+        let typed = group.typed(id);
+        let known = market.get(&typed).filter(|_| !weekly && !group.replaced);
         let market = known.unwrap_or(&nothing);
-        share(id, &starts, saved, market, now_ns, extra)
+        share(&typed, &starts, saved, market, now_ns, extra)
     });
     let shares: Vec<Share> = shares.collect();
     let missed: BTreeSet<NaiveDate> = shares.iter().flat_map(|s| s.missed_days.clone()).collect();
@@ -655,7 +667,7 @@ async fn status(
         for id in &group.shares {
             let first = found.with(group.newest, id).next();
             let from_ns = first.map_or(now_ns, |p| p.settings.started_ns) - LEAD_NS;
-            let wanted = wanted.entry(id.clone()).or_insert(from_ns);
+            let wanted = wanted.entry(group.typed(id)).or_insert(from_ns);
             *wanted = from_ns.min(*wanted);
         }
     }
@@ -668,7 +680,7 @@ async fn status(
     let active_ids: Vec<InstrumentId> = groups
         .iter()
         .filter(|g| !g.replaced)
-        .flat_map(|g| g.shares.iter().cloned())
+        .flat_map(|g| g.shares.iter().map(|id| g.typed(id)))
         .collect();
     found.notes.extend(list_ended_notes(&active_ids, now_ns));
     let current = strategies.iter().filter(|s| !s.replaced);

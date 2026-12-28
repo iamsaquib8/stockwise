@@ -82,6 +82,8 @@ struct Venue {
     no_quotes: bool,
     /// How long an answer with a quote is on its way.
     quotes_take: Option<Duration>,
+    /// A quote from after the close is not one of the regular session.
+    post_market: bool,
     /// Happens while the venue is asked for a history.
     meanwhile: Option<Meanwhile>,
 }
@@ -185,7 +187,11 @@ impl MarketFeed for Venue {
             size: Qty::new(dec!(1)),
             bid: None,
             ask: None,
-            session: SessionState::Regular,
+            session: if self.post_market && now > bar.close_ts_ns {
+                SessionState::PostMarket
+            } else {
+                SessionState::Regular
+            },
         })
     }
 
@@ -547,6 +553,8 @@ struct Session1 {
     /// Seconds between two quotes, if not the usual ones.
     poll_secs: Option<u64>,
     quotes_take: Option<Duration>,
+    /// A quote from after the close is not one of the regular session.
+    post_market: bool,
     /// Happens while the venue is asked for a history.
     meanwhile: Option<Meanwhile>,
     charges: PriceList,
@@ -593,6 +601,7 @@ impl Session1 {
             label: "test",
             poll_secs: None,
             quotes_take: None,
+            post_market: false,
             meanwhile: None,
             charges: PriceList::default(),
             holidays: ExtraDays::default(),
@@ -659,6 +668,7 @@ impl Session1 {
             early: self.early,
             no_quotes: self.no_quotes,
             quotes_take: self.quotes_take,
+            post_market: self.post_market,
             meanwhile: self.meanwhile.clone(),
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
@@ -2916,6 +2926,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         early: None,
         no_quotes: false,
         quotes_take: None,
+        post_market: false,
         meanwhile: None,
     };
     // In the prices of old shares, before a split and before the smallest reverse split there is.
@@ -3445,6 +3456,48 @@ async fn a_late_or_failed_answer_does_not_close_a_listed_holiday() {
         .any(|s| s.starts_with("2027-07-05 NYSE:IBM close") && s.contains("BUY"));
     assert!(decided, "{said:#?}");
     assert!(!said.iter().any(|s| s.contains("is closed")), "{said:#?}");
+}
+
+/// After the close a venue can need some minutes for the bar, and its quote is no longer a regular one.
+#[tokio::test(start_paused = true)]
+async fn a_late_bar_after_the_close_still_opens_a_listed_holiday() {
+    let bars = us_bars_from("NYSE:IBM", "2027-06-21", 13, &[]);
+    let mon = bars
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-05")
+        .unwrap();
+    let mut session = Session1::daily(&bars);
+    session.post_market = true;
+    session.late = Some((bars[mon].open_ts_ns, 20 * MINUTE_NS));
+    // Nothing answers while the market is open.
+    session.down = Some((bars[mon].open_ts_ns - HOUR_NS, bars[mon].close_ts_ns));
+    let db = Db::new("holiday-late-bar");
+    let (from, to) = (after(&bars, mon - 1), bars[mon].close_ts_ns + 2 * HOUR_NS);
+    let said = session.run(&db, three_bars(), from, to).await;
+    let decided = |s: &String| s.starts_with("2027-07-05 NYSE:IBM close");
+    assert!(said.iter().any(decided), "{said:#?}");
+    assert!(!said.iter().any(|s| s.contains("is closed")), "{said:#?}");
+}
+
+/// NSE is closed on 14 and 15 April 2027. The last bar before them is the newest on both days.
+#[test]
+fn the_newest_short_bar_is_found_over_two_holidays() {
+    let id = inst("INFY.NS");
+    let daily = History {
+        hours: Some((at("2027-04-13T03:45:00Z"), at("2027-04-13T10:00:00Z"))),
+        ..History::default()
+    };
+    let session = Session::from_daily(&id, &daily).unwrap();
+    let newest = |frame, now| {
+        let (extra, open) = (ExtraDays::default(), BTreeSet::new());
+        let (_, end) = session.newest_for(&id, frame, at(now), &extra, &open)?;
+        Some(end)
+    };
+    for frame in [TimeFrame::M5, TimeFrame::M15, TimeFrame::H1] {
+        let end = Some(at("2027-04-13T10:00:00Z"));
+        assert_eq!(newest(frame, "2027-04-14T12:00:00Z"), end, "{frame:?}");
+        assert_eq!(newest(frame, "2027-04-15T12:00:00Z"), end, "{frame:?}");
+    }
 }
 
 /// The prices that are there at the start show that the market is open.

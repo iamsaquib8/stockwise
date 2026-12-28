@@ -966,6 +966,7 @@ struct HolidayFeed {
     now_ns: i64,
     bars: Vec<(&'static str, i64, i64)>,
     quote_ts_ns: Option<i64>,
+    quote_session: SessionState,
 }
 
 #[async_trait]
@@ -985,7 +986,7 @@ impl MarketFeed for HolidayFeed {
             size: Qty::new(dec!(1)),
             bid: None,
             ask: None,
-            session: SessionState::Regular,
+            session: self.quote_session,
         })
     }
 
@@ -1044,6 +1045,7 @@ async fn known_holiday_is_not_missed_and_price_wins_over_list() {
         now_ns: at("2027-07-05T21:30:00Z"),
         bars: vec![("2027-07-02", fri.0, fri.1)],
         quote_ts_ns: Some(fri.1),
+        quote_session: SessionState::Regular,
     };
     let (json, _) = see_any(&home, &closed, &extra).await;
     assert_eq!(json["behind"], false, "{json:#}");
@@ -1054,6 +1056,7 @@ async fn known_holiday_is_not_missed_and_price_wins_over_list() {
         now_ns: at("2027-07-05T21:30:00Z"),
         bars: vec![("2027-07-02", fri.0, fri.1), ("2027-07-05", mon.0, mon.1)],
         quote_ts_ns: Some(mon.1),
+        quote_session: SessionState::Regular,
     };
     let (json, _) = see_any(&home, &with_bar, &extra).await;
     assert_eq!(json["behind"], true, "{json:#}");
@@ -1067,6 +1070,7 @@ async fn known_holiday_is_not_missed_and_price_wins_over_list() {
         now_ns: at("2027-07-05T21:30:00Z"),
         bars: vec![("2027-07-02", fri.0, fri.1)],
         quote_ts_ns: Some(at("2027-07-05T19:00:00Z")),
+        quote_session: SessionState::Regular,
     };
     let (json, _) = see_any(&home, &with_quote, &extra).await;
     assert_eq!(json["behind"], true, "{json:#}");
@@ -1095,6 +1099,7 @@ async fn a_regular_quote_opens_the_listed_holiday_it_is_from() {
             now_ns: at(now),
             bars,
             quote_ts_ns: Some(at(quote)),
+            quote_session: SessionState::Regular,
         };
         see_any(&home, &feed, &extra).await.0["strategies"][0].clone()
     };
@@ -1124,6 +1129,7 @@ async fn listed_weekend_session_is_counted_by_run_status() {
         now_ns: at("2026-02-01T11:00:00Z"),
         bars: vec![("2026-01-30", fri.0, fri.1), ("2026-02-01", sun.0, sun.1)],
         quote_ts_ns: Some(sun.1),
+        quote_session: SessionState::Regular,
     };
     let (json, _) = see_any(&home, &feed, &extra).await;
     assert_eq!(json["behind"], true, "{json:#}");
@@ -1170,6 +1176,7 @@ async fn user_holidays_and_list_ended_note_work_in_run_status() {
         now_ns: at("2027-04-14T22:00:00Z"),
         bars: vec![("2027-04-13", tue.0, tue.1)],
         quote_ts_ns: Some(tue.1),
+        quote_session: SessionState::Regular,
     };
     let (json, _) = see_any(&home, &feed, &extra).await;
     assert_eq!(json["behind"], false, "{json:#}");
@@ -1186,6 +1193,7 @@ async fn user_holidays_and_list_ended_note_work_in_run_status() {
             ),
         ],
         quote_ts_ns: Some(at("2027-04-17T16:00:00Z")),
+        quote_session: SessionState::Regular,
     };
     let (json, _) = see_any(&home, &sat_feed, &extra).await;
     assert_eq!(json["behind"], true, "{json:#}");
@@ -1204,6 +1212,7 @@ async fn user_holidays_and_list_ended_note_work_in_run_status() {
             hours_of("NYSE:IBM", "2028-01-03").1,
         )],
         quote_ts_ns: Some(at("2028-01-03T21:00:00Z")),
+        quote_session: SessionState::Regular,
     };
     let (json, text) = see_any(&home_2028, &feed_2028, &ExtraDays::default()).await;
     let notes = json["notes"].as_array().unwrap();
@@ -1267,6 +1276,7 @@ async fn user_holidays_and_weekend_sessions_count_in_every_account() {
         now_ns: at("2027-04-14T22:00:00Z"),
         bars: vec![("2027-04-13", tue.0, tue.1)],
         quote_ts_ns: Some(tue.1),
+        quote_session: SessionState::Regular,
     };
     let st = status_of_all(&holiday_feed, &accounts, None, holiday_feed.now_ns, &extra)
         .await
@@ -1295,6 +1305,7 @@ async fn user_holidays_and_weekend_sessions_count_in_every_account() {
             ),
         ],
         quote_ts_ns: Some(at("2027-04-17T16:00:00Z")),
+        quote_session: SessionState::Regular,
     };
     let st = status_of_all(&sat_feed, &accounts, None, sat_feed.now_ns, &extra)
         .await
@@ -1305,4 +1316,45 @@ async fn user_holidays_and_weekend_sessions_count_in_every_account() {
     assert_eq!(json["strategies"][0]["behind"], false, "{json:#}");
     assert_eq!(json["strategies"][1]["account"], "trend");
     assert_eq!(json["strategies"][1]["behind"], true, "{json:#}");
+}
+
+/// The days of `NASDAQ` in the settings count for a share that was typed with that exchange.
+#[tokio::test]
+async fn the_typed_exchange_chooses_the_holidays() {
+    use stockwise_bus::holidays::{ExtraDay, HolidayScope};
+    let extra = ExtraDays::new(vec![ExtraDay {
+        scope: HolidayScope::Nasdaq,
+        date: day("2027-04-14"),
+        name: "User Holiday".into(),
+        session: None,
+    }]);
+    let home = Home::with_account("status-typed-exchange");
+    home.evenings("sma-cross", &["NASDAQ:AAPL"], &["2027-04-12"]);
+    let mon = hours_of("NASDAQ:AAPL", "2027-04-12");
+    let tue = hours_of("NASDAQ:AAPL", "2027-04-13");
+    let feed = HolidayFeed {
+        now_ns: at("2027-04-14T15:00:00Z"),
+        bars: vec![("2027-04-12", mon.0, mon.1), ("2027-04-13", tue.0, tue.1)],
+        quote_ts_ns: Some(tue.1),
+        quote_session: SessionState::Regular,
+    };
+    let (json, _) = see_any(&home, &feed, &extra).await;
+    let before = &json["strategies"][0]["start_before"];
+    assert_eq!(before, "2027-04-15T13:30:00Z", "{json:#}");
+}
+
+/// A quote from after the close does not say whether the market was open.
+#[tokio::test]
+async fn a_missing_close_is_in_doubt_without_a_regular_quote() {
+    let home = Home::with_account("status-post-market");
+    home.evenings("sma-cross", &["NYSE:IBM"], &["2027-06-01"]);
+    let tue = hours_of("NYSE:IBM", "2027-06-01");
+    let feed = HolidayFeed {
+        now_ns: at("2027-06-02T20:30:00Z"),
+        bars: vec![("2027-06-01", tue.0, tue.1)],
+        quote_ts_ns: Some(at("2027-06-02T20:29:00Z")),
+        quote_session: SessionState::PostMarket,
+    };
+    let (json, _) = see_any(&home, &feed, &ExtraDays::default()).await;
+    assert_eq!(json["behind"], Value::Null, "{json:#}");
 }

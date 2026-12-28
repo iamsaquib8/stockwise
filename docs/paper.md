@@ -487,6 +487,8 @@ day that has just finished, places the orders for the next open and ends. Start 
 and the next open, at any time. It then makes the same orders as a `run` that stayed on, also over weekends
 and holidays. On a known holiday it names the holiday and decides on the day before without warning that it
 is not clear whether the market opens, and waiting orders stay open; a regular price still wins over the list.
+Without an answer from the price source, and in the first half hour after the usual open, it does say that this is
+not clear, and decides nothing.
 
 - **A second start in the same evening does nothing.** Neither does one next to a `run` of the same strategy
   that is on, or two at the same moment. A strategy is known by its name, so give two rule files that

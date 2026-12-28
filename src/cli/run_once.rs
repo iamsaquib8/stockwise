@@ -380,11 +380,16 @@ enum Day {
 
 impl Session {
     /// The open of the first expected session on a later day than that of `ts_ns`, skipping known
-    /// holidays.
-    fn open_after_for(&self, id: &InstrumentId, ts_ns: i64, extra: &ExtraDays) -> Option<i64> {
+    /// holidays but those in `opened`.
+    fn open_after_for(
+        &self,
+        id: &InstrumentId,
+        ts_ns: i64,
+        extra: &ExtraDays,
+        opened: &BTreeSet<(InstrumentId, NaiveDate)>,
+    ) -> Option<i64> {
         let day = self.local(ts_ns).div_euclid(DAY_NS);
-        let empty = BTreeSet::new();
-        let later = (day + 1..day + 14).filter_map(|d| self.on_day_for(id, d, extra, &empty));
+        let later = (day + 1..day + 14).filter_map(|d| self.on_day_for(id, d, extra, opened));
         later.map(|(open, _)| open).next()
     }
 }
@@ -507,6 +512,11 @@ impl Runner<'_> {
                     self.session_due_ns.remove(&track.id);
                 }
             }
+            for (day, after_close) in &self.holiday_unanswered {
+                if *after_close {
+                    self.holiday_look_ns.remove(day);
+                }
+            }
             let mut fetched = self.fetch_due().await;
             self.after_sleep().await?;
             self.look_for_splits(&mut fetched).await?;
@@ -589,6 +599,15 @@ impl Runner<'_> {
                 lacks(format!("the trading hours of {} are not known", track.id));
                 continue;
             };
+            let unanswered = self.holiday_unanswered.iter();
+            let mut unanswered =
+                unanswered.filter(|((id, _), over)| **over && *id == track.id.canonical());
+            if let Some(((_, day), _)) = unanswered.next() {
+                lacks(format!(
+                    "it is not known whether the market of {} opened on {day}, a listed holiday",
+                    track.id
+                ));
+            }
             let slack = 2 * HOUR_NS;
             let expected = session.newest_bar_for(
                 &track.id,
@@ -640,13 +659,30 @@ impl Runner<'_> {
         }
         // The answers can take a while, and a market can open meanwhile.
         let now_ns = self.clock.now_ns();
-        let (holidays, open_override) = (&self.settings.holidays, &self.broker.holiday_open);
+        let holidays = &self.settings.holidays;
         for (id, session, newest, priced_ns) in finished {
+            // A listed holiday can be open as long as no answer says otherwise, and free prices are late.
+            let mut opened = self.broker.holiday_open.clone();
+            let today = session.local(now_ns).div_euclid(DAY_NS);
+            for day in session.local(newest).div_euclid(DAY_NS) + 1..=today {
+                let date = i32::try_from(day).ok().and_then(NaiveDate::from_epoch_days);
+                let Some(date) = date.filter(|date| closed_holiday(id, *date, holidays).is_some())
+                else {
+                    continue;
+                };
+                let key = (id.canonical(), date);
+                let (open, _) = session.regular_on_day(date, day);
+                let early = (open..open + HOLIDAY_SURE_NS).contains(&now_ns);
+                if early || (priced_ns.is_none() && !self.holiday_closed.contains(&key)) {
+                    opened.insert(key);
+                }
+            }
+            let open_override = &opened;
             let traded = priced_ns.is_some_and(|ns| ns >= next_local_day(id, newest));
             let day = if traded {
                 Day::Over
             } else if session
-                .open_after_for(id, newest, holidays)
+                .open_after_for(id, newest, holidays, open_override)
                 .is_none_or(|open| now_ns < open)
             {
                 Day::InTime
@@ -854,10 +890,10 @@ impl Runner<'_> {
             .iter()
             .filter_map(|t| {
                 let today = local_date(&t.id, now_ns);
-                if self
-                    .broker
-                    .holiday_open
-                    .contains(&(t.id.canonical(), today))
+                let key = (t.id.canonical(), today);
+                if self.broker.holiday_open.contains(&key)
+                    || self.holiday_unanswered.contains_key(&key)
+                    || round.days.get(&t.id) == Some(&Day::Unclear)
                 {
                     return None;
                 }

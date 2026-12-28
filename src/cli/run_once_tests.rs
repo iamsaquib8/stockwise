@@ -1575,6 +1575,60 @@ async fn run_once_lets_a_regular_price_win_over_a_listed_holiday() {
     assert_eq!(count(&said, "is closed on 2027-07-05"), 0, "{said:#?}");
 }
 
+/// Monday 2027-07-05 is in the list as a holiday, and here its market is open.
+#[tokio::test(start_paused = true)]
+async fn run_once_does_not_take_a_failed_answer_for_a_holiday() {
+    let days = us_bars_from("NYSE:IBM", "2027-06-21", 15, &[]);
+    let mon = days
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-05")
+        .unwrap();
+    let build: Build = || {
+        from_file(
+            "name='each'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']\nexit_after_bars=1",
+            &["NYSE:IBM"],
+        )
+    };
+    // On Monday evening, with Friday decided on, one of the requests fails.
+    for nth in 0..5 {
+        let db = Db::new(&format!("once-failed-request-{nth}"));
+        let mut once = session(&days, false);
+        let earlier: Vec<_> = (5..mon).map(|n| after(&days, n)).collect();
+        starts(&mut once, &db, build, &earlier).await;
+        once.refuses = Some(Refusal {
+            id: inst("NYSE:IBM"),
+            after_ns: 0,
+            times: vec![nth],
+            asked: Arc::default(),
+        });
+        let said = starts(&mut once, &db, build, &[after(&days, mon)]).await;
+        let decided = count(&said, "2027-07-05 NYSE:IBM close");
+        assert_eq!(decided, 1, "{nth}: {said:#?}");
+        assert_eq!(count(&said, "is closed on"), 0, "{nth}: {said:#?}");
+    }
+    // While Monday's market is open, Friday is too late. Without a quote of Monday nobody knows that.
+    for (tag, minutes, late) in [("none", 150, None), ("late", 10, Some(20 * MINUTE_NS))] {
+        let db = Db::new(&format!("once-open-holiday-{tag}"));
+        let mut once = session(&days, false);
+        let earlier: Vec<_> = (5..mon - 1).map(|n| after(&days, n)).collect();
+        starts(&mut once, &db, build, &earlier).await;
+        let before = db.open().open_orders().unwrap();
+        once.no_quotes = late.is_none();
+        once.slow = late.map(|by| (inst("NYSE:IBM"), by));
+        let now = days[mon].open_ts_ns + minutes * MINUTE_NS;
+        let said = starts(&mut once, &db, build, &[now]).await;
+        assert_eq!(count(&said, "is not clear"), 1, "{tag}: {said:#?}");
+        assert_eq!(count(&said, "is closed on"), 0, "{tag}: {said:#?}");
+        assert_eq!(
+            count(&said, "2027-07-02 NYSE:IBM close"),
+            0,
+            "{tag}: {said:#?}"
+        );
+        let new = db.open().open_orders().unwrap();
+        assert!(new.iter().all(|o| before.contains(o)), "{tag}: {said:#?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn run_once_after_2027_notes_list_ended_once_and_respects_user_holidays() {
     use stockwise_bus::holidays::{ExtraDay, HolidayScope};

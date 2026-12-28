@@ -812,11 +812,12 @@ impl Session {
                     })
                     .find(|(_, end)| *end <= now_ns)
             }
-            // After an early close no bar begins any more, and the last one before it stays the newest.
+            // After an early close no bar begins any more, and the last one before it stays the newest. The same on
+            // holidays. Ten days of the shortest bars have less than 800.
             _ => {
                 let newest = frame.newest(id, now_ns);
                 let mut bars =
-                    std::iter::successors(newest, |(open, _)| frame.newest(id, *open)).take(100);
+                    std::iter::successors(newest, |(open, _)| frame.newest(id, *open)).take(800);
                 bars.find(|(open, _)| self.contains_for(id, *open, extra, open_override))
             }
         }
@@ -1710,6 +1711,8 @@ struct Runner<'a> {
     holiday_closed: BTreeSet<(InstrumentId, NaiveDate)>,
     /// When to look again whether the market of a listed holiday opened after all.
     holiday_look_ns: BTreeMap<(InstrumentId, NaiveDate), i64>,
+    /// Listed holidays of which the last look got no answer, and whether that was after their usual close.
+    holiday_unanswered: BTreeMap<(InstrumentId, NaiveDate), bool>,
     /// Listed holidays already announced as closed (so each is printed once).
     holiday_noted: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Strategy warnings and notes on odd bars already shown.
@@ -1806,6 +1809,7 @@ async fn run(
         left_out: BTreeSet::new(),
         holiday_closed: BTreeSet::new(),
         holiday_look_ns: BTreeMap::new(),
+        holiday_unanswered: BTreeMap::new(),
         holiday_noted: BTreeSet::new(),
         warned: BTreeSet::new(),
         loss_limit,
@@ -2439,8 +2443,11 @@ impl Runner<'_> {
             }
             let again_ns = now_ns + HOLIDAY_LOOK_NS;
             self.holiday_look_ns.insert(key.clone(), again_ns);
+            self.holiday_unanswered
+                .insert(key.clone(), now_ns >= final_h);
             if now_ns < final_h {
                 if let Ok(tick) = self.feed.fetch_quote(&id).await {
+                    self.holiday_unanswered.remove(&key);
                     if in_session(&tick) && local_date(&id, tick.ts_ns) == date {
                         self.broker.holiday_open.insert(key);
                     } else if now_ns >= open_h + HOLIDAY_SURE_NS {
@@ -2462,10 +2469,8 @@ impl Runner<'_> {
             let Ok(mut history) = answer else {
                 continue;
             };
-            let unofficial = history
-                .unofficial
-                .filter(|b| now_ns - b.close_ts_ns >= LAST_PRICE_SETTLED_NS);
-            history.bars.extend(unofficial);
+            // Also one that can still change: it shows that there was trading.
+            history.bars.extend(history.unofficial.take());
             leave_out_idle(
                 &id,
                 SegmentKind::Bars1d,
@@ -2475,6 +2480,7 @@ impl Runner<'_> {
             );
             let dates = || history.bars.iter().map(|b| local_date(&id, b.open_ts_ns));
             if dates().any(|day| day == date) {
+                self.holiday_unanswered.remove(&key);
                 self.broker.holiday_open.insert(key);
                 continue;
             }
@@ -2483,10 +2489,17 @@ impl Runner<'_> {
                     continue;
                 };
                 if in_session(&tick) && local_date(&id, tick.ts_ns) == date {
+                    self.holiday_unanswered.remove(&key);
                     self.broker.holiday_open.insert(key);
                     continue;
                 }
+                // The bar can come some minutes later, when the quote is one from after the close.
+                let settled = self.holiday_noted.contains(&key) || self.settings.once.is_some();
+                if !settled && now_ns < final_h + HOLIDAY_SURE_NS {
+                    continue;
+                }
             }
+            self.holiday_unanswered.remove(&key);
             self.holiday_closed.insert(key);
             self.note_holiday_closed(&id, date, &name);
         }
