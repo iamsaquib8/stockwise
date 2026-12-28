@@ -2409,19 +2409,21 @@ impl Runner<'_> {
     /// See whether the market opened on a listed holiday since `track`'s last bar, because a regular price always
     /// wins over the list. It asks for a quote until free prices, which can be late, would show the open, and
     /// for the bar after the close. Without an answer it asks again later, and only an answer closes the day.
-    async fn probe_holiday(&mut self, i: usize, session: Session, now_ns: i64) {
-        let (id, last_open_ns) = (self.tracks[i].id.clone(), self.tracks[i].last_open_ns);
+    /// Without a last bar, for a share that is only held or ordered, it looks for a quote of today alone.
+    async fn probe_holiday(&mut self, id: InstrumentId, last_open_ns: Option<i64>, now_ns: i64) {
+        let session = self.session(&id);
         if session.weekends || id.is_crypto_pair() {
             return;
         }
         let canon = id.canonical();
-        let last_date = local_date(&id, last_open_ns);
+        let last_date = local_date(&id, last_open_ns.unwrap_or(0));
         if closed_holiday(&id, last_date, &self.settings.holidays).is_some() {
             // The bar itself is the proof, also one that was there at the start.
             self.broker.holiday_open.insert((canon.clone(), last_date));
         }
-        let last_day = session.local(last_open_ns).div_euclid(DAY_NS);
         let today_day = session.local(now_ns).div_euclid(DAY_NS);
+        let last_day =
+            last_open_ns.map_or(today_day - 1, |ns| session.local(ns).div_euclid(DAY_NS));
         let start_day = (last_day + 1).max(today_day - 7);
         for day in start_day..=today_day {
             let Some(date) = NaiveDate::from_epoch_days(i32::try_from(day).unwrap_or_default())
@@ -2439,6 +2441,9 @@ impl Runner<'_> {
             let final_h = session.final_ns(&id, TimeFrame::D1, (open_h, end_h));
             let look_ns = self.holiday_look_ns.get(&key).copied();
             if now_ns < open_h || look_ns.is_some_and(|look_ns| now_ns < look_ns) {
+                continue;
+            }
+            if last_open_ns.is_none() && now_ns >= final_h {
                 continue;
             }
             let again_ns = now_ns + HOLIDAY_LOOK_NS;
@@ -2460,7 +2465,7 @@ impl Runner<'_> {
             let mut from = if self.settings.frame.is_intraday() {
                 open_h - DAY_NS
             } else {
-                last_open_ns + 1
+                last_open_ns.unwrap_or(open_h - DAY_NS) + 1
             };
             if id.is_indian_market() {
                 from -= IDLE_CONTEXT_NS;
@@ -2513,10 +2518,16 @@ impl Runner<'_> {
         let frame = self.settings.frame;
         let (kind, minutes) = (frame.base(), frame.is_intraday());
         let mut out = Vec::new();
+        for id in paper::priced_instruments(&self.broker.paper).unwrap_or_default() {
+            if self.tracks.iter().all(|track| track.id != id) {
+                self.probe_holiday(id, None, self.clock.now_ns()).await;
+            }
+        }
         for i in 0..self.tracks.len() {
             let now_ns = self.clock.now_ns();
             let session = self.session(&self.tracks[i].id);
-            self.probe_holiday(i, session, now_ns).await;
+            let (id, last_open_ns) = (self.tracks[i].id.clone(), self.tracks[i].last_open_ns);
+            self.probe_holiday(id, Some(last_open_ns), now_ns).await;
             let track = &mut self.tracks[i];
             let Some((open_ns, end_ns)) = session.newest_for(
                 &track.id,

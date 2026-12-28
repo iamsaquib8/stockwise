@@ -1606,6 +1606,22 @@ async fn run_once_does_not_take_a_failed_answer_for_a_holiday() {
         assert_eq!(decided, 1, "{nth}: {said:#?}");
         assert_eq!(count(&said, "is closed on"), 0, "{nth}: {said:#?}");
     }
+    // Friday is still to be decided on. The question about Monday fails for a while, and a quote answers it.
+    for first in 4..7 {
+        let db = Db::new(&format!("once-quote-answers-{first}"));
+        let mut once = session(&days, false);
+        let earlier: Vec<_> = (5..mon - 1).map(|n| after(&days, n)).collect();
+        starts(&mut once, &db, build, &earlier).await;
+        once.refuses = Some(Refusal {
+            id: inst("NYSE:IBM"),
+            after_ns: 0,
+            times: (first..20).step_by(3).collect(),
+            asked: Arc::default(),
+        });
+        let said = starts(&mut once, &db, build, &[after(&days, mon)]).await;
+        let decided = count(&said, "2027-07-05 NYSE:IBM close");
+        assert_eq!(decided, 1, "{first}: {said:#?}");
+    }
     // While Monday's market is open, Friday is too late. Without a quote of Monday nobody knows that.
     for (tag, minutes, late) in [("none", 150, None), ("late", 10, Some(20 * MINUTE_NS))] {
         let db = Db::new(&format!("once-open-holiday-{tag}"));

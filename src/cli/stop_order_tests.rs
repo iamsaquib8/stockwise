@@ -396,3 +396,66 @@ async fn a_holiday_keeps_waiting_stop_and_limit_orders_until_the_first_real_pric
         }
     }
 }
+
+/// Monday 2027-07-05 is in the list as a holiday, and here the market of a share that waits to be sold is open. The
+/// strategy trades another one.
+#[tokio::test(start_paused = true)]
+async fn a_price_opens_a_listed_holiday_for_an_order_of_a_share_that_is_not_traded() {
+    let ibm = inst("NYSE:IBM");
+    let mut held = us_bars_from("NYSE:IBM", "2027-06-21", 13, &[]);
+    let mon = held
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-05")
+        .unwrap();
+    for (n, bar) in held.iter_mut().enumerate() {
+        let prices = if n == mon {
+            [80, 84, 78, 82]
+        } else {
+            [100, 101, 99, 100]
+        };
+        [bar.open, bar.high, bar.low, bar.close] = prices.map(|p| px(p.into()));
+        bar.volume = dec!(100000000);
+    }
+    let db = Db::new("holiday-order-of-another");
+    let marks = BTreeMap::from([(ibm.clone(), px(dec!(100)))]);
+    let mut paper = db.open();
+    paper
+        .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
+        .unwrap();
+    let waiting = OrderIntent::Submit {
+        client_order_id: "cli-1".into(),
+        instrument: ibm.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Limit {
+            price: px(dec!(90)),
+        },
+        tif: TimeInForce::Gtc,
+    };
+    paper
+        .submit_for_next_price(
+            &waiting,
+            px(dec!(100)),
+            Currency::USD,
+            &CostModel::none(),
+            &limits(),
+            &marks,
+            after(&held, mon - 1),
+        )
+        .unwrap();
+    drop(paper);
+    let traded = us_bars_from("NASDAQ:MSFT", "2027-06-21", 13, &[]);
+    let mut session = Session1::daily(&traded);
+    session.only_held = held.clone();
+    let (from, to) = (after(&held, mon - 1) + MINUTE_NS, held[mon].close_ts_ns);
+    let never = || -> Box<dyn Strategy> {
+        let text = "name = \"never\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close < 0\"]\nexit = [\"close < 0\"]\n";
+        let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+        spec.build().unwrap()
+    };
+    let said = session.run(&db, never(), from, to).await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 1, "{said:#?}");
+    assert_eq!(fills[0].fill_price, px(dec!(80)), "{said:#?}");
+    assert!(fills[0].ts_ns < held[mon].open_ts_ns + HOUR_NS, "{said:#?}");
+}

@@ -1358,3 +1358,36 @@ async fn a_missing_close_is_in_doubt_without_a_regular_quote() {
     let (json, _) = see_any(&home, &feed, &ExtraDays::default()).await;
     assert_eq!(json["behind"], Value::Null, "{json:#}");
 }
+
+/// Two strategies trade one share, and only one names its exchange. Each has the holidays of what was typed.
+#[tokio::test]
+async fn one_share_typed_in_two_ways_has_two_calendars() {
+    let home = Home::with_account("status-two-calendars");
+    for (name, share, at) in [
+        ("sma-cross", "NASDAQ:AAPL", "2027-07-02T22:00:00Z"),
+        ("breakout", "AAPL", "2027-07-02T22:10:00Z"),
+    ] {
+        home.start(Start {
+            name,
+            symbols: &[share],
+            at,
+            traded: &["2027-07-02"],
+            ..Start::default()
+        });
+    }
+    let fri = hours_of("NASDAQ:AAPL", "2027-07-02");
+    // On Monday evening, a holiday only in the list of NYSE, there is no answer about that day.
+    let feed = HolidayFeed {
+        now_ns: at("2027-07-05T21:00:00Z"),
+        bars: vec![("2027-07-02", fri.0, fri.1)],
+        quote_ts_ns: None,
+        quote_session: SessionState::Regular,
+    };
+    let (json, _) = see_any(&home, &feed, &ExtraDays::default()).await;
+    let behind = |name: &str| {
+        let mut all = json["strategies"].as_array().unwrap().iter();
+        all.find(|s| s["strategy"] == name).unwrap()["behind"].clone()
+    };
+    assert_eq!(behind("breakout"), false, "{json:#}");
+    assert_eq!(behind("sma-cross"), Value::Null, "{json:#}");
+}

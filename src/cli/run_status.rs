@@ -388,14 +388,14 @@ async fn finished(
 /// answer for all.
 async fn all_finished(
     feed: &dyn MarketFeed,
-    wanted: BTreeMap<InstrumentId, i64>,
+    wanted: BTreeMap<String, (InstrumentId, i64)>,
     now_ns: i64,
     extra: &ExtraDays,
-) -> BTreeMap<InstrumentId, Finished> {
+) -> BTreeMap<String, Finished> {
     let mut loading = history::Loading::new("prices", wanted.len());
     let mut down: Option<String> = None;
     let mut all = BTreeMap::new();
-    for (id, from_ns) in wanted {
+    for (typed, (id, from_ns)) in wanted {
         let answer = if let Some(why) = &down {
             Err(why.clone())
         } else {
@@ -417,7 +417,7 @@ async fn all_finished(
             doubt: Some(why),
             ..Finished::default()
         });
-        all.insert(id, known);
+        all.insert(typed, known);
     }
     all
 }
@@ -540,7 +540,7 @@ fn any(behind: impl Iterator<Item = Option<bool>> + Clone) -> Option<bool> {
 fn state(
     found: &Found,
     group: &Group<'_>,
-    market: &BTreeMap<InstrumentId, Finished>,
+    market: &BTreeMap<String, Finished>,
     waiting: Vec<Waiting>,
     now_ns: i64,
     extra: &ExtraDays,
@@ -561,7 +561,9 @@ fn state(
         let starts: Vec<&Past> = found.with(newest, id).collect();
         let saved = saved.and_then(|s| s.shares.get(&run_days::key(id)));
         let typed = group.typed(id);
-        let known = market.get(&typed).filter(|_| !weekly && !group.replaced);
+        let known = market
+            .get(&typed.to_string())
+            .filter(|_| !weekly && !group.replaced);
         let market = known.unwrap_or(&nothing);
         share(&typed, &starts, saved, market, now_ns, extra)
     });
@@ -659,7 +661,8 @@ async fn status(
         }
     }
     let groups = found.groups(now_ns);
-    let mut wanted: BTreeMap<InstrumentId, i64> = BTreeMap::new();
+    // By the text: `NASDAQ:AAPL` and `AAPL` are equal and have two calendars.
+    let mut wanted: BTreeMap<String, (InstrumentId, i64)> = BTreeMap::new();
     for group in groups.iter().filter(|g| !g.replaced) {
         if group.newest.settings.resolution.ends_with('w') {
             continue;
@@ -667,8 +670,9 @@ async fn status(
         for id in &group.shares {
             let first = found.with(group.newest, id).next();
             let from_ns = first.map_or(now_ns, |p| p.settings.started_ns) - LEAD_NS;
-            let wanted = wanted.entry(group.typed(id)).or_insert(from_ns);
-            *wanted = from_ns.min(*wanted);
+            let typed = group.typed(id);
+            let wanted = wanted.entry(typed.to_string()).or_insert((typed, from_ns));
+            wanted.1 = from_ns.min(wanted.1);
         }
     }
     let market = all_finished(feed, wanted, now_ns, extra).await;

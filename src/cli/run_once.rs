@@ -599,31 +599,29 @@ impl Runner<'_> {
                 lacks(format!("the trading hours of {} are not known", track.id));
                 continue;
             };
-            let unanswered = self.holiday_unanswered.iter();
-            let mut unanswered =
-                unanswered.filter(|((id, _), over)| **over && *id == track.id.canonical());
-            if let Some(((_, day), _)) = unanswered.next() {
-                lacks(format!(
-                    "it is not known whether the market of {} opened on {day}, a listed holiday",
-                    track.id
-                ));
-            }
             let slack = 2 * HOUR_NS;
-            let expected = session.newest_bar_for(
-                &track.id,
-                SegmentKind::Bars1d,
-                now_ns,
-                &self.settings.holidays,
-                &self.broker.holiday_open,
-            );
-            let expected = expected.filter(|(open, _)| *open > track.last_open_ns + slack);
+            let expected = |opened: &BTreeSet<_>| {
+                let holidays = &self.settings.holidays;
+                let kind = SegmentKind::Bars1d;
+                let newest = session.newest_bar_for(&track.id, kind, now_ns, holidays, opened);
+                newest.filter(|(open, _)| *open > track.last_open_ns + slack)
+            };
+            let unanswered = |all: &BTreeMap<(InstrumentId, NaiveDate), bool>| {
+                let own = |((id, _), over): &(&(InstrumentId, NaiveDate), &bool)| {
+                    **over && *id == track.id.canonical()
+                };
+                all.iter().find(own).map(|((_, day), _)| *day)
+            };
             let answer = fetched
                 .iter()
                 .find(|(n, ..)| *n == i)
                 .map(|(.., bars)| bars);
             let newest = answer.and_then(|bars| bars.as_ref().ok()?.last());
             let newest = newest.map(|bar| bar.open_ts_ns);
-            if expected.is_none() && newest.is_none() {
+            if expected(&self.broker.holiday_open).is_none()
+                && newest.is_none()
+                && unanswered(&self.holiday_unanswered).is_none()
+            {
                 continue;
             }
             let priced_ns = last_price_ns(&*self.feed, &track.id).await;
@@ -631,10 +629,18 @@ impl Runner<'_> {
             if let Some(ts_ns) = priced_ns.filter(|ns| *ns > 0) {
                 let day = local_date(&track.id, ts_ns);
                 if closed_holiday(&track.id, day, &self.settings.holidays).is_some() {
-                    self.broker.holiday_open.insert((track.id.canonical(), day));
+                    let key = (track.id.canonical(), day);
+                    self.holiday_unanswered.remove(&key);
+                    self.broker.holiday_open.insert(key);
                 }
             }
-            if let Some((open_ns, _)) = expected
+            if let Some(day) = unanswered(&self.holiday_unanswered) {
+                lacks(format!(
+                    "it is not known whether the market of {} opened on {day}, a listed holiday",
+                    track.id
+                ));
+            }
+            if let Some((open_ns, _)) = expected(&self.broker.holiday_open)
                 && newest.is_none_or(|newest| newest < open_ns - slack)
             {
                 let failed = answer.and_then(|bars| bars.as_ref().err());
@@ -679,8 +685,14 @@ impl Runner<'_> {
             }
             let open_override = &opened;
             let traded = priced_ns.is_some_and(|ns| ns >= next_local_day(id, newest));
+            let own = |((of, _), after_close): (&(InstrumentId, NaiveDate), &bool)| {
+                *after_close && *of == id.canonical()
+            };
             let day = if traded {
                 Day::Over
+            } else if self.holiday_unanswered.iter().any(own) {
+                // Its market can have opened since then.
+                Day::Unclear
             } else if session
                 .open_after_for(id, newest, holidays, open_override)
                 .is_none_or(|open| now_ns < open)
