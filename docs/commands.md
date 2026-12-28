@@ -623,8 +623,8 @@ stockwise signal score
 ```
 
 `signal check` shows what the rule you choose says about each share after its last finished day, and how good that rule has been
-on it. One share prints a card, more print a table. It places no order. Every answer is saved, and
-`signal list` shows [the saved signals](#saved-signals). `signal score` shows
+on it. One share prints a card, more print a table. It places no order. The answers are saved, but not
+those from Massive prices, with `--from` or with `--no-log`. `signal list` shows [the saved signals](#saved-signals). `signal score` shows
 [how they turned out](#how-saved-signals-turned-out).
 
 `<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file. There is no default.
