@@ -3412,6 +3412,66 @@ async fn price_always_wins_over_a_wrongly_listed_holiday_in_run() {
     );
 }
 
+/// Monday 2027-07-05 is in the list as a holiday, and here its market is open.
+#[tokio::test(start_paused = true)]
+async fn a_late_or_failed_answer_does_not_close_a_listed_holiday() {
+    let bars = us_bars_from("NYSE:IBM", "2027-06-21", 15, &[]);
+    let mon = bars
+        .iter()
+        .position(|b| bar_time(SegmentKind::Bars1d, b.open_ts_ns) == "2027-07-05")
+        .unwrap();
+    let (from, to) = (after(&bars, mon - 1), after(&bars, bars.len() - 1));
+    // The first quote of the day comes 20 minutes after the open.
+    let mut session = Session1::daily(&bars);
+    session.slow = Some((inst("NYSE:IBM"), 20 * MINUTE_NS));
+    // Friday's order would otherwise be placed before this start.
+    let db = Db::new("holiday-late-quote");
+    let said = session
+        .run(&db, three_bars(), after(&bars, mon - 2), to)
+        .await;
+    let want = backtest_from(three_bars(), &bars, mon - 1);
+    assert_eq!(want[0].0, bars[mon].open_ts_ns);
+    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+    // Nothing answers from before the open until after the close.
+    let mut session = Session1::daily(&bars);
+    session.down = Some((
+        bars[mon].open_ts_ns - HOUR_NS,
+        bars[mon].close_ts_ns + HOUR_NS,
+    ));
+    let db = Db::new("holiday-no-answer");
+    let said = session.run(&db, three_bars(), from, to).await;
+    let decided = said
+        .iter()
+        .any(|s| s.starts_with("2027-07-05 NYSE:IBM close") && s.contains("BUY"));
+    assert!(decided, "{said:#?}");
+    assert!(!said.iter().any(|s| s.contains("is closed")), "{said:#?}");
+}
+
+/// The prices that are there at the start show that the market is open.
+#[tokio::test(start_paused = true)]
+async fn minutes_from_before_the_start_open_a_listed_holiday() {
+    let days = us_bars_from("NYSE:IBM", "2027-06-21", 11, &[]);
+    let open = at("2027-07-05T13:30:00Z");
+    let minutes = walk(
+        "NYSE:IBM",
+        5,
+        (0..90).map(|n| open + n * MINUTE_NS),
+        MINUTE_NS,
+    );
+    let mut session = Session1::daily(&minutes);
+    session.kind = SegmentKind::Bars1m;
+    session.daily = days;
+    session.no_quotes = true;
+    let db = Db::new("holiday-minutes");
+    let (from, to) = (open + 60 * MINUTE_NS, open + 80 * MINUTE_NS);
+    let said = session.run(&db, three_bars(), from, to).await;
+    let decided = said
+        .iter()
+        .filter(|s| s.contains(" NYSE:IBM close "))
+        .count();
+    assert!(decided >= 15, "{said:#?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn run_respects_user_added_holiday_and_weekend_session() {
     use stockwise_bus::holidays::{ExtraDay, HolidayScope, SpecialSession};

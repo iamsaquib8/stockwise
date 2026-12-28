@@ -1077,6 +1077,43 @@ async fn known_holiday_is_not_missed_and_price_wins_over_list() {
 }
 
 #[tokio::test]
+async fn a_regular_quote_opens_the_listed_holiday_it_is_from() {
+    use stockwise_bus::holidays::{ExtraDay, HolidayScope};
+    // Tuesday is in the list too.
+    let extra = ExtraDays::new(vec![ExtraDay {
+        scope: HolidayScope::Nyse,
+        date: day("2027-07-06"),
+        name: "User Holiday".into(),
+        session: None,
+    }]);
+    let home = Home::with_account("status-holiday-quote");
+    home.evenings("sma-cross", &["NYSE:IBM"], &["2027-07-01"]);
+    let thu = hours_of("NYSE:IBM", "2027-07-01");
+    let fri = hours_of("NYSE:IBM", "2027-07-02");
+    let see = async |now: &str, quote: &str, bars: Vec<(&'static str, i64, i64)>| {
+        let feed = HolidayFeed {
+            now_ns: at(now),
+            bars,
+            quote_ts_ns: Some(at(quote)),
+        };
+        see_any(&home, &feed, &extra).await.0["strategies"][0].clone()
+    };
+    let (thursday, friday) = (("2027-07-01", thu.0, thu.1), ("2027-07-02", fri.0, fri.1));
+    // A quote from Monday on Tuesday evening, with Friday's close and without it.
+    for bars in [vec![thursday, friday], vec![thursday]] {
+        let seen = see("2027-07-06T21:30:00Z", "2027-07-05T20:00:00Z", bars).await;
+        let newest = &seen["shares"][0]["newest_finished_day"];
+        assert_eq!(newest, "2027-07-05", "{seen:#}");
+    }
+    // While Monday's market is open it is too late for Friday; before that the list counts.
+    let bars = || vec![thursday, friday];
+    let seen = see("2027-07-05T15:00:00Z", "2027-07-05T14:55:00Z", bars()).await;
+    assert_eq!(seen["start_before"], Value::Null, "{seen:#}");
+    let seen = see("2027-07-05T12:00:00Z", "2027-07-02T20:00:00Z", bars()).await;
+    assert_eq!(seen["start_before"], "2027-07-07T13:30:00Z", "{seen:#}");
+}
+
+#[tokio::test]
 async fn listed_weekend_session_is_counted_by_run_status() {
     let extra = ExtraDays::default();
     let home = Home::with_account("status-budget-sunday");

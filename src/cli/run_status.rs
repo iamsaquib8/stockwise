@@ -113,6 +113,8 @@ struct Finished {
     days: BTreeMap<NaiveDate, i64>,
     /// Why there may be a newer one.
     doubt: Option<String>,
+    /// A listed holiday with a regular price after the newest of these days: its market opened.
+    opened: Option<NaiveDate>,
 }
 
 /// What is on the disk.
@@ -290,10 +292,16 @@ fn session(
     Some((date, open, end_ns))
 }
 
-/// The open of the first expected session after `day`, skipping known holidays.
-fn open_after(id: &InstrumentId, day: NaiveDate, extra: &ExtraDays) -> Option<i64> {
+/// The open of the first expected session after `day`, skipping known holidays but `opened`.
+fn open_after(
+    id: &InstrumentId,
+    day: NaiveDate,
+    extra: &ExtraDays,
+    opened: Option<NaiveDate>,
+) -> Option<i64> {
     let day = i64::from(day.to_epoch_days());
-    (day + 1..day + 14).find_map(|day| Some(session(id, day, extra, false)?.1))
+    let opened = opened.map(|day| i64::from(day.to_epoch_days()));
+    (day + 1..day + 14).find_map(|day| Some(session(id, day, extra, opened == Some(day))?.1))
 }
 
 /// Which days of `id` are over. Known holidays are skipped unless a regular price exists for them;
@@ -317,48 +325,52 @@ async fn finished(
     leave_out_idle(id, SegmentKind::Bars1d, &[], &answer.odd, &mut bars);
     let mut days: BTreeMap<NaiveDate, i64> = bars.iter().map(day).collect();
     let mut doubt = None;
-    let mut after_newest = None;
-    match newest_session(id, now_ns, extra) {
-        None => doubt = Some("the trading hours of its exchange are not known".to_string()),
-        // Listed without any trading, as Yahoo does with some Indian holidays.
-        Some((newest, _)) if listed.contains(&newest) => {
-            after_newest = Some(newest);
-        }
-        Some((newest, _)) if days.keys().next_back().is_none_or(|day| *day < newest) => {
+    let mut opened = None;
+    if let Some((newest, _)) = newest_session(id, now_ns, extra) {
+        let lacks =
+            !listed.contains(&newest) && days.keys().next_back().is_none_or(|d| *d < newest);
+        // A listed holiday since then whose market can have opened after all: a regular price wins over the list.
+        let today = i64::from(local_date(id, now_ns).to_epoch_days());
+        let held = |date: NaiveDate| {
+            closed_holiday(id, date, extra)?;
+            let day = i64::from(date.to_epoch_days());
+            let (_, open, end) = session(id, day, extra, true)?;
+            (date > newest && open <= now_ns && !listed.contains(&date)).then_some(end)
+        };
+        let after = i64::from(newest.to_epoch_days()) + 1;
+        let holiday = (after..=today)
+            .filter_map(|day| NaiveDate::from_epoch_days(i32::try_from(day).ok()?))
+            .any(|date| held(date).is_some());
+        if lacks || holiday {
             match feed.fetch_quote(id).await {
                 Ok(tick) if tick.session == SessionState::Regular => {
                     let traded = local_date(id, tick.ts_ns);
+                    if let Some(end) = held(traded) {
+                        opened = Some(traded);
+                        if end <= now_ns {
+                            days.entry(traded).or_insert(end);
+                        }
+                    }
                     let session = session(id, i64::from(traded.to_epoch_days()), extra, true);
-                    if let Some((_, _, end)) = session.filter(|_| traded <= newest) {
+                    if let Some((_, _, end)) = session.filter(|_| lacks && traded <= newest) {
                         days.entry(traded).or_insert(end);
                     }
                 }
-                Ok(_) => doubt = Some(format!("there is no closing price for {newest}")),
-                Err(e) => doubt = Some(format!("there is no closing price for {newest}: {e}")),
+                Ok(_) => {}
+                Err(e) if lacks => {
+                    doubt = Some(format!("there is no closing price for {newest}: {e}"));
+                }
+                Err(_) => {}
             }
         }
-        Some((newest, _)) => {
-            after_newest = Some(newest);
-        }
+    } else {
+        doubt = Some("the trading hours of its exchange are not known".to_string());
     }
-    if let Some(newest) = after_newest {
-        // A regular price on a day in the holiday list still wins over the list.
-        let today = i64::from(local_date(id, now_ns).to_epoch_days());
-        let after = i64::from(newest.to_epoch_days()) + 1;
-        let skipped_holiday = (after..=today).rev().find_map(|d| {
-            let (date, _, end) = session(id, d, extra, true)?;
-            (end <= now_ns && closed_holiday(id, date, extra).is_some() && !listed.contains(&date))
-                .then_some((date, end))
-        });
-        if let Some((holiday, end)) = skipped_holiday
-            && let Ok(tick) = feed.fetch_quote(id).await
-            && tick.session == SessionState::Regular
-            && local_date(id, tick.ts_ns) == holiday
-        {
-            days.entry(holiday).or_insert(end);
-        }
-    }
-    Ok(Finished { days, doubt })
+    Ok(Finished {
+        days,
+        doubt,
+        opened,
+    })
 }
 
 /// [`finished`] for each share, from the time it is wanted from. Without a connection the first failure is the
@@ -481,7 +493,8 @@ fn share(
         missed.extend(over);
         let past = starts.last();
         if past.is_some_and(|p| p.settings.once) {
-            let until = open_after(id, *newest, extra).filter(|open_ns| now_ns < *open_ns);
+            let until =
+                open_after(id, *newest, extra, market.opened).filter(|open_ns| now_ns < *open_ns);
             start_before_ns = until.filter(|_| !missed.contains(newest));
         } else if !past.is_some_and(|p| is_on(p, now_ns)) {
             // A `run` that is started now waits for the next day.

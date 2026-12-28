@@ -801,7 +801,7 @@ pub fn all_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "get_quote",
-            "Only reads: fetches the last price and the best bid, best ask and spread, also of coins. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
+            "Only reads: fetches the last price and, where the source has them, the best bid, best ask and spread, also of coins. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier (e.g. AAPL, BTCUSDT, BINANCE:BTCUSDT, RELIANCE.NS)." }

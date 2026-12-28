@@ -88,6 +88,10 @@ const IDLE_CONTEXT_NS: i64 = 30 * DAY_NS;
 
 /// Longest the loop sleeps, so that it notices an opening market or a woken computer.
 const MAX_SLEEP_NS: i64 = 30 * SECOND_NS;
+/// Pause between two looks whether the market of a listed holiday opened after all.
+const HOLIDAY_LOOK_NS: i64 = 10 * MINUTE_NS;
+/// Free prices are up to 20 minutes late. When none of the day is there this long after the usual open, it is closed.
+const HOLIDAY_SURE_NS: i64 = 30 * MINUTE_NS;
 
 /// How long the first prices of a session wait for that of another share, whose buy was placed first or
 /// next to theirs and is paid from the same cash.
@@ -1704,8 +1708,8 @@ struct Runner<'a> {
     left_out: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Listed holidays already checked and treated as closed (no regular price found).
     holiday_closed: BTreeSet<(InstrumentId, NaiveDate)>,
-    /// Listed holidays whose session open was already probed once via `fetch_quote`.
-    holiday_quote_checked: BTreeSet<(InstrumentId, NaiveDate)>,
+    /// When to look again whether the market of a listed holiday opened after all.
+    holiday_look_ns: BTreeMap<(InstrumentId, NaiveDate), i64>,
     /// Listed holidays already announced as closed (so each is printed once).
     holiday_noted: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Strategy warnings and notes on odd bars already shown.
@@ -1801,7 +1805,7 @@ async fn run(
         split: false,
         left_out: BTreeSet::new(),
         holiday_closed: BTreeSet::new(),
-        holiday_quote_checked: BTreeSet::new(),
+        holiday_look_ns: BTreeMap::new(),
         holiday_noted: BTreeSet::new(),
         warned: BTreeSet::new(),
         loss_limit,
@@ -2398,15 +2402,20 @@ impl Runner<'_> {
         *self.broker.sessions.get(id).unwrap_or(&Session::ALWAYS)
     }
 
-    /// Check each listed holiday since `track`'s last bar at most once per phase (open quote and
-    /// post-close bar). A regular price always wins over the list; otherwise the holiday is noted once
-    /// and never retried.
+    /// See whether the market opened on a listed holiday since `track`'s last bar, because a regular price always
+    /// wins over the list. It asks for a quote until free prices, which can be late, would show the open, and
+    /// for the bar after the close. Without an answer it asks again later, and only an answer closes the day.
     async fn probe_holiday(&mut self, i: usize, session: Session, now_ns: i64) {
         let (id, last_open_ns) = (self.tracks[i].id.clone(), self.tracks[i].last_open_ns);
         if session.weekends || id.is_crypto_pair() {
             return;
         }
         let canon = id.canonical();
+        let last_date = local_date(&id, last_open_ns);
+        if closed_holiday(&id, last_date, &self.settings.holidays).is_some() {
+            // The bar itself is the proof, also one that was there at the start.
+            self.broker.holiday_open.insert((canon.clone(), last_date));
+        }
         let last_day = session.local(last_open_ns).div_euclid(DAY_NS);
         let today_day = session.local(now_ns).div_euclid(DAY_NS);
         let start_day = (last_day + 1).max(today_day - 7);
@@ -2424,17 +2433,18 @@ impl Runner<'_> {
             };
             let (open_h, end_h) = session.regular_on_day(date, day);
             let final_h = session.final_ns(&id, TimeFrame::D1, (open_h, end_h));
-            if now_ns < open_h {
+            let look_ns = self.holiday_look_ns.get(&key).copied();
+            if now_ns < open_h || look_ns.is_some_and(|look_ns| now_ns < look_ns) {
                 continue;
             }
+            let again_ns = now_ns + HOLIDAY_LOOK_NS;
+            self.holiday_look_ns.insert(key.clone(), again_ns);
             if now_ns < final_h {
-                if !self.holiday_quote_checked.insert(key.clone()) {
-                    continue;
-                }
                 if let Ok(tick) = self.feed.fetch_quote(&id).await {
                     if in_session(&tick) && local_date(&id, tick.ts_ns) == date {
                         self.broker.holiday_open.insert(key);
-                    } else {
+                    } else if now_ns >= open_h + HOLIDAY_SURE_NS {
+                        self.holiday_look_ns.insert(key, final_h);
                         self.note_holiday_closed(&id, date, &name);
                     }
                 }
@@ -2449,39 +2459,33 @@ impl Runner<'_> {
                 from -= IDLE_CONTEXT_NS;
             }
             let answer = self.feed.fetch_history(&id, "1d", from, now_ns).await;
-            let (has_bar, has_later, ok) = match answer {
-                Ok(mut history) => {
-                    let odd = history.odd;
-                    let unofficial = history
-                        .unofficial
-                        .filter(|b| now_ns - b.close_ts_ns >= LAST_PRICE_SETTLED_NS);
-                    history.bars.extend(unofficial);
-                    leave_out_idle(&id, SegmentKind::Bars1d, &[], &odd, &mut history.bars);
-                    let has_bar = history
-                        .bars
-                        .iter()
-                        .any(|b| local_date(&id, b.open_ts_ns) == date);
-                    let has_later = history
-                        .bars
-                        .iter()
-                        .any(|b| local_date(&id, b.open_ts_ns) > date);
-                    (has_bar, has_later, true)
-                }
-                Err(_) => (false, false, false),
+            let Ok(mut history) = answer else {
+                continue;
             };
-            if has_bar {
+            let unofficial = history
+                .unofficial
+                .filter(|b| now_ns - b.close_ts_ns >= LAST_PRICE_SETTLED_NS);
+            history.bars.extend(unofficial);
+            leave_out_idle(
+                &id,
+                SegmentKind::Bars1d,
+                &[],
+                &history.odd,
+                &mut history.bars,
+            );
+            let dates = || history.bars.iter().map(|b| local_date(&id, b.open_ts_ns));
+            if dates().any(|day| day == date) {
                 self.broker.holiday_open.insert(key);
                 continue;
             }
-            if ok
-                && !has_later
-                && self.holiday_quote_checked.insert(key.clone())
-                && let Ok(tick) = self.feed.fetch_quote(&id).await
-                && in_session(&tick)
-                && local_date(&id, tick.ts_ns) == date
-            {
-                self.broker.holiday_open.insert(key);
-                continue;
+            if !dates().any(|day| day > date) {
+                let Ok(tick) = self.feed.fetch_quote(&id).await else {
+                    continue;
+                };
+                if in_session(&tick) && local_date(&id, tick.ts_ns) == date {
+                    self.broker.holiday_open.insert(key);
+                    continue;
+                }
             }
             self.holiday_closed.insert(key);
             self.note_holiday_closed(&id, date, &name);

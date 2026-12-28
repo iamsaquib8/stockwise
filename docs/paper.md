@@ -448,10 +448,13 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 - **It does not start** when the free source has fewer bars of that size than the strategy needs.
 - **Known holidays and weekend sessions** use the built-in list (NSE and BSE 2026–2027, including the 2026
   Budget Sunday and Muhurat sessions and the 2027 Muhurat day; NYSE 2027, also used for plain US symbols such
-  as `AAPL`) plus days added under `[[holidays]]` in `stockwise.toml`. `run` does not wait or retry on a known
-  holiday: it notes once which day is closed and why, and moves on to the next session. Listed weekend and
+  as `AAPL`) plus days added under `[[holidays]]` in `stockwise.toml`. `run` does not wait for a price on a known
+  holiday: it looks for half an hour after the usual open whether there is one after all, notes once which day is
+  closed and why, and moves on to the next session. Listed weekend and
   holiday sessions are traded (the 2027 Muhurat day has no announced hours yet, so none are guessed). A regular
   price always wins over the list, including when a bar is not finished yet. Unlisted days behave as before.
+  One exception: a week before a listed Friday is decided on after its last listed session, before Friday could
+  show a price. Bars of 5 minutes to an hour leave weekend sessions out, in `run` and in a backtest.
   Crypto trades every day. After a market's last listed year, StockWise behaves as before and notes once per
   market that the list has ended.
 

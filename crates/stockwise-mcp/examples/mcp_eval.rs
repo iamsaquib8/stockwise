@@ -26,8 +26,14 @@ async fn main() -> Result<()> {
     }
     let model = model.context("pass --model <name> (see `ollama list`)")?;
     let runner = Ollama::new(&endpoint, &model, allow_remote)?;
-    let version = runner.version().await?;
     let suite = suite()?;
+    for id in &only {
+        ensure!(
+            suite.cases.iter().any(|case| case.id == *id),
+            "no case `{id}`"
+        );
+    }
+    let version = runner.version().await?;
 
     let (mut cases, mut full, mut passed, mut total) = (0, 0, 0, 0);
     for case in &suite.cases {
@@ -61,7 +67,6 @@ async fn main() -> Result<()> {
         passed += score.passed;
         total += score.total;
     }
-    ensure!(cases > 0, "no case matched --case");
     println!("\n{version}: {full}/{cases} cases, {passed}/{total} checks");
     ensure!(full == cases, "{} case(s) failed", cases - full);
     Ok(())

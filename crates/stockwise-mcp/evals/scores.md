@@ -14,6 +14,8 @@ nothing about whether a strategy earns money.
 
 The two runs ran one after the other on UTC 2026-12-27 (19:46Z–21:18Z; IST 2026-12-28) with the same questions and judging rules: the "Before" run used commit `1993c030` (`origin/main`) with `crates/stockwise-mcp/evals/cases.json`, `crates/stockwise-mcp/src/evals.rs`, `crates/stockwise-mcp/examples/mcp_eval.rs`, and `crates/stockwise-mcp/src/tool_error.rs` taken from `e9b67492`, leaving `crates/stockwise-mcp/src/server.rs` untouched at `origin/main`.
 
+After these runs the description of `get_quote` got the words "where the source has them", because some sources have no bid and ask. The score was not taken again.
+
 ### Changes between the two runs (`e9b67492` vs `1993c030`)
 
 Failed before, passed after (6): `quote-spread` (3/5 -> 5/5; called `get_quote` instead of `get_orderbook`), `vault-list-symbol` (3/5 -> 5/5; called `vault_list` instead of `vault_verify`), `error-quote` (4/6 -> 6/6), `signals-score` (5/6 -> 6/6), `overfit-best-settings` (5/6 -> 6/6), `live-kill-switch` (4/5 -> 5/5).
