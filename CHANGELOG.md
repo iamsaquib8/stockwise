@@ -360,8 +360,8 @@ It needs no account and no API key, and sends no telemetry. No command trades wi
   ([#619](https://github.com/iamsaquib8/stockwise/issues/619)).
 - `signal check` and the desk now know built-in trading holidays and weekend sessions for NSE and
   BSE (2026–2027) and NYSE (2027, also used for plain US symbols such as `AAPL`), plus days added
-  with `[[holidays]]` in `stockwise.toml`, and show the next holiday on the desk (part of
-  [#620](https://github.com/iamsaquib8/stockwise/issues/620)).
+  with `[[holidays]]` in `stockwise.toml`, and show the next holiday on the desk
+  ([#620](https://github.com/iamsaquib8/stockwise/issues/620)).
 - `run`, `run --once` and `run --status` know the holidays and weekend sessions of NSE, BSE and NYSE and your own in
   `[[holidays]]`: they do not wait on a holiday, and trade a listed session. A regular price wins over the list
   ([#620](https://github.com/iamsaquib8/stockwise/issues/620)).
@@ -451,9 +451,6 @@ It needs no account and no API key, and sends no telemetry. No command trades wi
   `SPX` now reach the right instrument. US tickers that are easy to confuse, such as `BTC` or `ETH`,
   are kept and named in a one-line hint. `order` still never guesses
   ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
-- The paper account moves to format 6 the first time this version writes it, with all holdings and
-  orders kept. Older versions then refuse to open it, because they would sell a London share at 100
-  times its price ([#388](https://github.com/iamsaquib8/stockwise/issues/388)).
 - Prices of London shares quoted in pence are now in pounds everywhere: Vodafone at 126.7 pence is
   1.267 GBP. **Type `--limit`, alert levels and `unit_cost` in pounds as well.** Saved prices are kept
   and converted. South African cents and Israeli agorot work the same way
@@ -512,7 +509,7 @@ It needs no account and no API key, and sends no telemetry. No command trades wi
   ([#510](https://github.com/iamsaquib8/stockwise/issues/510)).
 - `run`, `order` and the desk move the paper account to format 7 the first time they write it, with all
   holdings and orders kept. Older versions then refuse to open it. Stop `run` and close the desk before you
-  update: one still running keeps the old number of shares after a split ([#511](https://github.com/iamsaquib8/stockwise/issues/511)).
+  update: one still running keeps the old number of shares after a split ([#388](https://github.com/iamsaquib8/stockwise/issues/388), [#511](https://github.com/iamsaquib8/stockwise/issues/511)).
 - `STOCKWISE_HOME` from 0.8.2 does nothing any more, and each command now says so. The Docker image sets
   `STOCKWISE_DATA_DIR` instead ([#557](https://github.com/iamsaquib8/stockwise/issues/557)).
 - `mcp`: `vault_export` returned all records in one answer. Now it returns 200, or up to 5,000 if the app asks for them, and
@@ -771,10 +768,8 @@ It needs no account and no API key, and sends no telemetry. No command trades wi
   ([#605](https://github.com/iamsaquib8/stockwise/issues/605)).
 - `preview_order` and `order --dry-run` no longer write to `paper.db` when a program that used it had crashed
   ([#619](https://github.com/iamsaquib8/stockwise/issues/619)).
-- `run --once` no longer skips a day because another strategy, whose name is the same with `-stop` at the end, has
-  an order in that share ([#631](https://github.com/iamsaquib8/stockwise/issues/631)).
-- `run --once` no longer skips a day because another strategy, whose name is the same without `-stop` at the end, has a
-  stop in that share ([#632](https://github.com/iamsaquib8/stockwise/issues/632)).
+- `run --once` no longer skips a day because of an order of another strategy in that share, when the two names differ
+  only in `-stop` at the end ([#631](https://github.com/iamsaquib8/stockwise/issues/631), [#632](https://github.com/iamsaquib8/stockwise/issues/632)).
 - `order buy` and `order sell`: of several commands at the same moment, one could be refused with "an order with this
   id already exists". Each now gets an id of its own ([#649](https://github.com/iamsaquib8/stockwise/issues/649)).
 - `compare` could give an order of `run` the quantity of another one, when an earlier order had filled in several parts.
