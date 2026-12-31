@@ -450,6 +450,7 @@ pub(super) async fn load_saved(
 ) -> Result<Loaded> {
     bhavcopy::refuse_raw(id)?;
     if let Some(source) = source {
+        bhavcopy::ensure_enabled()?;
         // The files have notes and a progress line of their own.
         drop(place);
         let bars = bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?;
@@ -499,6 +500,7 @@ pub(crate) async fn pull(
     format: OutputFormat,
 ) -> Result<()> {
     if let Some(source) = source {
+        bhavcopy::ensure_enabled()?;
         if bar_kind(resolution)? != SegmentKind::Bars1d {
             bail_invalid!("exchange files have daily bars only; use `--resolution 1d`");
         }
@@ -506,7 +508,7 @@ pub(crate) async fn pull(
         return symbols::suggest_from_files(pulled).await;
     }
     let Some(symbol) = symbol else {
-        bail_invalid!("name a symbol, or a whole market with `--market`");
+        bail_invalid!("name a symbol, for example `stockwise vault pull AAPL`");
     };
     let id = symbols::parse(symbol)?;
     let kind = bar_kind(resolution)?;

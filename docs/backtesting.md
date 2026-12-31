@@ -181,7 +181,7 @@ stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS
 - On a day without a bar of the other symbol, its last value stays. Before its indicators are ready, the
   condition is false. The report says so when its earlier bars are too few, or its prices end early.
 - Its bars have the size of the test, so with `--resolution 1h` `sma(200)` is 200 hours. They come from the
-  default feed, also with `--source` or `--own-prices`.
+  default feed, also with `--own-prices`.
 - It works in `entry`, `exit`, `filter`, `hold_if` and `rank_by`, not in alerts. `--cpcv` tries other windows
   for it too.
 - `run` waits up to an hour after the close when the other symbol's bar is late: 20 seconds for minute bars, half an
@@ -272,7 +272,7 @@ equal-weight basket needs at least four symbols. Put a long list in a text file 
 - Averages and other indicators are ready on the first day: earlier bars are loaded and shown to the
   strategy without trading. Without `--from`, the first saved bars do this and the test starts after them:
   four times as many as the strategy needs and at least 250, or only as many as it needs when that
-  would take half of the history. Exchange files are not downloaded for this; the saved ones are used.
+  would take half of the history.
   A crossover still waits for the next cross. If there is too little history, a note says so.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
   close, the price earlier versions used.
@@ -356,7 +356,6 @@ Only minutes and days are saved, so all sizes come from the same prices, splits 
 - **Baskets** decide once a day on bars shorter than a day, at the end of the day's first bar. On weekly bars they
   decide once a week, and a week belongs to the month in which it ends.
 - **Dividends** inside a week go to whoever held the share since the open of that week.
-- **Exchange files** (`--source`) have days, so they can be used for `1w`.
 
 ### Large orders
 
@@ -430,9 +429,6 @@ stockwise backtest sma-cross --symbols AAPL --report aapl.html
 
 `--json` has the numbers under `breakdown`. [`compare`](commands.md#compare) names the condition behind each trade that only `run` or
 only the backtest made. A `run` of an older version did not note it.
-
-For Indian shares you can test on the exchanges' own files with `--source nse`. See
-[official Indian prices](data.md#official-indian-prices).
 
 ## Checking for luck
 
@@ -516,8 +512,8 @@ differences between `run` and a backtest did to your own strategy, use
 - **Dividends are simplified.** A backtest pays them as cash on the ex-date for the shares held over
   the close before, before tax and not reinvested. `--dividends off` leaves them out. US shares are
   compared with the S&P 500 with dividends, Indian shares with the Nifty 50 without; the names say so.
-  Not counted: on paper, and with `--source nse` or `bse`. Amounts from before some Indian demergers
-  are a few percent too high. Bars saved by an older version are downloaded once more.
+  Not counted on paper. Amounts from before some Indian demergers are a few percent too high. Bars
+  saved by an older version are downloaded once more.
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
@@ -533,9 +529,9 @@ differences between `run` and a backtest did to your own strategy, use
   price from after the close it decides on. No built-in strategy uses limit orders.
 - **When a market closes while `run` is loading**, `run` asks for that close again and decides once Yahoo
   answers.
-- **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
-  exchange files. A day with [impossible prices](data.md#days-with-impossible-prices) is named only when
-  it is downloaded. [`stockwise vault check`](data.md#missing-days-and-odd-jumps) finds such days later, but
+- **A backtest does not say when Yahoo has no closing price for a day.** `run` does. A day with
+  [impossible prices](data.md#days-with-impossible-prices) is named only when it is downloaded.
+  [`stockwise vault check`](data.md#missing-days-and-odd-jumps) finds such days later, but
   only where another saved symbol of the same market traded.
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
   outside the US saves every day as if it ended early. This matters only in a test with several symbols.
@@ -584,6 +580,6 @@ differences between `run` and a backtest did to your own strategy, use
 - **Local taxes are charged only for India and the UK.** Those of other countries, such as France, are not.
   The [UK stamp duty](methodology.md#uk-stamp-duty) also counts for ETFs and AIM shares, which pay none.
 - **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols,
-  strategies, baskets and all bar sizes, but it has no `--fill close`, `--source` or `--report`.
+  strategies, baskets and all bar sizes, but it has no `--fill close` or `--report`.
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**

@@ -1723,7 +1723,7 @@ fn tool_list_strategies() -> Value {
                 "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
                 "of SYMBOL": "in a condition or rank_by, looks at another symbol that is not traded, such as \"close of ^NSEI > sma(200) of ^NSEI\"; its bar counts once it has ended",
                 "on SIZE": "in a condition or rank_by, looks at larger bars than those of the test, such as \"close on 1w > sma(30) on 1w\" on daily bars; a larger bar counts for the bars that begin after it is over. With another symbol: \"sma(40) on 1w of ^NSEI\"",
-                "every, drift": "when to rebalance: \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
+                "every, drift": "when to rebalance: \"week\", \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
                 "weights, hold_if, top, rank_by, min_trade": "rebalance: target weights and which symbols to hold"
             },
             "examples": {
@@ -1930,6 +1930,12 @@ async fn tool_run_backtest(
 
     // Exchange files are stored as traded: a split in them would look like a crash.
     if let Some(raw) = ids.iter().find(|id| id.venue().ends_with("-RAW")) {
+        if !stockwise_venues::feeds::bhavcopy::ENABLED {
+            return Err(ToolError::invalid(format!(
+                "`{raw}` holds prices as traded, without splits, and cannot be tested in this version; use {}",
+                raw.symbol()
+            )));
+        }
         return Err(ToolError::invalid(format!(
             "`{raw}` holds prices as traded, without splits; run `stockwise backtest {} --symbols {} --source {}` instead",
             if sources.iter().any(|source| source.text().is_some()) {
@@ -3404,7 +3410,12 @@ mod tests {
         let params = args(json!({"strategy": "sma-cross", "symbol": "NSE-RAW:ACME.NS"}));
         let err = server.dispatch_tool("run_backtest", &params).await;
         let err = format!("{:?}", err.unwrap_err());
-        assert!(err.contains("--symbols ACME.NS --source nse"), "{err}");
+        let says = if stockwise_venues::feeds::bhavcopy::ENABLED {
+            "--symbols ACME.NS --source nse"
+        } else {
+            "cannot be tested in this version; use ACME.NS"
+        };
+        assert!(err.contains(says), "{err}");
     }
 
     #[tokio::test]

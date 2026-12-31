@@ -1,1 +1,0 @@
-- The desk keeps the cursor on the selected share when a fill or a new price sorts the list again ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

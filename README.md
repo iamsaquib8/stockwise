@@ -8,13 +8,13 @@ StockWise watches, backtests and paper-trades US and Indian shares in your termi
 
 ![The StockWise desk with live US and Indian share prices, a candle chart, then a backtest compared with buy and hold and the S&P 500](assets/demo.gif)
 
-Live prices on 23 December 2026, with made-up holdings. Waiting for downloads is cut.
+Live prices on 28 December 2026, with made-up holdings. Waiting for downloads is cut.
 
 ## Why StockWise
 
 - **It tells you when you lose to holding.** A backtest is set against buy and hold, and US or Indian shares also against the S&P 500 or the Nifty 50. Dividends count for all of them except the Nifty 50. The example above lost to both, and says so.
 - **It checks for luck.** Walk-forward, Monte Carlo and cross-validation help you see whether a good result came from the strategy or from trying many settings.
-- **It counts what you really pay.** Indian orders include brokerage, STT, stamp duty, GST and depository charges, and show the price you need to break even.
+- **It counts the charges.** Indian orders include typical brokerage, STT, stamp duty, GST and depository charges, and show the price you need to break even.
 - **It never adds rupees to dollars without a rate.** Each currency has its own total. The combined one shows the exchange rate and its age.
 - **Your data stays with you.** Prices, holdings and paper trades are files on your computer. There is no telemetry.
 
@@ -34,15 +34,15 @@ Only your computer can open the page, and it can only read. "Why" means which ho
 
 ## Install
 
-Build from source with Rust 1.89 or newer:
+On macOS and Linux:
 
 ```bash
-git clone https://github.com/iamsaquib8/stockwise
-cd stockwise
-cargo install --path . --locked
+curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh
 ```
 
-The packages and the install script still give 0.8.2, the older finance app. One-line install comes with 0.9.
+Windows, packages, Docker and building from source with Rust 1.89 or newer are in the [install guide](docs/install.md).
+
+Coming from 0.8? This is a different program, without the finance and tax features. [Read this first](docs/install.md#coming-from-08).
 
 ## Try it
 
@@ -84,7 +84,6 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
 | Pause a paper strategy, so that it only sells | `stockwise pause`, `stockwise resume` | [Paper trading](docs/paper.md#pause-a-strategy) |
 | Check a paper run against its backtest | `stockwise compare` | [Paper trading](docs/paper.md#compare-run-with-its-backtest) |
-| Use Indian exchange files | `stockwise vault pull --source nse` | [Data](docs/data.md#official-indian-prices) |
 | Test on your own prices | `stockwise vault import` | [Data](docs/data.md#your-own-prices) |
 | Check an order from Zerodha's Kite CLI | `stockwise order check` | [Commands](docs/commands.md#check-a-kite-order-before-you-send-it) |
 | Ask your AI app | `stockwise connect` | [AI apps](docs/ai.md) |

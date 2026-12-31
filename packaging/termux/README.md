@@ -12,8 +12,9 @@ Two ways to get StockWise on an Android phone with
   curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh
   ```
 
-  `cargo binstall stockwise` finds the same archive. Before that release,
-  build it on the phone: `pkg install rust && cargo install stockwise`.
+  Or build it on the phone: `pkg install rust`, then
+  `cargo install --git https://github.com/iamsaquib8/stockwise stockwise --locked`.
+  crates.io still has 0.8.2, so `cargo install stockwise` gives the old program.
 - **Termux repository:** `pkg install stockwise` once `build.sh` here is accepted into
   [termux/termux-packages](https://github.com/termux/termux-packages).
 

@@ -21,7 +21,7 @@ closed or holiday, and shows the next known holiday for the markets on your list
 such as `AAPL` use the NYSE list, and a price from today always wins). No live price means no order.
 
 `watch`, `statusbar` and `backtest` name the source and the time of their prices. With `--json` they are
-`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, `massive` for the [second source](#a-second-source-for-daily-us-prices), or `own` for your own file) and
+`source` (`yahoo`, `binance`, `coinbase`, `massive` for the [second source](#a-second-source-for-daily-us-prices), or `own` for your own file) and
 `time`; a backtest has `last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
 with commas.
 
@@ -137,9 +137,7 @@ moved to `set-aside/` in the vault folder. Some data has no second copy: Yahoo n
 bars, and nobody has the prices you recorded. You get a warning when bars do not come back.
 
 Without a connection nothing is moved, and a backtest that needs the damaged month stops with an error.
-It is the same when the download is interrupted, and for [official Indian
-prices](#official-indian-prices) when the exchange no longer has the file of one of the days. The next
-command that needs the month tries again.
+It is the same when the download is interrupted. The next command that needs the month tries again.
 
 [Your own prices](#your-own-prices) are never repaired with downloaded ones, because those are not the
 same data. A backtest that needs a damaged month of them stops. Load your file again with `--replace`.
@@ -247,31 +245,8 @@ date,open,high,low,close,volume
   If there was a split, the prices from before it have to be adjusted in the file.
 - `vault ls --own` and `vault verify --own` list and check them. Dividends are not counted.
 
-## Official Indian prices
+## Indian prices
 
-StockWise can use the exchanges' own end-of-day files. No login is needed. The exchanges' terms apply.
-
-```bash
-stockwise vault pull RELIANCE.NS --source nse --from 2020-01-01
-stockwise vault pull --market nse --from 2026-01-01 --to 2026-03-31
-stockwise backtest sma-cross --symbols RELIANCE.NS --source nse
-```
-
-- Files are downloaded one at a time and kept. A long first load can take an hour or more. You can
-  stop it and run it again. Today's file appears in the evening. Days without prices are named in the
-  result, and as `missing_days` in `--json`.
-- Prices are stored as traded and never mixed with other sources.
-- NSE prices are adjusted for splits and bonuses with NSE's published ratios. Ratios are never guessed.
-  You get a warning when the prices do not fit a ratio, or when NSE lists a split without its date.
-- Rights issues, demergers and capital reductions are not adjusted; you get a warning. For
-  dividends see [current limits](backtesting.md#current-limits).
-- BSE prices (`--source bse`, from January 2024) use the same ratios. The two exchanges can write a symbol
-  differently, so shares are matched by ISIN, the international number that both files have. NSE's lists are
-  downloaded with the BSE files, and NSE's prices for some of the days.
-- A share that is only on BSE is in none of NSE's lists. Its prices stay as traded and you get a warning, also
-  when it gets a new ISIN, as after a split.
-- `^NSEI`, `^NSEBANK`, `^CNXIT` and `^INDIAVIX` come from NSE's index file.
-- A renamed share keeps its earlier prices: `NEW.NS` includes the days on which it was `OLD.NS`. The output
-  says so. This works by ISIN, so not for files without one, the oldest.
-- When another company has the old symbol now, its prices are never joined with those of the first one. You get
-  only the company that had the symbol at the end of the days you ask for, and a warning.
+Indian shares and indices such as `^NSEI` come from Yahoo, like US shares. Loading the daily files of NSE
+and BSE is off in this version while we check the exchanges' terms. Files that an earlier build
+downloaded stay in the vault folder.

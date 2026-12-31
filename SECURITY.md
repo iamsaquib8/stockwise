@@ -1,7 +1,7 @@
 # Security Policy
 
-StockWise can hold broker credentials and place real-money trades, so security
-reports are taken seriously.
+StockWise can hold broker credentials. This version sends no real orders, but
+security reports are taken seriously.
 
 ## Reporting a vulnerability
 
@@ -95,7 +95,7 @@ with you.
 ## Supported versions
 
 This is a pre-1.0 project. Security fixes target the most recent **tagged
-release** (`v0.8.2` as of this update); older release tags are not maintained
+release** (`v0.9.0` as of this update); older release tags are not maintained
 unless explicitly announced. Check the
 [releases](https://github.com/iamsaquib8/stockwise/releases) for the current
 supported tag.

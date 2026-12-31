@@ -162,6 +162,9 @@ fn a_terminal_line_about_progress_is_gone_before_anything_else_is_printed() {
             "Error",
         ),
     ] {
+        if args.contains(&"--source") && !stockwise_venues::feeds::bhavcopy::ENABLED {
+            continue;
+        }
         let Some(text) = home.on_a_terminal(args) else {
             return;
         };

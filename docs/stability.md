@@ -32,8 +32,9 @@ say when.
 
 ## The stable commands
 
-Their options are stable too, except `run --live`, `--yes-live` and `--headless`. A test fails when a
-command or option of this list is gone.
+Their options are stable too, except `run --live`, `--yes-live` and `--headless`, and the hidden options for
+the exchanges' own files, which [are off in this version](data.md#indian-prices). A test fails when a command or
+option of this list is gone.
 
 - `tui`, `watch`, `dashboard`, `report`, `statusbar`, `backtest`, `run`, `compare`, `mcp`, `connect`, `folder`
 - `holdings import`, `holdings trades`, `holdings returns`

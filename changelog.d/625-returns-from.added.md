@@ -1,1 +1,0 @@
-- `holdings returns --from` measures a chosen period starting from the closing price of the trading day before, with the same starting money in the index fund and a line for gain on money put in ([#625](https://github.com/iamsaquib8/stockwise/issues/625)).

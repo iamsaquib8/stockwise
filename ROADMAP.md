@@ -47,9 +47,6 @@ Effort: S under a day, M a few days, L a week or more.
   once and only new bars are fetched. A [damaged file](docs/data.md#damaged-files) of downloaded bars is fetched
   again where the source still has them ([#278](https://github.com/iamsaquib8/stockwise/issues/278))
 - ✅ Backtests on your own prices from a CSV file ([#514](https://github.com/iamsaquib8/stockwise/issues/514)). Why: The way out when a source breaks
-- ✅ Official NSE and BSE daily prices, adjusted for splits and bonuses, also after a share got a new symbol
-  ([#278](https://github.com/iamsaquib8/stockwise/issues/278)). A split that no list of NSE has is
-  [reported and not adjusted](docs/data.md#official-indian-prices). Why: Libraries for this break often ([jugaad-data #81](https://github.com/jugaad-py/jugaad-data/issues/81))
 - ✅ Backtests with next-open fills, exact decimals, costs, refused orders explained, and walk-forward,
   Monte Carlo and CPCV ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: Look-ahead and short history are the top trust questions
 - ✅ Large orders cost more in a backtest and fill only a part of the volume, and the report says what did
@@ -113,6 +110,12 @@ Effort: S under a day, M a few days, L a week or more.
 What does not work yet is on one page:
 [current limits](docs/backtesting.md#current-limits).
 
+## Known gaps that need work
+
+| | Gap | Effort |
+|---|---|---|
+| 📋 | **Official NSE and BSE prices.** Built, with splits, bonuses and renamed shares, but off since 0.9.0 until the exchanges' terms are clear ([#278](https://github.com/iamsaquib8/stockwise/issues/278)). | S |
+
 ## 0.9: install it, trust it, show it
 
 [Milestone](https://github.com/iamsaquib8/stockwise/milestone/2), the current work. The features first planned for 0.10
@@ -121,7 +124,7 @@ needs the maintainer's accounts or the release itself.
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 🔑 | **Install it in one line.** Binaries, `install.sh`, Homebrew and crates.io give you this product. Today the downloads, the script and crates.io still give 0.8.2, the removed finance app, and Homebrew has no StockWise yet. | The first complaint in our audit; every tool with thousands of stars has it ([#169](https://github.com/iamsaquib8/stockwise/issues/169), [#233](https://github.com/iamsaquib8/stockwise/issues/233)) | M |
+| 🔑 | **Install it in one line.** Binaries, `install.sh`, Homebrew and crates.io give you this product. The install script and the downloads do since 0.9.0; crates.io still gives 0.8.2, and Homebrew has no StockWise yet. | The first complaint in our audit; every tool with thousands of stars has it ([#169](https://github.com/iamsaquib8/stockwise/issues/169), [#233](https://github.com/iamsaquib8/stockwise/issues/233)) | M |
 | ✅ | **See it before installing.** The README opens with a recording of the desk and a backtest, and shows a report. | `ticker` and `tickrs` open with one ([#23](https://github.com/iamsaquib8/stockwise/issues/23)) | S |
 | 🚧 | **Check what you download.** Each file has a signed build record and lists the software inside it. Built; the next release has to prove it. | The old checksums could not show who built a file ([#174](https://github.com/iamsaquib8/stockwise/issues/174)) | S |
 | 🔑 | **Read about the right product on GitHub.** The description, topics and preview image still sell the removed finance app. | The first thing a visitor sees ([#196](https://github.com/iamsaquib8/stockwise/issues/196)) | S |

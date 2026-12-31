@@ -69,6 +69,7 @@ use stockwise_engine::{CostEstimate, FillModel, FillTiming};
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
 use stockwise_types::folders;
+use stockwise_venues::feeds::bhavcopy::ENABLED;
 use stockwise_venues::{Login, LoginState, OsKeyring, SecretBackend, is_real, session};
 use symbol_file::SymbolFile;
 
@@ -493,7 +494,7 @@ pub enum Command {
         force: bool,
         /// Use an exchange's official daily files (Indian shares), adjusted for splits
         /// and bonuses. Default: the keyless feed for the symbol.
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, hide = !ENABLED)]
         source: Option<bhavcopy::Source>,
         /// Test on the prices you loaded with `vault import`. Downloaded ones are not used.
         #[arg(long, conflicts_with = "source")]
@@ -663,10 +664,10 @@ pub enum VaultCommand {
         file: Option<PathBuf>,
         /// Take the symbol from an exchange's official daily files instead of the
         /// default feed. The files are kept in the vault and never downloaded twice.
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, hide = !ENABLED)]
         source: Option<bhavcopy::Source>,
         /// Load every share of an exchange from its official daily files.
-        #[arg(long, value_enum, conflicts_with_all = ["symbol", "source"])]
+        #[arg(long, value_enum, hide = !ENABLED, conflicts_with_all = ["symbol", "source"])]
         market: Option<bhavcopy::Source>,
         /// Bar size: `1d` or `1m`.
         #[arg(long, default_value = "1d")]

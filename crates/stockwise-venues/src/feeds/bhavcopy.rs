@@ -14,6 +14,10 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::time::Duration;
 
+/// Whether the commands may load these files. Off while the exchanges' terms are checked. Set it to
+/// `true` to switch everything on again, and bring back the help and docs of the commit that set it.
+pub const ENABLED: bool = false;
+
 /// Last day NSE published the old file layout.
 const NSE_OLD_LAST: (i32, u32, u32) = (2024, 7, 5);
 /// Largest download and largest unpacked file accepted; real ones are under 1 and 2 MB.

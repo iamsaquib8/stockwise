@@ -1,1 +1,0 @@
-- `folder` shows where the paper account, saved prices, imported holdings and settings are ([#557](https://github.com/iamsaquib8/stockwise/issues/557)).

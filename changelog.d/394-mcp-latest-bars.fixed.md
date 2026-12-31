@@ -1,1 +1,0 @@
-- `get_bars` of the AI server uses saved bars only while they are the latest and otherwise asks the venue; if that fails, it says how old the saved ones are ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

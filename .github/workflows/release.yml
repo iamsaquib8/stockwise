@@ -96,6 +96,34 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      # A program that crashes at its first command must not be released. The Android
+      # build cannot run here.
+      - name: Start the program
+        if: ${{ !contains(matrix.target, 'android') }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          program="target/$TARGET/release/$BIN_NAME"
+          if [ "$RUNNER_OS" = Windows ]; then program="$program.exe"; fi
+          if [ "$TARGET" = x86_64-apple-darwin ] && ! arch -x86_64 /usr/bin/true; then
+            echo "::warning::This runner cannot start Intel programs, so $TARGET was not started."
+            exit 0
+          fi
+          data=$(mktemp -d)
+          if [ "$RUNNER_OS" = Windows ]; then data=$(cygpath -w "$data"); fi
+          "$program" --version
+          for args in --help folder "vault ls" "order positions" "signal list"; do
+            echo "stockwise $args"
+            # shellcheck disable=SC2086
+            STOCKWISE_DATA_DIR="$data" "$program" $args
+          done
+          echo "stockwise mcp, one request"
+          request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release","version":"1"}}}'
+          printf '%s\n' "$request" | STOCKWISE_DATA_DIR="$data" "$program" mcp > answer.json
+          grep -q '"serverInfo":{"name":"stockwise"' answer.json
+          rm answer.json
+
       # The licence texts that must travel with the binary, and an SBOM of the
       # crates linked into it. Not gated on tags, so dry runs exercise it.
       - name: Third-party notices and SBOM
@@ -188,6 +216,8 @@ jobs:
           body_path: release-notes.md
           generate_release_notes: true
 
+  # Off unless the repository variable CRATES_PUBLISH is "true". The first publication
+  # needs the CARGO_REGISTRY_TOKEN secret; later ones do not. See packaging/README.md.
   publish-crate:
     name: publish to crates.io
     permissions:
@@ -718,7 +748,7 @@ jobs:
             --source-ref "$GITHUB_REF"
 
   # Publishes server.json to the official MCP registry. Off unless the
-  # repository variable MCP_REGISTRY_PUBLISH is "true". The registry checks
+  # repository variables MCP_REGISTRY_PUBLISH and CRATES_PUBLISH are "true". It checks
   # ownership against the published crate's README and the image's label.
   mcp-registry:
     name: publish to the MCP registry

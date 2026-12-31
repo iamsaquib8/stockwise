@@ -85,6 +85,11 @@ const FAILED: &str = "The search for similar names got no usable answer";
 
 #[test]
 fn backtest_names_the_matches() {
+    // Only the exchanges' own files know which names they do not have. While they are off, the tests
+    // below search from a command without them.
+    if !stockwise_venues::feeds::bhavcopy::ENABLED {
+        return;
+    }
     let args = [
         "backtest",
         "sma-cross",
@@ -114,6 +119,9 @@ fn an_unknown_name_among_others_is_not_called_another_currency() {
 
 #[test]
 fn vault_pull_names_the_matches() {
+    if !stockwise_venues::feeds::bhavcopy::ENABLED {
+        return;
+    }
     let args = ["vault", "pull", "HDFC", "--source", "nse"];
     refused("pull", &args, &[HDFC, "is not in the NSE files"]);
 }

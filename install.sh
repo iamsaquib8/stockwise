@@ -51,10 +51,10 @@ main() {
   case "$arch" in
     x86_64 | amd64) arch_part="x86_64" ;;
     arm64 | aarch64) arch_part="aarch64" ;;
-    *) die "unsupported architecture '$arch' — try: cargo install $BIN" ;;
+    *) die "unsupported architecture '$arch' — try: cargo install --git https://github.com/$REPO $BIN --locked" ;;
   esac
   if [ "$os_part" = "linux-android" ] && [ "$arch_part" != "aarch64" ]; then
-    die "no prebuilt Android build for '$arch' — try: pkg install rust && cargo install $BIN"
+    die "no prebuilt Android build for '$arch' — try: pkg install rust && cargo install --git https://github.com/$REPO $BIN --locked"
   fi
   target="${arch_part}-${os_part}"
   asset="${BIN}-${target}.tar.gz"

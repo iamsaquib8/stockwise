@@ -34,8 +34,8 @@ arithmetic. Quotes for US and Indian shares and crypto need no key.
    ask the user to install it rather than installing it yourself.
 
 Commands: `stockwise tui` (the default), `stockwise watch`,
-`stockwise statusbar`, `stockwise vault`, `stockwise backtest`,
-`stockwise signal`, `stockwise run`, `stockwise compare`,
+`stockwise statusbar`, `stockwise dashboard`, `stockwise vault`,
+`stockwise backtest`, `stockwise signal`, `stockwise run`, `stockwise compare`,
 `stockwise order`, `stockwise venue`, `stockwise mcp`, `stockwise connect`.
 
 ## What the User's Rule Says Today
