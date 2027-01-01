@@ -546,7 +546,7 @@ async fn backtest(
     };
 
     let asked = history::date_range(query.from.as_deref(), query.to.as_deref())?;
-    // The symbols are of one market, but a coin can be quoted in its currency too.
+    // Coins are asked for from another moment of the day than shares.
     let starts = ids.iter().map(|id| history::range_of(id, asked).0);
     let first_ns = starts.min().flatten();
     if frame == TimeFrame::M1 {
@@ -632,7 +632,7 @@ async fn backtest(
     });
     let (earlier, events) = split_warmup(events, first_ns, warmup);
     if dividends.counted {
-        for id in &ids {
+        for id in ids.iter().filter(|id| !id.is_crypto_pair()) {
             let (known, complete) = saved_dividends(vault_of(id), id, kind, &bars_of(id, &events))?;
             dividends.add(id, known, complete);
         }
@@ -1210,19 +1210,40 @@ mod tests {
     use stockwise_types::Price;
 
     #[test]
-    fn nse_and_bse_shares_are_tested_apart_when_their_charges_differ() {
-        let ids = parse_ids(&["INFY.NS".into(), "SBIN.BO".into()]).unwrap();
-        let usual = WorkspaceConfig::default();
-        assert!(one_market(&ids, &usual).unwrap().is_some());
+    fn symbols_of_one_currency_are_tested_together_each_with_its_own_charges() {
         let zerodha = WorkspaceConfig::load_from_str("charges = \"zerodha\"").unwrap();
-        for one in &ids {
-            assert!(one_market(std::slice::from_ref(one), &zerodha).is_ok());
+        for (symbols, cfg, names) in [
+            (["INFY.NS", "SBIN.BO"], &zerodha, "zerodha-delivery"),
+            (
+                ["SPY", "COINBASE:BTC-USD"],
+                &zerodha,
+                "us-zero and crypto-bps",
+            ),
+            (
+                ["COINBASE:BTC-USD", "SPY"],
+                &zerodha,
+                "crypto-bps and us-zero",
+            ),
+        ] {
+            let ids = parse_ids(&symbols.map(String::from)).unwrap();
+            let (model, _) = one_market(&ids, cfg).unwrap().unwrap();
+            assert_eq!((model.names().as_str(), model.each().len()), (names, 2));
+            for id in &ids {
+                assert_eq!(model.of(id), cfg.charges.for_instrument(id), "{id}");
+            }
         }
-        let why = one_market(&ids, &zerodha).unwrap_err().to_string();
-        assert!(
-            why.contains("INFY.NS") && why.contains("SBIN.BO") && why.contains("different charges"),
-            "{why}"
-        );
+    }
+
+    #[test]
+    fn symbols_of_two_currencies_are_refused_with_both_named() {
+        let cfg = WorkspaceConfig::default();
+        for (other, currency) in [("INFY.NS", "INR"), ("BINANCE:BTCUSDT", "USDT")] {
+            let ids = parse_ids(&["SPY".into(), other.into()]).unwrap();
+            let why = one_market(&ids, &cfg).unwrap_err().to_string();
+            for part in ["cannot mix currencies", "SPY", "USD", other, currency] {
+                assert!(why.contains(part), "{part}: {why}");
+            }
+        }
     }
 
     #[test]

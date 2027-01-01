@@ -5,17 +5,76 @@
 //! knew, as after a restart of `run`; [`Strategy::save`] has the rest.
 
 use super::*;
+use crate::cli::error::CliError;
 use crate::cli::run_days::{self, Days, Kept, Saved, dir_beside, key, keys};
 use stockwise_bus::notice::{self, Kind, Notice};
 
-/// How long a start waits for a closing price or a connection before it fails.
-pub(super) const PATIENCE_NS: i64 = HOUR_NS;
+/// How long a start waits for a closing price or a connection, unless `--wait` says otherwise.
+const PATIENCE_NS: i64 = HOUR_NS;
+/// The longest `--wait`. The next open is never further away on a trading day.
+const LONGEST_WAIT_S: u64 = 24 * 3600;
 const PAUSE: Duration = Duration::from_secs(30);
 /// So long before an open the wait for the close of another share ends.
 const HURRY_NS: i64 = 3 * MINUTE_NS;
 
 /// What the user has to do when a start fails for want of a price.
 const AGAIN: &str = "start `run --once` again before the market opens, or the day is missed";
+
+/// How long a start waits for a closing price or a connection before it ends.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::cli) struct Wait {
+    pub(super) ns: i64,
+    /// Whether `--wait` was given. Only then a start that decided on some shares has its own exit code.
+    given: bool,
+}
+
+impl Wait {
+    /// `None` without `--once`.
+    pub(in crate::cli) fn of(once: bool, given: Option<Duration>) -> Option<Self> {
+        once.then(|| given.map_or_else(Self::usual, Self::given))
+    }
+
+    const fn usual() -> Self {
+        Self {
+            ns: PATIENCE_NS,
+            given: false,
+        }
+    }
+
+    pub(super) fn given(wait: Duration) -> Self {
+        Self {
+            ns: i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX),
+            given: true,
+        }
+    }
+}
+
+/// `--wait`: a whole number with `s`, `m` or `h`.
+pub(in crate::cli) fn parse_wait(text: &str) -> Result<Duration, String> {
+    let units = [('s', 1), ('m', 60), ('h', 3600)];
+    let parts = units.iter().find_map(|(unit, seconds)| {
+        let number: u64 = text.strip_suffix(*unit)?.parse().ok()?;
+        number.checked_mul(*seconds)
+    });
+    match parts {
+        None => {
+            Err("write a whole number with `s`, `m` or `h`, such as `0s`, `10m` or `1h`".into())
+        }
+        Some(seconds) if seconds > LONGEST_WAIT_S => Err("the longest wait is `24h`".into()),
+        Some(seconds) => Ok(Duration::from_secs(seconds)),
+    }
+}
+
+/// A wait in words, such as "an hour" or "10 minutes".
+pub(super) fn in_words(ns: i64) -> String {
+    let (n, unit) = match ns / SECOND_NS {
+        3600 => return "an hour".into(),
+        s if s > 0 && s % 3600 == 0 => (s / 3600, "hour"),
+        s if s > 0 && s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
 
 /// The right to decide on the days of the shares, when that is needed.
 pub(super) enum Claim {
@@ -34,8 +93,17 @@ pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[Instrument
         max_drawdown_pct: None,
         ..spec.clone()
     };
-    format!("{:?}", spec.with_symbols(&ids))
+    let mut text = format!("{:?}", spec.with_symbols(&ids));
+    // Version 0.9.0 wrote the settings without these. While a file does not use them it has to be the same text, or every
+    // basket would start anew after an update and trade on a day that is none of its own.
+    for name in SINCE_0_9_0 {
+        text = text.replace(&format!(" {name}: None,"), "");
+    }
+    text
 }
+
+/// Settings of a strategy file that came after version 0.9.0.
+const SINCE_0_9_0: &[&str] = &["keep", "min_turnover", "figures"];
 
 /// The date of a daily bar at its exchange. Sydney opens on the evening before in UTC.
 fn day_of(id: &InstrumentId, open_ns: i64) -> String {
@@ -132,8 +200,9 @@ pub(super) async fn connected(
     feed: &dyn MarketFeed,
     id: &InstrumentId,
     clock: &dyn Clock,
+    wait: Wait,
 ) -> Result<()> {
-    let asking = patiently(clock, async || {
+    let asking = patiently(clock, wait, async || {
         match feed.fetch_quote(id).await {
             Err(e) if passes(&e) => Err(e.into()),
             // Whatever is wrong with the share itself is said by those who need its price.
@@ -143,8 +212,12 @@ pub(super) async fn connected(
     asking.await
 }
 
-/// Do `ask` until it works, for up to an hour, as long as the reason is the connection.
-pub(super) async fn patiently<T>(clock: &dyn Clock, ask: impl AsyncFn() -> Result<T>) -> Result<T> {
+/// Do `ask` until it works, for as long as `wait`, when the reason is the connection.
+pub(super) async fn patiently<T>(
+    clock: &dyn Clock,
+    wait: Wait,
+    ask: impl AsyncFn() -> Result<T>,
+) -> Result<T> {
     let began_ns = clock.now_ns();
     let mut told = false;
     loop {
@@ -152,13 +225,20 @@ pub(super) async fn patiently<T>(clock: &dyn Clock, ask: impl AsyncFn() -> Resul
             Err(e) if e.chain().any(|e| e.downcast_ref().is_some_and(passes)) => e,
             done => return done,
         };
-        if clock.now_ns() - began_ns >= PATIENCE_NS {
+        if clock.now_ns() - began_ns >= wait.ns {
+            let long = match wait.ns {
+                0 => String::new(),
+                ns => format!(" for {}", in_words(ns)),
+            };
             return Err(e).with_context(|| {
-                format!("the price source did not answer for an hour. Nothing was decided; {AGAIN}")
+                format!("the price source did not answer{long}. Nothing was decided; {AGAIN}")
             });
         }
         if !std::mem::replace(&mut told, true) {
-            eprintln!("warning: the price source does not answer, trying again for an hour: {e:#}");
+            eprintln!(
+                "warning: the price source does not answer, trying again for {}: {e:#}",
+                in_words(wait.ns)
+            );
         }
         tokio::time::sleep(PAUSE).await;
     }
@@ -183,6 +263,7 @@ pub(super) struct Once {
     shares: String,
     /// The settings of the strategy.
     label: String,
+    wait: Wait,
     /// Shares whose newest bar is still in time.
     pub(super) in_time: BTreeSet<InstrumentId>,
     /// What the user has to know before anything else.
@@ -192,6 +273,11 @@ pub(super) struct Once {
 }
 
 impl Once {
+    pub(super) fn waiting(mut self, wait: Option<Wait>) -> Self {
+        self.wait = wait.unwrap_or(self.wait);
+        self
+    }
+
     /// `decided` is empty at the start, and is set to the bars that only warm the strategy up. After a
     /// split it has them already, and the strategy starts anew as that of `run` does.
     pub(super) fn begin(
@@ -204,6 +290,7 @@ impl Once {
     ) -> Result<Self> {
         let mut once = Self {
             days: Arc::clone(days),
+            wait: Wait::usual(),
             notes: Vec::new(),
             anew: None,
             saved: days.read()?,
@@ -498,8 +585,10 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Decide on the finished day, once every closing price is there.
+    /// Decide on the finished day, once every closing price is there or the wait for them is over.
     pub(super) async fn decide_once(&mut self) -> Result<Ended> {
+        let once = self.settings.once.as_ref();
+        let wait = once.map_or_else(Wait::usual, |once| once.wait);
         let loaded_ns = self.settings.loaded_ns;
         self.resume()?;
         let began_ns = self.clock.now_ns();
@@ -527,24 +616,24 @@ impl Runner<'_> {
             }
             let mut round = self.judge(&fetched).await;
             self.doubt(&mut round)?;
-            let patient = self.clock.now_ns() - began_ns < PATIENCE_NS;
+            let waited_ns = self.clock.now_ns() - began_ns;
+            let patient = waited_ns < wait.ns;
             let mut waits = !round.missing.is_empty() || !round.looked_at.is_empty();
             if !waits || !patient || round.hurry {
                 // A rule can wait for a price of a share that it only looks at.
-                let held_back = self.trade(fetched, &round, loaded_ns)?;
-                waits = held_back || !round.missing.is_empty();
+                let kept = self.too_early_for(&round, waited_ns);
+                let held_back = self.trade(fetched, &round, &kept, loaded_ns)?;
+                waits = !held_back.is_empty() || !round.missing.is_empty();
                 if !waits || !patient {
-                    self.sum_up(&round)?;
-                    if waits {
-                        bail!("the finished day could not be decided on for an hour; {AGAIN}");
-                    }
+                    self.sum_up(&round, &held_back, wait)?;
                     return Ok(Ended::Stopped);
                 }
             }
             if !std::mem::replace(&mut told, true) {
                 let texts = round.missing.values().chain(round.looked_at.values());
                 let texts: Vec<_> = texts.cloned().collect();
-                self.note(format!("waiting up to an hour: {}", texts.join(", ")));
+                let long = in_words(wait.ns);
+                self.note(format!("waiting up to {long}: {}", texts.join(", ")));
             }
             tokio::time::sleep(PAUSE).await;
             if !self.broker.paper.unknown_holdings().is_empty() {
@@ -721,21 +810,48 @@ impl Runner<'_> {
         round
     }
 
-    /// Show the bars to the strategy and place the orders of those in time. Returns whether some of them
-    /// could not be shown yet.
-    fn trade(&mut self, mut fetched: Vec<Fetched>, round: &Round, loaded_ns: i64) -> Result<bool> {
+    /// The shares whose day stays open, because a price that their decision depends on is missing and was waited
+    /// for less than the usual time. After that time a start decides as a `run` that stayed on: with the bar
+    /// before of a share that is only looked at, and by choosing between the shares that have a price.
+    fn too_early_for(&self, round: &Round, waited_ns: i64) -> BTreeSet<InstrumentId> {
+        if waited_ns >= PATIENCE_NS || round.hurry {
+            return BTreeSet::new();
+        }
+        let positions = self.broker.paper.ledger();
+        let held = |id: &InstrumentId| {
+            let own = positions.position(id);
+            own.is_some_and(|p| !p.net_qty().is_zero())
+        };
+        // One that is held takes its place under `max_positions` with or without a price.
+        let chooses = self.settings.picks && !round.missing.keys().all(held);
+        let in_time = round.days.iter().filter(|(_, day)| **day == Day::InTime);
+        let in_time = in_time.map(|(id, _)| id);
+        let kept = in_time.filter(|id| !round.looked_at.is_empty() || (chooses && !held(id)));
+        kept.cloned().collect()
+    }
+
+    /// Show the bars to the strategy and place the orders of those in time, without the shares in `kept`.
+    /// Returns the shares that could not be shown yet.
+    fn trade(
+        &mut self,
+        mut fetched: Vec<Fetched>,
+        round: &Round,
+        kept: &BTreeSet<InstrumentId>,
+        loaded_ns: i64,
+    ) -> Result<BTreeSet<InstrumentId>> {
         let unclear = |id: &InstrumentId| round.days.get(id) == Some(&Day::Unclear);
         // A basket weighs its shares against each other, so it needs all of them.
         let held_up = !round.missing.is_empty() || round.days.keys().any(unclear);
-        if self.settings.basket && held_up {
-            return Ok(false);
+        if self.settings.basket && (held_up || !kept.is_empty()) {
+            return Ok(kept.clone());
         }
         fetched.retain(|(i, _, bars)| {
             let id = &self.tracks[*i].id;
-            bars.as_ref().is_ok_and(|bars| !bars.is_empty()) && !unclear(id)
+            let there = bars.as_ref().is_ok_and(|bars| !bars.is_empty());
+            there && !unclear(id) && !kept.contains(id)
         });
         let Some(once) = &mut self.settings.once else {
-            return Ok(false);
+            return Ok(BTreeSet::new());
         };
         let days = Arc::clone(&once.days);
         let shares = once.shares.clone();
@@ -787,8 +903,10 @@ impl Runner<'_> {
             self.name_missed(&late);
         }
         let waits =
-            |(i, newest): &(usize, Option<i64>)| Some(self.tracks[*i].last_open_ns) < *newest;
-        Ok(wanted.iter().any(waits))
+            |(i, newest): &&(usize, Option<i64>)| Some(self.tracks[*i].last_open_ns) < *newest;
+        let waiting = wanted.iter().filter(waits);
+        let waiting = waiting.map(|(i, _)| self.tracks[*i].id.clone());
+        Ok(waiting.chain(kept.iter().cloned()).collect())
     }
 
     /// Note what was decided on, for the next start.
@@ -892,8 +1010,14 @@ impl Runner<'_> {
         }
     }
 
-    /// Say what is left to say at the end. An error when a closing price did not come.
-    fn sum_up(&mut self, round: &Round) -> Result<()> {
+    /// Say what is left to say at the end. An error when a closing price did not come, or when the shares in
+    /// `held_back` could not be decided on.
+    fn sum_up(
+        &mut self,
+        round: &Round,
+        held_back: &BTreeSet<InstrumentId>,
+        wait: Wait,
+    ) -> Result<()> {
         // Nothing more comes, so a share without its close does not hold this up.
         self.look_at_losses();
         let now_ns = self.clock.now_ns();
@@ -951,14 +1075,94 @@ impl Runner<'_> {
         // The last look, for a pause that came while the orders were placed.
         self.broker.read_pause()?;
         self.report_executions();
-        if round.missing.is_empty() {
+        if round.missing.is_empty() && held_back.is_empty() {
             return Ok(());
         }
-        let texts: Vec<_> = round.missing.values().cloned().collect();
-        bail!(
-            "{}. That did not change within an hour, so nothing was decided there; {AGAIN}",
-            texts.join(", ")
-        );
+        let mut lacking = round.missing.clone();
+        if !held_back.is_empty() {
+            lacking.extend(round.looked_at.clone());
+        }
+        if lacking.is_empty() {
+            lacking = self.late_references(held_back);
+        }
+        if lacking.is_empty() {
+            bail!("the finished day could not be decided on; {AGAIN}");
+        }
+        Err(self.not_all(round, held_back, &lacking, wait).into())
+    }
+
+    /// Shares that the rules look at without a bar of the day that `held_back` waits for. Their market can have been
+    /// closed, which is only sure an hour after the close.
+    fn late_references(
+        &self,
+        held_back: &BTreeSet<InstrumentId>,
+    ) -> BTreeMap<InstrumentId, String> {
+        let waiting = self.tracks.iter().filter(|t| held_back.contains(&t.id));
+        let day = waiting.map(|t| local_date(&t.id, t.wanted_ns - 1)).max();
+        let late = self.tracks.iter().filter(|t| {
+            t.reference && day.is_some_and(|day| local_date(&t.id, t.last_open_ns) < day)
+        });
+        late.map(|t| {
+            let why = format!(
+                "the rules look at {}, which has no price for that day yet",
+                t.id
+            );
+            (t.id.clone(), why)
+        })
+        .collect()
+    }
+
+    /// The error of a start that did not decide on every share.
+    fn not_all(
+        &self,
+        round: &Round,
+        held_back: &BTreeSet<InstrumentId>,
+        lacking: &BTreeMap<InstrumentId, String>,
+        wait: Wait,
+    ) -> CliError {
+        let (mut open, mut decided) = (Vec::new(), Vec::new());
+        for track in self.tracks.iter().filter(|t| !t.reference) {
+            let id = &track.id;
+            let day = round.days.get(id);
+            if self.settings.basket
+                || round.missing.contains_key(id)
+                || held_back.contains(id)
+                || day == Some(&Day::Unclear)
+            {
+                open.push(id.to_string());
+            } else if day != Some(&Day::Over) {
+                decided.push(id.to_string());
+            }
+        }
+        let why: Vec<_> = lacking.values().map(String::as_str).collect();
+        let long = match wait.ns {
+            0 => "`--wait 0s` does not wait for that".into(),
+            ns => format!("That did not change within {}", in_words(ns)),
+        };
+        // Those that have a price and wait for the choice between all.
+        let choice = if self.settings.picks && held_back.iter().any(|id| !lacking.contains_key(id))
+        {
+            " (`max_positions` chooses between all shares that are not held, so it needs the prices of all)"
+        } else {
+            ""
+        };
+        let others = match decided.len() {
+            0 => String::new(),
+            1 => ". The other share is done".into(),
+            n => format!(". The other {n} shares are done"),
+        };
+        CliError::PricesMissing {
+            message: format!(
+                "{}. {long}, so nothing was decided on {}{choice}{others}; {AGAIN}",
+                why.join(", "),
+                open.join(", ")
+            ),
+            missing: lacking.keys().map(ToString::to_string).collect(),
+            not_decided: open,
+            // Without `--wait` the exit code is the one that scripts know.
+            partly: wait.given && !decided.is_empty(),
+            decided,
+        }
     }
 
     /// Every day missed so far.

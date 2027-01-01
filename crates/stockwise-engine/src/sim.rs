@@ -338,7 +338,7 @@ const ONLY_COVERS: &str = "this strategy sells short, so it only buys what it ow
 /// Currency and costs of an order, looked up by the order's own instrument.
 #[derive(Debug, Clone)]
 pub enum OrderTerms {
-    /// The same for every instrument, as in a single-market backtest.
+    /// One currency, and the charges of [`CostModel::of`], as in a backtest.
     Fixed {
         /// Settlement currency.
         currency: Currency,
@@ -366,7 +366,7 @@ impl OrderTerms {
             Self::Fixed {
                 currency,
                 cost_model,
-            } => (*currency, CostModel::clone(cost_model)),
+            } => (*currency, cost_model.of(instrument)),
             Self::PerInstrument { fallback } => (
                 instrument.infer_currency(*fallback),
                 CostModel::for_instrument(instrument),

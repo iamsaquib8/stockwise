@@ -18,9 +18,9 @@ use stockwise_engine::benchmark::{
     total_return_index,
 };
 use stockwise_engine::{
-    Breakdown, CpcvReport, CpcvTrial, FillModel, FillTiming, LockedOrder, LossLimitEffect,
-    MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind, TestCommand, TestedBefore,
-    TomlStrategySpec, VolumeEffects, WalkForwardReport, price_limit,
+    Breakdown, CostModel, CpcvReport, CpcvTrial, FillModel, FillTiming, LockedOrder,
+    LossLimitEffect, MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind, TestCommand,
+    TestedBefore, TomlStrategySpec, VolumeEffects, WalkForwardReport, price_limit,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Side, StartingCash};
 use stockwise_vault::Vault;
@@ -241,9 +241,10 @@ impl Run {
             .to_string()
     }
 
-    /// The day of the session that `ts_ns` falls in. All symbols of a test are of one market.
+    /// The day of the session that `ts_ns` falls in. With coins and shares together, the shares say where.
     fn day(&self, ts_ns: i64) -> String {
-        match self.ids.first() {
+        let share = self.ids.iter().find(|id| !id.is_crypto_pair());
+        match share.or(self.ids.first()) {
             Some(id) => session_date(id, ts_ns),
             None => day_of(ts_ns),
         }
@@ -795,13 +796,53 @@ pub(super) fn setting_hint(setting: &str) -> String {
     }
 }
 
+/// What each cost model charged, such as `us-zero 0.00, crypto-bps 12.30`. `None` when all symbols have the same.
+pub(super) fn fees_by_model(result: &ReplayResult) -> Option<String> {
+    let currency = result.initial_cash.currency;
+    let paid = result.fees_by_model.iter();
+    let each: Vec<String> = paid
+        .map(|(name, fees)| format!("{name} {}", display_money(*fees, currency)))
+        .collect();
+    (!each.is_empty()).then(|| each.join(", "))
+}
+
+/// How days count on which only the coins of a test had prices. `None` when there was none.
+pub(super) fn calendar_text(result: &ReplayResult) -> Option<String> {
+    let days = result.coins_only.len();
+    (days > 0).then(|| {
+        format!(
+            "only coins had a new price at {days} of {} closes, such as on weekends. These count for the drawdown. \
+             For the Sharpe ratio and the other checks they are part of the next close of the shares",
+            result.equity_curve.len()
+        )
+    })
+}
+
 /// The slippage model and what it does.
 pub(super) fn slippage_text(output: &BacktestOutput, run: &Run) -> String {
-    let least = run.config.cost_model.slippage_bps / rust_decimal::Decimal::ONE_HUNDRED;
+    let of = |model: &CostModel| {
+        let least = model.slippage_bps / rust_decimal::Decimal::ONE_HUNDRED;
+        format!("{least}%")
+    };
+    let models = run.config.cost_model.each();
+    let first = of(models[0]);
+    let least = if models.iter().all(|model| of(model) == first) {
+        first
+    } else {
+        // NSE and BSE can have two models of one name, which differ in the charge of the exchange alone.
+        let mut each: Vec<String> = Vec::new();
+        for model in models {
+            let text = format!("{} ({})", of(model), model.name);
+            if !each.contains(&text) {
+                each.push(text);
+            }
+        }
+        each.join(" or ")
+    };
     match output.result.fill_model {
-        FillModel::Fixed => format!("fixed: {least}% for any size; every order fills whole"),
+        FillModel::Fixed => format!("fixed: {least} for any size; every order fills whole"),
         FillModel::SquareRoot { max_volume_pct, .. } => format!(
-            "square-root: {least}% and more for larger orders, which get at most {}% of a bar's volume",
+            "square-root: {least} and more for larger orders, which get at most {}% of a bar's volume",
             max_volume_pct.normalize()
         ),
     }
@@ -1034,6 +1075,12 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
             "Trades",
             &format!("{}; fees {}", trades_text(report), money(r.total_fees)),
         )),
+    }
+    if let Some(fees) = fees_by_model(r).filter(|_| a.no_trades_reason.is_none()) {
+        out.push_str(&row("Fees", &fees));
+    }
+    if let Some(text) = calendar_text(r) {
+        out.push_str(&row("Calendar", &text));
     }
     out.push_str(&row("Slippage", &slippage_text(report, run)));
     for (n, note) in volume_notes(report, run).iter().enumerate() {

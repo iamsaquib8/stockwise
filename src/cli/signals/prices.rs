@@ -20,7 +20,6 @@ use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{
     Note, Reporter, load_with_lead, range_of, saved_dividends, warmup_lead_ns,
 };
-use stockwise_venues::references::{Needed, name as ref_name, no_prices_text};
 use stockwise_venues::{Instead, MarketFeed, VenueError, route_venue, sources, venue_label};
 
 pub(super) const KIND: SegmentKind = SegmentKind::Bars1d;
@@ -48,14 +47,6 @@ pub(in crate::cli) struct Loaded {
     pub instead: Option<Instead>,
     /// Those of the tested days. Coins have none.
     pub dividends: DividendSet,
-}
-
-/// Loaded prices of the symbols that strategy rules look at without trading them.
-#[derive(Default)]
-pub(in crate::cli) struct References {
-    pub bars: Vec<Bar>,
-    pub warnings: Vec<String>,
-    pub instead: Vec<Instead>,
 }
 
 /// What [`load`] found.
@@ -175,8 +166,7 @@ impl Reporter for ForSignal {
 
 /// Load the daily bars of `ids` that are finished at `now_ns`, updated first, for a test from `from_ns`
 /// on of a rule that needs `warmup` bars, and the index of each market.
-#[cfg(test)]
-pub(super) async fn load(
+pub(in crate::cli) async fn load(
     feed: &dyn MarketFeed,
     vault: &Vault,
     ids: &[InstrumentId],
@@ -184,20 +174,6 @@ pub(super) async fn load(
     from_ns: i64,
     now_ns: i64,
 ) -> Prices {
-    load_with_days(feed, vault, ids, warmup, from_ns, now_ns)
-        .await
-        .0
-}
-
-/// [`load`] plus the index trading days already checked, so reference symbols can reuse them.
-pub(in crate::cli) async fn load_with_days(
-    feed: &dyn MarketFeed,
-    vault: &Vault,
-    ids: &[InstrumentId],
-    warmup: usize,
-    from_ns: i64,
-    now_ns: i64,
-) -> (Prices, BTreeMap<&'static str, IndexDay>) {
     let mut shares = Vec::with_capacity(ids.len());
     let counted = ids.len() > 1;
     for (n, id) in ids.iter().enumerate() {
@@ -218,93 +194,7 @@ pub(in crate::cli) async fn load_with_days(
         }
     }
     refuse_old(&mut shares, &last_days, now_ns);
-    (Prices { shares, indices }, last_days)
-}
-
-/// Load the finished daily bars of the symbols that `spec`'s rules look at, checked to be current
-/// at `now_ns`. Runs only when at least one share in `shares` loaded.
-pub(in crate::cli) async fn load_references(
-    feed: &dyn MarketFeed,
-    vault: &Vault,
-    spec: &stockwise_engine::TomlStrategySpec,
-    shares: &[(InstrumentId, Result<Loaded, String>)],
-    from_ns: i64,
-    now_ns: i64,
-    last_days: &mut BTreeMap<&'static str, IndexDay>,
-) -> Result<References, String> {
-    let looked_at = spec.reference_symbols().map_err(|e| e.to_string())?;
-    if looked_at.is_empty() {
-        return Ok(References::default());
-    }
-    let mut events = Vec::new();
-    for share in shares.iter().filter_map(|(_, share)| share.as_ref().ok()) {
-        let start_ns = start_of_day(&share.id, from_ns);
-        let first = share.bars.iter().find(|bar| bar.open_ts_ns >= start_ns);
-        let ends = first.into_iter().chain(share.bars.last());
-        events.extend(ends.cloned().map(MarketEvent::Bar));
-    }
-    let Some(needed) = Needed::new(spec, KIND, &events) else {
-        return Ok(References::default());
-    };
-    let mut out = References::default();
-    let mut newest_by_market = newest_days(shares, last_days);
-    for id in &looked_at {
-        bhavcopy::refuse_raw(id).map_err(|e| e.to_string())?;
-        let report = ForSignal::new(false);
-        let start_ns = start_of_day(id, from_ns);
-        let range = (Some(start_ns), Some(now_ns));
-        let loaded = load_with_lead(feed, vault, id, KIND, range, needed.lead_ns, &report).await;
-        let noted = report.into_noted();
-        let mut bars = loaded.map_err(|e| match plain_error(id, &e) {
-            why if matches!(venue_error(&e), Some(VenueError::NotFound(_))) => {
-                format!("{}: {why}", no_prices_text(id))
-            }
-            why => noted.reason(format!(
-                "prices for {}, which the rules look at, could not be loaded: {why}",
-                ref_name(id)
-            )),
-        })?;
-        if let Some(error) = &noted.stale {
-            return Err(noted.reason(format!(
-                "prices for {}, which the rules look at, could not be updated: {error}",
-                ref_name(id)
-            )));
-        }
-        bars.retain(|bar| is_finished(bar, now_ns));
-        if let Some(bar) = noted.unofficial.filter(|bar| bars.last() == Some(bar)) {
-            Terminal.note(Note::Unofficial { bar: &bar });
-        }
-        out.warnings
-            .extend(needed.check(id, &bars).map_err(|e| e.to_string())?);
-        if let Some(symbol) = calendar(id)
-            && !last_days.contains_key(symbol)
-        {
-            let day = index_day(feed, vault, symbol, now_ns).await;
-            if let Some(newest) = day.newest {
-                let entry = newest_by_market.entry(symbol.to_string()).or_insert(newest);
-                *entry = newest.max(*entry);
-            }
-            last_days.insert(symbol, day);
-        }
-        if let Some(day) = last_day(&bars) {
-            let entry = newest_by_market
-                .entry(market(id).to_string())
-                .or_insert(day);
-            *entry = day.max(*entry);
-        }
-        if let Some(why) = stale_reason(id, &bars, &newest_by_market, last_days, now_ns) {
-            return Err(format!(
-                "prices for {}, which the rules look at: {why}",
-                ref_name(id)
-            ));
-        }
-        if let Some(instead) = noted.instead {
-            out.warnings.push(instead.text());
-            out.instead.push(instead);
-        }
-        out.bars.extend(bars);
-    }
-    Ok(out)
+    Prices { shares, indices }
 }
 
 /// When the day that begins at midnight UTC, `from_ns`, begins for `id`: in summer Sydney opens the evening
@@ -424,7 +314,7 @@ async fn load_indices(
 }
 
 /// What a market's index says about its last trading day.
-pub(in crate::cli) struct IndexDay {
+struct IndexDay {
     /// Its newest day, also when that is only a saved one.
     newest: Option<NaiveDate>,
     /// Why it could not be updated.
@@ -458,10 +348,15 @@ async fn index_day(feed: &dyn MarketFeed, vault: &Vault, symbol: &str, now_ns: i
     }
 }
 
-fn newest_days(
-    shares: &[(InstrumentId, Result<Loaded, String>)],
+/// Replace the bars of each share that lacks the last trading day of its market by the reason. That day
+/// is the newest one among the market's index and shares, so a holiday is not a missing price. When the
+/// index could not be updated, or the market has none, nothing tells a holiday from a missing price: a
+/// share then needs the last weekday before today as well, and a coin yesterday in UTC.
+fn refuse_old(
+    shares: &mut [(InstrumentId, Result<Loaded, String>)],
     indices: &BTreeMap<&'static str, IndexDay>,
-) -> BTreeMap<String, NaiveDate> {
+    now_ns: i64,
+) {
     let mut newest: BTreeMap<String, NaiveDate> = BTreeMap::new();
     let of_shares = shares
         .iter()
@@ -474,54 +369,29 @@ fn newest_days(
         let newest = newest.entry(market.to_string()).or_insert(day);
         *newest = day.max(*newest);
     }
-    newest
-}
-
-fn stale_reason(
-    id: &InstrumentId,
-    bars: &[Bar],
-    newest_by_market: &BTreeMap<String, NaiveDate>,
-    indices: &BTreeMap<&'static str, IndexDay>,
-    now_ns: i64,
-) -> Option<String> {
-    let market = market(id);
-    let newest = newest_by_market.get(market).copied()?;
-    let unchecked = match indices.get(market) {
-        Some(index) => index.failed.as_deref(),
-        None => Some("this market has no index here"),
-    };
-    let today = local_date(id, now_ns);
-    let needed = if id.is_crypto_pair() {
-        today.pred_opt()
-    } else {
-        weekday_before(today)
-    };
-    let last = last_day(bars);
-    if (today - newest).num_days() > OLDEST_DAYS {
-        Some(format!("the newest price is from {}", day_text(newest)))
-    } else if last < Some(newest) {
-        Some(format!("no price for {}", day_text(newest)))
-    } else {
-        unchecked
-            .filter(|_| last < needed)
-            .map(|why| format!("the last trading day could not be checked: {why}"))
-    }
-}
-
-/// Replace the bars of each share that lacks the last trading day of its market by the reason. That day
-/// is the newest one among the market's index and shares, so a holiday is not a missing price. When the
-/// index could not be updated, or the market has none, nothing tells a holiday from a missing price: a
-/// share then needs the last weekday before today as well, and a coin yesterday in UTC.
-fn refuse_old(
-    shares: &mut [(InstrumentId, Result<Loaded, String>)],
-    indices: &BTreeMap<&'static str, IndexDay>,
-    now_ns: i64,
-) {
-    let newest = newest_days(shares, indices);
     for (_, share) in shares {
         let Ok(loaded) = share else { continue };
-        if let Some(why) = stale_reason(&loaded.id, &loaded.bars, &newest, indices, now_ns) {
-            *share = Err(why);
+        let market = market(&loaded.id);
+        let Some(newest) = newest.get(market).copied() else {
+            continue;
+        };
+        let unchecked = match indices.get(market) {
+            Some(index) => index.failed.as_deref(),
+            None => Some("this market has no index here"),
+        };
+        let today = local_date(&loaded.id, now_ns);
+        let needed = if loaded.id.is_crypto_pair() {
+            today.pred_opt()
+        } else {
+            weekday_before(today)
+        };
+        let last = last_day(&loaded.bars);
+        if (today - newest).num_days() > OLDEST_DAYS {
+            *share = Err(format!("the newest price is from {}", day_text(newest)));
+        } else if last < Some(newest) {
+            *share = Err(format!("no price for {}", day_text(newest)));
+        } else if let Some(why) = unchecked.filter(|_| last < needed) {
+            *share = Err(format!("the last trading day could not be checked: {why}"));
         }
     }
 }

@@ -1957,7 +1957,7 @@ async fn tool_run_backtest(
 
     let vault = Vault::open(&ctx.vault_dir).map_err(saying("failed to open vault"))?;
     let asked = date_args(args)?;
-    // The symbols are of one market, but a coin can be quoted in its currency too.
+    // Coins are asked for from another moment of the day than shares.
     let starts = ids.iter().map(|id| history::range_of(id, asked).0);
     let first = starts.min().flatten();
     let notes = Notes::default();
@@ -2056,7 +2056,7 @@ async fn tool_run_backtest(
     }
     let mut dividends = DividendSet::new(count_dividends && !is_crypto(&cost_model));
     if dividends.counted {
-        for id in &ids {
+        for id in ids.iter().filter(|id| !id.is_crypto_pair()) {
             let bars: Vec<Bar> = events
                 .iter()
                 .filter_map(|event| match event {
@@ -2385,7 +2385,7 @@ impl Tested {
             Ok(report) => {
                 let mut report = json!(report);
                 // A value for each day of each window is too long for an AI app.
-                leave_out(&mut report, &["equity_curve"]);
+                leave_out(&mut report, &["equity_curve", "coins_only"]);
                 report
             }
             Err(why) => why.clone(),
@@ -2423,6 +2423,9 @@ impl Tested {
             "monte_carlo": monte_carlo,
         }))?;
         report.extend(to_object(&self.assessment)?);
+        if !result.fees_by_model.is_empty() {
+            report.insert("fees_by_model".into(), json!(result.fees_by_model));
+        }
         if let Some(limit) = &self.loss_limit {
             report.insert("loss_limit".into(), json!(limit));
         }
