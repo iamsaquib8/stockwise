@@ -351,7 +351,7 @@ fn odd_prices_draw_nothing_wrong() {
         "{html}"
     );
     assert!(!html.contains("NaN") && !html.contains("inf"));
-    assert!(html.contains("is far from these prices"), "{html}");
+    assert!(html.contains("is outside this chart"), "{html}");
 }
 
 #[test]
@@ -380,4 +380,74 @@ fn a_source_without_prices_leaves_the_saved_ones() {
         ..sources()
     };
     assert!(tell(TCS, from).chart.is_some());
+}
+
+/// A fund such as LIQUIDBEES closes at the same price every day, which can lie on a line of the grid.
+#[test]
+fn a_price_that_never_changes_is_a_line_in_the_middle() {
+    for price in [dec!(100), dec!(1000), dec!(37.5), dec!(0.0004)] {
+        let mut flat = past(&"TCS.NS".parse().unwrap(), NOW);
+        for bar in &mut flat.bars {
+            bar.close = Price::try_new(price).unwrap();
+        }
+        let mut shares = view().shares;
+        shares[1].last = None;
+        let from = Sources {
+            past: known(flat),
+            ..sources()
+        };
+        let story = story(TCS, &shares, from, day("2026-12-22")).unwrap();
+        let html = share_page::share(&view(), &story);
+        assert!(!html.contains("NaN") && !html.contains("inf"), "{price}");
+        assert!(html.matches("class=\"grid\"").count() >= 3, "{price}");
+        let line = html.split("class=\"line s0\" points=\"").nth(1).unwrap();
+        let (_, y) = line.split_once(',').unwrap();
+        let y: f64 = y.split_once(' ').unwrap().0.parse().unwrap();
+        assert!((100.0..220.0).contains(&y), "{price} stands at {y}");
+    }
+}
+
+/// The parts of `html` that are drawn while amounts are hidden.
+fn drawn_when_hidden(html: &str) -> String {
+    let mut out = String::new();
+    for (i, part) in html.split("<g class=\"paid\">").enumerate() {
+        let rest = if i == 0 {
+            part
+        } else {
+            part.split_once("</g>").unwrap().1
+        };
+        out += rest;
+    }
+    let mut parts = out.split("<p class=\"small paid\">");
+    let first = parts.next().unwrap().to_string();
+    parts.fold(first, |out, part| out + part.split_once("</p>").unwrap().1)
+}
+
+/// A line beside an axis of prices says its price without any number.
+#[test]
+fn hidden_amounts_cannot_be_read_from_the_chart() {
+    let chart = |cost, paid| {
+        let mut shares = view().shares;
+        shares[1].held.as_mut().unwrap().cost = Some(cost);
+        let from = Sources {
+            trades: Ok(vec![trade("2026-08-03", Side::Buy, dec!(3), paid)]),
+            ..sources()
+        };
+        let story = story(TCS, &shares, from, day("2026-12-22")).unwrap();
+        share_page::share(&view(), &story)
+    };
+    let one = chart(dec!(1600), dec!(1650));
+    assert!(one.contains("Your average cost") && one.contains("class=\"mark buy\""));
+    let hidden = hidden_text(&drawn_when_hidden(&one));
+    assert!(!hidden.contains("class=\"cost\"") && !hidden.contains("Your average cost</text>"));
+    assert!(hidden.contains("class=\"mark buy\""), "the day stays");
+    // Nothing that stays depends on what was paid, not even the ends of the axis.
+    for (cost, paid) in [
+        (dec!(1710), dec!(1750)),
+        (dec!(900), dec!(1200)),
+        (dec!(9), dec!(9)),
+    ] {
+        let other = hidden_text(&drawn_when_hidden(&chart(cost, paid)));
+        assert_eq!(hidden, other, "{cost} {paid}");
+    }
 }

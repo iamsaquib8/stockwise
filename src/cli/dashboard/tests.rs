@@ -678,3 +678,32 @@ async fn a_share_that_the_source_does_not_know_is_told_in_words() {
     let html = share_page::share(&view, &story);
     assert!(html.contains("it does not know this share") && !html.contains("json"));
 }
+
+/// Otherwise the page would say "Getting older prices" for an hour.
+#[tokio::test]
+async fn a_request_that_got_lost_is_made_again() {
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
+    let app = Arc::new(App {
+        past: Arc::new(|id, now| {
+            Box::pin(async move {
+                assert!(now > NOW, "made up, to end without an answer");
+                Ok(share::tests::past(&id, now))
+            })
+        }),
+        now: || CLOCK.load(Ordering::SeqCst),
+        ..app(settings(&folder("lost")), Arc::default())
+    });
+    let view = app.current().await;
+    let wanted = Asked {
+        number: 1,
+        ..Asked::default()
+    };
+    let see = async || {
+        let _ = app.story(wanted, &view).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        app.story(wanted, &view).await.unwrap()
+    };
+    assert!(see().await.waiting);
+    CLOCK.store(NOW + 61, Ordering::SeqCst);
+    assert!(see().await.chart.is_some());
+}

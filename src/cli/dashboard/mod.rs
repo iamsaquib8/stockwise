@@ -174,8 +174,9 @@ impl App {
             let known = pasts.get(&id);
             let due = known.is_none_or(|(at, past)| {
                 let wait = match past {
-                    Past::Failed(_) => PAST_RETRY_SECS,
-                    Past::Asking | Past::Known(_) => PAST_SECS,
+                    // Asking ends after `PAST_PATIENCE`. After that the answer got lost.
+                    Past::Asking | Past::Failed(_) => PAST_RETRY_SECS,
+                    Past::Known(_) => PAST_SECS,
                 };
                 !(0..wait).contains(&(now - at))
             });

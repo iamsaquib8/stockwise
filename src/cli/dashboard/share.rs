@@ -176,7 +176,7 @@ pub(super) enum What {
 pub(super) struct Mark {
     pub day: NaiveDate,
     pub what: What,
-    /// Where it stands; `None` for what has no price.
+    /// What the user paid or got; `None` for what is no trade.
     pub price: Option<Decimal>,
     pub text: String,
 }
@@ -368,7 +368,8 @@ fn signal_marks(entries: &[&LogEntry], title: &str) -> Vec<Mark> {
                 Answer::Enter => What::Enter,
                 _ => What::Exit,
             },
-            price: Some(entry.close),
+            // Its close was saved before any later split, so it stands on the line.
+            price: None,
             text: format!("{title} said {word}"),
         })
         .collect()

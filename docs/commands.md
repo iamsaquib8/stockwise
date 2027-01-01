@@ -339,8 +339,8 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
 - **Older prices of a share** are the saved ones at first. When you open a share, StockWise also asks the price source for
   10 years of its daily prices, dividends and splits, at most once an hour. They stay in memory and are not saved. Without
   them your trades are in the list and not on the chart, because it is not known whether the share was split since.
-- **`h` hides your amounts,** numbers of shares and costs, so that you can show the screen to others. Percents and prices
-  stay, also what a chart or a bar shows of them. Your browser remembers this, and light or dark (`t`).
+- **`h` hides your amounts,** numbers of shares and costs, so that you can show the screen to others. On the chart the line of
+  your average cost goes away, and your trades show only their day. Percents and prices stay. Your browser remembers this, and light or dark (`t`).
 - **Keys:** `1` and `2` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
   `→` read a chart, `Esc` goes back, `?` lists them. Without JavaScript all views open and show their charts and tables.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each

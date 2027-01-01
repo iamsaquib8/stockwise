@@ -304,24 +304,27 @@ struct Scale {
 }
 
 impl Scale {
-    fn new(points: &[Point], marks: &[Mark], cost: Option<f64>) -> Option<Self> {
+    /// From what everybody knows. What the user paid must not move the axis, where it could be read.
+    fn new(points: &[Point]) -> Option<Self> {
         let (first, last) = (points.first()?, points.last()?);
         let closes = points.iter().filter_map(|p| p.close.to_f64());
-        let marked = marks.iter().filter_map(|m| m.price?.to_f64());
-        let all = closes.chain(points.iter().filter_map(|p| p.average));
-        let (low, high) = all
-            .chain(marked)
-            .chain(cost)
+        let (low, high) = closes
+            .chain(points.iter().filter_map(|p| p.average))
             .filter(|v| v.is_finite())
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
                 (a.min(v), b.max(v))
             });
         let step = round_step((high - low).max(high.abs() * 0.01))?;
+        let (mut low, mut high) = ((low / step).floor(), (high / step).ceil());
+        // A price that never changes can lie on a line of the grid.
+        if high - low < 1.0 {
+            (low, high) = (low - 1.0, high + 1.0);
+        }
         Some(Self {
             from: first.day,
             days: (last.day - first.day).num_days().max(1).to_f64()?,
-            low: (low / step).floor() * step,
-            high: (high / step).ceil() * step,
+            low: low * step,
+            high: high * step,
             step,
         })
     }
@@ -349,19 +352,13 @@ fn round_step(span: f64) -> Option<f64> {
 }
 
 fn chart_html(chart: &Chart, share: &Share) -> String {
-    let closes = || chart.points.iter().filter_map(|p| p.close.to_f64());
-    let (low, high) = closes().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
-        (a.min(v), b.max(v))
-    });
-    let cost = share.held.as_ref().and_then(|own| own.cost);
-    // A cost far away would press the price into a flat line.
-    let reach = (high - low).max(high * 0.1);
-    let near = cost
-        .and_then(|c| c.to_f64())
-        .filter(|c| (low - reach..=high + reach).contains(c));
-    let Some(scale) = Scale::new(&chart.points, &chart.marks, near) else {
+    let Some(scale) = Scale::new(&chart.points) else {
         return "<p>These prices cannot be drawn.</p>".into();
     };
+    let cost = share.held.as_ref().and_then(|own| own.cost);
+    let near = cost
+        .and_then(|c| c.to_f64())
+        .filter(|c| (scale.low..=scale.high).contains(c));
     let mut out = format!(
         "<div class=\"chart\" tabindex=\"0\" role=\"group\" aria-label=\"Chart of the closing price of {}. Left and right read it day by day; the table below has the same numbers.\">\
          <svg class=\"levels\" width=\"72\" height=\"{HEIGHT}\" aria-hidden=\"true\">",
@@ -436,7 +433,7 @@ fn chart_html(chart: &Chart, share: &Share) -> String {
         let y = scale.y(near);
         let _ = write!(
             out,
-            "<line class=\"cost\" x1=\"0\" x2=\"100%\" y1=\"{y:.1}\" y2=\"{y:.1}\"/><text class=\"name\" x=\"1%\" y=\"{:.1}\">Your average cost</text>",
+            "<g class=\"paid\"><line class=\"cost\" x1=\"0\" x2=\"100%\" y1=\"{y:.1}\" y2=\"{y:.1}\"/><text class=\"name\" x=\"1%\" y=\"{:.1}\">Your average cost</text></g>",
             y - 6.0
         );
     }
@@ -447,7 +444,7 @@ fn chart_html(chart: &Chart, share: &Share) -> String {
     let own = |m: &&Mark| matches!(m.what, What::Buy | What::Sell);
     let others = chart.marks.iter().filter(|m| !own(m));
     for mark in others.chain(chart.marks.iter().filter(own)) {
-        out += &mark_html(mark, &scale, crowded);
+        out += &mark_html(mark, &scale, line_at(&chart.points, mark.day), crowded);
     }
     out += "</svg></div><p class=\"keys\"><span><svg viewBox=\"0 0 24 4\" aria-hidden=\"true\"><path class=\"line s0\" d=\"M0 2H24\"/></svg>Close</span>";
     if chart.points.iter().any(|p| p.average.is_some()) {
@@ -483,7 +480,7 @@ fn chart_html(chart: &Chart, share: &Share) -> String {
     if let Some(cost) = cost.filter(|_| near.is_none()) {
         let _ = write!(
             out,
-            "<p class=\"small\">Your average cost, {}, is far from these prices and not drawn.</p>",
+            "<p class=\"small paid\">Your average cost, {}, is outside this chart.</p>",
             hidden(&shown(cost, share.currency))
         );
     }
@@ -537,7 +534,22 @@ fn sign_html(what: What, class: &str) -> String {
     }
 }
 
-fn mark_html(mark: &Mark, scale: &Scale, crowded: bool) -> String {
+/// Where the line of closes is on `day`.
+fn line_at(points: &[Point], day: NaiveDate) -> Option<f64> {
+    let after = points.partition_point(|p| p.day < day);
+    let next = points.get(after).or(points.last())?;
+    let close = next.close.to_f64()?;
+    let Some(before) = after.checked_sub(1).and_then(|i| points.get(i)) else {
+        return Some(close);
+    };
+    let span = (next.day - before.day).num_days().max(1).to_f64()?;
+    let part = (day - before.day).num_days().to_f64()? / span;
+    let from = before.close.to_f64()?;
+    Some(from + (close - from) * part.min(1.0))
+}
+
+/// `close` is where the line is on that day.
+fn mark_html(mark: &Mark, scale: &Scale, close: Option<f64>, crowded: bool) -> String {
     let x = scale.x(mark.day);
     let (letter, class) = match mark.what {
         What::Dividend => ("D", "event"),
@@ -555,20 +567,28 @@ fn mark_html(mark: &Mark, scale: &Scale, crowded: bool) -> String {
             y + 3.8
         );
     }
-    let Some(price) = mark.price.and_then(|p| p.to_f64()) else {
-        return String::new();
-    };
     // Buys stand under the price and point up to it, sales above it.
     let gap = if matches!(mark.what, What::Buy | What::Enter) {
         6.0
     } else {
         -6.0
     };
-    format!(
-        "<svg x=\"{x:.2}%\" y=\"{:.1}\"><path class=\"mark {class}\" d=\"{}\"/></svg>",
-        scale.y(price) + gap,
-        shape(mark.what)
-    )
+    let at = |price: f64| {
+        format!(
+            "<svg x=\"{x:.2}%\" y=\"{:.1}\"><path class=\"mark {class}\" d=\"{}\"/></svg>",
+            scale.y(price.clamp(scale.low, scale.high)) + gap,
+            shape(mark.what)
+        )
+    };
+    let on_line = close.map(at).unwrap_or_default();
+    match mark.price.and_then(|p| p.to_f64()) {
+        // Beside the axis its height says what was paid, so there is another one for when amounts are hidden.
+        Some(paid) => format!(
+            "<g class=\"paid\">{}</g><g class=\"unpaid\">{on_line}</g>",
+            at(paid)
+        ),
+        None => on_line,
+    }
 }
 
 /// The names under the chart, and whether they also fit a narrow window.

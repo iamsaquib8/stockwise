@@ -45,6 +45,8 @@ Each view begins with a sentence that answers its question.
 - **The chart is drawn by the server,** with places in percent of the width, so the text keeps its size in a small window. The
   table below it has the same numbers, and the script reads the chart from that table.
 - **Hiding amounts** works on marked text. The browser remembers it and sets it before anything is drawn.
+  A height beside an axis of prices is an amount too: the cost line goes away, trades stand on the line of closes, and the axis
+  never depends on what was paid.
 - **A largest share of real holdings** will be a line on the page that is forgotten when it closes, not a setting.
 - **Each new backtest will keep a small curve,** so that older ones can be opened too.
 - **Notes on real shares** are left out. The page shows those on paper orders.

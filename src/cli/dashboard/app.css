@@ -112,6 +112,8 @@ kbd{font:inherit;border:1px solid var(--line);border-radius:3px;padding:0 6px;co
 /* Amounts, which one key hides. */
 .m>i{display:inline}
 .hide .m>i{display:none}
+.unpaid,.hide .paid{display:none}
+.hide .unpaid{display:inline}
 .hide .m::after{content:"•••••";letter-spacing:.08em}
 
 .top>div{display:flex;flex-wrap:wrap;gap:0 22px;align-items:center;border-bottom:1px solid var(--band-line)}
