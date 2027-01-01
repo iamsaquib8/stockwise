@@ -1690,3 +1690,117 @@ async fn run_once_after_2027_notes_list_ended_once_and_respects_user_holidays() 
         "{said:#?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn no_wait_trades_fresh_rules_symbols_and_fails_fast_for_missing_one() {
+    let days = us_days(16);
+    let both: Build = || {
+        from_file(
+            "name='both'\nkind='rules'\nsize='15%'\nentry=['close > 0']\nexit=['close < 1']",
+            &[AAPL, "MSFT"],
+        )
+    };
+    let db = Db::new("no-wait-partial-rules");
+    let mut once = session(&with_second(&days), false);
+    once.no_wait = true;
+    let day = days[6].open_ts_ns;
+    once.daily
+        .retain(|b| b.instrument == inst(AAPL) || b.open_ts_ns != day);
+    let (ended, said) = start(&mut once, &db, both, after(&days, 6)).await;
+    let why = format!("{:#}", ended.unwrap_err());
+    assert!(why.contains("MSFT") && !why.contains("AAPL"), "{why}");
+    assert!(!why.contains("within an hour"), "{why}");
+    assert_eq!(count(&said, "waiting up to an hour"), 0, "{said:#?}");
+    assert_eq!(count(&said, "AUTO:AAPL close"), 1, "{said:#?}");
+    let orders = db.open().open_orders().unwrap();
+    assert_eq!(orders.len(), 1, "{orders:?}");
+    assert_eq!(orders[0].instrument, inst(AAPL));
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_wait_on_basket_places_nothing_and_fails_fast_when_one_bar_is_missing() {
+    let days = us_days(16);
+    let db = Db::new("no-wait-partial-basket");
+    let mut once = session(&with_second(&days), true);
+    once.no_wait = true;
+    let day = days[6].open_ts_ns;
+    once.daily
+        .retain(|b| b.instrument == inst(AAPL) || b.open_ts_ns != day);
+    let (ended, said) = start(&mut once, &db, weekly, after(&days, 6)).await;
+    let why = format!("{:#}", ended.unwrap_err());
+    assert!(why.contains("MSFT") && !why.contains("AAPL"), "{why}");
+    assert!(!why.contains("within an hour"), "{why}");
+    assert_eq!(count(&said, "waiting up to an hour"), 0, "{said:#?}");
+    assert!(db.open().open_orders().unwrap().is_empty(), "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_wait_fails_fast_when_reference_bar_is_missing() {
+    let days = us_days(16);
+    let looks: Build = || {
+        let text = "name='looks'\nkind='rules'\norder_qty='1'\nentry=['close of MSFT > 0']\nexit=['close < 1']";
+        let spec: TomlStrategySpec = toml::from_str(text).unwrap();
+        spec.with_symbols(&[inst(AAPL)])
+            .with_references(Vec::new())
+            .build()
+            .unwrap()
+    };
+    let db = Db::new("no-wait-ref");
+    let mut once = session(&days, false);
+    once.no_wait = true;
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    once.references = walk("MSFT", 6, opens, 13 * HOUR_NS / 2);
+    once.late = Some((once.references[6].open_ts_ns, 9 * HOUR_NS));
+    let (ended, said) = start(&mut once, &db, looks, after(&days, 6)).await;
+    let why = format!("{:#}", ended.unwrap_err());
+    assert!(!why.contains("for an hour"), "{why}");
+    assert_eq!(count(&said, "waiting up to an hour"), 0, "{said:#?}");
+    assert!(db.open().open_orders().unwrap().is_empty(), "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_wait_fails_fast_on_transient_network_errors() {
+    let clock = TestClock::at(0, None);
+    let attempts = std::cell::Cell::new(0usize);
+    let err = super::once::patiently(&clock, 0, async || {
+        attempts.set(attempts.get() + 1);
+        Err::<(), _>(anyhow::Error::from(VenueError::Disconnected(
+            "offline".into(),
+        )))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(clock.now_ns(), 0);
+    let why = format!("{err:#}");
+    assert!(why.contains("offline") && !why.contains("for an hour"), "{why}");
+
+    let days = us_days(16);
+    let db = Db::new("no-wait-down");
+    let mut once = session(&days, false);
+    once.no_wait = true;
+    let at = after(&days, 6);
+    once.down = Some((at, at + 20 * MINUTE_NS));
+    let (ended, said) = start(&mut once, &db, always_in_and_out, at).await;
+    let why = format!("{:#}", ended.unwrap_err());
+    assert!(!why.contains("within an hour"), "{why}");
+    assert_eq!(count(&said, "waiting up to an hour"), 0, "{said:#?}");
+    assert!(db.open().open_orders().unwrap().is_empty(), "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_wait_succeeds_normally_when_all_bars_are_present() {
+    let days = us_days(16);
+    let both: Build = || {
+        from_file(
+            "name='both'\nkind='rules'\nsize='15%'\nentry=['close > 0']\nexit=['close < 1']",
+            &[AAPL, "MSFT"],
+        )
+    };
+    let db = Db::new("no-wait-all-present");
+    let mut once = session(&with_second(&days), false);
+    once.no_wait = true;
+    let (ended, said) = start(&mut once, &db, both, after(&days, 6)).await;
+    ended.unwrap_or_else(|e| panic!("{e:#}: {said:#?}"));
+    assert_eq!(db.open().open_orders().unwrap().len(), 2, "{said:#?}");
+}
