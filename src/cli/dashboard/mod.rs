@@ -4,6 +4,8 @@ mod facts;
 mod limits;
 mod page;
 mod server;
+mod share;
+mod share_page;
 
 pub(super) use server::open_file;
 
@@ -14,16 +16,25 @@ use super::statusbar::{self, Row};
 use super::{OutputFormat, account, holdings, last_test, load_config, paper};
 use anyhow::Result;
 use facts::{Sources, View, view, wanted};
+use share::{Asked, Past, Story};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use stockwise_engine::insights::{Insight, Kind};
 use stockwise_types::InstrumentId;
+use stockwise_venues::{History, KeylessRouter, MarketFeed, VenueError};
 use tokio::sync::Mutex;
 
 pub(super) const DEFAULT_PORT: u16 = 8788;
 /// Prices younger than this are not asked for again, whoever asks.
 const FRESH_SECS: i64 = 5;
+/// Older prices of a share are asked for again after this long, and sooner when there was no answer.
+const PAST_SECS: i64 = 3_600;
+const PAST_RETRY_SECS: i64 = 60;
+const NS_PER_SEC: i64 = 1_000_000_000;
+/// How long the price source may take for the older prices of a share.
+const PAST_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 /// The broker is asked for the holdings at most this often.
 const HELD_SECS: i64 = 60;
 
@@ -33,7 +44,26 @@ type Reading = Pin<Box<dyn Future<Output = Option<Held>> + Send>>;
 type Read = Arc<dyn Fn(WorkspaceConfig, i64) -> Reading + Send + Sync>;
 /// Asks whether imported shares were split, for the settings at this path.
 type Look = Arc<dyn Fn(Option<PathBuf>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+type AskingPast = Pin<Box<dyn Future<Output = Result<History>> + Send>>;
+/// Asks for the older daily prices of a share, up to this time in Unix seconds.
+type AskPast = Arc<dyn Fn(InstrumentId, i64) -> AskingPast + Send + Sync>;
 type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
+
+#[derive(Default)]
+struct Pasts {
+    next_turn: u64,
+    entries: BTreeMap<InstrumentId, PastEntry>,
+}
+
+#[derive(Clone, Default)]
+struct PastEntry {
+    asked_at: i64,
+    latest_turn: u64,
+    answered_turn: u64,
+    past: Past,
+    /// Why the latest refresh of cached `Past::Known` failed.
+    refresh_error: Option<String>,
+}
 
 /// Everything behind the page. It holds the last settings that could be read.
 struct App {
@@ -46,6 +76,16 @@ struct App {
     /// Where `backtest` keeps its latest result.
     last_test: PathBuf,
     paper: PathBuf,
+    /// Where daily prices are saved. Only read, and not made when it is not there.
+    vault: PathBuf,
+    signals: PathBuf,
+    /// Folder with imported trades, or why it cannot be found.
+    trades: Result<PathBuf, String>,
+    past: AskPast,
+    /// What the price source said of the past of a share. Only here and never on disk.
+    pasts: Mutex<Pasts>,
+    /// The shares in the order in which this run first saw them. Addresses have the number, never the name.
+    numbers: std::sync::Mutex<Vec<InstrumentId>>,
     now: fn() -> i64,
     /// Never held while the network is asked.
     last: Mutex<Last>,
@@ -89,6 +129,20 @@ impl App {
             saved: Arc::new(|ids| statusbar::saved(&statusbar::cache_path(ids))),
             last_test: last_test::path(),
             paper: paper::db_path(),
+            vault: stockwise_vault::Vault::default_dir(),
+            signals: super::signals::log_path(),
+            trades: holdings::folder().map_err(|err| format!("{err:#}")),
+            past: Arc::new(|id, now| {
+                Box::pin(async move {
+                    let feed = KeylessRouter::new()?;
+                    let days = i64::from(share::YEARS) * 366 + share::LEAD_DAYS;
+                    let (from, to) = (now - days * 86_400, now);
+                    let ask = feed.fetch_history(&id, "1d", from * NS_PER_SEC, to * NS_PER_SEC);
+                    Ok(tokio::time::timeout(PAST_PATIENCE, ask).await??)
+                })
+            }),
+            pasts: Mutex::new(Pasts::default()),
+            numbers: std::sync::Mutex::new(Vec::new()),
             now: || chrono::Utc::now().timestamp(),
             last: Mutex::new(Last {
                 cfg,
@@ -115,6 +169,115 @@ impl App {
         };
         tokio::spawn(async move { self.refresh().await });
         view
+    }
+
+    /// Whether this run gave `number` to a share, which may be gone since.
+    fn knows(&self, number: usize) -> bool {
+        let numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
+        (1..=numbers.len()).contains(&number)
+    }
+
+    /// The page of a share in `view`, from what is known. What is not known yet is asked for behind it.
+    async fn story(self: &Arc<Self>, asked: Asked, view: &View) -> Option<Story> {
+        let id = view
+            .shares
+            .iter()
+            .find(|s| s.number == asked.number)?
+            .id
+            .clone();
+        let now = (self.now)();
+        let (past, past_error) = {
+            let mut pasts = self.pasts.lock().await;
+            let known = pasts.entries.get(&id);
+            let due = known.is_none_or(|entry| {
+                let wait = match &entry.past {
+                    // Asking ends after `PAST_PATIENCE`. After that the answer got lost.
+                    Past::Asking | Past::Failed(_) => PAST_RETRY_SECS,
+                    Past::Known(_) => PAST_SECS,
+                };
+                !(0..wait).contains(&(now - entry.asked_at))
+            });
+            let (past, past_error) = known
+                .map(|entry| (entry.past.clone(), entry.refresh_error.clone()))
+                .unwrap_or_default();
+            if due {
+                pasts.next_turn += 1;
+                let turn = pasts.next_turn;
+                let entry = pasts.entries.entry(id.clone()).or_default();
+                // What is known stays until there is something newer.
+                entry.asked_at = now;
+                entry.latest_turn = turn;
+                let (app, id) = (Arc::clone(self), id.clone());
+                tokio::spawn(async move { app.ask_past(id, now, turn).await });
+            }
+            (past, past_error)
+        };
+        let (vault, signals, trades, paper) = (
+            self.vault.clone(),
+            self.signals.clone(),
+            self.trades.clone(),
+            self.paper.clone(),
+        );
+        let needs_saved = !matches!(&past, Past::Known(past) if !past.bars.is_empty());
+        let share = id.clone();
+        let from = tokio::task::spawn_blocking(move || share::Sources {
+            saved: if needs_saved {
+                share::saved_bars(&vault, &share)
+            } else {
+                Ok(Vec::new())
+            },
+            past,
+            past_error,
+            trades: trades.and_then(|folder| {
+                holdings::chart_trades(&folder).map_err(|err| format!("{err:#}"))
+            }),
+            signals: share::saved_signals(&signals),
+            notes: share::saved_notes(&paper),
+        });
+        let today = super::exchange_time::local_date(&id, now.saturating_mul(NS_PER_SEC));
+        share::story(asked, &view.shares, from.await.ok()?, today)
+    }
+
+    async fn ask_past(&self, id: InstrumentId, now: i64, turn: u64) {
+        let answer = (self.past)(id.clone(), now).await;
+        let mut pasts = self.pasts.lock().await;
+        let entry = pasts.entries.entry(id).or_default();
+        // A newer response already landed; do not overwrite it.
+        if turn < entry.answered_turn {
+            return;
+        }
+        match answer {
+            Ok(history) => {
+                entry.answered_turn = turn;
+                entry.past = Past::Known(Box::new(history));
+                entry.refresh_error = None;
+                if turn == entry.latest_turn {
+                    entry.asked_at = now;
+                }
+            }
+            Err(err) => {
+                // A newer request is already in flight; do not flash an older failure.
+                if turn < entry.latest_turn {
+                    return;
+                }
+                let reason = match err.downcast_ref() {
+                    Some(VenueError::NotFound(_)) => "it does not know this share".into(),
+                    _ => format!("{err:#}"),
+                };
+                entry.answered_turn = turn;
+                match &entry.past {
+                    // An older answer is better than none, and is asked for again sooner.
+                    Past::Known(_) => {
+                        entry.refresh_error = Some(reason);
+                        entry.asked_at = now - PAST_SECS + PAST_RETRY_SECS;
+                    }
+                    _ => {
+                        entry.past = Past::Failed(reason);
+                        entry.asked_at = now;
+                    }
+                }
+            }
+        }
     }
 
     /// With current prices.
@@ -206,9 +369,19 @@ impl App {
             held: last.held.as_ref(),
             test: last_test::read(&self.last_test),
             paper: limits::account(&self.paper, &last.cfg, &last.rows, (self.now)()),
+            also: limits::wanted(&self.paper),
             loading,
             now: (self.now)(),
         });
+        let mut numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
+        for share in &mut view.shares {
+            let at = numbers.iter().position(|id| *id == share.id);
+            share.number = 1 + at.unwrap_or_else(|| {
+                numbers.push(share.id.clone());
+                numbers.len() - 1
+            });
+        }
+        drop(numbers);
         view.account = account::label();
         if let Some(own) = &view.account {
             let all = account::all().unwrap_or_default();
@@ -268,5 +441,7 @@ pub(super) async fn run(
     served
 }
 
+#[cfg(test)]
+mod made_up;
 #[cfg(test)]
 mod tests;

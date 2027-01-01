@@ -16,40 +16,104 @@ const SHOWN: usize = 3;
 const LIMITS: &str =
     "https://github.com/iamsaquib8/stockwise/blob/main/docs/backtesting.md#current-limits";
 
-/// The whole page.
+/// The views that have a place in the navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    Today,
+    Holdings,
+    /// One of the holdings.
+    Share,
+}
+
+const PLACES: [(Place, &str, &str); 2] = [
+    (Place::Today, "./", "Today"),
+    (Place::Holdings, "holdings", "Holdings"),
+];
+
+/// The first page.
 pub(super) fn page(view: &View) -> String {
+    shell(Place::Today, "content", view, &content(view))
+}
+
+/// A whole page around `content`, which the script asks for again at `from`.
+pub(super) fn shell(place: Place, from: &str, view: &View, content: &str) -> String {
+    let mut nav = String::new();
+    for (i, (each, address, name)) in PLACES.iter().enumerate() {
+        let here = match (each, place) {
+            (Place::Holdings, Place::Share) => " aria-current=\"true\"",
+            _ if *each == place => " aria-current=\"page\"",
+            _ => "",
+        };
+        let _ = write!(
+            nav,
+            "<a href=\"{address}\" data-key=\"{}\"{here}>{name}</a>",
+            i + 1
+        );
+    }
+    let mut found: String = PLACES
+        .iter()
+        .map(|(_, address, name)| format!("<li><a href=\"{address}\"><b>{name}</b></a></li>"))
+        .collect();
+    for share in &view.shares {
+        let _ = write!(
+            found,
+            "<li><a href=\"share?n={}\"><b>{}</b></a></li>",
+            share.number,
+            esc(&share.symbol)
+        );
+    }
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta name=\"color-scheme\" content=\"light dark\">\n<title>StockWise</title>\n\
-         <link rel=\"stylesheet\" href=\"app.css\">\n<script src=\"app.js\" defer></script>\n\
+         <link rel=\"stylesheet\" href=\"app.css\">\n<script src=\"app.js\"></script>\n\
          </head>\n<body>\n<p id=\"stopped\" role=\"alert\" hidden>StockWise has stopped, so these \
          numbers no longer change. Run <code>stockwise dashboard</code> again: it opens a new page.</p>\n\
-         <main id=\"content\">{}</main>\n\
+         <div class=\"band top\"><div class=\"wrap\"><b>StockWise</b><nav aria-label=\"Views\">{nav}</nav>\
+         <div class=\"tools\" hidden><button type=\"button\" id=\"find\">Find <kbd>/</kbd></button>\
+         <button type=\"button\" id=\"hide\" aria-pressed=\"false\">Hide amounts <kbd>h</kbd></button>\
+         <button type=\"button\" id=\"theme\">Light or dark <kbd>t</kbd></button>\
+         <button type=\"button\" id=\"help\">Keys <kbd>?</kbd></button></div></div></div>\n\
+         <main id=\"content\" data-from=\"{}\">{content}</main>\n\
          <p id=\"said\" class=\"quiet\" aria-live=\"polite\"></p>\n<footer class=\"wrap\">\
          <p>This page runs on your computer and only reads. It cannot place orders. Holdings are as \
-         typed in stockwise.toml. Educational software, not financial advice.</p>\
-         <noscript><p>Reload the page for new prices.</p></noscript>\
-         <p><kbd>j</kbd> <kbd>k</kbd> move, <kbd>Enter</kbd> opens, <kbd>r</kbd> refreshes, \
-         <kbd>?</kbd> shows the keys.</p></footer>\n</body>\n</html>\n",
-        content(view)
+         typed in stockwise.toml or imported. Educational software, not financial advice.</p>\
+         <noscript><p>Reload the page for new prices.</p></noscript></footer>\n\
+         <dialog id=\"finder\" aria-label=\"Find\"><input type=\"search\" aria-label=\"Find a share or a view\" \
+         placeholder=\"A share or a view\"><ul>{found}</ul><p hidden>Nothing fits.</p></dialog>\n\
+         <dialog id=\"keys\" aria-label=\"Keys\"><h2>Keys</h2><dl class=\"facts\">\
+         <dt><kbd>1</kbd> <kbd>2</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
+         <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>move down and up, <kbd>Enter</kbd> opens</dd>\
+         <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>shorter or longer period of a share</dd>\
+         <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>read a chart that has the focus</dd>\
+         <dt><kbd>h</kbd></dt><dd>hide your amounts, to show the screen to others</dd>\
+         <dt><kbd>t</kbd></dt><dd>light or dark</dd><dt><kbd>r</kbd></dt><dd>refresh</dd>\
+         <dt><kbd>Esc</kbd></dt><dd>close this, or from a share back to Holdings</dd></dl>\
+         <button type=\"button\" class=\"copy\">Close</button></dialog>\n</body>\n</html>\n",
+        esc(from),
     )
 }
 
-/// What a refresh replaces.
-pub(super) fn content(view: &View) -> String {
-    let mut out = String::from("<div class=\"band\"><div class=\"wrap\"><header><b>StockWise</b>");
+/// The top of each view: where the prices are from.
+pub(super) fn markets(view: &View) -> String {
+    let mut out = String::from("<div class=\"band\"><div class=\"wrap\"><header>");
     for market in &view.markets {
         out += &market_text(market);
     }
+    out + "</header>"
+}
+
+/// What a refresh of the first page replaces.
+pub(super) fn content(view: &View) -> String {
+    let mut out = markets(view);
     let groups = view.changes.groups.iter();
-    let moves: String = groups.map(|g| group_html(g, view.state)).collect();
+    let moves: String = groups.map(|g| group_html(g, view)).collect();
     let _ = write!(
         out,
-        "</header><div class=\"hero{}\"><section><h1>{}</h1><p>{}</p></section>",
+        "<div class=\"hero{}\"><section><h1>{}</h1><p>{}</p></section>",
         if moves.is_empty() { " alone" } else { "" },
-        esc(&view.changes.headline),
-        esc(&view.changes.detail)
+        told(&view.changes.headline),
+        told(&view.changes.detail)
     );
     if !moves.is_empty() {
         let percents = esc(&view.changes.percents);
@@ -89,7 +153,7 @@ fn market_text(market: &Market) -> String {
     )
 }
 
-fn group_html(group: &Group, state: State) -> String {
+fn group_html(group: &Group, view: &View) -> String {
     if group.bars.is_empty() {
         return String::new();
     }
@@ -105,7 +169,7 @@ fn group_html(group: &Group, state: State) -> String {
     let scale = Scale { top, bottom };
     let mut out = format!("<h2>{}</h2><ul>", esc(&group.title));
     for bar in &group.bars {
-        out += &bar_html(bar, group, &scale, state);
+        out += &bar_html(bar, group, &scale, view);
     }
     out + "</ul>"
 }
@@ -127,7 +191,7 @@ impl Scale {
     }
 }
 
-fn bar_html(bar: &Bar, group: &Group, scale: &Scale, state: State) -> String {
+fn bar_html(bar: &Bar, group: &Group, scale: &Scale, view: &View) -> String {
     let (drawing, amount) = match bar.amount {
         Some(amount) => {
             let zero = scale.at(0.0);
@@ -147,20 +211,30 @@ fn bar_html(bar: &Bar, group: &Group, scale: &Scale, state: State) -> String {
                      <rect class=\"zero\" x=\"{zero:.1}\" y=\"-6\" width=\"2\" height=\"22\"/></svg>",
                     direction(amount)
                 ),
-                signed(amount, &money(amount, group.currency)),
+                signed(amount, &hidden(&money(amount, group.currency))),
             )
         }
-        None if state == State::Loading => ("<i></i>".into(), "getting price".into()),
+        None if view.state == State::Loading => ("<i></i>".into(), "getting price".into()),
         None => ("<i></i>".into(), "left out".into()),
     };
     let part = bar
         .pct_of_total
         .map_or_else(String::new, |p| share_text(p, 1));
     format!(
-        "<li><details data-id=\"bar {0}\"><summary><b>{0}</b>{drawing}<span class=\"part\">{part}</span><span class=\"amount\">{amount}</span></summary><p>{1}</p></details></li>",
+        "<li><details data-id=\"bar {0}\"><summary><b>{0}</b>{drawing}<span class=\"part\">{part}</span><span class=\"amount\">{amount}</span></summary><p>{1}{2}</p></details></li>",
         esc(&bar.symbol),
-        esc(&bar.why)
+        told(&bar.why),
+        link(view, &bar.symbol)
     )
+}
+
+/// The way to the page of a share, when it has one.
+fn link(view: &View, symbol: &str) -> String {
+    let share = view.shares.iter().find(|s| s.symbol == symbol);
+    share.map_or_else(String::new, |share| {
+        let (number, symbol) = (share.number, esc(symbol));
+        format!(" <a href=\"share?n={number}\">{symbol}: price over time, trades and signals</a>")
+    })
 }
 
 fn direction(amount: Decimal) -> &'static str {
@@ -172,7 +246,7 @@ fn direction(amount: Decimal) -> &'static str {
 }
 
 /// Sign and arrow, because colour alone does not reach everyone.
-fn signed(amount: Decimal, text: &str) -> String {
+pub(super) fn signed(amount: Decimal, text: &str) -> String {
     match direction(amount) {
         "down" => format!("<i class=\"down\">▼</i> −{text}"),
         "up" => format!("<i class=\"up\">▲</i> +{text}"),
@@ -197,7 +271,7 @@ fn attention(view: &View) -> String {
     }
     let (first, more) = view.attention.split_at(view.attention.len().min(SHOWN));
     out += "<ul>";
-    out.extend(first.iter().map(insight));
+    out.extend(first.iter().map(|i| insight(i, view)));
     out += "</ul>";
     if !more.is_empty() {
         let _ = write!(
@@ -205,25 +279,29 @@ fn attention(view: &View) -> String {
             "<details class=\"more\" data-id=\"more\"><summary>and {} more</summary><ul>",
             more.len()
         );
-        out.extend(more.iter().map(insight));
+        out.extend(more.iter().map(|i| insight(i, view)));
         out += "</ul></details>";
     }
     out + "</section>"
 }
 
-fn insight(insight: &Insight) -> String {
+fn insight(insight: &Insight, view: &View) -> String {
     let (class, mark, word) = match insight.kind {
         Kind::Fix => ("fix", "◆", "Fix"),
         Kind::Limit => ("limit", "▲", "Limit"),
         Kind::Look => ("look", "○", "Look"),
     };
     format!(
-        "<li><details data-id=\"{}\"><summary><span class=\"kind {class}\"><i>{mark}</i> {word}</span><strong>{} <span>{}</span></strong><span class=\"age\">{}</span></summary><p>{}</p></details></li>",
+        "<li><details data-id=\"{}\"><summary><span class=\"kind {class}\"><i>{mark}</i> {word}</span><strong>{} <span>{}</span></strong><span class=\"age\">{}</span></summary><p>{}{}</p></details></li>",
         esc(&insight.id),
-        esc(&insight.fact),
-        esc(&insight.compare),
+        told(&insight.fact),
+        told(&insight.compare),
         esc(&insight.age),
-        esc(&insight.detail)
+        told(&insight.detail),
+        insight
+            .id
+            .split_once(' ')
+            .map_or_else(String::new, |(_, symbol)| link(view, symbol))
     )
 }
 
@@ -248,24 +326,26 @@ fn broker(held: &Held) -> String {
     };
     out += "<table><thead><tr><th>Share</th><th>Quantity</th><th>Value</th><th>Of total</th><th>Today</th></tr></thead><tbody>";
     for (share, part) in shares.iter().zip(held.parts()) {
-        let day = share
-            .day()
-            .map_or_else(String::new, |d| signed(d, &money(d.abs(), Currency::INR)));
+        let day = share.day().map_or_else(String::new, |d| {
+            signed(d, &hidden(&money(d.abs(), Currency::INR)))
+        });
         let _ = write!(
             out,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{day}</td></tr>",
             esc(share.id.symbol()),
-            share.qty.normalize(),
-            esc(&inr(share.value())),
+            hidden(&share.qty.normalize().to_string()),
+            told(&inr(share.value())),
             part.map_or_else(String::new, |p| share_text(p, 1))
         );
     }
     let (value, day, missing) = held.total();
-    let day = day.map_or_else(String::new, |d| signed(d, &money(d.abs(), Currency::INR)));
+    let day = day.map_or_else(String::new, |d| {
+        signed(d, &hidden(&money(d.abs(), Currency::INR)))
+    });
     let _ = write!(
         out,
         "</tbody><tfoot><tr><td>Together</td><td></td><td>{}</td><td></td><td>{day}</td></tr></tfoot></table>",
-        esc(&money(value, Currency::INR))
+        told(&money(value, Currency::INR))
     );
     if missing > 0 {
         let _ = write!(out, "<p>Without {missing} that have no price here.</p>");
@@ -313,7 +393,7 @@ fn paper(view: &View) -> String {
 fn paper_open(paper: &Paper) -> String {
     let fact = &paper.facts[0];
     let limit = money(fact.loss_limit, fact.currency);
-    let mut out = format!("<div><div><p class=\"answer\">{}</p>", esc(&paper.answer));
+    let mut out = format!("<div><div><p class=\"answer\">{}</p>", told(&paper.answer));
     out += &meter(
         &format!("Lost today, since {}", paper.since),
         fact.lost_today,
@@ -339,7 +419,7 @@ fn paper_open(paper: &Paper) -> String {
         },
     );
     for note in &paper.notes {
-        let _ = write!(out, "<p class=\"small\">{}</p>", esc(note));
+        let _ = write!(out, "<p class=\"small\">{}</p>", told(note));
     }
     out += "</div><table><thead><tr><th>Open on paper</th><th>Value</th><th>Gain</th></tr></thead><tbody>";
     for held in &paper.positions {
@@ -347,21 +427,26 @@ fn paper_open(paper: &Paper) -> String {
         let _ = write!(
             out,
             "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(&held.name),
-            held.value.as_deref().map_or_else(|| "waiting".into(), esc),
-            gain.map_or_else(String::new, |(amount, text)| signed(*amount, &esc(text)))
+            held.name.split_once(", ").map_or_else(
+                || esc(&held.name),
+                |(symbol, qty)| format!("{}, {}", esc(symbol), hidden(qty)),
+            ),
+            held.value
+                .as_deref()
+                .map_or_else(|| "waiting".into(), hidden),
+            gain.map_or_else(String::new, |(amount, text)| signed(*amount, &hidden(text)))
         );
     }
     let _ = write!(
         out,
         "<tr><td>Cash</td><td colspan=\"2\">{}</td></tr>",
-        esc(&paper.cash.join(" and "))
+        told(&paper.cash.join(" and "))
     );
     if !paper.waiting.is_empty() {
         let _ = write!(
             out,
             "<tr><td>Waiting orders</td><td colspan=\"2\">{}</td></tr>",
-            esc(&paper.waiting.join(", "))
+            hidden(&paper.waiting.join(", "))
         );
     }
     out + "</tbody></table></div><p class=\"small\">Paper money is never added to your holdings. \
@@ -377,7 +462,7 @@ fn meter(name: &str, amount: Option<Decimal>, limit: Decimal, text: &str) -> Str
          preserveAspectRatio=\"none\" aria-hidden=\"true\"><rect class=\"{class}\" width=\"{share:.0}\" \
          height=\"10\"/></svg></div>",
         esc(name),
-        esc(text)
+        told(text)
     )
 }
 
@@ -387,7 +472,7 @@ fn strategy(tested: &Tested) -> String {
         "<section class=\"wrap strategy\"><h2>Is my strategy better than holding?</h2>\
          <div><div><p class=\"answer\">{}</p><p>{}</p>",
         esc(&verdict.answer),
-        esc(&verdict.compare)
+        told(&verdict.compare)
     );
     if !verdict.luck.is_empty() {
         let _ = write!(out, "<p>{}</p>", esc(&verdict.luck));
@@ -525,8 +610,59 @@ fn next(state: State, steps: &[Next]) -> String {
     out + "</ul></div></section>"
 }
 
+/// [`esc`] with every amount and every number of shares marked, so that one key hides them all.
+pub(super) fn told(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 64);
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let own = own_number(rest, raw[..raw.len() - rest.len()].chars().next_back());
+        if own > 0 {
+            let _ = write!(out, "{}", hidden(&rest[..own]));
+            rest = &rest[own..];
+        } else {
+            let next = rest.chars().next().map_or(1, char::len_utf8);
+            out += &esc(&rest[..next]);
+            rest = &rest[next..];
+        }
+    }
+    out
+}
+
+/// `text`, which the reader can hide.
+pub(super) fn hidden(text: &str) -> String {
+    format!("<span class=\"m\"><i>{}</i></span>", esc(text))
+}
+
+/// The length of an amount such as `₹5,096` or `AUD 12`, or of the number in `10 shares`, at the start of `text`.
+fn own_number(text: &str, before: Option<char>) -> usize {
+    let digits = |text: &str| -> usize {
+        let of_number = |c: char| c.is_ascii_digit() || c == ',' || c == '.';
+        let end = text.find(|c| !of_number(c)).unwrap_or(text.len());
+        text[..end].trim_end_matches([',', '.']).len()
+    };
+    if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '.' || c == ',') {
+        return 0;
+    }
+    let sign = text.chars().next().filter(|c| "₹$€£".contains(*c));
+    let code = matches!(text.as_bytes(), [a, b, c, b' ', ..] if [a, b, c].iter().all(|b| b.is_ascii_uppercase()));
+    let name = match (sign, code) {
+        (Some(sign), _) => sign.len_utf8(),
+        (None, true) => 4,
+        (None, false) => 0,
+    };
+    let number = digits(&text[name..]);
+    let after = &text[name + number..];
+    let counted = [" share", " unit"].iter().any(|w| after.starts_with(w));
+    if number > 0 && text[name..].starts_with(|c: char| c.is_ascii_digit()) && (name > 0 || counted)
+    {
+        name + number
+    } else {
+        0
+    }
+}
+
 /// Make `raw` safe in HTML text and in quoted attributes.
-fn esc(raw: &str) -> String {
+pub(super) fn esc(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {
@@ -543,4 +679,4 @@ fn esc(raw: &str) -> String {
 
 #[cfg(test)]
 #[path = "page_tests.rs"]
-mod tests;
+pub(crate) mod tests;
