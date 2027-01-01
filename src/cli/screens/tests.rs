@@ -1,6 +1,6 @@
 use super::{
-    About, CheckArgs, List, ScreenCommand, Screened, check, day_without_price, lists, log_path,
-    may_write, output, screen, write_list,
+    About, CheckArgs, List, ScreenCommand, Screened, check, day_without_price, for_holdings, lists,
+    log_path, may_write, output, screen, write_list,
 };
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::history::{DAY_NS, day_of};
@@ -688,6 +688,37 @@ async fn holdings_are_shown_and_never_saved() {
         "{text}"
     );
     assert_eq!(output::json(&found)["screens"][0]["list_kind"], "holdings");
+
+    // A rank-only basket stays whole so `--holdings` does not reject it as empty.
+    let mut rank_only = spec("top = 2\nkeep = 3\nrank_by = 'return(20)'");
+    for_holdings(&mut rank_only);
+    check(&rank_only, &lists).unwrap();
+    assert_eq!(rank_only.top, Some(2));
+    assert_eq!(rank_only.rank_by.as_deref(), Some("return(20)"));
+    let ranked = screened(
+        &folder,
+        us("2026-03-06"),
+        "2026-03-06T22:00:00Z",
+        &rank_only,
+        &lists,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(ranked[0].screen.rows.iter().any(|r| r.status.is_held()));
+
+    // With conditions of its own, ranking is cleared so each holding is judged alone.
+    let mut conditioned = spec(RULE);
+    for_holdings(&mut conditioned);
+    assert_eq!(
+        (
+            conditioned.top,
+            conditioned.keep,
+            conditioned.rank_by.as_deref()
+        ),
+        (None, None, None)
+    );
+    check(&conditioned, &lists).unwrap();
 }
 
 #[tokio::test]

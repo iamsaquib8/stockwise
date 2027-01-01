@@ -157,7 +157,7 @@ pub(crate) struct RuleText {
     /// The value symbols are ranked by (`kind = "rebalance"`).
     pub(crate) rank_by: Option<String>,
     /// The least turnover a symbol needs to be held, by the currency it trades in (`kind = "rebalance"`).
-    pub(crate) min_turnover: BTreeMap<Currency, f64>,
+    pub(crate) min_turnover: BTreeMap<Currency, Decimal>,
     /// The size of the bars that the rules are judged on, once that is known.
     pub(crate) base: Option<BarSize>,
     /// The traded symbols, as far as they are known.
@@ -1017,7 +1017,7 @@ struct Rules {
     hold_if: Vec<Range<usize>>,
     rank: Option<Value>,
     /// Where `turnover(20)` is in `indicators`, and the least it may be.
-    min_turnover: Option<(usize, BTreeMap<Currency, f64>)>,
+    min_turnover: Option<(usize, BTreeMap<Currency, Decimal>)>,
 }
 
 impl Rules {
@@ -1182,13 +1182,15 @@ impl Rules {
         &self,
         id: &InstrumentId,
         values: &[Option<f64>],
-    ) -> Option<(Option<bool>, usize, Option<f64>)> {
+    ) -> Option<(Option<bool>, usize, Option<Decimal>)> {
         let (at, limits) = self.min_turnover.as_ref()?;
         if id.symbol().starts_with('^') {
             return None;
         }
         let least = id.quote_currency().ok().and_then(|c| limits.get(&c));
-        let holds = least.zip(values[*at]).map(|(least, value)| value >= *least);
+        let holds = least
+            .zip(values[*at])
+            .and_then(|(least, value)| Some(value >= least.to_f64()?));
         Some((holds, *at, least.copied()))
     }
 
@@ -1687,7 +1689,7 @@ impl Screen {
             })
             .collect();
         if let Some((holds, at, least)) = rules.turnover(instrument, &state.values) {
-            let least = least.map_or("?".to_string(), |least| least.to_string());
+            let least = least.map_or("?".to_string(), |least| least.normalize().to_string());
             checks.push(Check {
                 text: format!("turnover({TURNOVER_BARS}) >= {least}"),
                 applies: true,
