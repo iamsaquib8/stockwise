@@ -16,6 +16,7 @@ use crate::fill::first_price_ts_ns;
 use crate::periods::has_coins_and_shares;
 use crate::reason::{Reason, ReasonKind, Reasons};
 use crate::rules::{self, RuleText, Screen};
+use crate::screen::{self, Judged};
 use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
 use crate::strategies::{market_submit, next_order_id};
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
@@ -39,6 +40,28 @@ const DEFAULT_MIN_TRADE_PCT: Decimal = dec!(0.5);
 /// A symbol without a bar for more than this many days is not waited for and gets no order, except in
 /// place of a sell that still waits.
 const LIVE_DAYS: i64 = 7;
+
+/// What a basket with `screen = true` chose at a rebalance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BasketChoice {
+    /// The day, counted from 1970-01-01.
+    pub day: i64,
+    /// Every symbol of the list.
+    pub rows: Vec<Chosen>,
+    /// What is sold because it is no longer in the list.
+    pub leaving: Vec<InstrumentId>,
+}
+
+/// One symbol of a [`BasketChoice`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chosen {
+    pub instrument: InstrumentId,
+    /// Whether the account held it before.
+    pub held: bool,
+    /// Its close on that day. `None` when it was left out for want of one.
+    pub close: Option<Price>,
+    pub judged: Judged,
+}
 
 /// How often a basket is rebalanced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -145,6 +168,10 @@ pub(crate) struct Plan {
     keep: Option<usize>,
     /// See [`TomlStrategySpec::score_parts`].
     score: Vec<(String, f64)>,
+    /// Symbols that are sold whatever the rules say.
+    leaving: BTreeSet<InstrumentId>,
+    /// Whether each choice is kept for [`Strategy::take_choice`].
+    recorded: bool,
 }
 
 impl Plan {
@@ -185,6 +212,7 @@ impl TomlStrategySpec {
             ("top", self.top.is_some()),
             ("keep", self.keep.is_some()),
             ("score", self.score.is_some()),
+            ("screen", self.screen.is_some()),
             ("min_turnover", self.min_turnover.is_some()),
             // `max_positions` ranks its symbols too.
             (
@@ -258,7 +286,14 @@ impl TomlStrategySpec {
             _ => {}
         }
 
-        let given: BTreeSet<InstrumentId> = self.symbols.iter().cloned().collect();
+        if self.is_screen() && (!screened || self.every.is_none()) {
+            return invalid(
+                "screen = true needs every, and something to choose by: hold_if, min_turnover, or top and rank_by"
+                    .into(),
+            );
+        }
+        let mut given: BTreeSet<InstrumentId> = self.symbols.iter().cloned().collect();
+        given.retain(|symbol| !self.leaving.contains(symbol));
         let weights = match &self.weights {
             Some(Weights::Table(table)) => {
                 if self.top.is_some() {
@@ -341,6 +376,13 @@ impl TomlStrategySpec {
             }
             _ => {}
         }
+        let mut weights = weights;
+        // They are followed until they are sold.
+        weights.extend(
+            self.leaving
+                .iter()
+                .map(|symbol| (symbol.clone(), Decimal::ZERO)),
+        );
         let limits = self.turnover_limits()?;
         let currencies: BTreeSet<Currency> = weights
             .keys()
@@ -366,6 +408,8 @@ impl TomlStrategySpec {
             top: self.top,
             keep: self.keep,
             score,
+            leaving: self.leaving.iter().cloned().collect(),
+            recorded: self.is_screen(),
         })
     }
 
@@ -604,6 +648,10 @@ pub struct RebalanceStrategy {
     made_up: Option<i64>,
     warnings: BTreeMap<InstrumentId, String>,
     reasons: Reasons,
+    /// What the newest rebalance chose.
+    choice: Option<BasketChoice>,
+    /// The days from the first one on are decided without these symbols.
+    without: (i64, BTreeSet<InstrumentId>),
 }
 
 impl RebalanceStrategy {
@@ -626,6 +674,8 @@ impl RebalanceStrategy {
             made_up: None,
             warnings: BTreeMap::new(),
             reasons: Reasons::new(),
+            choice: None,
+            without: (i64::MAX, BTreeSet::new()),
         })
     }
 
@@ -639,6 +689,9 @@ impl RebalanceStrategy {
             .collect();
         if self.live.is_empty() {
             self.live = self.plan.weights.keys().cloned().collect();
+        }
+        if day >= self.without.0 {
+            self.live.retain(|symbol| !self.without.1.contains(symbol));
         }
         self.awaited.clone_from(&self.live);
     }
@@ -662,8 +715,11 @@ impl RebalanceStrategy {
             }
         }
         if let Some(top) = self.plan.top {
-            let passed: Vec<&InstrumentId> =
-                self.live.iter().filter(|i| self.screen.passes(i)).collect();
+            let passed: Vec<&InstrumentId> = self
+                .live
+                .iter()
+                .filter(|i| !self.plan.leaving.contains(*i) && self.screen.passes(i))
+                .collect();
             let parts: Vec<_> = passed.iter().map(|i| self.screen.parts(i)).collect();
             let ranks = ranks(&self.plan.score, &parts).into_iter().zip(passed);
             let mut ranked: Vec<(f64, &InstrumentId)> =
@@ -679,6 +735,42 @@ impl RebalanceStrategy {
             }
         }
         targets
+    }
+
+    /// The choice that was just made, with every symbol and its reason.
+    fn record(&self, ctx: &StrategyContext<'_>) -> BasketChoice {
+        let held = |id: &&InstrumentId| {
+            let position = ctx.ledger.position(id);
+            position.is_some_and(|p| p.net_qty() > Decimal::ZERO)
+        };
+        let (leaving, listed): (Vec<_>, Vec<_>) =
+            (self.plan.weights.keys()).partition(|id| self.plan.leaving.contains(*id));
+        // One without a price of this day is not judged on an older one.
+        let seen = listed.iter().map(|id| {
+            if self.live.contains(*id) {
+                (self.screen.checks(id), self.screen.parts(id))
+            } else {
+                (Vec::new(), None)
+            }
+        });
+        let owned = listed.iter().copied().filter(held).cloned().collect();
+        let ground = (&self.plan.score[..], self.plan.top, self.plan.keep);
+        let judged = screen::conclude(ground, &listed, seen.collect(), &owned);
+        let rows = listed.iter().zip(judged).map(|(id, judged)| Chosen {
+            instrument: (*id).clone(),
+            held: owned.contains(*id),
+            close: self
+                .closes
+                .get(*id)
+                .copied()
+                .filter(|_| self.live.contains(*id)),
+            judged,
+        });
+        BasketChoice {
+            day: self.day.unwrap_or_default(),
+            rows: rows.collect(),
+            leaving: leaving.into_iter().filter(held).cloned().collect(),
+        }
     }
 
     /// Decide what to do at the end of `day`.
@@ -709,6 +801,9 @@ impl RebalanceStrategy {
         let mut unsold = BTreeSet::new();
         if self.memory.targets.is_empty() || period != self.memory.period {
             self.memory.targets = self.choose(ctx);
+            if self.plan.recorded {
+                self.choice = Some(self.record(ctx));
+            }
             self.memory.period = period;
             self.made_up = self.memory.due.take();
             (out, unsold) = self.cancel_outdated();
@@ -883,7 +978,7 @@ impl RebalanceStrategy {
 }
 
 /// See [`TomlStrategySpec::ranks`].
-fn ranks(score: &[(String, f64)], parts: &[Option<Vec<f64>>]) -> Vec<Option<f64>> {
+pub(crate) fn ranks(score: &[(String, f64)], parts: &[Option<Vec<f64>>]) -> Vec<Option<f64>> {
     if score.is_empty() {
         return parts
             .iter()
@@ -1027,6 +1122,15 @@ impl Strategy for RebalanceStrategy {
 
     fn on_reference(&mut self, bar: &Bar) {
         self.screen.on_reference(bar);
+    }
+
+    fn take_choice(&mut self) -> Option<BasketChoice> {
+        self.choice.take()
+    }
+
+    fn leave_out(&mut self, symbols: &[InstrumentId], newest: &Bar) {
+        let day = trading_day(&MarketEvent::Bar(newest.clone()));
+        self.without = (day, symbols.iter().cloned().collect());
     }
 
     fn save(&self) -> Option<Value> {

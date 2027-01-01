@@ -228,8 +228,8 @@ rank_by = "dividend_yield"
 - **Unknown is not zero.** When the source does not have the dividends of the whole year, the condition does not hold, and the
   backtest names the share. A share that paid nothing has 0.
 - **An index or a coin pays none.** A [screen](commands.md#screen) says that the rule does not apply to it, and a backtest never buys it.
-- It works in `backtest` and `screen check`, not yet in `run`, `signal check`, alerts and the AI server. It takes no `[m]`, `on` or `of`.
-  Your own prices and those of a CSV file have no dividends, so it is refused with `--own-prices`.
+- It works in `backtest`, `screen` and `run --once`, not yet in a `run` that stays on, `compare`, `signal check`, alerts and the AI server. It takes no
+  `[m]`, `on` or `of`. Your own prices and those of a CSV file have no dividends, so it is refused with `--own-prices`.
 - **A high figure is often a warning.** It rises when the price falls, and the price falls when people expect a smaller dividend.
 
 ### Rules on company figures
@@ -266,7 +266,8 @@ sec_contact = "Your Name you@example.com"
 - **Funds, indices and coins** have no such figures. A [screen](commands.md#screen) says that the rule does not apply to them.
 - **The list of symbols is that of today.** A company that left the market is not found any more, although its filings are still there. So
   [the trap of today's list](#the-trap-of-todays-list) stays.
-- It works in `backtest` and `screen check`, not yet in `run`, `signal check`, alerts and the AI server. It takes no `[m]`, `on` or `of`.
+- It works in `backtest`, `screen` and `run --once`, not yet in a `run` that stays on, `compare`, `signal check`, alerts and the AI server. It takes no
+  `[m]`, `on` or `of`.
 
 The SEC's answers are kept in the cache folder. StockWise asks at most five times a second, and for a company only when it may have filed something new.
 
@@ -366,6 +367,7 @@ min_trade = "0.5%"                # default
 | `min_turnover` | Hold a symbol only if its average turnover of the last 20 bars is at least this: `{ INR = "50000000", USD = "5000000" }`, an amount for each currency. An index has no turnover, so this does not count for it. Needs `every` |
 | `top`, `rank_by` | Hold only the best `top` symbols. Needs `every` |
 | `keep` | A symbol that is held is sold only once it falls below this place, and not as soon as it leaves the `top`. With `top = 10` and `keep = 20`, one on place 14 stays. This saves trades. At least `top` |
+| `screen` | `true` makes `run --once` [follow a changing list](paper.md#a-screen-on-paper) and save each choice. It changes no backtest |
 | `score` | What `rank_by = "score"` is [made of](#a-score-of-several-values) |
 | `min_trade` | Leave out orders below this share of the account |
 
@@ -714,9 +716,9 @@ differences between `run` and a backtest did to your own strategy, use
 - **Company figures come from the SEC for US companies, and for all others from a file of yours.** [Many are missing](#rules-on-company-figures). Those of the SEC were checked against one real answer of the
   SEC, and the list of symbols only against an imitation. Banks and insurers need other figures than these.
 - **A screen reads daily prices** of Yahoo, Binance and Coinbase and never uses the second source. A list of 500 symbols took about 6 seconds each the first time in our try, which is most of an hour.
-- **A basket in `run` needs the closing prices of all its symbols.** With a long list one of them is often late, and
-  then nothing is decided that day. And a share that you take out of the list while the basket holds it is not sold: sell
-  it yourself.
+- **A basket in `run` needs the closing prices of all its symbols**, and a share that you take out of the list while the basket holds it is not sold, unless the file
+  has [`screen = true`](paper.md#a-screen-on-paper).
+- **Rules on dividends and company figures** work in `backtest`, `screen` and `run --once`, not in `compare`, `signal check`, alerts, the AI server and a `run` that stays on.
 - **Bars of 5 minutes to an hour reach back only about a month** for shares, because the free sources keep
   no older minutes. Exchanges whose hours StockWise does not know to the minute, such as those in Tel Aviv,
   Auckland, São Paulo and Mexico, are refused for these sizes. A weekly bar works everywhere.

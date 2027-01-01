@@ -81,7 +81,7 @@ pub use paper_notes::{LONGEST_NOTE, OrderNote, clean_note};
 pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};
 pub use paper_trades::{RoundTrip, TripState};
 pub use reason::{Reason, ReasonKind, Reasons};
-pub use rebalance::{Every, RebalanceStrategy, Weights};
+pub use rebalance::{BasketChoice, Chosen, Every, RebalanceStrategy, Weights};
 pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_replay_on};
 pub use risk_gate::RiskGate;
 pub use rules::{Check, RuleCondition, RulesStrategy, Watched};

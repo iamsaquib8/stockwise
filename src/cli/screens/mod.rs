@@ -2,6 +2,7 @@
 //! symbols that were left out, so that there is a list of each day that nobody chose afterwards.
 
 mod list;
+pub(super) mod once;
 mod output;
 mod score;
 
@@ -603,12 +604,7 @@ fn fill(
             source: route_venue(id).into(),
             change: None,
             figures: sourced(spec, name, bars),
-            parts: (one.parts.iter())
-                .map(|(name, place)| SavedPart {
-                    name: name.clone(),
-                    place: *place,
-                })
-                .collect(),
+            parts: saved_parts(one),
         });
     }
     let order = |row: &SavedRow| (row.place.is_none(), row.place, row.status);
@@ -634,6 +630,15 @@ fn sourced(spec: &TomlStrategySpec, name: &InstrumentId, bars: &[Bar]) -> Vec<Sa
         })
     };
     names.into_iter().filter_map(one).collect()
+}
+
+/// The places of `one` in the parts of its score.
+fn saved_parts(one: &Judged) -> Vec<SavedPart> {
+    let part = |(name, place): &(String, f64)| SavedPart {
+        name: name.clone(),
+        place: *place,
+    };
+    one.parts.iter().map(part).collect()
 }
 
 fn kind(id: &InstrumentId) -> &'static str {
@@ -662,7 +667,7 @@ fn number(value: f64) -> String {
 }
 
 /// Why `one` has its status, in words.
-fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
+fn reason(spec: &TomlStrategySpec, one: &Judged, id: &InstrumentId) -> String {
     let conditions = one
         .checks
         .iter()
@@ -674,7 +679,7 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
         2 => "passed both conditions".into(),
         n => format!("passed all {n} conditions"),
     };
-    let mut text = match one.status {
+    match one.status {
         Status::Chosen => passed,
         Status::Stays => {
             let keep = spec.keep.unwrap_or_default();
@@ -718,12 +723,17 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
             missing.retain(|name: &String| once.insert(name.clone()));
             let text = format!("not known: {}", missing.join(", "));
             let known = spec.figures.as_ref();
-            match known.and_then(|figures| figures.unknown(&share.id)) {
+            match known.and_then(|figures| figures.unknown(id)) {
                 Some(why) => format!("{text} ({why})"),
                 None => text,
             }
         }
-    };
+    }
+}
+
+/// [`reason`], and what else there is to know of the last day.
+fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
+    let mut text = reason(spec, one, &share.id);
     let filed = sourced(spec, &share.id, &share.bars)
         .into_iter()
         .map(|one| one.origin);

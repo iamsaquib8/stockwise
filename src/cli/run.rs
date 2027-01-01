@@ -11,7 +11,8 @@ use crate::cli::pause::{self, PAUSED, Pause, Pauses};
 use crate::cli::run_days::{self, Days};
 use crate::cli::run_log::{self, Asked, Line, RunLog, Seen};
 use crate::cli::runtime::{default_backtest_symbols_or_fallback, parse_ids};
-use crate::cli::{OutputFormat, account, history, orders, paper, references, symbols};
+use crate::cli::screens::once as screen;
+use crate::cli::{OutputFormat, account, figures, history, orders, paper, references, symbols};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
@@ -125,6 +126,7 @@ pub(super) async fn paper(
     config: Option<&std::path::Path>,
     strategy_spec: &str,
     symbols: &[String],
+    list: Option<&str>,
     size: Option<&str>,
     resolution: &str,
     wait: Option<Wait>,
@@ -173,10 +175,22 @@ pub(super) async fn paper(
             .with_size(size)
             .with_context(|| format!("cannot use `--size {size}`"))?;
     }
-    let spec = spec
+    screen::ensure_once(&spec, once)?;
+    // What the basket of a screen bought and the list no longer has is followed until it is sold.
+    let (listed, mut ids) = (ids.clone(), ids);
+    let (mut leaving, mut held) = (Vec::new(), Vec::new());
+    if spec.is_screen() {
+        let account = paper::open_account(cfg)?;
+        let days = run_days::dir_beside(&paper::db_path());
+        leaving = screen::left_the_list(account.ledger(), &days, spec.name.trim(), &ids);
+        ids.extend(leaving.iter().cloned());
+        held = screen::held(account.ledger(), &ids);
+    }
+    let mut spec = spec
         .with_max_drawdown(cfg.max_drawdown_pct)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?
         .with_symbols(&ids)
+        .with_leaving(&leaving)
         .on_bars(frame.bar_size());
     spec.check_limits(&cfg.risk)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
@@ -191,12 +205,16 @@ pub(super) async fn paper(
     looked_at
         .iter()
         .try_for_each(|id| history::ensure_frame(frame, id))?;
-    let build = || {
+    let build = |spec: &stockwise_engine::TomlStrategySpec| {
         // The bars follow, those of the past included.
         let built = spec.clone().with_references(Vec::new()).build();
         built.with_context(|| format!("failed to load strategy `{strategy_spec}`"))
     };
-    let mut strategy = build()?;
+    let knows_companies = !spec.figure_names()?.is_empty();
+    let own = figures::Own::open(&figures::own_path())?;
+    figures::check(&spec, &ids, cfg.sec_contact.as_deref(), &own)?;
+    // The figures follow too, once the prices are there.
+    let mut strategy = build(&spec.clone().with_figures(Default::default()))?;
     for id in &ids {
         symbols::suggest(id, ensure_bookable(id, Side::Buy, one, &[])).await?;
     }
@@ -212,7 +230,7 @@ pub(super) async fn paper(
             "with max_positions all symbols must trade in the same currency; start one `run` for each currency"
         );
     }
-    let label = once::label(&spec, &ids);
+    let label = once::label(&spec, &listed);
     let run_days = run_days::dir_beside(&paper::db_path());
     let _shares = once::hold_shares(&run_days, strategy.name(), &ids, frame);
     let once::Claim::Days(days) = once::claim(once, strategy.name(), &ids, frame).await? else {
@@ -225,17 +243,72 @@ pub(super) async fn paper(
     let clock = WallClock::new();
     let started_ns = clock.now_ns();
     let (mut loaded_ns, mut decided, mut current) = (started_ns, BTreeMap::new(), false);
-    let load =
-        async || load_bars(&*feed, &ids, &looked_at, frame, &clock, true, &cfg.holidays).await;
+    let load = async || {
+        let needed = |id: &InstrumentId| !spec.is_screen() || held.contains(id);
+        load_bars(
+            &*feed,
+            (&ids, &needed),
+            &looked_at,
+            frame,
+            &clock,
+            true,
+            &cfg.holidays,
+        )
+        .await
+    };
     let (mut history, mut references) = if let Some(wait) = wait {
         once::patiently(&clock, wait, load).await?
     } else {
         load().await?
     };
+    let mut unknown = BTreeSet::new();
     for id in &ids {
         let own = history.iter().filter(|bar| bar.instrument == *id).cloned();
         let own: Vec<Bar> = own.collect();
-        ensure_ready(frame, id, &own, spec.warmup_bars())?;
+        match ensure_ready(frame, id, &own, spec.warmup_bars()) {
+            // A screen has no answer for it, and chooses between the others.
+            Err(why) if spec.is_screen() && !held.contains(id) => {
+                eprintln!("note: {id} takes no part: {why:#}");
+                unknown.insert(id.clone());
+            }
+            ready => ready?,
+        }
+    }
+    let mut ids = ids;
+    ids.retain(|id| !unknown.contains(id));
+    history.retain(|bar| !unknown.contains(&bar.instrument));
+    if ids.is_empty() {
+        bail!("no symbol of the list has enough prices");
+    }
+    if knows_companies {
+        let vault = Vault::open(&paper::vault_dir())?;
+        let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
+        let sources = figures::Sources {
+            feed: &*feed,
+            edgar: edgar.as_ref(),
+            own: &own,
+            cache: figures::cache(),
+            now_ns: clock.now_ns(),
+        };
+        let bars: Vec<Vec<Bar>> = (ids.iter())
+            .map(|id| {
+                history
+                    .iter()
+                    .filter(|bar| bar.instrument == *id)
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        let shares = ids
+            .iter()
+            .zip(&bars)
+            .map(|(id, bars)| (id, &bars[..], &vault));
+        let (known, about) = figures::load(spec, frame.base(), shares, &sources).await?;
+        for warning in about.warnings() {
+            eprintln!("note: {warning}");
+        }
+        spec = known;
+        strategy = build(&spec)?;
     }
     for (id, bars) in &references {
         ensure_ready(frame, id, bars, spec.reference_warmup_bars())?;
@@ -326,7 +399,14 @@ pub(super) async fn paper(
         let start = days.as_ref().filter(|_| once);
         let start = start.map(|days| {
             let named = (strategy.name(), basket, label.clone());
-            once::Once::begin(days, &ids, named, &account, &history, &mut decided)
+            once::Once::begin(
+                days,
+                (&ids, &listed),
+                named,
+                &account,
+                &history,
+                &mut decided,
+            )
         });
         let settings = Settings {
             once: start.transpose()?.map(|start| start.waiting(wait)),
@@ -348,6 +428,9 @@ pub(super) async fn paper(
             basket,
             picks,
             references,
+            screen: spec.is_screen().then(|| {
+                screen::Screened::new(&spec, list, &listed, &cfg.starting_cash, paper::vault_dir())
+            }),
             holidays: cfg.holidays.clone(),
         };
         let ended = run(
@@ -377,7 +460,7 @@ pub(super) async fn paper(
             let loading = async {
                 let loaded = load_bars(
                     &*feed,
-                    &ids,
+                    (&ids, &|_| true),
                     &looked_at,
                     frame,
                     &clock,
@@ -406,7 +489,7 @@ pub(super) async fn paper(
                 () = tokio::time::sleep(RELOAD_PAUSE) => {}
             }
         };
-        (strategy, account) = (build()?, paper::open_account(cfg)?);
+        (strategy, account) = (build(&spec)?, paper::open_account(cfg)?);
     }
 }
 
@@ -423,9 +506,10 @@ type References = Vec<(InstrumentId, Vec<Bar>)>;
 
 /// The finished bars of the symbols to trade, and of those the rules only look at. Only the `first` time
 /// can a symbol be a wrong name, so only then are matches searched for it.
+/// A symbol that is not `needed` is left out when it has no prices, with a note.
 async fn load_bars(
     feed: &dyn MarketFeed,
-    ids: &[InstrumentId],
+    (ids, needed): (&[InstrumentId], &(dyn Fn(&InstrumentId) -> bool + Sync)),
     looked_at: &[InstrumentId],
     frame: TimeFrame,
     clock: &dyn Clock,
@@ -458,7 +542,13 @@ async fn load_bars(
     };
     let mut history = Vec::new();
     for id in ids {
-        let bars = explain(id, load(id).await).await?;
+        let bars = match load(id).await {
+            Err(why) if !needed(id) => {
+                eprintln!("note: {id} could not be loaded: {why:#}");
+                continue;
+            }
+            loaded => explain(id, loaded).await?,
+        };
         ensure_same_currency(id, &bars)?;
         history.extend(bars);
     }
@@ -666,6 +756,8 @@ struct Settings {
     best_days: BestDays,
     /// User-added holidays and special sessions from `stockwise.toml`.
     holidays: ExtraDays,
+    /// Set for a basket with `screen = true`.
+    screen: Option<screen::Screened>,
 }
 
 /// Regular trading hours of one instrument, taken from the session the venue names, else from its

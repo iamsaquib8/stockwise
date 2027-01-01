@@ -4,6 +4,7 @@ use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
 use crate::loss_limit::LossLimit;
 use crate::reason::Reasons;
+use crate::rebalance::BasketChoice;
 use crate::sim::OpenOrder;
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
@@ -150,6 +151,15 @@ pub trait Strategy: Send {
     fn missed_rebalance(&self) -> Option<MissedRebalance> {
         None
     }
+
+    /// The choice of the last rebalance, once, when its file has `screen = true`. A wrapper has to pass it on.
+    fn take_choice(&mut self) -> Option<BasketChoice> {
+        None
+    }
+
+    /// Decide the day of the bar `newest`, and those after it, without waiting for `symbols`, which have no price yet.
+    /// Only a basket with `screen = true` is told. A wrapper has to pass it on.
+    fn leave_out(&mut self, _symbols: &[InstrumentId], _newest: &Bar) {}
 
     /// How much the strategy may lose since its best day before it buys no more. A wrapper has to pass it on.
     fn loss_limit(&self) -> Option<LossLimit> {

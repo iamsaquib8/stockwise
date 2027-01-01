@@ -18,8 +18,11 @@ mod frames;
 mod losses;
 #[path = "run_pause_tests.rs"]
 mod paused;
+
 #[path = "same_charges_tests.rs"]
 mod same_charges;
+#[path = "run_screen_tests.rs"]
+mod screens;
 
 const AAPL: &str = "AAPL";
 const RELIANCE: &str = "RELIANCE.NS";
@@ -538,6 +541,8 @@ struct Session1 {
     only_held: Vec<Bar>,
     /// Whether a quote comes with the close of the day before.
     closes: bool,
+    /// The basket has `screen = true`: its settings, and the list without what left it.
+    screen: Option<(stockwise_engine::TomlStrategySpec, Vec<InstrumentId>)>,
     /// Until then there is no quote of a share that is only held.
     held_quoted_ns: i64,
     /// How long the history took to load.
@@ -591,6 +596,7 @@ impl Session1 {
             ended: std::sync::Mutex::default(),
             sleep: None,
             basket: false,
+            screen: None,
             picks: false,
             references: Vec::new(),
             only_held: Vec::new(),
@@ -717,9 +723,10 @@ impl Session1 {
         let days = days.map(Arc::new);
         let mut decided = self.decided.clone();
         let once = days.as_ref().filter(|_| self.once).map(|days| {
+            let listed = self.screen.as_ref().map_or(&symbols, |(_, listed)| listed);
             let once = Once::begin(
                 days,
-                &symbols,
+                (&symbols, listed),
                 (strategy.name(), self.basket, self.label.into()),
                 &account,
                 &history,
@@ -750,6 +757,13 @@ impl Session1 {
             once,
             charges: self.charges,
             basket: self.basket,
+            screen: self.screen.as_ref().map(|(spec, listed)| {
+                let cash = stockwise_types::StartingCash::default();
+                let vault = db.0.join("no-vault");
+                let screened =
+                    super::screen::Screened::new(spec, Some("list.txt"), listed, &cash, vault);
+                screened.saving_in(db.0.join("screens.db"))
+            }),
             picks: self.picks,
             references: known.into_iter().collect(),
             pauses: db.pauses(),
@@ -3145,7 +3159,7 @@ async fn only_the_first_load_looks_for_other_names() {
             let kind = SegmentKind::Bars1d;
             let loaded = load_bars(
                 &feed,
-                ids,
+                (ids, &|_| true),
                 looked_at,
                 kind.into(),
                 &clock,

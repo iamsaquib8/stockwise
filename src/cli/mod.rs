@@ -1334,6 +1334,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     cli.config.as_deref(),
                     strategy,
                     &list,
+                    file.as_ref().map(SymbolFile::name),
                     size.as_deref(),
                     resolution,
                     run::Wait::of(*once, *wait),
