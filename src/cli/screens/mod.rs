@@ -172,7 +172,7 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     let mut spec = rule(&args.strategy)?;
     check(&spec, &lists)?;
     if args.holdings {
-        only_conditions(&mut spec)?;
+        for_holdings(&mut spec);
     }
     if args.out.is_some() {
         one_table(tables(&lists))?;
@@ -203,18 +203,6 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     Ok(())
 }
 
-/// Whether a holding meets the conditions does not depend on the others, so leave out what compares them.
-fn only_conditions(spec: &mut TomlStrategySpec) -> Result<()> {
-    if spec.hold_if.is_none() && spec.min_turnover.is_none() {
-        bail_invalid!(
-            "the file only ranks symbols, so there is no condition for your holdings to meet; `--holdings` needs hold_if \
-             or min_turnover"
-        );
-    }
-    (spec.top, spec.keep, spec.rank_by) = (None, None, None);
-    Ok(())
-}
-
 /// How many tables `lists` give, one for each list and currency, as far as the currencies are known before the prices.
 fn tables(lists: &[List]) -> usize {
     let of_list = |list: &List| {
@@ -232,6 +220,16 @@ fn one_table(count: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Adjust `spec` for `--holdings`: drop ranking when conditions stand on their own, but keep a rank-only
+/// basket whole so `check_screen` does not reject it as having nothing to choose by.
+fn for_holdings(spec: &mut TomlStrategySpec) {
+    let has_conditions =
+        spec.hold_if.as_ref().is_some_and(|h| !h.is_empty()) || spec.min_turnover.is_some();
+    if has_conditions {
+        (spec.top, spec.keep, spec.rank_by) = (None, None, None);
+    }
 }
 
 /// The lists that were asked for, each with its name.
@@ -500,8 +498,9 @@ async fn screen(
             };
             check_screen(&spec, &ids.iter().map(named).collect::<Vec<_>>())?;
             let mut one = empty(&spec, list, currency, &ids, &shares, made_at_ns);
+            let names: Vec<InstrumentId> = ids.iter().map(InstrumentId::canonical).collect();
             let before = match &log {
-                Some(log) => log.before(&one)?,
+                Some(log) => log.before(&one, &names)?,
                 None => None,
             };
             fill(&mut one, &spec, list, &ids, &shares, before.as_ref(), about)?;
@@ -747,6 +746,7 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
                 };
                 missing.extend(unknown.into_iter().map(|name| format!("`{name}`")));
             }
+            missing.sort();
             missing.dedup();
             format!("not known: {}", missing.join(", "))
         }
