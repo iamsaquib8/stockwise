@@ -67,7 +67,7 @@ operations for educational and research purposes only. Not financial advice, not
 recommendation, and not a SEBI-registered investment advisory or research analyst service. \
 No price targets or forecasts.";
 
-/// Canonical names of all 20 MCP tools exposed by [`StockWiseMcpServer`].
+/// Canonical names of all 25 MCP tools exposed by [`StockWiseMcpServer`].
 pub const TOOL_NAMES: &[&str] = &[
     "get_quote",
     "get_bars",
@@ -89,6 +89,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "preview_order",
     "place_paper_order",
     "cancel_paper_order",
+    "list_watchlists",
+    "create_watchlist",
+    "add_to_watchlist",
+    "remove_from_watchlist",
+    "delete_watchlist",
 ];
 
 const OFFLINE: &str = "live keyless router is not enabled (offline mode)";
@@ -150,6 +155,8 @@ pub struct StockWiseMcpServer {
     real: Option<RealShares>,
     /// See [`Self::in_account`].
     account: Option<String>,
+    /// Where watchlists are read and written (`None` uses `watchlists.json` beside `paper_db_path`).
+    watchlists: Option<crate::watchlists::WatchlistStore>,
 }
 
 /// The tools that work on the paper account.
@@ -210,7 +217,21 @@ impl StockWiseMcpServer {
             read_only: false,
             real: None,
             account: None,
+            watchlists: None,
         }
+    }
+
+    /// Point the watchlist tools at `store` (with the settings file's `[[groups]]`).
+    #[must_use]
+    pub fn with_watchlists(mut self, store: crate::watchlists::WatchlistStore) -> Self {
+        self.watchlists = Some(store);
+        self
+    }
+
+    fn watchlist_store(&self) -> crate::watchlists::WatchlistStore {
+        self.watchlists
+            .clone()
+            .unwrap_or_else(|| crate::watchlists::WatchlistStore::beside(&self.ctx.paper_db_path))
     }
 
     /// The person who started the server has several paper accounts, and chose this one. The app hears its name with
@@ -485,6 +506,11 @@ impl StockWiseMcpServer {
             "cancel_paper_order" => tool_cancel_paper_order(&self.ctx, args)
                 .await
                 .map_err(DispatchError::Tool),
+            name if crate::watchlists::TOOL_NAMES.contains(&name) => {
+                crate::watchlists::call(&self.ctx, &self.watchlist_store(), name, args)
+                    .await
+                    .map_err(DispatchError::Tool)
+            }
             _ => Err(DispatchError::UnknownTool),
         }
     }
@@ -787,7 +813,7 @@ fn annotations(
         .open_world(open_world)
 }
 
-fn read_only_local() -> ToolAnnotations {
+pub(crate) fn read_only_local() -> ToolAnnotations {
     annotations(true, false, true, false)
 }
 
@@ -795,10 +821,10 @@ pub(crate) fn read_only_remote() -> ToolAnnotations {
     annotations(true, false, true, true)
 }
 
-/// Build the complete list of all 20 MCP [`Tool`] definitions.
+/// Build the complete list of all 25 MCP [`Tool`] definitions.
 #[must_use]
 pub fn all_tools() -> Vec<Tool> {
-    vec![
+    let mut tools = vec![
         Tool::new(
             "get_quote",
             "Only reads: fetches the last price and, where the source has them, the best bid, best ask and spread, also of coins. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
@@ -1051,7 +1077,9 @@ pub fn all_tools() -> Vec<Tool> {
             ),
         )
         .with_annotations(annotations(false, true, true, true)),
-    ]
+    ];
+    tools.extend(crate::watchlists::tool_defs());
+    tools
 }
 
 // ---------------------------------------------------------------------------
@@ -3133,10 +3161,10 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exact_twenty_tools_with_valid_schemas() {
-        assert_eq!(TOOL_NAMES.len(), 20);
+    fn exposes_exact_twenty_five_tools_with_valid_schemas() {
+        assert_eq!(TOOL_NAMES.len(), 25);
         let tools = all_tools();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 25);
 
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(names.as_slice(), TOOL_NAMES);
