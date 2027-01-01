@@ -868,7 +868,9 @@ fn a_file_without_new_settings_is_known_by_the_text_that_0_9_0_wrote() {
         let value = rest
             .find(&next)
             .unwrap_or_else(|| panic!("after {name} there is not {next}: {rest}"));
-        assert!(!rest[..value].contains(": None"), "{}", &rest[..value]);
+        // A symbol has a part of its own that can be unknown.
+        let own = rest[..value].replace("known: None", "");
+        assert!(!own.contains(": None"), "{own}");
         rest = rest[value..].trim_start_matches(", ");
     }
     assert_ne!(label(&format!("{text}\nkeep=3")), found);
