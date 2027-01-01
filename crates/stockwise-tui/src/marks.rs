@@ -21,6 +21,23 @@ pub struct ChartTrade {
     pub who: String,
 }
 
+impl ChartTrade {
+    /// The trade in the shares that trade after `splits`, as the prices on a chart are.
+    #[must_use]
+    pub fn in_new_shares(mut self, splits: &[Split]) -> Self {
+        for split in splits {
+            // A listed ratio that is no split leaves the number of shares alone.
+            let Some(ratio) = split.ratio else { continue };
+            if self.day < session_day(&self.instrument, split.ex_ns)
+                && let (Some(qty), Some(price)) = (ratio.qty(self.qty), ratio.price(self.price))
+            {
+                (self.qty, self.price) = (qty, price);
+            }
+        }
+        self
+    }
+}
+
 /// The trades of one candle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Mark {
@@ -134,20 +151,6 @@ impl Marks {
     }
 }
 
-/// `trade` in the shares that trade after `splits`.
-fn in_new_shares(mut trade: ChartTrade, splits: &[Split]) -> ChartTrade {
-    for split in splits {
-        // A listed ratio that is no split leaves the number of shares alone.
-        let Some(ratio) = split.ratio else { continue };
-        if trade.day < session_day(&trade.instrument, split.ex_ns)
-            && let (Some(qty), Some(price)) = (ratio.qty(trade.qty), ratio.price(trade.price))
-        {
-            (trade.qty, trade.price) = (qty, price);
-        }
-    }
-    trade
-}
-
 /// Whether the newest trade was `bought` or `sold`, and its day such as `22 Dec`.
 pub(crate) fn words(trade: &ChartTrade) -> (&'static str, String) {
     let done = match trade.side {
@@ -186,7 +189,7 @@ impl DeskState {
             };
             trades = trades
                 .into_iter()
-                .map(|trade| in_new_shares(trade, splits))
+                .map(|trade| trade.in_new_shares(splits))
                 .collect();
         }
         Some(Ok(Marks::new(trades, &self.bars)))
