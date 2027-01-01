@@ -6,11 +6,11 @@
 use super::DIVIDENDS;
 use crate::cli::error::bail_invalid;
 use crate::cli::holdings::{FileRow, file_rows};
+use crate::cli::run_days::open_lock;
 use crate::cli::{OutputFormat, account, csv_escape, symbols};
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -44,14 +44,16 @@ pub(in crate::cli) struct Entry {
     pub period_end: Option<NaiveDate>,
     /// The name of the file.
     pub source: String,
+    /// Whether the file called it a fund, which has no figures, from that day on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fund: bool,
     /// By the names that the rules use. What the file leaves empty is not here.
-    pub figures: BTreeMap<String, f64>,
+    pub figures: BTreeMap<String, Decimal>,
 }
 
 /// What the user loaded for one symbol.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(in crate::cli) struct Share {
-    pub fund: bool,
     pub industry: Option<String>,
     pub entries: Vec<Entry>,
 }
@@ -139,25 +141,27 @@ impl Own {
     fn add(&mut self, lines: Vec<Line>) {
         for line in lines {
             let share = self.shares.entry(line.id.canonical()).or_default();
-            share.fund = line.fund;
             if line.industry.is_some() {
                 share.industry = line.industry;
             }
             share
                 .entries
                 .retain(|old| old.published != line.entry.published);
-            if !line.fund {
-                share.entries.push(line.entry);
-            }
+            share.entries.push(line.entry);
             share.entries.sort_by_key(|entry| entry.published);
         }
     }
 }
 
 impl Share {
+    /// Whether every line calls it a fund. Otherwise it has the figures of its days as a company.
+    pub(super) fn is_fund(&self) -> bool {
+        !self.entries.is_empty() && self.entries.iter().all(|entry| entry.fund)
+    }
+
     /// Give `known` everything that the user loaded.
     pub(super) fn tell(&self, known: &mut ShareFigures) {
-        if self.fund {
+        if self.is_fund() {
             known.set_fund();
             return;
         }
@@ -181,7 +185,6 @@ impl Share {
 #[derive(Debug)]
 struct Line {
     id: InstrumentId,
-    fund: bool,
     industry: Option<String>,
     entry: Entry,
 }
@@ -228,6 +231,14 @@ fn read(rows: &[FileRow], source: &str, today: NaiveDate) -> Result<Read> {
     }
     let (mut lines, mut mistakes) = (Vec::new(), Vec::new());
     for row in rows {
+        // A number such as 1,000,000 would be read as 1.
+        if (names.len()..row.cells.len()).any(|n| !row.cell(n).is_empty()) {
+            mistakes.push(format!(
+                "line {}: it has more cells than the first line; write numbers without commas",
+                row.number
+            ));
+            continue;
+        }
         let cell = |name: &str| column(name).map_or("", |n| row.cell(n));
         match line(row.cell(symbol), &cell, source, today) {
             Ok(line) => lines.push(line),
@@ -309,7 +320,6 @@ fn line<'a>(
     }
     Ok(Line {
         id: symbols::parse(symbol)?,
-        fund,
         industry: Some(cell(INDUSTRY))
             .filter(|text| !text.is_empty())
             .map(String::from),
@@ -317,13 +327,14 @@ fn line<'a>(
             published,
             period_end,
             source: source.into(),
-            figures,
+            fund,
+            figures: if fund { BTreeMap::new() } else { figures },
         },
     })
 }
 
 /// A number such as `0.15` or `15%`. `None` for an empty cell and for the signs that stand for one.
-fn number(text: &str) -> Result<Option<f64>> {
+fn number(text: &str) -> Result<Option<Decimal>> {
     if matches!(
         text.to_ascii_lowercase().as_str(),
         "" | "-" | "n/a" | "na" | "null"
@@ -342,7 +353,24 @@ fn number(text: &str) -> Result<Option<f64>> {
     } else {
         value
     };
-    Ok(value.to_f64())
+    Ok(Some(value.normalize()))
+}
+
+/// Add `lines` to the file at `path`, or put them in its place. One program at a time, so that none loses what another
+/// one adds.
+fn add_to(path: &Path, replace: bool, lines: Vec<Line>) -> Result<Own> {
+    let cannot = || format!("cannot save `{}`", path.display());
+    (path.parent().map_or(Ok(()), private_fs::create_dir_all)).with_context(cannot)?;
+    let lock = open_lock(&path.with_extension("writing.lock")).with_context(cannot)?;
+    lock.lock().with_context(cannot)?;
+    let mut own = if replace {
+        Own::default()
+    } else {
+        Own::open(path)?
+    };
+    own.add(lines);
+    own.save(path)?;
+    Ok(own)
 }
 
 /// `screen figures import`.
@@ -359,14 +387,8 @@ pub(in crate::cli) fn import(
         .into_owned();
     let found = read(&file_rows(file)?, &source, today)?;
     let path = path();
-    let mut own = if replace {
-        Own::default()
-    } else {
-        Own::open(&path)?
-    };
     let (count, dated) = (found.lines.len(), found.dated);
-    own.add(found.lines);
-    own.save(&path)?;
+    let own = add_to(&path, replace, found.lines)?;
     match format {
         OutputFormat::Json => {
             let out = json!({ "lines": count, "symbols": own.shares.len(), "dated": dated, "unused_columns": found.unused, "path": path });
@@ -392,34 +414,30 @@ pub(in crate::cli) fn import(
     Ok(())
 }
 
-/// A line for each day of a share, and one for a fund, which has no days.
+/// A line for each day of a symbol.
 fn csv(own: &Own) -> String {
     let mut out = format!(
         "symbol,fund,industry,published,period_end,source,{}\n",
         FIGURES.join(",")
     );
     for (id, share) in &own.shares {
-        let mut line = |entry: Option<&Entry>| {
-            let day = |day: Option<NaiveDate>| day.map_or_else(String::new, |day| day.to_string());
+        for entry in &share.entries {
             let figures = FIGURES.map(|name| {
-                let value = entry.and_then(|entry| entry.figures.get(name));
-                value.map_or_else(String::new, f64::to_string)
+                let value = entry.figures.get(name);
+                value.map_or_else(String::new, Decimal::to_string)
             });
+            let end = entry.period_end;
             let cells = [
                 csv_escape(&id.to_string()),
-                share.fund.to_string(),
+                entry.fund.to_string(),
                 csv_escape(share.industry.as_deref().unwrap_or_default()),
-                day(entry.map(|entry| entry.published)),
-                day(entry.and_then(|entry| entry.period_end)),
-                csv_escape(entry.map_or("", |entry| &entry.source)),
+                entry.published.to_string(),
+                end.map_or_else(String::new, |day| day.to_string()),
+                csv_escape(&entry.source),
                 figures.join(","),
             ];
             out.push_str(&format!("{}\n", cells.join(",")));
-        };
-        if share.entries.is_empty() {
-            line(None);
         }
-        share.entries.iter().for_each(|entry| line(Some(entry)));
     }
     out
 }
@@ -431,7 +449,7 @@ pub(in crate::cli) fn list(format: OutputFormat) -> Result<()> {
     match format {
         OutputFormat::Json => {
             let rows = own.shares.iter().map(|(id, share)| {
-                json!({ "symbol": id.to_string(), "fund": share.fund, "industry": share.industry, "entries": share.entries })
+                json!({ "symbol": id.to_string(), "fund": share.is_fund(), "industry": share.industry, "entries": share.entries })
             });
             let out = json!({ "symbols": rows.collect::<Vec<_>>() });
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -444,14 +462,14 @@ pub(in crate::cli) fn list(format: OutputFormat) -> Result<()> {
             for (id, share) in &own.shares {
                 let name = crate::cli::report::short(&id.to_string());
                 match newest(share) {
-                    Some(entry) => println!(
+                    Some(entry) if !entry.fund => println!(
                         "{name}: {} figures of {} from {} (days: {})",
                         entry.figures.len(),
                         entry.published,
                         entry.source,
                         share.entries.len()
                     ),
-                    None => println!("{name}: a fund"),
+                    _ => println!("{name}: a fund"),
                 }
             }
         }
