@@ -77,6 +77,7 @@ const STABLE: &[(&str, &str)] = &[
 /// Commands that are intentionally not stable (experimental).
 const EXCLUDED_COMMANDS: &[&str] = &[
     "order confirm",
+    "holdings rebalance",
     "screen check",
     "screen list",
     "screen figures import",

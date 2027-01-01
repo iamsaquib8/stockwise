@@ -6,7 +6,6 @@ use crate::cli::history::{DAY_NS, clear_progress};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -210,10 +209,10 @@ struct Kept {
     asked_ns: i64,
     filer: Filer,
     reports: Vec<Report>,
-    /// Splits since the first number of shares: the day, and how many new ones there are for one. `None` when they
+    /// Splits since the first number of shares: the day, new shares, and old shares. `None` when they
     /// were not asked for, or one of them is not clear. Never kept, because the prices know a split from its first day on.
     #[serde(skip)]
-    splits: Option<Vec<(NaiveDate, f64)>>,
+    splits: Option<Vec<(NaiveDate, Decimal, Decimal)>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -305,12 +304,18 @@ async fn company(
         Some(old) if fresh(&old) => old,
         old => {
             // A short answer says whether the long one has changed.
-            let filer = edgar.filer(cik).await.map_err(|e| plain(&e))?;
+            let mut filer = edgar.filer(cik).await.map_err(|e| plain(&e))?;
             let reports = match old {
                 Some(old) if old.filer.newest == filer.newest => old.reports,
                 _ if filer.fund => Vec::new(),
                 _ => edgar.reports(cik).await.map_err(|e| plain(&e))?,
             };
+            // A filing can be in the list some time before its figures are in the long answer. Without its number the next
+            // question does not take it for known, and asks for the long answer again.
+            let has_it = |day| reports.iter().any(|report| report.filed >= day);
+            if !filer.newest_filed.is_some_and(has_it) {
+                filer.newest = None;
+            }
             Kept {
                 format: FORMAT,
                 asked_ns: sources.now_ns,
@@ -341,13 +346,19 @@ async fn splits(
     sources: &Sources<'_>,
     id: &InstrumentId,
     first: NaiveDate,
-) -> Option<Vec<(NaiveDate, f64)>> {
+) -> Option<Vec<(NaiveDate, Decimal, Decimal)>> {
     let from_ns = i64::from(first.to_epoch_days()) * DAY_NS;
-    let history = sources
+    let history = match sources
         .feed
         .fetch_history(id, "1d", from_ns, sources.now_ns)
         .await
-        .ok()?;
+    {
+        Ok(history) => history,
+        Err(err) => {
+            eprintln!("note: cannot load splits of {id} to adjust share count: {err}");
+            return None;
+        }
+    };
     let one = |split: &Split| {
         let ratio = split.ratio?;
         let (new, old) = (
@@ -355,9 +366,21 @@ async fn splits(
             Decimal::from(ratio.old_shares()),
         );
         let day = DateTime::from_timestamp_nanos(split.ex_ns).date_naive();
-        Some((day, new.to_f64()? / old.to_f64()?))
+        Some((day, new, old))
     };
     history.splits.iter().map(one).collect()
+}
+
+/// Adjust a share count from `day` to today's share basis, multiplying before dividing so ratios like 1:3 stay exact.
+fn split_adjusted(
+    day: NaiveDate,
+    count: Decimal,
+    splits: &[(NaiveDate, Decimal, Decimal)],
+) -> Option<Decimal> {
+    let mut later = splits.iter().filter(|(split, ..)| *split > day);
+    later.try_fold(count, |count, (_, new, old)| {
+        count.checked_mul(*new)?.checked_div(*old)
+    })
 }
 
 /// Add every report of `company` to `known`.
@@ -368,16 +391,13 @@ fn add(known: &mut ShareFigures, company: &Kept) {
             period_end: Some(report.period_end),
             published: report.filed,
         });
-        let equity = report.equity.filter(|equity| *equity > 0.0);
-        let by_equity = |amount: Option<f64>| Some(amount? / equity?);
+        let equity = report.equity.filter(|equity| *equity > Decimal::ZERO);
+        let by_equity = |amount: Option<Decimal>| amount?.checked_div(equity?);
         // In the shares of today, as the saved prices are.
         let shares = report
             .shares
             .zip(company.splits.as_ref())
-            .map(|((day, count), splits)| {
-                let later = splits.iter().filter(|(split, _)| *split > day);
-                later.fold(count, |count, (_, ratio)| count * ratio)
-            });
+            .and_then(|((day, count), splits)| split_adjusted(day, count, splits));
         for (item, value) in [
             (Item::RevenueGrowth, report.revenue_growth),
             (Item::EarningsGrowth, report.earnings_growth),
