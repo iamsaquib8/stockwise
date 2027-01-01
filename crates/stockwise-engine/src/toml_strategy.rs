@@ -21,7 +21,6 @@ use crate::sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy, parse_pct};
 use crate::strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy};
 use crate::strategy::Strategy;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -623,9 +622,7 @@ impl TomlStrategySpec {
             // Wrong weights are an error of `rebalance_plan`.
             score: self.score_parts().unwrap_or_default(),
             // A wrong one is an error of `rebalance_plan`.
-            min_turnover: (self.turnover_limits().unwrap_or_default().into_iter())
-                .filter_map(|(currency, least)| Some((currency, least.to_f64()?)))
-                .collect(),
+            min_turnover: self.turnover_limits().unwrap_or_default(),
             base: self.bars,
             symbols: self.symbols.clone(),
             figures: self.figures.clone(),

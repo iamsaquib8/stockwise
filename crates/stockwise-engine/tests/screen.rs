@@ -360,23 +360,26 @@ fn what_cannot_pay_dividends_is_not_called_a_failure() {
 
 #[test]
 fn one_condition_of_several_is_enough_where_another_cannot_apply() {
-    let shares = [series("^GSPC", &[100; 30])];
+    let shares = [series("^GSPC", &[100; 30]), series("BTC-USD", &[100; 30])];
     let status = |any: &str, also: &str| {
         let spec = spec(&format!("hold_if = [{{ any_of = [{any}] }}{also}]"));
         let spec = spec.with_figures(Figures::default());
-        judged(&spec, &shares, &[])[0].status
+        judged(&spec, &shares, &[])
+            .into_iter()
+            .map(|j| j.status)
+            .collect::<Vec<_>>()
     };
     let paid = "'dividend_yield > 0'";
     let with = |other: &str| format!("{paid}, '{other}'");
-    assert_eq!(status(&with("close > 1"), ""), Status::Chosen);
-    assert_eq!(status(&with("close > 200"), ""), Status::Out);
-    assert_eq!(status(&with("close > sma(50)"), ""), Status::NoAnswer);
+    assert_eq!(status(&with("close > 1"), ""), [Status::Chosen; 2]);
+    assert_eq!(status(&with("close > 200"), ""), [Status::Out; 2]);
+    assert_eq!(status(&with("close > sma(50)"), ""), [Status::NoAnswer; 2]);
     let both = format!("{paid}, 'dividend_yield < 1'");
-    assert_eq!(status(&both, ""), Status::DoesNotApply);
+    assert_eq!(status(&both, ""), [Status::DoesNotApply; 2]);
     // Alone it is still needed.
     assert_eq!(
         status(&with("close > 1"), ", 'dividend_yield > 0'"),
-        Status::DoesNotApply
+        [Status::DoesNotApply; 2]
     );
 }
 
@@ -604,6 +607,10 @@ fn new_settings_make_another_rule_and_old_files_stay_the_same_one() {
     assert_eq!(
         settings("min_turnover = { usd = '5.0' }").1,
         settings("min_turnover = { USD = '5' }").1
+    );
+    assert_ne!(
+        settings("min_turnover = { USD = '10000000000000000.01' }").1,
+        settings("min_turnover = { USD = '10000000000000000.02' }").1
     );
 }
 
