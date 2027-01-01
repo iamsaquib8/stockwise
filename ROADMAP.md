@@ -120,7 +120,7 @@ What does not work yet is on one page:
 ## 0.9: install it, trust it, show it
 
 [Milestone](https://github.com/iamsaquib8/stockwise/milestone/2), the current work. The features first planned for 0.10
-are in 0.9 too. One part is still open: paper accounts do not count dividends yet, only backtests do. What else is left
+are in 0.9 too. Paper-account dividends moved to 0.10 ([#705](https://github.com/iamsaquib8/stockwise/issues/705)). What else is left
 needs the maintainer's accounts or the release itself.
 
 | | You could now ... | Why we think so | Effort |
@@ -168,7 +168,7 @@ builds so the 1.0 trading engine stays focused.
 
 ### Experimental personal package (`--features personal`)
 
-Opt-in Cargo feature (off in default public releases, compiled and tested in CI via `--all-features`) for heavy
+Opt-in Cargo feature (off in default public releases; adding it should also update CI to compile and test with `--all-features`) for heavy
 personal portfolio workflows without expanding core 1.0 scope:
 
 | | Experiment | Scope | Effort |
