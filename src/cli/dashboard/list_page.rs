@@ -22,7 +22,7 @@ const SOON: &str = "…";
 pub(super) fn holdings(view: &View, asked: Listed, earned: &Earned) -> String {
     let count = view.shares.iter().filter(|s| s.held.is_some()).count();
     let report = match earned {
-        Earned::Later(Later::Known(report)) => Some(&**report),
+        Earned::Later(Later::Known(report)) | Earned::Older(report, _) => Some(&**report),
         _ => None,
     };
     let (title, detail) = headline(count, report);
@@ -219,7 +219,7 @@ fn about(earned: &Earned, report: Option<&Report>) -> String {
         }
         Earned::Later(Later::Asking) => "What they earned after charges is being worked out.</p>",
         Earned::Later(Later::Failed(_)) => "What they earned after charges is not known now.</p>",
-        Earned::Later(Later::Known(_)) => {
+        Earned::Later(Later::Known(_)) | Earned::Older(..) => {
             "The last two columns are profit after charges, for shares in India, as in <code>stockwise holdings returns</code>.</p>"
         }
     };
@@ -228,6 +228,13 @@ fn about(earned: &Earned, report: Option<&Report>) -> String {
     }
     if let Earned::Later(Later::Failed(why)) = earned {
         let _ = write!(out, "<p class=\"small\">{}.</p>", told(why));
+    }
+    if let Earned::Older(_, why) = earned {
+        let _ = write!(
+            out,
+            "<p class=\"small\">These are from before. They could not be worked out again: {}.</p>",
+            told(why)
+        );
     }
     let Some(report) = report else { return out };
     let left = &report.returns.left_out;

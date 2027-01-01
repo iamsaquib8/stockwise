@@ -119,8 +119,9 @@ impl Listed {
 }
 
 /// An answer that arrives after the page.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) enum Later<T> {
+    #[default]
     Asking,
     Known(Arc<T>),
     /// Why there is none.
@@ -143,6 +144,8 @@ pub(super) enum Earned {
     /// No trades are imported.
     NoTrades,
     Later(Later<Report>),
+    /// From before, and why it could not be worked out again.
+    Older(Arc<Report>, String),
 }
 
 /// One line of the list.

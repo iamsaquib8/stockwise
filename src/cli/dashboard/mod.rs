@@ -59,6 +59,12 @@ type AskingEarned = Pin<Box<dyn Future<Output = Result<Report>> + Send>>;
 type AskEarned = Arc<dyn Fn(PathBuf, PriceList, i64) -> AskingEarned + Send + Sync>;
 type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
 
+#[derive(Default)]
+struct Pasts {
+    next_turn: u64,
+    entries: BTreeMap<InstrumentId, Answer<History>>,
+}
+
 /// Everything behind the page. It holds the last settings that could be read.
 struct App {
     config: Option<PathBuf>,
@@ -73,12 +79,13 @@ struct App {
     /// Where daily prices are saved. Only read, and not made when it is not there.
     vault: PathBuf,
     signals: PathBuf,
-    trades: PathBuf,
+    /// Folder with imported trades, or why it cannot be found.
+    trades: Result<PathBuf, String>,
     past: AskPast,
     /// What the price source said of the past of a share. Only here and never on disk.
-    pasts: Mutex<BTreeMap<InstrumentId, (i64, Past)>>,
+    pasts: Mutex<Pasts>,
     earn: AskEarned,
-    earned: Mutex<Option<(i64, Later<Report>)>>,
+    earned: Mutex<Answer<Report>>,
     /// The shares in the order in which this run first saw them. Addresses have the number, never the name.
     numbers: std::sync::Mutex<Vec<InstrumentId>>,
     now: fn() -> i64,
@@ -126,7 +133,7 @@ impl App {
             paper: paper::db_path(),
             vault: stockwise_vault::Vault::default_dir(),
             signals: super::signals::log_path(),
-            trades: holdings::folder().unwrap_or_default(),
+            trades: holdings::folder().map_err(|err| format!("{err:#}")),
             past: Arc::new(|id, now| {
                 Box::pin(async move {
                     let feed = KeylessRouter::new()?;
@@ -136,7 +143,7 @@ impl App {
                     Ok(tokio::time::timeout(PAST_PATIENCE, ask).await??)
                 })
             }),
-            pasts: Mutex::new(BTreeMap::new()),
+            pasts: Mutex::new(Pasts::default()),
             earn: Arc::new(|folder, charges, now| {
                 Box::pin(async move {
                     let feed = YahooFeed::new()?;
@@ -145,7 +152,7 @@ impl App {
                     tokio::time::timeout(EARNED_PATIENCE, report).await?
                 })
             }),
-            earned: Mutex::new(None),
+            earned: Mutex::new(Answer::default()),
             numbers: std::sync::Mutex::new(Vec::new()),
             now: || chrono::Utc::now().timestamp(),
             last: Mutex::new(Last {
@@ -190,18 +197,22 @@ impl App {
             .id
             .clone();
         let now = (self.now)();
-        let past = {
+        let (past, past_error) = {
             let mut pasts = self.pasts.lock().await;
-            let known = pasts.get(&id);
-            let due = known.is_none_or(|(at, past)| is_due(*at, past, now, PAST_PATIENCE));
-            let past = known.map_or(Past::Asking, |(_, past)| past.clone());
+            let known = pasts.entries.get(&id);
+            let due = known.is_none_or(|entry| entry.is_due(now, PAST_PATIENCE));
+            let (past, past_error) = known
+                .map(|entry| (entry.known.clone(), entry.refresh_error.clone()))
+                .unwrap_or_default();
             if due {
-                // What is known stays until there is something newer.
-                pasts.insert(id.clone(), (now, past.clone()));
+                pasts.next_turn += 1;
+                let turn = pasts.next_turn;
+                let entry = pasts.entries.entry(id.clone()).or_default();
+                entry.start(now, turn);
                 let (app, id) = (Arc::clone(self), id.clone());
-                tokio::spawn(async move { app.ask_past(id, now).await });
+                tokio::spawn(async move { app.ask_past(id, now, turn).await });
             }
-            past
+            (past, past_error)
         };
         let (vault, signals, trades, paper) = (
             self.vault.clone(),
@@ -218,7 +229,10 @@ impl App {
                 Ok(Vec::new())
             },
             past,
-            trades: holdings::chart_trades(&trades).map_err(|err| format!("{err:#}")),
+            past_error,
+            trades: trades.and_then(|folder| {
+                holdings::chart_trades(&folder).map_err(|err| format!("{err:#}"))
+            }),
             signals: share::saved_signals(&signals),
             notes: share::saved_notes(&paper),
         });
@@ -226,37 +240,43 @@ impl App {
         share::story(asked, &view.shares, from.await.ok()?, today)
     }
 
-    async fn ask_past(&self, id: InstrumentId, now: i64) {
+    async fn ask_past(&self, id: InstrumentId, now: i64, turn: u64) {
         let answer = (self.past)(id.clone(), now).await;
         let mut pasts = self.pasts.lock().await;
-        let before = pasts.remove(&id).map(|(_, past)| past);
-        pasts.insert(id, settle(answer, before, now));
+        pasts
+            .entries
+            .entry(id)
+            .or_default()
+            .settle(answer, now, turn);
     }
 
     /// What the imported trades earned, from what is known. It is worked out behind the page, like older prices.
     async fn earned(self: &Arc<Self>) -> Earned {
+        let folder = match &self.trades {
+            Ok(folder) => folder.clone(),
+            Err(why) => return Earned::Later(Later::Failed(why.clone())),
+        };
         // A damaged file is told by the report.
-        if holdings::saved_trades(&self.trades).is_ok_and(|all| all.is_empty()) {
+        if holdings::saved_trades(&folder).is_ok_and(|all| all.is_empty()) {
             return Earned::NoTrades;
         }
         let now = (self.now)();
         let mut earned = self.earned.lock().await;
-        let due = earned
-            .as_ref()
-            .is_none_or(|(at, known)| is_due(*at, known, now, EARNED_PATIENCE));
-        let known = earned.as_ref().map_or(Later::Asking, |(_, k)| k.clone());
-        if due {
-            *earned = Some((now, known.clone()));
+        let told = match (&earned.known, &earned.refresh_error) {
+            (Later::Known(report), Some(why)) => Earned::Older(Arc::clone(report), why.clone()),
+            (known, _) => Earned::Later(known.clone()),
+        };
+        if earned.is_due(now, EARNED_PATIENCE) {
+            let turn = earned.latest_turn + 1;
+            earned.start(now, turn);
             let app = Arc::clone(self);
             tokio::spawn(async move {
                 let charges = app.last.lock().await.cfg.charges;
-                let answer = (app.earn)(app.trades.clone(), charges, now).await;
-                let mut earned = app.earned.lock().await;
-                let before = earned.take().map(|(_, known)| known);
-                *earned = Some(settle(answer, before, now));
+                let answer = (app.earn)(folder, charges, now).await;
+                app.earned.lock().await.settle(answer, now, turn);
             });
         }
-        Earned::Later(known)
+        told
     }
 
     /// With current prices.
@@ -380,31 +400,81 @@ impl App {
     }
 }
 
-/// Whether an answer of `at` is asked for again. One that takes longer than `patience` got lost.
-fn is_due<T>(at: i64, known: &Later<T>, now: i64, patience: std::time::Duration) -> bool {
-    let patience = i64::try_from(patience.as_secs()).unwrap_or(PAST_SECS);
-    let wait = match known {
-        Later::Asking => patience.max(PAST_RETRY_SECS),
-        Later::Failed(_) => PAST_RETRY_SECS,
-        Later::Known(_) => PAST_SECS,
-    };
-    !(0..wait).contains(&(now - at))
+/// An answer that arrives behind the page, and the requests for it.
+struct Answer<T> {
+    asked_at: i64,
+    /// The newest request. 0 when nothing was asked.
+    latest_turn: u64,
+    /// The newest request that was answered.
+    answered_turn: u64,
+    known: Later<T>,
+    /// Why the latest refresh of what is known failed.
+    refresh_error: Option<String>,
 }
 
-/// What to keep of `answer`, asked for at `now`, and the time from which it counts. An older answer is better than
-/// none, and is asked for again sooner.
-fn settle<T>(answer: Result<T>, before: Option<Later<T>>, now: i64) -> (i64, Later<T>) {
-    match (answer, before) {
-        (Ok(known), _) => (now, Later::Known(Arc::new(known))),
-        (Err(_), Some(Later::Known(known))) => {
-            (now - PAST_SECS + PAST_RETRY_SECS, Later::Known(known))
+// By hand, because `T` itself needs no default.
+impl<T> Default for Answer<T> {
+    fn default() -> Self {
+        Self {
+            asked_at: 0,
+            latest_turn: 0,
+            answered_turn: 0,
+            known: Later::Asking,
+            refresh_error: None,
         }
-        (Err(err), _) => {
-            let why = match err.downcast_ref() {
-                Some(VenueError::NotFound(_)) => "it does not know this share".into(),
-                _ => format!("{err:#}"),
-            };
-            (now, Later::Failed(why))
+    }
+}
+
+impl<T> Answer<T> {
+    /// Whether to ask again. A request that takes longer than `patience` got lost.
+    fn is_due(&self, now: i64, patience: std::time::Duration) -> bool {
+        let patience = i64::try_from(patience.as_secs()).unwrap_or(PAST_SECS);
+        let wait = match self.known {
+            Later::Asking => patience.max(PAST_RETRY_SECS),
+            Later::Failed(_) => PAST_RETRY_SECS,
+            Later::Known(_) => PAST_SECS,
+        };
+        self.latest_turn == 0 || !(0..wait).contains(&(now - self.asked_at))
+    }
+
+    /// What is known stays until there is something newer.
+    fn start(&mut self, now: i64, turn: u64) {
+        self.asked_at = now;
+        self.latest_turn = turn;
+    }
+
+    /// Keeps the answer to request `turn`, which was made at `now`.
+    fn settle(&mut self, answer: Result<T>, now: i64, turn: u64) {
+        // A newer response already landed; do not overwrite it.
+        if turn < self.answered_turn {
+            return;
+        }
+        match answer {
+            Ok(known) => {
+                self.answered_turn = turn;
+                self.known = Later::Known(Arc::new(known));
+                self.refresh_error = None;
+                if turn == self.latest_turn {
+                    self.asked_at = now;
+                }
+            }
+            // A newer request is already in flight; do not flash an older failure.
+            Err(_) if turn < self.latest_turn => {}
+            Err(err) => {
+                let reason = match err.downcast_ref() {
+                    Some(VenueError::NotFound(_)) => "it does not know this share".into(),
+                    _ => format!("{err:#}"),
+                };
+                self.answered_turn = turn;
+                if matches!(self.known, Later::Known(_)) {
+                    // An older answer is better than none, and is asked for again sooner.
+                    self.refresh_error = Some(reason);
+                    self.asked_at = now - PAST_SECS + PAST_RETRY_SECS;
+                } else {
+                    self.known = Later::Failed(reason);
+                    self.asked_at = now;
+                }
+            }
         }
     }
 }

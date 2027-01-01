@@ -36,7 +36,7 @@ fn app(settings: PathBuf, asked: Arc<AtomicUsize>) -> App {
         paper: PathBuf::from("/nonexistent/paper.db"),
         vault: PathBuf::from("/nonexistent/vault"),
         signals: PathBuf::from("/nonexistent/signals.db"),
-        trades: PathBuf::from("/nonexistent/holdings"),
+        trades: Ok(PathBuf::from("/nonexistent/holdings")),
         past: Arc::new(|id, now| Box::pin(async move { Ok(share::tests::past(&id, now)) })),
         earn: Arc::new(|_, _, _| Box::pin(async { anyhow::bail!("not asked in this test") })),
         now: || NOW,
@@ -751,7 +751,7 @@ async fn what_the_trades_earned_is_worked_out_once_behind_the_page() {
     let asked = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&asked);
     let app = Arc::new(App {
-        trades: with_trades(&dir),
+        trades: Ok(with_trades(&dir)),
         earn: Arc::new(move |_, _, now| {
             counted.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
@@ -799,4 +799,197 @@ async fn without_trades_no_price_is_asked_for() {
         html.contains("stockwise holdings trades orders.xlsx"),
         "{html}"
     );
+}
+
+#[tokio::test]
+async fn a_stale_past_response_does_not_overwrite_a_newer_one() {
+    use stockwise_types::Price;
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
+    let app = Arc::new(app(settings(&folder("race")), Arc::default()));
+    let id: InstrumentId = "TCS.NS".parse().unwrap();
+    let older = share::tests::past(&id, NOW);
+    let mut newer = share::tests::past(&id, NOW);
+    let marker = Price::try_new(rust_decimal_macros::dec!(9999)).unwrap();
+    newer.bars.last_mut().unwrap().close = marker;
+    let (old_started, stale_gate) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let old_started_tx = Arc::clone(&old_started);
+    let stale_gate_wait = Arc::clone(&stale_gate);
+    let older_clone = older.clone();
+    let newer_clone = newer.clone();
+    let app = Arc::new(App {
+        past: Arc::new(move |_, now| {
+            let old_started_tx = Arc::clone(&old_started_tx);
+            let stale_gate_wait = Arc::clone(&stale_gate_wait);
+            let older_clone = older_clone.clone();
+            let newer_clone = newer_clone.clone();
+            Box::pin(async move {
+                if now == NOW {
+                    old_started_tx.notify_one();
+                    stale_gate_wait.notified().await;
+                    Ok(older_clone)
+                } else {
+                    Ok(newer_clone)
+                }
+            })
+        }),
+        now: || CLOCK.load(Ordering::SeqCst),
+        ..Arc::try_unwrap(app).ok().unwrap()
+    });
+    let view = app.current().await;
+    let wanted = Asked {
+        number: 1,
+        ..Asked::default()
+    };
+    {
+        let mut pasts = app.pasts.lock().await;
+        pasts.next_turn = 1;
+        let entry = pasts.entries.entry(id.clone()).or_default();
+        entry.asked_at = NOW;
+        entry.latest_turn = 1;
+    }
+    let app_old = Arc::clone(&app);
+    let id_old = id.clone();
+    let old_task = tokio::spawn(async move { app_old.ask_past(id_old, NOW, 1).await });
+    old_started.notified().await;
+
+    // Newer request starts and finishes while older is still waiting.
+    let later = NOW + PAST_SECS + 1;
+    CLOCK.store(later, Ordering::SeqCst);
+    {
+        let mut pasts = app.pasts.lock().await;
+        pasts.next_turn = 2;
+        let entry = pasts.entries.entry(id.clone()).or_default();
+        entry.asked_at = later;
+        entry.latest_turn = 2;
+    }
+    app.ask_past(id.clone(), later, 2).await;
+
+    // Now release the older response; it must not overwrite `newer`.
+    stale_gate.notify_one();
+    old_task.await.unwrap();
+    let story = app.story(wanted, &view).await.unwrap();
+    let closes: Vec<_> = story
+        .chart
+        .unwrap()
+        .points
+        .iter()
+        .map(|p| p.close)
+        .collect();
+    assert!(
+        closes.contains(&rust_decimal_macros::dec!(9999)),
+        "{closes:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_refresh_keeps_cached_past_and_surfaces_the_error() {
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
+    let app = Arc::new(App {
+        past: Arc::new(|id, now| {
+            Box::pin(async move {
+                if now == NOW + PAST_SECS + 1 {
+                    anyhow::bail!("rate limited");
+                }
+                Ok(share::tests::past(&id, now))
+            })
+        }),
+        now: || CLOCK.load(Ordering::SeqCst),
+        ..app(settings(&folder("refresh_err")), Arc::default())
+    });
+    let view = app.current().await;
+    let wanted = Asked {
+        number: 1,
+        ..Asked::default()
+    };
+    let see = async || {
+        let _ = app.story(wanted, &view).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        app.story(wanted, &view).await.unwrap()
+    };
+    let first = see().await;
+    assert!(first.chart.is_some() && first.missing.is_empty());
+
+    CLOCK.store(NOW + PAST_SECS + 1, Ordering::SeqCst);
+    let failed = see().await;
+    assert!(failed.chart.is_some(), "cached chart should remain");
+    assert!(
+        failed.missing.iter().any(|m| m.contains("rate limited")),
+        "{:?}",
+        failed.missing
+    );
+    let html = share_page::share(&view, &failed);
+    assert!(html.contains("rate limited"), "{html}");
+
+    CLOCK.store(NOW + PAST_SECS + 1 + PAST_RETRY_SECS + 1, Ordering::SeqCst);
+    let recovered = see().await;
+    assert!(recovered.chart.is_some() && recovered.missing.is_empty());
+}
+
+#[tokio::test]
+async fn a_trades_folder_error_is_reported_in_the_story() {
+    let app = Arc::new(App {
+        trades: Err("cannot find your settings folder".into()),
+        ..app(settings(&folder("trades_err")), Arc::default())
+    });
+    let view = app.current().await;
+    let wanted = Asked {
+        number: 1,
+        ..Asked::default()
+    };
+    let story = app.story(wanted, &view).await.unwrap();
+    assert!(
+        story
+            .missing
+            .iter()
+            .any(|m| m.contains("cannot find your settings folder")),
+        "{:?}",
+        story.missing
+    );
+}
+
+#[tokio::test]
+async fn what_was_earned_stays_when_it_cannot_be_worked_out_again() {
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
+    let dir = folder("earned-again");
+    let app = Arc::new(App {
+        trades: Ok(with_trades(&dir)),
+        earn: Arc::new(|_, _, now| {
+            Box::pin(async move {
+                anyhow::ensure!(now != NOW + PAST_SECS + 1, "rate <limited>");
+                Ok(list::tests::report())
+            })
+        }),
+        now: || CLOCK.load(Ordering::SeqCst),
+        ..app(settings(&dir), Arc::default())
+    });
+    let view = app.current().await;
+    let see = async || {
+        app.earned().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        list_page::holdings(&view, list::Listed::default(), &app.earned().await)
+    };
+    let (made, why) = ("So far your shares in India made", "rate &lt;limited&gt;");
+    let html = see().await;
+    assert!(html.contains(made) && !html.contains(why), "{html}");
+    CLOCK.store(NOW + PAST_SECS + 1, Ordering::SeqCst);
+    let html = see().await;
+    assert!(html.contains(made) && html.contains(why), "{html}");
+    CLOCK.store(NOW + PAST_SECS + PAST_RETRY_SECS + 2, Ordering::SeqCst);
+    let html = see().await;
+    assert!(html.contains(made) && !html.contains(why), "{html}");
+}
+
+#[tokio::test]
+async fn the_list_says_why_the_trades_folder_is_not_found() {
+    let app = Arc::new(App {
+        trades: Err("cannot find your settings folder".into()),
+        earn: Arc::new(|_, _, _| panic!("there is nothing to work out")),
+        ..app(settings(&folder("no-folder")), Arc::default())
+    });
+    let view = app.current().await;
+    let html = list_page::holdings(&view, list::Listed::default(), &app.earned().await);
+    assert!(html.contains("cannot find your settings folder"), "{html}");
 }

@@ -140,6 +140,8 @@ pub(super) struct Sources {
     /// Saved daily prices, or why they cannot be read.
     pub saved: Result<Vec<Bar>, String>,
     pub past: Past,
+    /// Why the latest refresh of cached `past` failed, if it did.
+    pub past_error: Option<String>,
     /// The imported trades of all shares.
     pub trades: Result<Vec<ChartTrade>, String>,
     pub signals: Result<Vec<LogEntry>, String>,
@@ -171,6 +173,8 @@ pub(super) struct Mark {
     pub what: What,
     /// What the user paid or got; `None` for what is no trade.
     pub price: Option<Decimal>,
+    /// How many shares were bought or sold; `None` for what is no trade.
+    pub qty: Option<Decimal>,
     pub text: String,
 }
 
@@ -246,13 +250,13 @@ pub(super) fn story(
         Vec::new()
     });
     let waiting = matches!(from.past, Past::Asking);
+    let refresh_error = from
+        .past_error
+        .filter(|_| matches!(from.past, Past::Known(_)));
     let (bars, past) = match from.past {
+        Past::Known(past) if past.bars.is_empty() => (saved, None),
         Past::Known(past) => {
-            let mut bars = if past.bars.is_empty() {
-                saved
-            } else {
-                past.bars.clone()
-            };
+            let mut bars = past.bars.clone();
             bars.extend(past.unofficial.clone());
             (bars, Some(past))
         }
@@ -262,6 +266,9 @@ pub(super) fn story(
             (saved, None)
         }
     };
+    if let Some(why) = refresh_error {
+        or_say("Could not refresh older prices", &why);
+    }
 
     let mut trades = from.trades.unwrap_or_else(|why| {
         or_say("Your imported trades cannot be read", &why);
@@ -364,6 +371,7 @@ fn signal_marks(entries: &[&LogEntry], title: &str) -> Vec<Mark> {
             },
             // Its close was saved before any later split, so it stands on the line.
             price: None,
+            qty: None,
             text: format!("{title} said {word}"),
         })
         .collect()
@@ -379,22 +387,30 @@ pub(super) fn shown(amount: Decimal, currency: Option<Currency>) -> String {
     currency.map_or_else(|| amount.normalize().to_string(), |c| price(amount, c))
 }
 
+/// Verb and noun for a buy or sell mark.
+pub(super) fn own_words(what: What, qty: Decimal) -> (&'static str, &'static str) {
+    let done = if what == What::Buy { "bought" } else { "sold" };
+    let shares = if qty == Decimal::ONE {
+        "share"
+    } else {
+        "shares"
+    };
+    (done, shares)
+}
+
 fn own_marks(trades: &[ChartTrade], splits: &[Split], currency: Option<Currency>) -> Vec<Mark> {
     let marks = trades.iter().map(|trade| {
         let trade = trade.clone().in_new_shares(splits);
-        let (what, done) = match trade.side {
-            Side::Buy => (What::Buy, "bought"),
-            Side::Sell => (What::Sell, "sold"),
+        let what = match trade.side {
+            Side::Buy => What::Buy,
+            Side::Sell => What::Sell,
         };
-        let shares = if trade.qty == Decimal::ONE {
-            "share"
-        } else {
-            "shares"
-        };
+        let (done, shares) = own_words(what, trade.qty);
         Mark {
             day: date(trade.day),
             what,
             price: Some(trade.price),
+            qty: Some(trade.qty),
             text: format!(
                 "You {done} {} {shares} at {}",
                 trade.qty.normalize(),
@@ -410,12 +426,14 @@ fn events(id: &InstrumentId, past: &History, currency: Option<Currency>) -> Vec<
         day: session_date(id, d.ex_ns),
         what: What::Dividend,
         price: None,
+        qty: None,
         text: format!("Dividend of {} a share", shown(d.amount, currency)),
     });
     let splits = past.splits.iter().map(|s| Mark {
         day: session_date(id, s.ex_ns),
         what: What::Split,
         price: None,
+        qty: None,
         text: s.ratio.map_or_else(
             || "Split without a clear ratio".into(),
             |r| format!("Split or bonus issue, {r}. Older prices are in new shares"),
