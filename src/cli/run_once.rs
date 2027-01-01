@@ -93,13 +93,39 @@ pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[Instrument
         max_drawdown_pct: None,
         ..spec.clone()
     };
-    let mut text = format!("{:?}", spec.with_symbols(&ids));
+    let text = format!("{:?}", spec.with_symbols(&ids));
     // Version 0.9.0 wrote the settings without these. While a file does not use them it has to be the same text, or every
     // basket would start anew after an update and trade on a day that is none of its own.
-    for name in SINCE_0_9_0 {
-        text = text.replace(&format!(" {name}: None,"), "");
+    let unset = SINCE_0_9_0.iter().map(|name| format!(" {name}: None,"));
+    without(&text, &unset.collect::<Vec<_>>())
+}
+
+/// `text`, a struct as `Debug` writes it, without those of its own fields that are written like one of `fields`. The same
+/// words inside a value, such as a name, stay.
+fn without(text: &str, fields: &[String]) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    let (mut depth, mut quoted) = (0_usize, false);
+    while let Some(c) = rest.chars().next() {
+        if depth == 1
+            && !quoted
+            && let Some(field) = fields.iter().find(|field| rest.starts_with(*field))
+        {
+            rest = &rest[field.len()..];
+            continue;
+        }
+        let mut len = c.len_utf8();
+        match c {
+            // What follows is part of the text, also when it is a quote.
+            '\\' if quoted => len += rest[len..].chars().next().map_or(0, char::len_utf8),
+            '"' => quoted = !quoted,
+            '{' | '[' | '(' if !quoted => depth += 1,
+            '}' | ']' | ')' if !quoted => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
     }
-    text
+    out
 }
 
 /// Settings of a strategy file that came after version 0.9.0.

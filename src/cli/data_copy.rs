@@ -486,6 +486,7 @@ fn human(report: &Report) -> String {
             "paper_account" if piece.count > 1 => ("paper accounts", "accounts"),
             "paper_account" => ("paper account", ""),
             "saved_signals" => ("saved signals", ""),
+            "saved_screens" => ("saved screens", ""),
             "alert_notes" => ("alerts that were told", ""),
             "holdings" => ("imported holdings and trades", "files"),
             "tested" => ("list of your backtests", ""),
