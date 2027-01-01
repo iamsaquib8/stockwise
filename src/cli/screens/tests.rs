@@ -1,6 +1,6 @@
 use super::{
-    About, CheckArgs, List, ScreenCommand, Screened, check, day_without_price, lists, log_path,
-    may_write, one_table, only_conditions, output, screen, tables, write_list,
+    About, CheckArgs, List, ScreenCommand, Screened, check, day_without_price, for_holdings, lists,
+    log_path, may_write, one_table, output, screen, tables, write_list,
 };
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::history::{DAY_NS, day_of};
@@ -704,6 +704,37 @@ async fn holdings_are_shown_and_never_saved() {
         "{text}"
     );
     assert_eq!(output::json(&found)["screens"][0]["list_kind"], "holdings");
+
+    // A rank-only basket stays whole so `--holdings` does not reject it as empty.
+    let mut rank_only = spec("top = 2\nkeep = 3\nrank_by = 'return(20)'");
+    for_holdings(&mut rank_only);
+    check(&rank_only, &lists).unwrap();
+    assert_eq!(rank_only.top, Some(2));
+    assert_eq!(rank_only.rank_by.as_deref(), Some("return(20)"));
+    let ranked = screened(
+        &folder,
+        us("2026-03-06"),
+        "2026-03-06T22:00:00Z",
+        &rank_only,
+        &lists,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(ranked[0].screen.rows.iter().any(|r| r.status.is_held()));
+
+    // With conditions of its own, ranking is cleared so each holding is judged alone.
+    let mut conditioned = spec(RULE);
+    for_holdings(&mut conditioned);
+    assert_eq!(
+        (
+            conditioned.top,
+            conditioned.keep,
+            conditioned.rank_by.as_deref()
+        ),
+        (None, None, None)
+    );
+    check(&conditioned, &lists).unwrap();
 }
 
 #[tokio::test]
@@ -1018,14 +1049,7 @@ async fn the_saved_amount_is_the_one_that_was_counted_with() {
 }
 
 #[test]
-fn holdings_need_a_condition_and_a_file_takes_one_table() {
-    let mut ranked = spec("top = 2\nrank_by = 'return(20)'");
-    let said = only_conditions(&mut ranked).unwrap_err().to_string();
-    assert!(said.contains("needs hold_if or min_turnover"), "{said}");
-    let mut rule = spec(RULE);
-    only_conditions(&mut rule).unwrap();
-    assert_eq!((rule.top, rule.keep, rule.rank_by), (None, None, None));
-
+fn a_file_takes_one_list_in_one_currency() {
     assert_eq!(tables(&[list(&US)]), 1);
     assert_eq!(tables(&[list(&["AAPL", "INFY.NS"])]), 2);
     assert_eq!(tables(&[list(&US), list(&["KO"])]), 2);
