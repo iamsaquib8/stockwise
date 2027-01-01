@@ -62,6 +62,7 @@ pub(crate) fn see(cfg: &WorkspaceConfig, rows: &[Row]) -> View {
         held: None,
         test: None,
         paper: Account::None,
+        also: Vec::new(),
         loading: false,
         now: NOW,
     })
@@ -148,6 +149,7 @@ fn loading_names_the_holdings_before_any_price() {
         held: None,
         test: None,
         paper: Account::None,
+        also: Vec::new(),
         loading: true,
         now: NOW,
     });
@@ -171,6 +173,7 @@ fn offline_keeps_the_last_numbers_and_says_when() {
         held: None,
         test: None,
         paper: Account::None,
+        also: Vec::new(),
         loading: false,
         now: NOW + 2 * 3_600,
     });
@@ -277,6 +280,7 @@ fn an_indian_morning_does_not_call_last_nights_prices_today() {
         held: None,
         test: None,
         paper: Account::None,
+        also: Vec::new(),
         loading: false,
         now: morning,
     });
@@ -298,6 +302,7 @@ fn an_indian_morning_does_not_call_last_nights_prices_today() {
         held: None,
         test: None,
         paper: Account::None,
+        also: Vec::new(),
         loading: false,
         now: later,
     });
@@ -324,6 +329,7 @@ fn a_weekend_names_the_last_trading_day() {
         held: None,
         test: None,
         paper: Account::None,
+        also: Vec::new(),
         loading: false,
         now: saturday,
     });
@@ -344,6 +350,7 @@ fn unreadable_settings_are_the_first_thing_to_fix() {
         held: None,
         test: None,
         paper: Account::None,
+        also: Vec::new(),
         loading: false,
         now: NOW,
     });
@@ -408,6 +415,7 @@ fn the_last_test_decides_the_next_step() {
             held: None,
             test: Some(fact),
             paper: Account::None,
+            also: Vec::new(),
             loading: false,
             now: NOW,
         });
@@ -450,6 +458,7 @@ fn prices_saved_hours_ago_say_so_before_new_ones_arrive() {
             held: None,
             test: None,
             paper: Account::None,
+            also: Vec::new(),
             loading: true,
             now,
         })
@@ -486,6 +495,7 @@ fn offline_over_a_weekend_keeps_the_real_day() {
         held: None,
         test: None,
         paper: Account::None,
+        also: Vec::new(),
         loading: false,
         now: sunday,
     });

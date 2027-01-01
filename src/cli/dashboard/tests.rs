@@ -7,8 +7,12 @@ use tokio::net::TcpStream;
 
 const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
+fn folder_of(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("stockwise-dash-{name}-{}", std::process::id()))
+}
+
 fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("stockwise-dash-{name}-{}", std::process::id()));
+    let dir = folder_of(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -30,6 +34,10 @@ fn app(settings: PathBuf, asked: Arc<AtomicUsize>) -> App {
         saved: Arc::new(|_| Vec::new()),
         last_test: PathBuf::from("/nonexistent/last-backtest.json"),
         paper: PathBuf::from("/nonexistent/paper.db"),
+        vault: PathBuf::from("/nonexistent/vault"),
+        signals: PathBuf::from("/nonexistent/signals.db"),
+        trades: PathBuf::from("/nonexistent/holdings"),
+        past: Arc::new(|id, now| Box::pin(async move { Ok(share::tests::past(&id, now)) })),
         now: || NOW,
         ..App::new(Some(settings), config())
     }
@@ -99,7 +107,7 @@ async fn the_page_and_its_parts_are_served() {
         .await;
     assert_eq!(status, 200);
     assert!(
-        content.contains("Up ₹386 today, all from TCS.NS."),
+        page::tests::text(&content).contains("Up ₹386 today, all from TCS.NS."),
         "{content}"
     );
     for (path, kind) in [("/app.css", "text/css"), ("/app.js", "text/javascript")] {
@@ -300,7 +308,8 @@ async fn a_reload_without_the_script_brings_prices() {
     assert!(server.get("/", &[]).await.1.contains("Getting the price"));
     for _ in 0..50 {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        if server.get("/", &[]).await.1.contains("Up ₹386 today") {
+        let page = server.get("/", &[]).await.1;
+        if page::tests::text(&page).contains("Up ₹386 today") {
             return;
         }
     }
@@ -401,7 +410,7 @@ async fn what_the_broker_holds_is_apart_and_asked_for_once_a_minute() {
         ..app(path.clone(), Arc::default())
     };
     let view = app.current().await;
-    let page = page::content(&view);
+    let page = page::tests::text(&page::content(&view));
     // The total of the user's own holdings is that of the other tests.
     assert_eq!(view.changes.headline, "Up ₹386 today, all from TCS.NS.");
     let section = page.split("<section class=\"broker\">").nth(1).unwrap();
@@ -422,4 +431,250 @@ async fn what_the_broker_holds_is_apart_and_asked_for_once_a_minute() {
     let view = app.current().await;
     assert!(view.broker.is_none());
     assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+/// Every address that shows something about the user.
+const PRIVATE: [&str; 6] = [
+    "/",
+    "/content",
+    "/holdings",
+    "/content/holdings",
+    "/share?n=1",
+    "/content/share?n=1",
+];
+
+#[tokio::test]
+async fn every_view_opens_and_has_the_same_protection() {
+    let server = start("views").await;
+    for path in PRIVATE {
+        let (status, answer) = server.get(path, &[]).await;
+        assert_eq!(status, 200, "{path}");
+        assert!(answer.contains("TCS.NS"), "{path}: {answer}");
+        let head = answer.split("\r\n\r\n").next().unwrap().to_lowercase();
+        assert!(head.contains("content-security-policy: default-src 'none';"));
+        assert!(head.contains("cache-control: no-store"), "{path}");
+
+        let wrong = format!("/k/{}{path}", KEY.replace('0', "1"));
+        for hidden in [wrong, path.to_string()] {
+            let (status, answer) = server.send("GET", &hidden, &[]).await;
+            assert_eq!(status, 404, "{hidden}");
+            assert!(!answer.contains("TCS"), "{hidden}");
+        }
+        for method in ["POST", "PUT", "DELETE", "OPTIONS", "HEAD"] {
+            let path = format!("/k/{KEY}{path}");
+            assert_eq!(server.send(method, &path, &[]).await.0, 405, "{path}");
+        }
+        let host = server.get(path, &["Host: evil.example"]).await;
+        assert_eq!(host.0, 403, "{path}");
+        for site in ["cross-site", "same-site"] {
+            let site = format!("Sec-Fetch-Site: {site}");
+            assert_eq!(server.get(path, &[&site]).await.0, 403, "{path} {site}");
+        }
+    }
+}
+
+/// Only the forwarding file opens a tab from outside, and it opens the first page.
+#[tokio::test]
+async fn another_website_cannot_open_an_inner_view() {
+    let server = start("inner").await;
+    let tab = [
+        "Sec-Fetch-Site: cross-site",
+        "Sec-Fetch-Mode: navigate",
+        "Sec-Fetch-Dest: document",
+    ];
+    for path in PRIVATE.iter().filter(|path| **path != "/") {
+        assert_eq!(server.get(path, &tab).await.0, 403, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn only_known_questions_are_answered() {
+    let server = start("questions").await;
+    for question in [
+        "",
+        "?",
+        "?n=",
+        "?n=0",
+        "?n=2",
+        "?n=-1",
+        "?n=99999999999999999999999",
+        "?n=1&n=1",
+        "?n=1&",
+        "?n=1&period=2y",
+        "?n=1&period=",
+        "?n=1&rule=x",
+        "?n=1&other=1",
+        "?n=%31",
+        "?n=TCS.NS",
+        "?n=../../etc/passwd",
+        "?n=1%00",
+    ] {
+        for path in ["/share", "/content/share"] {
+            let (status, answer) = server.get(&format!("{path}{question}"), &[]).await;
+            assert_eq!(status, 404, "{path}{question}");
+            assert!(!answer.contains("TCS"), "{path}{question}");
+        }
+    }
+    for question in ["?n=1", "?n=1&period=5y", "?n=1&period=1m&rule=1"] {
+        let (status, _) = server.get(&format!("/share{question}"), &[]).await;
+        assert_eq!(status, 200, "{question}");
+    }
+    for path in [
+        "/holdings?n=1",
+        "/content?x",
+        "/?x=1",
+        "/share/1",
+        "/content/",
+    ] {
+        assert_eq!(server.get(path, &[]).await.0, 404, "{path}");
+    }
+}
+
+/// Browsers keep addresses, and some send them to other computers.
+#[tokio::test]
+async fn no_address_names_a_share() {
+    let server = start("names").await;
+    for path in PRIVATE {
+        let (_, answer) = server.get(path, &[]).await;
+        for address in answer.split("href=\"").skip(1) {
+            let address = address.split('"').next().unwrap();
+            assert!(!address.contains("TCS"), "{path}: {address}");
+        }
+    }
+    let (_, page) = server.get("/share?n=1", &[]).await;
+    assert!(page.contains("<title>StockWise</title>"), "{page}");
+}
+
+#[tokio::test]
+async fn a_share_does_not_wait_for_older_prices_and_asks_for_them_once() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let app = Arc::new(App {
+        past: Arc::new(move |id, now| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(share::tests::past(&id, now))
+            })
+        }),
+        ..app(settings(&folder("past")), Arc::default())
+    });
+    let view = app.current().await;
+    let wanted = Asked {
+        number: 1,
+        ..Asked::default()
+    };
+    for _ in 0..5 {
+        let story = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            app.story(wanted, &view),
+        );
+        let story = story.await.expect("the page waited").unwrap();
+        assert!(story.waiting && story.chart.is_none());
+        let html = share_page::share(&view, &story);
+        assert!(html.contains("Getting older prices") && html.contains("data-waiting"));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let story = app.story(wanted, &view).await.unwrap();
+    assert!(!story.waiting && story.chart.is_some());
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_source_that_fails_is_named_and_asked_again_after_a_minute() {
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
+    let app = Arc::new(App {
+        past: Arc::new(|id, now| {
+            Box::pin(async move {
+                anyhow::ensure!(now > NOW, "no network <here>");
+                Ok(share::tests::past(&id, now))
+            })
+        }),
+        now: || CLOCK.load(Ordering::SeqCst),
+        ..app(settings(&folder("fails")), Arc::default())
+    });
+    let wanted = Asked {
+        number: 1,
+        ..Asked::default()
+    };
+    let view = app.current().await;
+    let see = async || {
+        let _ = app.story(wanted, &view).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        app.story(wanted, &view).await.unwrap()
+    };
+    let story = see().await;
+    assert!(
+        story.missing[0].contains("no network"),
+        "{:?}",
+        story.missing
+    );
+    assert!(share_page::share(&view, &story).contains("no network &lt;here&gt;"));
+    CLOCK.store(NOW + 30, Ordering::SeqCst);
+    assert!(see().await.chart.is_none(), "asked again too soon");
+    CLOCK.store(NOW + 61, Ordering::SeqCst);
+    let story = see().await;
+    assert!(
+        story.chart.is_some() && story.missing.is_empty(),
+        "{:?}",
+        story.missing
+    );
+}
+
+/// The numbers in addresses stay with their shares when the settings change.
+#[tokio::test]
+async fn a_share_keeps_its_number() {
+    let dir = folder("numbers");
+    let path = settings(&dir);
+    let app = app(path.clone(), Arc::default());
+    let numbers = |view: &View| -> Vec<(String, usize)> {
+        view.shares
+            .iter()
+            .map(|s| (s.symbol.clone(), s.number))
+            .collect()
+    };
+    assert_eq!(numbers(&app.current().await), [("TCS.NS".to_string(), 1)]);
+    let own = std::fs::read_to_string(&path).unwrap();
+    let (head, lot) = own.split_once("[[lots]]").unwrap();
+    let first = "[[lots]]\nsymbol = \"AAPL\"\nqty = \"1\"\nunit_cost = \"1\"\n";
+    std::fs::write(&path, format!("{head}{first}[[lots]]{lot}")).unwrap();
+    let after = numbers(&app.current().await);
+    assert_eq!(after, [("AAPL".to_string(), 2), ("TCS.NS".to_string(), 1)]);
+}
+
+/// Otherwise the open page would say that StockWise has stopped.
+#[tokio::test]
+async fn a_share_that_is_gone_is_told_and_keeps_its_number() {
+    let server = start("gone").await;
+    assert_eq!(server.get("/share?n=1", &[]).await.0, 200);
+    let path = folder_of("gone").join("stockwise.toml");
+    std::fs::write(&path, "currency = \"INR\"\n").unwrap();
+    for path in ["/share?n=1", "/content/share?n=1"] {
+        let (status, page) = server.get(path, &[]).await;
+        assert_eq!(status, 200, "{path}");
+        assert!(page.contains("no longer in your holdings"), "{page}");
+    }
+    assert_eq!(server.get("/share?n=2", &[]).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_share_that_the_source_does_not_know_is_told_in_words() {
+    let app = Arc::new(App {
+        past: Arc::new(|_, _| {
+            Box::pin(async {
+                Err(stockwise_venues::VenueError::NotFound("404 {json}".into()).into())
+            })
+        }),
+        ..app(settings(&folder("unknown")), Arc::default())
+    });
+    let view = app.current().await;
+    let wanted = Asked {
+        number: 1,
+        ..Asked::default()
+    };
+    let _ = app.story(wanted, &view).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let story = app.story(wanted, &view).await.unwrap();
+    let html = share_page::share(&view, &story);
+    assert!(html.contains("it does not know this share") && !html.contains("json"));
 }
