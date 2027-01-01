@@ -1813,6 +1813,8 @@ struct Runner<'a> {
     volume_due: BTreeMap<InstrumentId, (i64, u32)>,
     /// A share the strategy trades or looks at was split.
     split: bool,
+    /// UTC day index on which dividends were last checked for each held instrument.
+    dividend_checked_day: BTreeMap<InstrumentId, i64>,
     /// Days of an instrument that the user knows were left out.
     left_out: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Listed holidays already checked and treated as closed (no regular price found).
@@ -1914,6 +1916,7 @@ async fn run(
         split_retry: BTreeMap::new(),
         volume_due: BTreeMap::new(),
         split: false,
+        dividend_checked_day: BTreeMap::new(),
         left_out: BTreeSet::new(),
         holiday_closed: BTreeSet::new(),
         holiday_look_ns: BTreeMap::new(),
@@ -1953,6 +1956,7 @@ async fn run(
         };
         runner.after_sleep().await?;
         runner.look_for_splits(&mut fetched).await?;
+        runner.credit_due_dividends().await?;
         if runner.split {
             // The strategy starts again after this and takes these bars as past ones.
             runner.choose();
@@ -3469,6 +3473,52 @@ impl Runner<'_> {
         }
         if self.split {
             self.note("the strategy starts again on the prices of the new shares".into());
+        }
+        Ok(())
+    }
+
+    /// Check held non-crypto positions for due ex-date dividends and credit them into the paper
+    /// account (at most once per UTC day per instrument, and each `(instrument, ex_ns)` once ever).
+    pub(super) async fn credit_due_dividends(&mut self) -> Result<()> {
+        let now_ns = self.clock.now_ns();
+        let today = now_ns.div_euclid(86_400 * 1_000_000_000);
+        let from_ns = now_ns.saturating_sub(45 * 86_400 * 1_000_000_000);
+        let positions = self.broker.paper.positions()?;
+        for pos in positions {
+            if pos.net_qty().is_zero() || pos.instrument.is_crypto_pair() {
+                continue;
+            }
+            if !self.feed.has_dividends(&pos.instrument) {
+                continue;
+            }
+            if self.dividend_checked_day.get(&pos.instrument) == Some(&today) {
+                continue;
+            }
+            self.dividend_checked_day
+                .insert(pos.instrument.clone(), today);
+            let Ok((_, dividends)) = self
+                .feed
+                .fetch_history_between(&pos.instrument, "1d", from_ns, now_ns)
+                .await
+            else {
+                continue;
+            };
+            for dividend in &dividends {
+                if let Some(paid) =
+                    self.broker
+                        .paper
+                        .credit_dividend(dividend, pos.currency, now_ns)?
+                {
+                    self.note(format!(
+                        "dividend credited: {} {} on {} ({} x {})",
+                        stockwise_engine::benchmark::display_money(paid.cash, paid.currency),
+                        paid.currency.code(),
+                        paid.instrument,
+                        paid.qty.normalize(),
+                        paid.amount.normalize()
+                    ));
+                }
+            }
         }
         Ok(())
     }

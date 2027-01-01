@@ -89,6 +89,18 @@ pub(super) struct View {
     /// What all holdings are worth, when a current rate lets them be added.
     #[serde(skip)]
     pub total: Option<(Currency, Decimal)>,
+    /// Upcoming ex-dividend dates known from cached feeds or overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upcoming_dividends: Vec<UpcomingExDate>,
+}
+
+/// One upcoming ex-dividend entry displayed on the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct UpcomingExDate {
+    pub symbol: String,
+    pub ex_date: NaiveDate,
+    pub amount: Decimal,
+    pub currency: Currency,
 }
 
 /// One share as the pages show it. The numbers are those of `watch --portfolio`.
@@ -334,6 +346,7 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         source_notes: source_notes(rows).into_iter().map(String::from).collect(),
         groups: groups(&shares, cfg),
         total: report.total.map(|sum| (sum.currency, sum.value)),
+        upcoming_dividends: Vec::new(),
         shares,
     }
 }

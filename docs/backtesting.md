@@ -225,7 +225,7 @@ hold_if = ["dividend_yield > 0.03"]
 rank_by = "dividend_yield"
 ```
 
-- **A dividend counts from its ex-date**, so a test never uses one early. Special dividends count like all others.
+- **A dividend counts from its ex-date**, so a test never uses one early. Special dividends count like all others. Paper accounts (`stockwise run` and `run --once`) credit ex-date cash dividends using the same rule.
 - **Unknown is not zero.** When the source does not have the dividends of the whole year, the condition does not hold, and the
   backtest names the share. A share that paid nothing has 0.
 - **An index or a coin pays none.** A [screen](commands.md#screen) says that the rule does not apply to it, and a backtest never buys it.
