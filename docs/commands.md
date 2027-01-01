@@ -312,8 +312,14 @@ stockwise dashboard
 stockwise dashboard --port 9000 --no-open
 ```
 
-Opens a page in your browser: how your holdings (typed `[[lots]]` and [imported](#holdings) ones) did today, which of them did it, and what needs
-attention. It refreshes every 5 seconds while its tab is visible. `--json` prints the same once.
+Opens a page in your browser. It refreshes every 5 seconds while its tab is visible. `--json` prints the first view once.
+
+- **Today:** how your holdings (typed `[[lots]]` and [imported](#holdings) ones) did, which of them did it, and what needs
+  attention.
+- **Holdings:** each share with its part, value, latest day and average cost, as in `watch --portfolio`.
+- **A share:** open it from Today, from Holdings or with `/`. Its closing price over 1 month to 10 years, with your own buys
+  and sales, your average cost, the 200-day average, dividends, splits, and the ENTER and EXIT that one of your rules
+  [gave](#saved-signals). Below it are your trades, the last answer of each rule, and your notes on paper orders.
 
 | Option | Meaning |
 |---|---|
@@ -330,9 +336,17 @@ attention. It refreshes every 5 seconds while its tab is visible. `--json` print
   The 40% above is this number.
 - **Paper limits come from the risk checks themselves.** The page only looks at the paper account: it
   changes nothing in it, fills no order, and never adds paper money to your holdings.
+- **Older prices of a share** are the saved ones at first. When you open a share, StockWise also asks the price source for
+  10 years of its daily prices, dividends and splits, at most once an hour. They stay in memory and are not saved. Without
+  them your trades are in the list and not on the chart, because it is not known whether the share was split since.
+- **`h` hides your amounts,** numbers of shares and costs, so that you can show the screen to others. On the chart the line of
+  your average cost goes away, and your trades show only their day. Percents and prices stay. Your browser remembers this, and light or dark (`t`).
+- **Keys:** `1` and `2` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
+  `→` read a chart, `Esc` goes back, `?` lists them. Without JavaScript all views open and show their charts and tables.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
   start makes a new key, so a bookmark does not work: run the command again. The page cannot place
-  orders or change anything, and it loads nothing from outside.
+  orders or change anything, and it loads nothing from outside. Its addresses have a number for each share and never
+  the name, because browsers keep addresses.
 
 ## report
 

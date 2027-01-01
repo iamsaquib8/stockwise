@@ -49,7 +49,7 @@ fn order(paper: &mut PaperBackplane, symbol: &str, qty: Decimal, limit: Decimal,
 }
 
 /// 100,000 dollars, of which 20 NVDA were bought at 100.
-fn bought(name: &str) -> PathBuf {
+pub(crate) fn bought(name: &str) -> PathBuf {
     let path = folder(name).join("paper.db");
     let mut paper = PaperBackplane::open(&path).unwrap();
     paper

@@ -21,6 +21,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Datelike};
 use clap::{ArgGroup, Args, Subcommand};
 pub(super) use for_ai::answer as answer_ai;
+pub(in crate::cli) use list::Rules;
 use list::Wanted;
 pub(super) use log::log_path;
 use log::{IS_OTHER_PERIOD, NOT_ASKED, keep, leave_out};
