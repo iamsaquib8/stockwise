@@ -20,8 +20,8 @@ full reference.
 
 With `--json`, a failed command prints `{"error": {"code": "...", "message": "..."}}` as the last line on stderr.
 Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`,
-`rate_limited`, `venue`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
-failure.
+`rate_limited`, `venue`, `prices_missing`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
+failure. Only `run --once --wait` also has [`3`](paper.md#when-a-closing-price-is-missing).
 
 ## Symbols from a file
 
@@ -824,7 +824,8 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 [Paper trading](paper.md#run). `--size` is the size of each buy, as for [`backtest`](#backtest).
 `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
-it [once a day](paper.md#once-a-day). `--status` trades nothing and shows whether each paper strategy is
+it [once a day](paper.md#once-a-day), and `--wait 0s` or `--wait 10m` changes how long it waits for a
+[closing price that is missing](paper.md#when-a-closing-price-is-missing). `--status` trades nothing and shows whether each paper strategy is
 [still running](paper.md#is-it-still-running). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` has no
 effect and is [deprecated](stability.md#how-changes-are-announced).

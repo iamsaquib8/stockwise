@@ -546,6 +546,8 @@ struct Session1 {
     risk: Option<ReadLimits>,
     /// It is a start of `run --once`.
     once: bool,
+    /// Its `--wait`.
+    wait: Option<Duration>,
     /// It notes the days it decides on, as `run` does.
     keeps_days: bool,
     /// The settings of the strategy, for `run --once`.
@@ -597,6 +599,7 @@ impl Session1 {
             loading_ns: 0,
             risk: None,
             once: false,
+            wait: None,
             keeps_days: false,
             label: "test",
             poll_secs: None,
@@ -722,7 +725,7 @@ impl Session1 {
                 &history,
                 &mut decided,
             );
-            once.unwrap()
+            once.unwrap().waiting(Wait::of(true, self.wait))
         });
         let settings = Settings {
             symbols,
