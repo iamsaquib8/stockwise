@@ -830,6 +830,15 @@ impl RebalanceStrategy {
 
         let mut out = Vec::new();
         let mut unsold = BTreeSet::new();
+        let mut left_now = Vec::new();
+        if !self.memory.targets.is_empty() && period == self.memory.period {
+            for id in &self.plan.leaving {
+                if self.memory.targets.get(id).is_some_and(|w| !w.is_zero()) {
+                    self.memory.targets.insert(id.clone(), Decimal::ZERO);
+                    left_now.push(id.clone());
+                }
+            }
+        }
         if self.memory.targets.is_empty() || period != self.memory.period {
             self.memory.targets = self.choose(ctx);
             if self.plan.recorded {
@@ -838,6 +847,21 @@ impl RebalanceStrategy {
             self.memory.period = period;
             self.made_up = self.memory.due.take();
             (out, unsold) = self.cancel_outdated();
+        } else if !left_now.is_empty() {
+            // Sell only the symbols that left the list; keep the remaining targets until the next period.
+            if self.plan.recorded {
+                self.choice = Some(BasketChoice {
+                    day,
+                    rows: Vec::new(),
+                    leaving: left_now.clone(),
+                });
+            }
+            for (instrument, _close, held, _target) in self.open_to_orders(ctx, left_now.iter()) {
+                if held > Decimal::ZERO {
+                    out.push(self.order(instrument, Side::Sell, held, Decimal::ZERO));
+                }
+            }
+            return out;
         } else if self.memory.owes_buys {
             return self.buys(ctx, currency, equity, false);
         } else if !self.drifted(ctx, equity) {

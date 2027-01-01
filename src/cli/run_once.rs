@@ -86,7 +86,12 @@ pub(super) enum Claim {
 /// The settings of a strategy as one text: all of them, also those that no short text names, such as
 /// weights. How the symbols are typed makes no difference.
 pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[InstrumentId]) -> String {
-    let mut ids: Vec<_> = ids.iter().map(InstrumentId::canonical).collect();
+    // A screen's list can change mid-period as symbols leave or join; the rest of its settings identify it.
+    let mut ids: Vec<_> = if spec.is_screen() {
+        Vec::new()
+    } else {
+        ids.iter().map(InstrumentId::canonical).collect()
+    };
     ids.sort();
     // The loss limit is no part of what the strategy remembers.
     let spec = stockwise_engine::TomlStrategySpec {
@@ -291,6 +296,8 @@ pub(super) struct Once {
     saved: Saved,
     /// The shares it trades, from [`keys`].
     shares: String,
+    /// Previous key when symbols left a screen's list since the last start.
+    prior: Option<String>,
     /// The settings of the strategy.
     label: String,
     wait: Wait,
@@ -318,14 +325,33 @@ impl Once {
         history: &[Bar],
         decided: &mut BTreeMap<InstrumentId, i64>,
     ) -> Result<Self> {
+        let saved = days.read()?;
+        // A share that left the list, or has no prices today, makes no other basket.
+        let shares = keys(listed);
+        let prior = if saved.strategies.contains_key(&shares) {
+            None
+        } else {
+            let with_leaving = keys(ids);
+            if saved.strategies.contains_key(&with_leaving) {
+                Some(with_leaving)
+            } else if !label.is_empty() {
+                saved
+                    .strategies
+                    .iter()
+                    .find(|(_, kept)| kept.label == label)
+                    .map(|(k, _)| k.clone())
+            } else {
+                None
+            }
+        };
         let mut once = Self {
             days: Arc::clone(days),
             wait: Wait::usual(),
             notes: Vec::new(),
             anew: None,
-            saved: days.read()?,
-            // A share that left the list, or has no prices today, makes no other basket.
-            shares: keys(listed),
+            saved,
+            shares,
+            prior,
             label,
             in_time: BTreeSet::new(),
         };
@@ -334,6 +360,9 @@ impl Once {
                 once.anew = Some("a share that it trades or looks at was split");
             }
             once.saved.strategies.remove(&once.shares);
+            if let Some(prior) = &once.prior {
+                once.saved.strategies.remove(prior);
+            }
             return Ok(once);
         }
         once.leave_other_account(account)?;
@@ -377,12 +406,15 @@ impl Once {
         if known {
             return Ok(());
         }
-        let (all, shares) = (self.shares.clone(), kept.opens.clone());
+        let (all, prior, shares) = (self.shares.clone(), self.prior.clone(), kept.opens.clone());
         self.days.change(|saved| {
             for share in shares.keys() {
                 saved.shares.remove(share);
             }
             saved.strategies.remove(&all);
+            if let Some(prior) = &prior {
+                saved.strategies.remove(prior);
+            }
         })?;
         self.saved = self.days.read()?;
         self.notes.push(
@@ -470,7 +502,11 @@ impl Once {
 
     /// What the last whole start left.
     fn last_start(&self) -> Option<&Kept> {
-        self.saved.strategies.get(&self.shares)
+        self.saved.strategies.get(&self.shares).or_else(|| {
+            self.prior
+                .as_deref()
+                .and_then(|prior| self.saved.strategies.get(prior))
+        })
     }
 }
 
@@ -1044,6 +1080,7 @@ impl Runner<'_> {
             (key(id), day_of(id, *open_ns))
         });
         let missed: Vec<_> = missed.collect();
+        let prior = once.prior.take();
         days.change(|saved| {
             for (share, open_ns) in opens {
                 let share = saved.shares.entry(share).or_default();
@@ -1051,6 +1088,9 @@ impl Runner<'_> {
             }
             for (share, day) in missed {
                 saved.shares.entry(share).or_default().missed.push(day);
+            }
+            if let Some(prior) = &prior {
+                saved.strategies.remove(prior);
             }
             saved.strategies.insert(shares.to_string(), kept);
         })

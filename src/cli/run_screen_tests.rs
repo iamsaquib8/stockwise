@@ -199,17 +199,33 @@ async fn a_share_that_left_the_list_is_sold_once_and_the_week_goes_on() {
     // Shares of another strategy are none of its business.
     assert!(left_the_list(db.open().ledger(), &days, "other", &ids).is_empty());
 
+    let before_leaving = holdings(&db);
+    let kept: String = before_leaving.iter().find(|s| *s != &gone).unwrap().clone();
+    let fills_before_leaving = db.fills().len();
+    let screens_before_leaving = saved(&db).len();
+
     let leaving = spec(true, &left, &[&gone]);
     let (ended, said) = evening(&db, &session(&bars, &leaving), &leaving, 8).await;
     ended.unwrap();
+    assert!(!said.contains("target weights again"), "{said}");
     assert!(
         said.contains(&format!("  out: {gone}: it is no longer in the list")),
         "{said}"
     );
+    assert_eq!(saved(&db).len(), screens_before_leaving, "{said}");
     let (ended, said) = evening(&db, &session(&bars, &leaving), &leaving, 9).await;
     ended.unwrap();
+    assert!(!said.contains("target weights again"), "{said}");
     assert!(!holdings(&db).contains(&gone), "{said}");
+    assert!(holdings(&db).contains(&kept), "{said}");
     assert!(left_the_list(db.open().ledger(), &days, "pick", &ids).is_empty());
+    // Only the removed share was traded mid-week; the other holding stayed untouched.
+    let new_fills: Vec<_> = db.fills().into_iter().skip(fills_before_leaving).collect();
+    assert!(!new_fills.is_empty());
+    assert!(
+        new_fills.iter().all(|f| f.instrument.symbol() == gone),
+        "{new_fills:#?}"
+    );
     let screens = saved(&db).len();
 
     // From now on it is not followed any more, and that is no new basket that would choose again.

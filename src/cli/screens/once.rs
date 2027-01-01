@@ -71,8 +71,15 @@ impl Screened {
         newest: &BTreeMap<InstrumentId, Bar>,
         made_at_ns: i64,
     ) -> Vec<String> {
-        let screen = self.screen(choice, newest, made_at_ns);
         let name = |id: &InstrumentId| crate::cli::report::short(&id.to_string());
+        if choice.rows.is_empty() && !choice.leaving.is_empty() {
+            return choice
+                .leaving
+                .iter()
+                .map(|id| format!("  out: {}: it is no longer in the list", name(id)))
+                .collect();
+        }
+        let screen = self.screen(choice, newest, made_at_ns);
         let held = screen
             .rows
             .iter()

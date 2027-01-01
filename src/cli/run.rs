@@ -185,6 +185,12 @@ pub(super) async fn paper(
         leaving = screen::left_the_list(account.ledger(), &days, spec.name.trim(), &ids);
         ids.extend(leaving.iter().cloned());
         held = screen::held(account.ledger(), &ids);
+        // Symbols with open/pending orders are needed just like held ones (matching `run_once.rs::skippable`).
+        for order in account.open_orders()? {
+            if ids.contains(&order.instrument) && !held.contains(&order.instrument) {
+                held.push(order.instrument);
+            }
+        }
     }
     let mut spec = spec
         .with_max_drawdown(cfg.max_drawdown_pct)
