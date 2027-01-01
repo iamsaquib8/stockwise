@@ -92,7 +92,7 @@ floating point.
 
 ## Costs
 
-The model follows the instrument. Percentages are of the order value.
+The model follows the instrument, also when one test has several. Percentages are of the order value.
 
 | Model | Used for | Charges | Slippage |
 |---|---|---|---|
@@ -378,3 +378,18 @@ as on any other day:
 - **Monte Carlo**: a bootstrap of period returns with a fixed seed, so reruns match.
 
 These describe the past data you tested. They do not predict returns.
+
+### Coins and shares in one test
+
+Coins have a price every day, shares on about 252 days a year. When a test has both:
+
+- **Sharpe, Sortino, PSR, timing, Monte Carlo, `--cpcv` and `--walkforward` count the sessions of the shares**, and a
+  year has 252 of them. What a coin did on a weekend or a holiday is part of the return of the next session. With a
+  return of its own, each weekend would add two days on which nearly nothing moves, and the result would look
+  smoother than it is. After the last session, it is part of the last return. So all returns together still make
+  the whole return.
+- **The largest drawdown, `max_drawdown_pct` and the deepest falls count every day.** The shares have their last close
+  on a day on which only coins trade. A fall on Saturday that is over on Monday is seen.
+- On bars of less than a day the bars of the shares count in the same way.
+- The report says under `Calendar` how many closes were of coins alone. `coins_only` in the JSON has their times.
+- Coins alone are tested as before: one return a day, and 252 days a year.

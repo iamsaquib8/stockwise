@@ -4,9 +4,9 @@ use crate::calendar::bars_per_year;
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
 use crate::error::EngineError;
-use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
 use crate::loss_limit::{StoppedBuying, Watch};
+use crate::periods::{coins_only, value_starts};
 use crate::reason::Reason;
 use crate::session::{end_bars, ends_of_time, step, tell_all};
 use crate::short::{ShortSummary, why_no_short};
@@ -78,10 +78,17 @@ pub struct ReplayResult {
     pub profit_factor: Option<f64>,
     /// Cumulative exact `Decimal` fees paid across all fills.
     pub total_fees: Decimal,
+    /// `total_fees` by the name of the cost model that charged them. Empty when all instruments have the same one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fees_by_model: BTreeMap<String, Decimal>,
     /// Ordered list of executed fills.
     pub fills: Vec<Fill>,
     /// Account value at each time, once every symbol's price of that time is in `(ts_ns, equity)`.
     pub equity_curve: Vec<(i64, Decimal)>,
+    /// The times in `equity_curve` at which only coins had a new price, in a test that also has shares. They count
+    /// for the drawdown, and are no periods of their own in [`Self::period_returns`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coins_only: Vec<i64>,
     /// Orders still waiting for a price when the data ended.
     #[serde(default)]
     pub open_orders: Vec<OpenOrder>,
@@ -168,18 +175,12 @@ fn trade_stats(
     Ok(stats)
 }
 
-/// Whether `event` belongs to the period that ends at `end_ns`: it ends then too, or began before. The
-/// daily bars of two symbols can end at different times, when one was saved on a day that closed early.
-pub(crate) fn same_period(event: &MarketEvent, end_ns: i64) -> bool {
-    event.ts_ns() == end_ns || first_price_ts_ns(event) < end_ns
-}
-
-/// Add the account's value after `event`, in place of an earlier one of the same period. The bars of
-/// one day arrive one symbol after the other, and only after the last one is every price of that day in.
-pub(crate) fn push_value(curve: &mut Vec<(i64, Decimal)>, event: &MarketEvent, value: Decimal) {
+/// Add the account's value after an event at `ts_ns`, in place of the one before unless it is `new`, as
+/// [`value_starts`] says.
+pub(crate) fn push_value(curve: &mut Vec<(i64, Decimal)>, new: bool, ts_ns: i64, value: Decimal) {
     match curve.last_mut() {
-        Some(last) if same_period(event, last.0) => *last = (last.0.max(event.ts_ns()), value),
-        _ => curve.push((event.ts_ns(), value)),
+        Some(last) if !new => *last = (last.0.max(ts_ns), value),
+        _ => curve.push((ts_ns, value)),
     }
 }
 
@@ -295,15 +296,19 @@ pub fn run_replay_on(
     let mut stopped_buying = None;
     let mut in_order: Vec<&MarketEvent> = events.iter().collect();
     in_order.sort_by_key(|event| event.ts_ns());
+    let starts = value_starts(&in_order);
+    let coins_only = coins_only(&in_order, &starts);
+    let mut starts = starts.into_iter();
     let mut ends = ends_of_time(in_order).into_iter();
     while let Some(env) = queue.pop_next(&clock) {
         let last = ends.next() == Some(true);
+        let new = starts.next() != Some(false);
         let BusEvent::Market(event) = env.payload else {
             continue;
         };
         // Every price of the last period is in. An order decided on it has not filled yet.
         if let Some(&(at_ns, value)) = equity_curve.last()
-            && !same_period(&event, at_ns)
+            && new
             && let Some(watching) = &mut watch
             && let Some(stopped) = watching.see(value, at_ns)
         {
@@ -329,7 +334,7 @@ pub fn run_replay_on(
             most_reasons = MOST_REASONS.max(2 * reasons.len());
         }
         let equity = broker.ledger.equity(currency, &broker.last_prices)?;
-        push_value(&mut equity_curve, &event, equity);
+        push_value(&mut equity_curve, new, event.ts_ns(), equity);
     }
 
     keep_reasons(&mut reasons, &broker);
@@ -361,6 +366,17 @@ pub fn run_replay_on(
         currency,
     )?;
 
+    let mut fees_by_model = BTreeMap::new();
+    if !cfg.cost_model.others.is_empty() {
+        for model in cfg.cost_model.each() {
+            fees_by_model.insert(model.name.clone(), Decimal::ZERO);
+        }
+        for fill in &fills {
+            let paid = fees_by_model.entry(cfg.cost_model.of(&fill.instrument).name);
+            *paid.or_default() += fill.fee.amount;
+        }
+    }
+
     let final_equity = equity_curve
         .last()
         .map_or(cfg.initial_cash.amount, |(_, eq)| *eq);
@@ -377,7 +393,7 @@ pub fn run_replay_on(
     };
 
     let max_drawdown_pct = compute_max_drawdown(cfg.initial_cash.amount, &equity_curve);
-    let returns = period_returns(cfg.initial_cash.amount, &equity_curve);
+    let returns = period_returns(cfg.initial_cash.amount, &equity_curve, &coins_only);
     let (sharpe, sortino, psr, dsr) = compute_return_ratios(&returns, bars_per_year(events).sqrt());
 
     let win_rate = (trades > 0).then(|| (winning_trades as f64 / trades as f64).clamp(0.0, 1.0));
@@ -404,8 +420,10 @@ pub fn run_replay_on(
         win_rate,
         profit_factor,
         total_fees,
+        fees_by_model,
         fills,
         equity_curve,
+        coins_only,
         open_orders,
         rejected_orders: reject_reasons.values().sum(),
         reject_reasons,
@@ -437,12 +455,26 @@ fn keep_reasons(reasons: &mut BTreeMap<String, Reason>, broker: &SimBroker) {
     reasons.retain(|id, _| known.contains(id.as_str()));
 }
 
-/// One return per point of the equity curve, starting from `initial_cash`.
-pub(crate) fn period_returns(initial_cash: Decimal, equity_curve: &[(i64, Decimal)]) -> Vec<f64> {
-    let mut prev = initial_cash;
-    equity_curve
+/// One return per point of the equity curve, starting from `initial_cash`. The change up to a time in
+/// `coins_only` counts in the return of the next point, or of the one before when none follows, so that all
+/// returns together are that of the whole curve.
+pub(crate) fn period_returns(
+    initial_cash: Decimal,
+    equity_curve: &[(i64, Decimal)],
+    coins_only: &[i64],
+) -> Vec<f64> {
+    let mut values: Vec<Decimal> = Vec::with_capacity(equity_curve.len());
+    let counted = equity_curve
         .iter()
-        .map(|&(_, equity)| {
+        .filter(|(ts_ns, _)| coins_only.binary_search(ts_ns).is_err());
+    values.extend(counted.map(|(_, equity)| *equity));
+    if let (Some(end), Some((_, last))) = (values.last_mut(), equity_curve.last()) {
+        *end = *last;
+    }
+    let mut prev = initial_cash;
+    values
+        .into_iter()
+        .map(|equity| {
             let r = (prev > Decimal::ZERO)
                 .then(|| equity.checked_sub(prev)?.checked_div(prev)?.to_f64())
                 .flatten()
@@ -460,10 +492,15 @@ impl ReplayResult {
         all_payments(&self.dividend_payments, self.short.as_ref())
     }
 
-    /// Portfolio return at each timestamp (not each event), starting from the initial cash.
+    /// Portfolio return at each timestamp (not each event), starting from the initial cash. The times in
+    /// `coins_only` have none of their own.
     #[must_use]
     pub fn period_returns(&self) -> Vec<f64> {
-        period_returns(self.initial_cash.amount, &self.equity_curve)
+        period_returns(
+            self.initial_cash.amount,
+            &self.equity_curve,
+            &self.coins_only,
+        )
     }
 }
 
@@ -1008,7 +1045,7 @@ mod tests {
         // Start 100,000, drop immediately to 90,000 on bar 0 -> max_drawdown_pct = 10.0%, 2 returns.
         let curve = [(1_000, dec!(90000)), (2_000, dec!(90000))];
         let dd = compute_max_drawdown(dec!(100000), &curve);
-        let rets = period_returns(dec!(100000), &curve);
+        let rets = period_returns(dec!(100000), &curve, &[]);
         assert!((dd - 10.0).abs() < 1e-9);
         assert_eq!(rets.len(), 2);
         assert!((rets[0] - (-0.1)).abs() < 1e-9);

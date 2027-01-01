@@ -8,10 +8,11 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::figures::{Own, Sources};
 use crate::cli::history::{DAY_NS, now_ns};
-use crate::cli::signals::prices::{Loaded, Prices, day_text, load_references, load_with_days};
+use crate::cli::report::short;
+use crate::cli::signals::prices::{Loaded, day_text, load};
 use crate::cli::symbol_file::{CHOSEN_ON, SymbolFile};
 use crate::cli::{OutputFormat, account, exchange_time, figures, holdings, paper, symbols};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, Subcommand};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
@@ -378,21 +379,40 @@ async fn screen(
     let ids: Vec<InstrumentId> = lists.iter().flat_map(|list| list.ids.clone()).collect();
     let ids = InstrumentId::one_per_listing(ids);
     let from_ns = (began_ns.div_euclid(DAY_NS) - LOOK_BACK_DAYS) * DAY_NS;
-    let bars = spec.warmup_bars().max(LEAST_BARS);
-    let (Prices { shares, .. }, mut days) =
-        load_with_days(feed, vault, &ids, bars, from_ns, began_ns).await;
-    let mut spec = spec.clone();
-    let mut warnings = Vec::new();
-    if shares.iter().any(|(_, share)| share.is_ok()) {
-        let looked_at = load_references(feed, vault, &spec, &shares, from_ns, began_ns, &mut days)
-            .await
-            .map_err(|why| anyhow!(why))?;
-        spec = spec.with_references(looked_at.bars);
-        warnings = looked_at.warnings;
+    // What the rule only looks at is loaded with the list, so that it has to be as new as the others.
+    let looked_at = spec.reference_symbols()?;
+    let all = ids.iter().chain(&looked_at).cloned().collect();
+    let all = InstrumentId::one_per_listing(all);
+    let bars = spec
+        .warmup_bars()
+        .max(spec.reference_warmup_bars())
+        .max(LEAST_BARS);
+    let mut shares = load(feed, vault, &all, bars, from_ns, began_ns)
+        .await
+        .shares;
+    let mut references = Vec::new();
+    for id in &looked_at {
+        match shares.iter().find(|(share, _)| share == id) {
+            Some((_, Ok(share))) => references.extend(share.bars.iter().cloned()),
+            Some((_, Err(why))) => {
+                bail!(
+                    "the rules look at {}, and it has no current price: {why}",
+                    short(&id.to_string())
+                )
+            }
+            None => bail!(
+                "the rules look at {}, which was not loaded",
+                short(&id.to_string())
+            ),
+        }
     }
+    shares.retain(|(id, _)| ids.contains(id));
+    let spec = spec.clone().with_references(references);
+    let mut warnings = Vec::new();
     let loaded = shares.iter().filter_map(|(_, share)| share.as_ref().ok());
     let loaded = loaded.map(|share| (&share.id, &share.bars[..], vault));
-    (spec, _) = figures::load(spec, KIND, loaded, &about.sources(feed, began_ns)).await?;
+    let sources = about.sources(feed, began_ns);
+    let (spec, _) = figures::load(spec, KIND, loaded, &sources).await?;
     let shares: BTreeMap<InstrumentId, Result<Loaded, String>> = shares.into_iter().collect();
     let made_at_ns = clock();
     let log = about.log.map(ScreenLog::open).transpose();

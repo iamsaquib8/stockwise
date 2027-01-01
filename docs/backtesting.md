@@ -345,13 +345,41 @@ min_trade = "0.5%"                # default
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
 A buy that is refused is tried again the next day.
-All symbols share one currency. Only whole shares are bought, never short. Stops, `exit_after_bars` and
+All symbols share one currency, and can be [coins and shares together](#coins-and-shares-together). Only whole shares are bought, and coins in fractions, never short. Stops, `exit_after_bars` and
 `--size` cannot be used. A target above `max_position_weight_pct` (25% by default) is refused, so an
 equal-weight basket needs at least four symbols. Put a long list in a text file and use
 [`--file`](commands.md#symbols-from-a-file).
 
 [`stockwise screen check`](commands.md#screen) shows what a basket file with `hold_if`, `min_turnover` or `rank_by` would
 choose from a list today, and why.
+
+### Coins and shares together
+
+```bash
+stockwise backtest examples/strategies/funds_and_coin.toml --symbols VTI,VXUS,BND,COINBASE:BTC-USD
+```
+
+Symbols of one currency can be in one test, also when they pay different [charges](methodology.md#costs). Each
+order pays those of its own symbol, and `Fees` in the report shows what each cost model charged. Other currencies
+are refused, and a dollar is not a USDT.
+
+Coins trade on weekends and holidays, shares do not. So these rules count, in a backtest and in `run`:
+
+- **A basket decides only on a day on which all of its symbols trade**, once the last of them has its close. For a
+  coin that is midnight UTC. A month that begins on a Saturday is rebalanced with the prices of Monday. A weekend
+  causes no new order, neither for a share nor for a coin, whatever the coin does. `drift` looks again on Monday too.
+- **Each order fills at the next open of its own symbol.** Decided on Friday, a coin fills at midnight UTC and a
+  share on Monday. Buys are still sized after the sells, on the next day on which all trade.
+- **On a Saturday a share is worth its last close**, which is Friday's.
+- **Buy and hold puts the same amount in each symbol**, as for every test, whatever the weights of the basket are. With
+  four symbols a quarter is in the coin, so it can rise and fall much more than a basket with 5%.
+- **Other strategies look at each symbol alone**, so a rule can buy a coin on a Sunday. `size = "25%"` then counts the
+  shares at their last close.
+
+What this does to the results is in the [methodology](methodology.md#coins-and-shares-in-one-test): a weekend counts
+for the largest drawdown, and not as two quiet days that would make the Sharpe ratio look better.
+
+Two things are refused for coins and shares together: a basket on weekly bars, and `max_positions`.
 
 ## How a backtest runs
 
@@ -379,7 +407,7 @@ choose from a list today, and why.
 - The [cost model](methodology.md#costs) follows the instrument, or [your
   broker](methodology.md#your-brokers-charges) if your settings name one.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
-- Symbols in one run share one currency and cost model.
+- Symbols in one run share one currency. Each pays [its own charges](#coins-and-shares-together).
 
 ### A limit on losses
 
@@ -615,6 +643,17 @@ differences between `run` and a backtest did to your own strategy, use
   first minute each share traded, and money from a sale a minute earlier counts. While only the desk is
   open, orders fill as prices arrive. And when the closing prices of two shares come minutes apart, `run`
   keeps the cash back that an earlier buy could need at most, so a later one can get less.
+- **A basket of coins and shares cannot use weekly bars**, in a backtest or in `run`. The week of a coin ends on Sunday
+  and that of a share on Friday, so there is no day on which all of them have a close. A backtest refuses it. `run`
+  does not, and never trades.
+- **`max_positions` with coins and shares together works in `run` only.** In summer New York closes four hours before
+  the day of a coin is over, and `run` then chooses between the shares without it. A backtest would know both.
+- **When `run` of a basket of coins and shares starts between their closes**, such as on a Friday evening in New York, it
+  can decide on that day. The backtest of [`compare`](paper.md#compare-run-with-its-backtest) has no price of the shares
+  yet and refuses their first orders, and later quantities differ too. Start it after midnight UTC to compare both.
+- **With coins and shares together there is no index to compare with**, only buy and hold of the same symbols. And
+  `run` looks at [`max_drawdown_pct`](#a-limit-on-losses) an hour after the shares have closed and once more when the
+  coins have, a backtest only then.
 - **With markets that open at different hours in one backtest**, a fill can be checked against an older
   price of another symbol, never against a later one.
 - **With several symbols, a decision can already see that a limit order filled later that day**, at a

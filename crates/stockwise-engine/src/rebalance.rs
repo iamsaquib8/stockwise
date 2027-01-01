@@ -13,6 +13,7 @@
 use crate::calendar;
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
+use crate::periods::has_coins_and_shares;
 use crate::reason::{Reason, ReasonKind, Reasons};
 use crate::rules::{self, RuleText, Screen};
 use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
@@ -537,6 +538,12 @@ impl RebalanceStrategy {
         self.awaited.clone_from(&self.live);
     }
 
+    /// Whether the basket has shares, and this day has none of them.
+    fn only_coins_trade(&self) -> bool {
+        has_coins_and_shares(self.plan.weights.keys())
+            && self.live.iter().all(InstrumentId::is_crypto_pair)
+    }
+
     /// Weight of every symbol until the next rebalance.
     fn choose(&self, ctx: &StrategyContext<'_>) -> BTreeMap<InstrumentId, Decimal> {
         let mut targets = self.plan.weights.clone();
@@ -827,6 +834,10 @@ impl Strategy for RebalanceStrategy {
             self.closes.insert(instrument.clone(), close);
         }
         if self.awaited.remove(instrument) && self.awaited.is_empty() {
+            // Prices that begin on a weekend would let a coin make the first rebalance without the shares.
+            if self.memory.targets.is_empty() && self.only_coins_trade() {
+                return Vec::new();
+            }
             return self.finish_day(day, ctx);
         }
         Vec::new()

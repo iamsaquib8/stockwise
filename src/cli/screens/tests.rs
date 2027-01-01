@@ -438,6 +438,35 @@ async fn dividends_are_loaded_for_a_rule_that_names_them() {
 }
 
 #[tokio::test]
+async fn a_symbol_that_the_rule_only_looks_at_has_to_be_as_new_as_the_list() {
+    let folder = Folder::new("looked-at");
+    let now = "2026-03-06T22:00:00Z";
+    let rule = spec("hold_if = ['return(20) > return(20) of ^DJI']");
+    let lists = [list(&US)];
+    let with = |last: &str| [us("2026-03-06"), series("^DJI", last, dec!(0.3), 1000)].concat();
+    let found = screened(&folder, with("2026-03-06"), now, &rule, &lists, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        found[0].screen.rows.len(),
+        4,
+        "the index is not in the list"
+    );
+    let chosen: Vec<&str> = (results(&found[0]).into_iter())
+        .filter(|(_, status, _)| *status == Status::Chosen)
+        .map(|(symbol, ..)| symbol)
+        .collect();
+    assert_eq!(chosen, ["FAST", "MID"]);
+    let other = Folder::new("looked-at-old");
+    let old = screened(&other, with("2026-03-05"), now, &rule, &lists, None).await;
+    let said = old.err().unwrap().to_string();
+    assert!(
+        said.contains("the rules look at ^DJI") && said.contains("no price for 6 Mar 2026"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
 async fn holdings_are_shown_and_never_saved() {
     let folder = Folder::new("holdings");
     let lists = [List {
