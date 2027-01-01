@@ -852,7 +852,7 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 | Option | Meaning |
 |---|---|
 | `--file <LIST>`, `--group <NAME>`, `--symbols` | What to choose from: [a text file](#symbols-from-a-file), a group of your settings, or symbols. The first two can be given several times. Each list is ranked and saved on its own. At most 500 symbols together |
-| `--holdings` | Instead of a list: which of your imported holdings meet the conditions. `top` and `rank_by` are not used, so the file needs `hold_if` or `min_turnover` |
+| `--holdings` | Instead of a list: which of your imported holdings meet the conditions. `top` and `rank_by` are not used, unless the file has no condition: then your holdings are ranked by it |
 | `--amount <MONEY>` | The value of a position for "days to sell". Default: the starting cash of the paper account, divided by `top`. Without `top`, and with `--holdings`, it is divided by the number of chosen symbols |
 | `--all` | Every symbol with its reason. Without it a list of more than 25 shows the chosen ones and those that are gone. `--json` and `--csv` always have all |
 | `--out <LIST>` | Write the chosen symbols to a file for `--file`. Only for one list in one currency. It replaces only a file that it wrote itself |
@@ -863,8 +863,8 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 - **Several currencies.** A list with rupees and dollars gives two tables, each with its own places. A condition that compares money with a
   plain number, such as `close > 100`, is refused for it, because it would mean something else in each. `min_turnover` has an amount
   for each currency.
-- **`keep`** needs to know what was chosen before. That is the last saved screen of the same rule and list from an earlier day. So a screen each
-  day can differ from a basket that decides once a month.
+- **`keep`** needs to know what was chosen before. That is the last saved screen of the same rule and list, with the same symbols, from an earlier
+  day. So a screen each day can differ from a basket that decides once a month. After you add or remove a symbol it begins anew.
 - **Days to sell** is the value of the position divided by 10% of the average turnover of 20 days, the part of the volume that
   [a backtest allows](methodology.md#large-orders). A share that takes many days is hard to leave when it falls.
 - **No answer** when prices are old, missing, or too few for an average. It is never counted as passed or as failed. Old is a price from before the last
@@ -921,7 +921,7 @@ add keys and values.
 |---|---|
 | `symbol`, `kind` | The symbol with its venue, and `listed` (a share or a fund), `index` or `coin` |
 | `status` | `chosen`, `stays` (chosen before and not below `keep`), `no_room` (passed, others are better), `out` or `no_answer` |
-| `change` | `new` or `gone` against the last saved screen from an earlier day, or `null` |
+| `change` | `new` or `gone` against the last saved screen of the same symbols from an earlier day, or `null` |
 | `place`, `rank` | Its place among those that passed, and the value of `rank_by`. `null` without one |
 | `why` | The reason in words. The text can change between versions |
 | `day`, `close`, `source` | The last finished day, its close as text, and where the price is from |
