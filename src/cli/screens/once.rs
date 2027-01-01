@@ -8,15 +8,15 @@ use crate::cli::signals::prices::day_text;
 use anyhow::Result;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use stockwise_engine::screen::{days_to_sell, usual_turnover};
 use stockwise_engine::screen_log::{Change, SCREEN_FORMAT};
 use stockwise_engine::{
-    BasketChoice, KeptAs, ListKind, PortfolioLedger, SavedRow, SavedScreen, ScreenLog,
+    BasketChoice, KeptAs, ListKind, OpenOrder, PortfolioLedger, SavedRow, SavedScreen, ScreenLog,
     TomlStrategySpec,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, StartingCash};
+use stockwise_types::{Bar, Currency, InstrumentId, Side, StartingCash};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::route_venue;
 
@@ -100,9 +100,7 @@ impl Screened {
                 row.why
             ));
         }
-        for id in &choice.leaving {
-            lines.push(format!("  out: {}: it is no longer in the list", name(id)));
-        }
+        lines.extend(choice.leaving.iter().map(left));
         let saved = ScreenLog::open(&self.log).and_then(|log| log.add(&screen));
         match saved {
             Ok(KeptAs::New | KeptAs::Same) => {}
@@ -112,6 +110,15 @@ impl Screened {
             Err(e) => lines.push(format!("warning: this choice was not saved as a screen: {e}")),
         }
         lines
+    }
+
+    /// Say which of the orders `placed` sell what left the list, on a day without a choice.
+    pub(in crate::cli) fn sold(&self, placed: &[OpenOrder]) -> Vec<String> {
+        let sold = placed.iter().filter(|order| order.side == Side::Sell);
+        let sold = sold.map(|order| &order.instrument);
+        sold.filter(|id| self.spec.leaving.contains(id))
+            .map(left)
+            .collect()
     }
 
     fn screen(
@@ -199,10 +206,16 @@ impl Screened {
     }
 }
 
-/// The shares that `strategy` bought and still holds in the account of `ledger`, and that are not in `listed`. `days` is
-/// the folder with the notes of `run --once`.
+fn left(id: &InstrumentId) -> String {
+    let name = crate::cli::report::short(&id.to_string());
+    format!("  out: {name}: it is no longer in the list")
+}
+
+/// The shares that `strategy` bought and still holds in the account of `ledger`, and those that one of its `orders` still
+/// buys, as far as they are not in `listed`. `days` is the folder with the notes of `run --once`.
 pub(in crate::cli) fn left_the_list(
     ledger: &PortfolioLedger,
+    orders: &[OpenOrder],
     days: &Path,
     strategy: &str,
     listed: &[InstrumentId],
@@ -214,11 +227,17 @@ pub(in crate::cli) fn left_the_list(
                 fill.side.sign() * fill.fill_qty.as_decimal();
         }
     }
+    let bought = orders.iter().filter(|order| {
+        order.side == Side::Buy && is_order_of(days, strategy, &order.client_order_id)
+    });
+    let bought = bought.map(|order| &order.instrument);
+    let bought = bought.filter(|id| !listed.contains(id));
     let held = own.into_iter().filter(|(id, qty)| {
         let position = ledger.position(id).map_or(Decimal::ZERO, |p| p.net_qty());
         *qty > Decimal::ZERO && position > Decimal::ZERO && !listed.contains(id)
     });
-    held.map(|(id, _)| id.clone()).collect()
+    let all: BTreeSet<&InstrumentId> = held.map(|(id, _)| id).chain(bought).collect();
+    all.into_iter().cloned().collect()
 }
 
 /// What the account of `ledger` holds of `ids`.

@@ -809,7 +809,7 @@ impl RebalanceStrategy {
             }
         };
 
-        let mut out = Vec::new();
+        let mut out;
         let mut unsold = BTreeSet::new();
         if self.memory.targets.is_empty() || period != self.memory.period {
             self.memory.targets = self.choose(ctx);
@@ -819,10 +819,16 @@ impl RebalanceStrategy {
             self.memory.period = period;
             self.made_up = self.memory.due.take();
             (out, unsold) = self.cancel_outdated();
-        } else if self.memory.owes_buys {
-            return self.buys(ctx, currency, equity, false);
-        } else if !self.drifted(ctx, equity) {
-            return self.buys(ctx, currency, equity, !self.memory.late_cash);
+        } else {
+            out = self.sell_leaving(ctx);
+            if self.memory.owes_buys {
+                out.extend(self.buys(ctx, currency, equity, false));
+                return out;
+            }
+            if !self.drifted(ctx, equity) {
+                out.extend(self.buys(ctx, currency, equity, !self.memory.late_cash));
+                return out;
+            }
         }
 
         let sells = self.sells(ctx, equity, &unsold);
@@ -833,6 +839,18 @@ impl RebalanceStrategy {
         self.memory.owes_buys = true;
         out.extend(sells);
         out
+    }
+
+    /// Sell what is no longer in the user's list, without a new choice between the others. The cash stays until then.
+    fn sell_leaving(&mut self, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
+        let leaving = self.live.intersection(&self.plan.leaving);
+        let held = self.open_to_orders(ctx, leaving).into_iter();
+        let held: Vec<_> = held
+            .filter(|(_, _, held, _)| *held > Decimal::ZERO)
+            .collect();
+        held.into_iter()
+            .map(|(id, _, held, _)| self.order(id, Side::Sell, held, Decimal::ZERO))
+            .collect()
     }
 
     /// Cancel the sells and what is left of partly filled buys, whose quantities are from before this
@@ -931,7 +949,10 @@ impl RebalanceStrategy {
     ) -> Vec<OrderIntent> {
         (self.memory.owes_buys, self.memory.late_cash) = (false, false);
         for (instrument, order) in &mut self.memory.pending {
-            order.late = order.cost.is_zero() && self.live.contains(instrument);
+            order.late = order.cost.is_zero()
+                && self.live.contains(instrument)
+                // What this one brings waits for the next choice.
+                && !self.plan.leaving.contains(instrument);
         }
         let mut wanted = Vec::new();
         for (instrument, close, held, target) in self.tradable(ctx) {
@@ -1151,6 +1172,17 @@ impl Strategy for RebalanceStrategy {
 
     fn restore(&mut self, saved: &Value) -> Result<(), EngineError> {
         self.memory = saved_state(saved)?;
+        if self.plan.recorded && !self.memory.targets.is_empty() {
+            // The list can have changed since. What left it is sold, and what is new has no target until the next choice.
+            let (memory, plan) = (&mut self.memory, &self.plan);
+            memory.targets.retain(|id, _| plan.weights.contains_key(id));
+            memory.pending.retain(|id, _| plan.weights.contains_key(id));
+            memory.refused.retain(|id| plan.weights.contains_key(id));
+            let leaving = plan.leaving.iter();
+            memory
+                .targets
+                .extend(leaving.map(|id| (id.clone(), Decimal::ZERO)));
+        }
         Ok(())
     }
 

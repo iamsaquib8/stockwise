@@ -723,11 +723,14 @@ impl Session1 {
         let days = days.map(Arc::new);
         let mut decided = self.decided.clone();
         let once = days.as_ref().filter(|_| self.once).map(|days| {
-            let listed = self.screen.as_ref().map_or(&symbols, |(_, listed)| listed);
+            let known_by = match &self.screen {
+                Some((spec, listed)) => super::once::known_by(spec, listed),
+                None => (super::run_days::keys(&symbols), self.label.into()),
+            };
             let once = Once::begin(
                 days,
-                (&symbols, listed),
-                (strategy.name(), self.basket, self.label.into()),
+                &symbols,
+                (strategy.name(), self.basket, known_by),
                 &account,
                 &history,
                 &mut decided,

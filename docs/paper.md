@@ -596,10 +596,13 @@ stockwise run my-growth.toml --file my-list.txt --account growth --once
   ``out: CCC.NS: `close > sma(200)` does not hold (close 88.1, sma(200) 91.4)``. The choice is saved as a [screen](commands.md#saved-screens) with every
   symbol of the list, so [`screen score`](commands.md#did-a-high-rank-do-better) counts it, and `screen list` shows it.
 - **A late price stops nothing.** A symbol whose closing price is missing after the [wait](#when-a-closing-price-is-missing) has no answer that day, and the basket chooses
-  between the others. A symbol without enough prices takes no part either. But when the missing one is held or ordered, nothing is decided, because nobody knows
+  between the others. Its day is over then, and the next start goes on with the newest one. A symbol without enough prices takes no part either. But when the missing one is held or ordered, nothing is decided, because nobody knows
   what the account is worth.
-- **What left your list is sold.** Change the list file whenever you want. What the strategy bought and the list no longer has is sold at the next start, and the other
-  shares stay until the next period. Without `screen = true` such a share stays in the account.
+- **What left your list is sold.** Change the list file whenever you want. What the strategy bought and the list no longer has is sold at the next start. The other
+  shares stay as they are until the next period, and so does the money of the sale. A new symbol takes part in the next choice, and the output names it. Without
+  `screen = true` a share that left stays in the account.
+- **Other settings begin anew.** After a change of the strategy file itself the basket chooses at the next start, and the output says so.
+- **One list for each name.** Give the file for a second list another `name`. Otherwise each list sells what the other one bought.
 - **The same limits.** `[risk]` counts as for every other strategy, and so do `max_drawdown_pct`, a pause and the kill switch. An order that a limit refuses is not
   sent, although the saved screen has the symbol as chosen.
 - **Give it an account of its own** with [`--account`](#an-account-for-each-strategy). Otherwise it takes the shares that another strategy or you hold of the same

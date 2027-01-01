@@ -182,7 +182,8 @@ pub(super) async fn paper(
     if spec.is_screen() {
         let account = paper::open_account(cfg)?;
         let days = run_days::dir_beside(&paper::db_path());
-        leaving = screen::left_the_list(account.ledger(), &days, spec.name.trim(), &ids);
+        let orders = account.open_orders()?;
+        leaving = screen::left_the_list(account.ledger(), &orders, &days, spec.name.trim(), &ids);
         ids.extend(leaving.iter().cloned());
         held = screen::held(account.ledger(), &ids);
     }
@@ -230,7 +231,7 @@ pub(super) async fn paper(
             "with max_positions all symbols must trade in the same currency; start one `run` for each currency"
         );
     }
-    let label = once::label(&spec, &listed);
+    let known_by = once::known_by(&spec, &listed);
     let run_days = run_days::dir_beside(&paper::db_path());
     let _shares = once::hold_shares(&run_days, strategy.name(), &ids, frame);
     let once::Claim::Days(days) = once::claim(once, strategy.name(), &ids, frame).await? else {
@@ -397,15 +398,8 @@ pub(super) async fn paper(
     loop {
         let start = days.as_ref().filter(|_| once);
         let start = start.map(|days| {
-            let named = (strategy.name(), basket, label.clone());
-            once::Once::begin(
-                days,
-                (&ids, &listed),
-                named,
-                &account,
-                &history,
-                &mut decided,
-            )
+            let named = (strategy.name(), basket, known_by.clone());
+            once::Once::begin(days, &ids, named, &account, &history, &mut decided)
         });
         let settings = Settings {
             once: start.transpose()?.map(|start| start.waiting(wait)),

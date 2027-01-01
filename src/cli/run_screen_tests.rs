@@ -14,8 +14,12 @@ fn rule(screen: bool) -> String {
 }
 
 fn spec(screen: bool, listed: &[&str], leaving: &[&str]) -> TomlStrategySpec {
+    spec_of(&rule(screen), listed, leaving)
+}
+
+fn spec_of(text: &str, listed: &[&str], leaving: &[&str]) -> TomlStrategySpec {
     let ids = |names: &[&str]| -> Vec<InstrumentId> { names.iter().map(|s| inst(s)).collect() };
-    let spec: TomlStrategySpec = toml::from_str(&rule(screen)).unwrap();
+    let spec: TomlStrategySpec = toml::from_str(text).unwrap();
     spec.with_symbols(&ids(&[listed, leaving].concat()))
         .with_leaving(&ids(leaving))
 }
@@ -194,10 +198,10 @@ async fn a_share_that_left_the_list_is_sold_once_and_the_week_goes_on() {
         .collect();
     let ids: Vec<InstrumentId> = left.iter().map(|s| inst(s)).collect();
     let days = db.0.join("run-days");
-    let found = left_the_list(db.open().ledger(), &days, "pick", &ids);
+    let found = left_the_list(db.open().ledger(), &[], &days, "pick", &ids);
     assert_eq!(found, [inst(&gone)]);
     // Shares of another strategy are none of its business.
-    assert!(left_the_list(db.open().ledger(), &days, "other", &ids).is_empty());
+    assert!(left_the_list(db.open().ledger(), &[], &days, "other", &ids).is_empty());
 
     let leaving = spec(true, &left, &[&gone]);
     let (ended, said) = evening(&db, &session(&bars, &leaving), &leaving, 8).await;
@@ -209,7 +213,7 @@ async fn a_share_that_left_the_list_is_sold_once_and_the_week_goes_on() {
     let (ended, said) = evening(&db, &session(&bars, &leaving), &leaving, 9).await;
     ended.unwrap();
     assert!(!holdings(&db).contains(&gone), "{said}");
-    assert!(left_the_list(db.open().ledger(), &days, "pick", &ids).is_empty());
+    assert!(left_the_list(db.open().ledger(), &[], &days, "pick", &ids).is_empty());
     let screens = saved(&db).len();
 
     // From now on it is not followed any more, and that is no new basket that would choose again.
@@ -240,4 +244,230 @@ fn a_run_that_stays_on_is_refused() {
     let figures: TomlStrategySpec = toml::from_str(&figures).unwrap();
     let said = ensure_once(&figures, false).unwrap_err().to_string();
     assert!(said.contains("the rules look at dividend_yield"), "{said}");
+}
+
+/// Who trades on a day after the start of the evening before, as `symbol side`.
+fn waiting(db: &Db) -> Vec<String> {
+    let orders = db.open().open_orders().unwrap();
+    let text = |o: stockwise_engine::OpenOrder| format!("{} {:?}", o.instrument.symbol(), o.side);
+    let mut all: Vec<String> = orders.into_iter().map(text).collect();
+    all.sort();
+    all
+}
+
+/// Starts on the evenings `days` with the list `listed`, and with what left it as `run` finds it. Returns what was said.
+async fn evenings(
+    db: &Db,
+    bars: &[Bar],
+    (listed, body): (&[&str], &str),
+    days: std::ops::Range<usize>,
+) -> String {
+    let mut all = String::new();
+    for n in days {
+        let ids: Vec<InstrumentId> = listed.iter().map(|s| inst(s)).collect();
+        let account = db.open();
+        let left = left_the_list(
+            account.ledger(),
+            &account.open_orders().unwrap(),
+            &db.0.join("run-days"),
+            "pick",
+            &ids,
+        );
+        drop(account);
+        let left: Vec<&str> = left.iter().map(InstrumentId::symbol).collect();
+        let left: Vec<&str> = LIST
+            .into_iter()
+            .filter(|s| left.contains(&inst(s).symbol()))
+            .collect();
+        let spec = spec_of(body, listed, &left);
+        let known: Vec<Bar> = (bars.iter())
+            .filter(|b| spec.symbols.contains(&b.instrument))
+            .cloned()
+            .collect();
+        let (ended, said) = evening(db, &session(&known, &spec), &spec, n).await;
+        ended.unwrap_or_else(|e| panic!("day {n}: {e:#}\n{said}"));
+        all.push_str(&said);
+        all.push('\n');
+    }
+    all
+}
+
+/// The two that the first choice bought and the two that it did not, after the evenings of Tuesday and Wednesday.
+async fn two_bought(tag: &str, bars: &[Bar]) -> (Db, Vec<&'static str>, Vec<&'static str>) {
+    let db = Db::new(tag);
+    evenings(&db, bars, (&LIST, &rule(true)), 6..8).await;
+    let own = holdings(&db);
+    assert_eq!((own.len(), saved(&db).len()), (2, 1));
+    assert_eq!(waiting(&db), [""; 0]);
+    let (bought, other) = LIST
+        .into_iter()
+        .partition(|s| own.contains(inst(s).symbol()));
+    (db, bought, other)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_list_trades_nothing_but_what_left_it_until_the_next_choice() {
+    let bars = prices(30);
+    let text = rule(true);
+    let name = |s: &str| inst(s).symbol().to_string();
+
+    // One that is held leaves.
+    let (db, bought, other) = two_bought("screen-leaves", &bars).await;
+    let left = [other[0], other[1], bought[1]];
+    let said = evenings(&db, &bars, (&left, &text), 8..9).await;
+    assert!(
+        said.contains(&format!(
+            "out: {}: it is no longer in the list",
+            name(bought[0])
+        )),
+        "{said}"
+    );
+    assert_eq!(waiting(&db), [format!("{} Sell", name(bought[0]))]);
+    let said = evenings(&db, &bars, (&left, &text), 9..10).await;
+    assert_eq!(waiting(&db), [""; 0], "{said}");
+    assert_eq!(holdings(&db), BTreeSet::from([name(bought[1])]));
+    assert_eq!((db.fills().len(), saved(&db).len()), (3, 1));
+    // On Monday it chooses again, among the three.
+    let said = evenings(&db, &bars, (&left, &text), 10..11).await;
+    assert!(said.contains("pick chose 2 of 3 symbols"), "{said}");
+    assert_eq!(saved(&db).len(), 2);
+
+    // One is added.
+    let db = Db::new("screen-added");
+    evenings(&db, &bars, (&LIST[..3], &text), 6..8).await;
+    let fills = db.fills().len();
+    let said = evenings(&db, &bars, (&LIST, &text), 8..9).await;
+    assert!(
+        said.contains("new in the list: NVDA. It takes part in the next choice"),
+        "{said}"
+    );
+    let said = evenings(&db, &bars, (&LIST, &text), 9..10).await;
+    assert!(!said.contains("new in the list"), "{said}");
+    assert_eq!((db.fills().len(), saved(&db).len()), (fills, 1));
+    assert_eq!(waiting(&db), [""; 0]);
+    let said = evenings(&db, &bars, (&LIST, &text), 10..11).await;
+    assert!(said.contains("pick chose 2 of 4 symbols"), "{said}");
+
+    // Both at once.
+    let db = Db::new("screen-both");
+    evenings(&db, &bars, (&LIST[..3], &text), 6..8).await;
+    let own = holdings(&db);
+    let gone = LIST.iter().find(|s| own.contains(&name(s))).unwrap();
+    let list: Vec<&str> = LIST.into_iter().filter(|s| s != gone).collect();
+    let said = evenings(&db, &bars, (&list, &text), 8..10).await;
+    assert_eq!(db.fills().len(), 3, "{said}");
+    assert_eq!((holdings(&db).len(), saved(&db).len()), (1, 1), "{said}");
+    assert!(!said.contains("target weights again"), "{said}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_settings_start_anew_and_say_so_also_with_another_list() {
+    let bars = prices(30);
+    let (db, bought, other) = two_bought("screen-settings", &bars).await;
+    let list = [bought[0], other[0], other[1]];
+    let changed = rule(true).replace("return(3)", "return(4)");
+    let said = evenings(&db, &bars, (&list, &changed), 8..9).await;
+    assert!(
+        said.contains(
+            "the basket is brought to its target weights again, because its settings changed"
+        ),
+        "{said}"
+    );
+    assert_eq!(saved(&db).len(), 2);
+
+    // So does a basket that ran without `screen = true` before.
+    let db = Db::new("screen-becomes");
+    evenings(&db, &bars, (&LIST, &rule(false)), 6..8).await;
+    let said = evenings(&db, &bars, (&LIST, &rule(true)), 8..9).await;
+    assert!(said.contains("because its settings changed"), "{said}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_can_change_between_two_starts_of_an_evening() {
+    let bars = prices(30);
+    let text = rule(true);
+    // The first choice places two orders, and then a symbol is added and the program started again.
+    let db = Db::new("screen-twice");
+    evenings(&db, &bars, (&LIST[..3], &text), 6..7).await;
+    let orders = waiting(&db);
+    assert_eq!(orders.len(), 2);
+    let said = evenings(&db, &bars, (&LIST, &text), 6..7).await;
+    assert!(said.contains("nothing to decide"), "{said}");
+    assert!(!said.contains("interrupted"), "{said}");
+    assert_eq!(waiting(&db), orders);
+    let said = evenings(&db, &bars, (&LIST, &text), 7..10).await;
+    assert!(!said.contains("target weights again"), "{said}");
+    assert_eq!((db.fills().len(), saved(&db).len()), (2, 1), "{said}");
+
+    // One leaves while its purchase still waits. It is bought at the open and sold at the next one.
+    let db = Db::new("screen-waits");
+    evenings(&db, &bars, (&LIST, &text), 6..7).await;
+    let first = waiting(&db)[0].clone();
+    let gone = first.split(' ').next().unwrap();
+    let list: Vec<&str> = LIST
+        .into_iter()
+        .filter(|s| inst(s).symbol() != gone)
+        .collect();
+    let said = evenings(&db, &bars, (&list, &text), 7..8).await;
+    assert_eq!(waiting(&db), [format!("{gone} Sell")], "{said}");
+    evenings(&db, &bars, (&list, &text), 8..10).await;
+    assert_eq!((db.fills().len(), holdings(&db).len()), (3, 1));
+    assert_eq!(saved(&db).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_day_after_a_late_price_is_a_day_like_any_other() {
+    let bars = prices(30);
+    // Day 6 is the first choice, 8 is in the middle of a week, and 10 is a Monday.
+    for late_day in [6, 8, 10] {
+        let db = Db::new(&format!("screen-after-late-{late_day}"));
+        let spec = spec(true, &LIST, &[]);
+        let good = session(&bars, &spec);
+        for n in 6..late_day {
+            evening(&db, &good, &spec, n).await.0.unwrap();
+        }
+        let own = holdings(&db);
+        let late = LIST
+            .into_iter()
+            .rfind(|s| !own.contains(inst(s).symbol()))
+            .unwrap();
+        let mut session = session(&bars, &spec);
+        session.late_share = Some((inst(late), 20 * HOUR_NS));
+        let (ended, said) = evening(&db, &session, &spec, late_day).await;
+        ended.unwrap();
+        assert!(said.contains("decided without "), "{late_day}: {said}");
+        let screens = saved(&db).len();
+
+        let (ended, said) = evening(&db, &good, &spec, late_day + 1).await;
+        ended.unwrap();
+        for wrong in [
+            "missed",
+            "target weights again",
+            "was to be rebalanced",
+            "interrupted",
+        ] {
+            assert!(!said.contains(wrong), "{late_day}: {said}");
+        }
+        assert_eq!(saved(&db).len(), screens, "{late_day}: {said}");
+        // A change sells first, and buys with that money on the day after.
+        let orders = waiting(&db);
+        assert!(
+            orders
+                .iter()
+                .all(|order| late_day == 10 && order.ends_with("Buy")),
+            "{late_day}: {said}"
+        );
+        let days = db.0.join("run-days");
+        let file = std::fs::read_dir(days).unwrap().flatten();
+        let file = file.map(|f| f.path()).find(|p| p.ends_with("pick.json"));
+        let noted = std::fs::read_to_string(file.unwrap()).unwrap();
+        assert!(
+            !noted.contains(r#""missed": ["#) || !noted.contains("2026-"),
+            "{noted}"
+        );
+        // The one after that is decided on too.
+        let (ended, said) = evening(&db, &good, &spec, late_day + 2).await;
+        ended.unwrap();
+        assert!(!said.contains("nothing to decide"), "{late_day}: {said}");
+    }
 }
