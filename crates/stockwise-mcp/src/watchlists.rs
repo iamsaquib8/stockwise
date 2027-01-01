@@ -225,6 +225,13 @@ fn parse_symbols_arg(
     if required && arr.is_empty() {
         return Err(ToolError::invalid("parameter `symbols` must not be empty"));
     }
+    if arr.len() > watchlists::MOST_SYMBOLS {
+        return Err(ToolError::invalid(format!(
+            "no watchlist was changed; {} symbols given, and a watchlist has {} at most",
+            arr.len(),
+            watchlists::MOST_SYMBOLS
+        )));
+    }
     let mut ids = Vec::with_capacity(arr.len());
     let mut bad = Vec::new();
     for item in arr {
@@ -248,7 +255,7 @@ fn parse_symbols_arg(
             bad.join("; ")
         )));
     }
-    Ok(ids)
+    Ok(InstrumentId::one_per_listing(ids))
 }
 
 async fn validate_live(ctx: &McpContext, ids: &[InstrumentId]) -> Result<(), ToolError> {
@@ -347,6 +354,13 @@ async fn add(
         .filter(|id| !existing.symbols.contains(id))
         .cloned()
         .collect();
+    let total = existing.symbols.len() + new_ids.len();
+    if total > watchlists::MOST_SYMBOLS {
+        return Err(map_error(WatchlistError::TooLong {
+            name: existing.name,
+            count: total,
+        }));
+    }
     validate_live(ctx, &new_ids).await?;
     let (saved_name, changed) =
         change(&store.path, |saved| saved.add(&store.settings, name, &ids)).map_err(map_error)?;
@@ -488,5 +502,60 @@ mod tests {
         assert_eq!(err.code, "invalid_input");
         assert!(err.message.contains("A:B:C"), "{}", err.message);
         assert!(!store.path.exists());
+    }
+
+    #[tokio::test]
+    async fn caps_and_deduplicates_symbols_before_validation() {
+        let too_many: Vec<Value> = (0..=watchlists::MOST_SYMBOLS)
+            .map(|i| json!(format!("S{i}")))
+            .collect();
+        let store = scratch_store("cap", vec![]);
+        let ctx = offline_ctx(&store);
+        let err = call(
+            &ctx,
+            &store,
+            "create_watchlist",
+            &map(json!({ "name": "huge", "symbols": too_many })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(
+            err.message.contains(&watchlists::MOST_SYMBOLS.to_string()),
+            "{}",
+            err.message
+        );
+        assert!(!store.path.exists());
+
+        let deduped = parse_symbols_arg(
+            &map(json!({ "symbols": ["TCS.NS", "NSE:TCS", "AAPL", "AAPL"] })),
+            true,
+        )
+        .unwrap();
+        assert_eq!(shown_all(&deduped), ["TCS.NS", "AAPL"]);
+
+        // Overflowing MOST_SYMBOLS on add fails before any live quote lookup.
+        let full: Vec<Value> = (0..watchlists::MOST_SYMBOLS)
+            .map(|i| json!(format!("S{i}")))
+            .collect();
+        call(
+            &ctx,
+            &store,
+            "create_watchlist",
+            &map(json!({ "name": "full", "symbols": full })),
+        )
+        .await
+        .unwrap();
+        let err = call(
+            &ctx,
+            &store,
+            "add_to_watchlist",
+            &map(json!({ "name": "full", "symbols": ["EXTRA"] })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("201"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(store.path.parent().unwrap());
     }
 }

@@ -1,7 +1,7 @@
 # Commands
 
-Eighteen commands: `tui`, `watch`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
-`tested`, `signal`, `run`, `pause`, `resume`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and
+Twenty commands: `tui`, `watch`, `watchlist`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
+`tested`, `signal`, `screen`, `run`, `pause`, `resume`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and
 `folder`, which shows where your data is. `stockwise <command> --help` is the
 full reference.
 
@@ -76,6 +76,7 @@ quotes once instead.
 | `Tab` / `Shift+Tab` | Next or previous watch group |
 | `j` `k`, arrows | Move |
 | `/` | [Find a share](#find-a-share) by typing |
+| `w` | Manage [watchlists](#watchlist) (`c` create, `a` add symbol, `r` rename, `d` delete group, `x` remove symbol, `<`/`>` move) |
 | `Enter` | Chart for the selected symbol |
 | `s` | Change sort order |
 | `o` | Paper order ticket (`Esc` closes it). Needs a live price |
@@ -153,6 +154,33 @@ without a price or a current exchange rate is named and left out of the total. I
 Prices of NSE and BSE shares can come from [your own broker](brokers.md#quotes-from-your-broker), and `--portfolio` and
 `dashboard` can also show [what your broker holds](brokers.md#holdings-at-your-broker), apart from your own holdings.
 Both need a setting.
+
+## watchlist
+
+```bash
+stockwise watchlist ls
+stockwise watchlist create bse-smallcaps SHILCTECH.BO NETWEB.BO
+stockwise watchlist add bse-smallcaps SHILCTECH.BO,NETWEB.BO
+stockwise watchlist remove bse-smallcaps NETWEB.BO
+stockwise watchlist delete bse-smallcaps
+stockwise watchlist rename core india
+stockwise watchlist move bse-smallcaps 1
+```
+
+Manage the watchlists shared between the desk, the CLI and AI apps. The `[[groups]]` of `stockwise.toml`
+are where lists start. The first change copies every list into `watchlists.json` in the data folder, which
+then decides their symbols, names and order; `stockwise.toml` is never modified. An open desk reloads
+changes automatically. All subcommands support `--json` and `--csv`.
+
+| Subcommand | Action |
+|---|---|
+| `ls` | List the watchlists and their symbols |
+| `create <NAME> [SYMBOLS...]` | Start a watchlist after the others (spaces or commas between symbols) |
+| `add <NAME> <SYMBOLS...>` | Add symbols to the end of a watchlist (spaces or commas between symbols) |
+| `remove <NAME> <SYMBOLS...>` | Take symbols out of a watchlist (spaces or commas between symbols) |
+| `delete <NAME>` | Delete a watchlist (`stockwise.toml` is unchanged) |
+| `rename <NAME> <NEW_NAME>` | Give a watchlist another name |
+| `move <NAME> <PLACE>` | Put a watchlist in another place on the desk (from `1` for the first group) |
 
 ## Alerts
 

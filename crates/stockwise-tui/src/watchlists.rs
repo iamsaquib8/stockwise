@@ -393,30 +393,29 @@ impl DeskState {
             .collect();
 
         // Re-append holdings group only for declared positions no longer listed in any watchlist.
-        if let Some(mut hg) = holdings_group.take() {
-            let unlisted: Vec<InstrumentId> = self
-                .declared_positions
+        let unlisted: Vec<InstrumentId> = self
+            .declared_positions
+            .iter()
+            .map(|p| p.instrument.clone())
+            .filter(|id| groups.iter().all(|g| !g.symbols.contains(id)))
+            .collect();
+        if !unlisted.is_empty() {
+            let mut hg = holdings_group
+                .take()
+                .unwrap_or_else(|| WatchGroupState::new("holdings", Vec::new()));
+            hg.symbols = InstrumentId::one_per_listing(unlisted);
+            hg.rows = hg
+                .symbols
                 .iter()
-                .map(|p| p.instrument.clone())
-                .filter(|id| groups.iter().all(|g| !g.symbols.contains(id)))
+                .map(|id| {
+                    live_rows
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| WatchRow::new(id.clone()))
+                })
                 .collect();
-            if !unlisted.is_empty() {
-                hg.symbols = InstrumentId::one_per_listing(unlisted);
-                hg.rows = hg
-                    .symbols
-                    .iter()
-                    .map(|id| {
-                        live_rows
-                            .get(id)
-                            .cloned()
-                            .unwrap_or_else(|| WatchRow::new(id.clone()))
-                    })
-                    .collect();
-                self.holdings_group = Some(groups.len());
-                groups.push(hg);
-            } else {
-                self.holdings_group = None;
-            }
+            self.holdings_group = Some(groups.len());
+            groups.push(hg);
         } else {
             self.holdings_group = None;
         }
@@ -567,5 +566,45 @@ mod tests {
         assert_eq!(state.groups[2].name, "OpenAlgo");
         assert!(state.broker.is_some());
         assert_eq!(state.selected_instrument(), Some(id("AAPL")));
+    }
+
+    #[test]
+    fn apply_watchlists_synthesizes_holdings_group_when_deleted_list_leaves_position_uncovered() {
+        let mut state = DeskState::new(
+            vec![WatchGroupState::new("core", vec![id("AAPL")])],
+            Currency::USD,
+            1000,
+        );
+        let mut pos =
+            stockwise_types::Position::new(id("AAPL"), Currency::USD, rust_decimal::Decimal::ONE);
+        pos.lots.push(stockwise_types::Lot {
+            qty: Qty::new(dec!(2)),
+            unit_cost: Price::try_new(dec!(180)).unwrap(),
+            fee: rust_decimal::Decimal::ZERO,
+            opened_ts_ns: 0,
+        });
+        state.declared_positions.push(pos);
+        let tick = Tick {
+            instrument: id("AAPL"),
+            ts_ns: 1,
+            last: Price::try_new(dec!(200)).unwrap(),
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        };
+        state.apply_quote(&tick);
+        assert_eq!(state.holdings_group, None);
+
+        // Deleting `core` leaves AAPL uncovered; synthesize `holdings` and keep its live quote.
+        state.apply_watchlists(vec![]);
+        assert_eq!(state.holdings_group, Some(0));
+        assert_eq!(state.groups.len(), 1);
+        assert_eq!(state.groups[0].name, "holdings");
+        assert_eq!(state.groups[0].symbols, [id("AAPL")]);
+        assert_eq!(
+            state.groups[0].rows[0].last,
+            Some(Price::try_new(dec!(200)).unwrap())
+        );
     }
 }

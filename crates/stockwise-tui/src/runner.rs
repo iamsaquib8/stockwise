@@ -919,9 +919,13 @@ pub async fn run_desk(
                 Some(DeskCommand::LookUp(id)) => look_up.ask(id),
                 Some(DeskCommand::Watchlist(action)) => {
                     if let Some(src) = &watchlists {
-                        apply_watchlist_action(&mut state, src, action);
-                        watchlists_stamp = stockwise_types::watchlists::changed_at(&src.path);
-                        feeds.restart();
+                        let outcome = apply_watchlist_action(&mut state, src, action);
+                        if outcome.saved {
+                            watchlists_stamp = stockwise_types::watchlists::changed_at(&src.path);
+                        }
+                        if outcome.modified {
+                            feeds.restart();
+                        }
                     } else {
                         state.status_line =
                             "Watchlist editing is unavailable for this desk session".into();
@@ -958,65 +962,96 @@ fn reload_watchlists(state: &mut DeskState, src: &crate::watchlists::WatchlistSo
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WatchlistOutcome {
+    /// Whether `watchlists.json` was written (so the poll stamp should advance).
+    saved: bool,
+    /// Whether watchlists actually changed (so feeds should restart).
+    modified: bool,
+}
+
 fn apply_watchlist_action(
     state: &mut DeskState,
     src: &crate::watchlists::WatchlistSource,
     action: crate::watchlists::WatchlistAction,
-) {
+) -> WatchlistOutcome {
     use crate::watchlists::{WatchlistAction, shown};
     use stockwise_types::watchlists::{SavedWatchlists, change};
 
-    let result: Result<String, stockwise_types::watchlists::WatchlistError> =
+    let result: Result<(String, bool), stockwise_types::watchlists::WatchlistError> =
         change(&src.path, |saved| match action {
             WatchlistAction::Create { name } => {
                 saved.create(&src.settings, &name, Vec::new())?;
-                Ok(format!("Created watchlist `{name}`"))
+                Ok((format!("Created watchlist `{name}`"), true))
             }
             WatchlistAction::Rename { from, to } => {
                 let old = saved.rename(&src.settings, &from, &to)?;
-                Ok(format!("Renamed `{old}` to `{to}`"))
+                Ok((format!("Renamed `{old}` to `{to}`"), true))
             }
             WatchlistAction::Delete { name } => {
                 let removed = saved.delete(&src.settings, &name)?;
-                Ok(format!(
-                    "Deleted watchlist `{}` ({} symbols)",
-                    removed.name,
-                    removed.symbols.len()
+                Ok((
+                    format!(
+                        "Deleted watchlist `{}` ({} symbols)",
+                        removed.name,
+                        removed.symbols.len()
+                    ),
+                    true,
                 ))
             }
             WatchlistAction::Shift { name, by } => {
                 let place = saved.shift(&src.settings, &name, by)?;
-                Ok(format!("Moved `{name}` to group {}", place + 1))
+                Ok((format!("Moved `{name}` to group {}", place + 1), true))
             }
             WatchlistAction::AddSymbol { name, symbol } => {
                 let (saved_name, changed) =
                     saved.add(&src.settings, &name, std::slice::from_ref(&symbol))?;
                 if changed.done.is_empty() {
-                    Ok(format!("`{}` is already in `{saved_name}`", shown(&symbol)))
+                    Ok((
+                        format!("`{}` is already in `{saved_name}`", shown(&symbol)),
+                        false,
+                    ))
                 } else {
-                    Ok(format!("Added `{}` to `{saved_name}`", shown(&symbol)))
+                    Ok((
+                        format!("Added `{}` to `{saved_name}`", shown(&symbol)),
+                        true,
+                    ))
                 }
             }
             WatchlistAction::RemoveSymbol { name, symbol } => {
                 let (saved_name, changed) =
                     saved.remove(&src.settings, &name, std::slice::from_ref(&symbol))?;
                 if changed.done.is_empty() {
-                    Ok(format!("`{}` was not in `{saved_name}`", shown(&symbol)))
+                    Ok((
+                        format!("`{}` was not in `{saved_name}`", shown(&symbol)),
+                        false,
+                    ))
                 } else {
-                    Ok(format!("Removed `{}` from `{saved_name}`", shown(&symbol)))
+                    Ok((
+                        format!("Removed `{}` from `{saved_name}`", shown(&symbol)),
+                        true,
+                    ))
                 }
             }
         });
 
     match result {
-        Ok(msg) => {
-            if let Ok(saved) = SavedWatchlists::load(&src.path) {
+        Ok((msg, modified)) => {
+            if modified && let Ok(saved) = SavedWatchlists::load(&src.path) {
                 state.apply_watchlists(saved.merged(&src.settings));
             }
             state.status_line = msg;
+            WatchlistOutcome {
+                saved: true,
+                modified,
+            }
         }
         Err(err) => {
             state.status_line = format!("Watchlist unchanged: {err}");
+            WatchlistOutcome {
+                saved: false,
+                modified: false,
+            }
         }
     }
 }

@@ -72,6 +72,7 @@ async fn every_tool_refuses_unknown_arguments_and_wrong_types_as_its_schema_says
                 "string" => vec![json!(1), json!(true), json!(["x"]), Value::Null, json!("")],
                 "integer" => vec![json!("1"), json!(1.5), json!(true), Value::Null],
                 "boolean" => vec![json!("true"), json!(1), Value::Null],
+                "array" => vec![json!("x"), json!(1), json!(true), Value::Null, json!({})],
                 other => panic!("{}: untested type {other}", tool.name),
             };
             for value in wrong {

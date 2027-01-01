@@ -115,13 +115,27 @@ fn execute_at(
     action: &WatchlistCommand,
     format: OutputFormat,
 ) -> Result<()> {
+    let Some(answer) = apply_at(path, settings, action, format)? else {
+        return Ok(());
+    };
+    let lists = SavedWatchlists::load(path)?.merged(settings);
+    answer.print(&lists, format)
+}
+
+fn apply_at(
+    path: &Path,
+    settings: &[Watchlist],
+    action: &WatchlistCommand,
+    format: OutputFormat,
+) -> Result<Option<Done>> {
     let answer = match action {
         WatchlistCommand::Ls => {
             let saved = SavedWatchlists::load(path)?;
-            return print_lists(path, &saved, settings, format);
+            print_lists(path, &saved, settings, format)?;
+            return Ok(None);
         }
         WatchlistCommand::Create { name, symbols } => {
-            let ids = parse_symbols(symbols)?;
+            let ids = InstrumentId::one_per_listing(parse_symbols(symbols)?);
             let count = ids.len();
             edit(path, |saved| saved.create(settings, name, ids.clone()))?;
             let name = watchlists::check_name(name)?;
@@ -179,19 +193,26 @@ fn execute_at(
             if *place == 0 {
                 bail_invalid!("the first place is 1");
             }
-            let to = edit(path, |saved| {
-                let at = saved.merged(settings).iter().position(|l| l.name == *name);
+            let (saved_name, to) = edit(path, |saved| {
+                let lists = saved.merged(settings);
+                let at = lists.iter().position(|l| l.name == *name).or_else(|| {
+                    lists.iter().position(|l| {
+                        l.name.eq_ignore_ascii_case(name)
+                            || l.name.to_lowercase() == name.to_lowercase()
+                    })
+                });
                 let at = at.unwrap_or(0).cast_signed();
-                saved.shift(settings, name, (*place - 1).cast_signed() - at)
+                let to = saved.shift(settings, name, (*place - 1).cast_signed() - at)?;
+                let saved_name = saved.lists[to].name.clone();
+                Ok((saved_name, to))
             })?;
             Done::Other(
-                json!({ "moved": name, "place": to + 1 }),
-                format!("{name} is group {} of the desk", to + 1),
+                json!({ "moved": saved_name, "place": to + 1 }),
+                format!("{saved_name} is group {} of the desk", to + 1),
             )
         }
     };
-    let lists = SavedWatchlists::load(path)?.merged(settings);
-    answer.print(&lists, format)
+    Ok(Some(answer))
 }
 
 /// What a change did.
@@ -477,5 +498,61 @@ mod tests {
         .unwrap_err();
         assert_eq!(super::super::error::error_code(&err), "invalid_input");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn move_matches_name_case_insensitively() {
+        let path = scratch("move-case");
+        run(
+            &path,
+            WatchlistCommand::Create {
+                name: "ai".into(),
+                symbols: strings(&["NVDA"]),
+            },
+        )
+        .unwrap();
+        run(
+            &path,
+            WatchlistCommand::Create {
+                name: "energy".into(),
+                symbols: strings(&["XOM"]),
+            },
+        )
+        .unwrap();
+        // Order is [core, ai, energy]. Moving "AI" to place 2 must keep it at index 1
+        // (with a case-sensitive lookup `at` fell back to 0 and shifted it to index 2).
+        run(
+            &path,
+            WatchlistCommand::Move {
+                name: "AI".into(),
+                place: 2,
+            },
+        )
+        .unwrap();
+        let lists = SavedWatchlists::load(&path).unwrap().merged(&settings());
+        let names: Vec<&str> = lists.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["core", "ai", "energy"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn create_deduplicates_reported_symbols() {
+        let path = scratch("create-dedup");
+        let done = apply_at(
+            &path,
+            &settings(),
+            &WatchlistCommand::Create {
+                name: "india".into(),
+                symbols: strings(&["TCS.NS", "NSE:TCS", "INFY.NS", "INFY.NS"]),
+            },
+            OutputFormat::Json,
+        )
+        .unwrap()
+        .unwrap();
+        let Done::Symbols { changed, .. } = done else {
+            panic!("expected Done::Symbols");
+        };
+        assert_eq!(shown_all(&changed.done), ["TCS.NS", "INFY.NS"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

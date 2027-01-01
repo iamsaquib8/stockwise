@@ -11,7 +11,8 @@ use crate::private_fs;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The name of the file in the data folder.
 pub const FILE_NAME: &str = "watchlists.json";
@@ -180,10 +181,27 @@ impl SavedWatchlists {
         let mut text = serde_json::to_string_pretty(&out)
             .map_err(|e| io_error("write", io::Error::other(e)))?;
         text.push('\n');
-        let mut part = path.as_os_str().to_owned();
-        part.push(format!(".{}.part", std::process::id()));
-        let part = PathBuf::from(part);
-        private_fs::write(&part, text.as_bytes()).map_err(|e| io_error("write", e))?;
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let (part, mut file) = loop {
+            let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let mut candidate = path.as_os_str().to_owned();
+            candidate.push(format!(".{}.{nonce}.{seq}.part", std::process::id()));
+            let candidate = PathBuf::from(candidate);
+            match private_fs::create_new(&candidate) {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io_error("write", e)),
+            }
+        };
+        let wrote = io::Write::write_all(&mut file, text.as_bytes()).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = wrote {
+            let _ = std::fs::remove_file(&part);
+            return Err(io_error("write", e));
+        }
         std::fs::rename(&part, path).map_err(|e| {
             let _ = std::fs::remove_file(&part);
             io_error("write", e)
@@ -568,5 +586,41 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("A:B:C"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn save_uses_unique_durable_temp_file_and_cleans_up_on_error() {
+        let path = scratch("atomic-temp");
+        let mut saved = SavedWatchlists::empty();
+        saved.create(&settings(), "ai", ids(&["NVDA"])).unwrap();
+        saved.save(&path).unwrap();
+        saved.save(&path).unwrap();
+
+        let dir = path.parent().unwrap();
+        let entries: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, [FILE_NAME]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Rename onto an existing directory fails; no .part file may remain.
+        let as_dir = dir.join("blocked-target");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(saved.save(&as_dir).is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
