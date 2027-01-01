@@ -303,6 +303,9 @@ impl Draft {
             let files = self.files(folder, Path::new("holdings"), "json")?;
             self.add("holdings", files);
         }
+        let own = places.signals.with_file_name("figures.json");
+        let own = self.file(&own, Path::new("figures.json"))?;
+        self.add("company_figures", usize::from(own));
         let log = TestLog::beside(&places.account);
         let log = self.file(log.path(), Path::new("tested.jsonl"))?;
         self.add("tested", usize::from(log));

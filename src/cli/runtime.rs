@@ -463,6 +463,7 @@ fn load_strategies(
     cfg: &WorkspaceConfig,
     frame: TimeFrame,
 ) -> Result<Vec<TomlStrategySpec>> {
+    let own = figures::Own::open(&figures::own_path())?;
     let mut specs: Vec<TomlStrategySpec> = Vec::new();
     // Read a strategy file once, so every part of the report describes the same settings.
     for name in args.strategies() {
@@ -483,7 +484,7 @@ fn load_strategies(
             .and_then(|()| spec.check_limits(&cfg.risk))
             .and_then(|()| spec.reference_symbols())
             .with_context(|| format!("failed to load strategy `{name}`"))?;
-        figures::check(&spec, ids, cfg.sec_contact.as_deref())?;
+        figures::check(&spec, ids, cfg.sec_contact.as_deref(), &own)?;
         if specs.iter().any(|s| s.name.trim() == spec.name.trim()) {
             bail_invalid!(
                 "two of the strategies are called `{}`; give each file its own `name`",
@@ -637,10 +638,12 @@ async fn backtest(
             dividends.add(id, known, complete);
         }
     }
+    let own_figures = figures::Own::open(&figures::own_path())?;
     let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
     let sources = figures::Sources {
         feed: &router,
         edgar: edgar.as_ref(),
+        own: &own_figures,
         cache: figures::cache(),
         now_ns: history::now_ns(),
     };

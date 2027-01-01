@@ -834,7 +834,7 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 10 of 240 symbols chosen, 31 passed, 6 without an answer. Since 1 Dec 2026: 3 new, 2 gone.
 
   PLACE  SYMBOL  RESULT  RANK  DAYS TO SELL  WHY
-      1  AAA.NS  NEW     0.62           0.4  passed all 2 conditions
+      1  AAA.NS  NEW     0.62           0.4  passed both conditions
      14  BBB.NS  STAYS   0.31           2.5  chosen before, and not below place 20
       -  CCC.NS  GONE       -           1.1  `close > sma(200)` does not hold (close 88.1, sma(200) 91.4)
 
@@ -925,6 +925,16 @@ add keys and values.
 
 `screen check --json` adds `since` (the day it was compared with), `saved` (`new`, `same` or `differs`) and `not_saved`, the reason. `--csv` has a line for
 each symbol.
+
+### Your own company figures
+
+```bash
+stockwise screen figures import my-figures.csv
+stockwise screen figures list
+```
+
+Loads [company figures from a file](backtesting.md#company-figures-from-a-file) for rules such as `roe > 0.15`. `--replace` forgets what was loaded before.
+`--json` of `import` has `lines`, `symbols`, `dated` (whether the file has the days of publication), `unused_columns` and `path`.
 
 ## run
 
@@ -1126,7 +1136,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `figures.json` (company figures of yours), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `best-days.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.

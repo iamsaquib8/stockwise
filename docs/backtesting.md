@@ -127,7 +127,7 @@ conditions, or group them with `any_of`.
 | `return(n)` | Change of the close over `n` bars (0.10 is 10%) |
 | `stoch_k(n, k)`, `stoch_d(n, k, d)` | Stochastic oscillator, including the current bar: raw = 100 * (close - LL) / (HH - LL) over the last `n` bars, `stoch_k` is the `k`-bar simple average of raw, `stoch_d` is the `d`-bar simple average of `stoch_k`. Unknown when HH equals LL |
 | `dividend_yield` | [Dividends of the last year](#rules-on-dividends) as a part of the close (0.03 is 3%) |
-| `revenue_growth`, `earnings_growth`, `roe`, `debt_to_equity`, `market_cap`, `earnings_yield`, `book_yield` | [Figures of the company](#rules-on-company-figures), US only |
+| `revenue_growth`, `earnings_growth`, `roe`, `debt_to_equity`, `market_cap`, `earnings_yield`, `book_yield` | [Figures of the company](#rules-on-company-figures) |
 | any of these, then `[m]` | The value `m` finished bars ago (`m` is 0 to 1000; `[0]` is the current bar). `highest(5)[1]` is what `highest(5)` was one bar ago. With another symbol, write `[m]` before `of`: `close[1] of ^NSEI` |
 | any of these, then `on 1w` | The same on [larger bars](#rules-that-look-at-larger-bars), such as weeks in a test on days |
 | any of these, then `of SYMBOL` | The same for [another symbol](#rules-that-look-at-another-symbol) |
@@ -209,7 +209,7 @@ rank_by = "dividend_yield"
 
 ### Rules on company figures
 
-For US companies, rules can use what the company filed with the SEC:
+Rules can use what a US company filed with the SEC, and for all others what you load from [a file](#company-figures-from-a-file):
 
 ```toml
 hold_if = ["revenue_growth > 0.15", "roe > 0.15", "debt_to_equity < 1"]
@@ -243,7 +243,33 @@ sec_contact = "Your Name you@example.com"
   [the trap of today's list](#the-trap-of-todays-list) stays.
 - It works in `backtest` and `screen check`, not yet in `run`, `signal check`, alerts and the AI server. It takes no `[m]`, `on` or `of`.
 
-The answers are kept in the cache folder. StockWise asks at most five times a second, and for a company only when it may have filed something new.
+The SEC's answers are kept in the cache folder. StockWise asks at most five times a second, and for a company only when it may have filed something new.
+
+### Company figures from a file
+
+We found no free source for Indian companies that we may use, so you bring the figures, from a service whose terms allow you to:
+
+```bash
+stockwise screen figures import my-figures.csv
+```
+
+```csv
+symbol,roe,revenue_growth,debt_to_equity,period_end,published
+AAA.NS,18%,0.25,0.4,2026-03-31,2026-05-10
+BBB.NS,9%,,1.2,2026-03-31,2026-05-28
+```
+
+- **Columns:** `symbol`, and at least one of the names in the table above. `published`, `period_end`, `kind` (`company` or `fund`) and `industry` can be left
+  out. Other columns are not used, and the command names them. An empty cell, `-` or `n/a` is a missing figure.
+- **`published` is the day on which everybody could know the figures**, and they count from the day after. Without this column they count from tomorrow on, and a
+  backtest of earlier days does not know them. Exports with today's figures rarely have such a day. Do not fill in the end of the period: the figures came
+  out weeks later, and the test would know them early.
+- **0.15 or 15%** both mean 15%. `market_cap` is in the currency of the share, and stays as it is until the next line.
+- **A later line replaces an earlier one** of the same symbol from its day on, also where it is empty. A file adds to what is there; `--replace` forgets everything
+  first. When a line has a mistake, nothing of the file is loaded.
+- **Never mixed.** A share with figures from your file gets none from the SEC, so a US company in it needs no `sec_contact`.
+
+They are in `figures.json` beside `paper.db`. `stockwise screen figures list` shows them. Nothing of them is sent anywhere.
 
 ### Selling short
 
@@ -620,7 +646,7 @@ differences between `run` and a backtest did to your own strategy, use
 - **A list of today's shares leaves out those that failed** and left an index or the market, so a backtest on
   it looks better than it was. The report says so, but cannot correct it. See
   [the trap of today's list](#the-trap-of-todays-list).
-- **Company figures are known for US companies only**, and [many are missing](#rules-on-company-figures). They were checked against one real answer of the
+- **Company figures come from the SEC for US companies, and for all others from a file of yours.** [Many are missing](#rules-on-company-figures). Those of the SEC were checked against one real answer of the
   SEC, and the list of symbols only against an imitation. Banks and insurers need other figures than these.
 - **A screen reads daily prices** of Yahoo, Binance and Coinbase and never uses the second source. A list of 500 symbols took about 6 seconds each the first time in our try, which is most of an hour.
 - **A basket in `run` needs the closing prices of all its symbols.** With a long list one of them is often late, and

@@ -6,7 +6,7 @@ mod output;
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
-use crate::cli::figures::Sources;
+use crate::cli::figures::{Own, Sources};
 use crate::cli::history::{DAY_NS, now_ns};
 use crate::cli::signals::prices::{Loaded, Prices, day_text, load_references, load_with_days};
 use crate::cli::symbol_file::{CHOSEN_ON, SymbolFile};
@@ -59,6 +59,33 @@ pub enum ScreenCommand {
         #[arg(long)]
         strategy: Option<String>,
     },
+    /// Load company figures from a file of your own, for companies that the SEC does not have.
+    #[command(after_help = "Example: stockwise screen figures import my-figures.csv")]
+    Figures {
+        /// What to do with them.
+        #[command(subcommand)]
+        action: FiguresCommand,
+    },
+}
+
+/// Company figures of the user.
+#[derive(Debug, Clone, Subcommand)]
+pub enum FiguresCommand {
+    /// Load a CSV file with a column `symbol` and columns such as `roe` and `revenue_growth`.
+    ///
+    /// A column `published` has the day on which the figures came out. Without it they count from tomorrow on, and a
+    /// backtest of earlier days does not know them. You have to be allowed to use the file.
+    #[command(after_help = "Example: stockwise screen figures import my-figures.csv")]
+    Import {
+        /// The CSV or .xlsx file.
+        file: PathBuf,
+        /// Forget everything that was loaded before.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Show what you loaded.
+    #[command(after_help = "Example: stockwise screen figures list")]
+    List,
 }
 
 /// What `screen check` is asked for.
@@ -138,6 +165,13 @@ pub(super) async fn execute(
                 .map(|name| Ok::<_, anyhow::Error>(rule(name)?.signal_settings().1));
             list::emit(&saved()?, &ids, hash.transpose()?.as_deref(), format)
         }
+        ScreenCommand::Figures { action } => match action {
+            FiguresCommand::Import { file, replace } => {
+                let today = chrono::Local::now().date_naive();
+                figures::import(file, *replace, today, format)
+            }
+            FiguresCommand::List => figures::list(format),
+        },
     }
 }
 
@@ -172,13 +206,15 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     }
     check(&spec, &lists)?;
     let ids = lists.iter().flat_map(|list| &list.ids);
-    figures::check(&spec, ids, cfg.sec_contact.as_deref())?;
+    let own = figures::Own::open(&figures::own_path())?;
+    figures::check(&spec, ids, cfg.sec_contact.as_deref(), &own)?;
     let vault = Vault::open(&paper::vault_dir())?;
     let feed = KeylessRouter::new()?;
     let log = (!args.no_log && !args.holdings).then(log_path);
     let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
     let about = About {
         edgar: edgar.as_ref(),
+        own: &own,
         cache: figures::cache(),
         amount: args.amount,
         cash: &cfg.starting_cash,
@@ -306,6 +342,8 @@ fn one_meaning(
 /// What a screen needs besides the rule and the lists.
 struct About<'a> {
     edgar: Option<&'a Edgar>,
+    /// Company figures of the user.
+    own: &'a Own,
     /// Where the SEC's answers are kept.
     cache: Option<PathBuf>,
     amount: Option<Decimal>,
@@ -319,6 +357,7 @@ impl<'a> About<'a> {
         Sources {
             feed,
             edgar: self.edgar,
+            own: self.own,
             cache: self.cache.clone(),
             now_ns,
         }
@@ -574,6 +613,7 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
     let passed = match conditions {
         0 => "has a place".to_string(),
         1 => "passed the condition".into(),
+        2 => "passed both conditions".into(),
         n => format!("passed all {n} conditions"),
     };
     let mut text = match one.status {
@@ -616,7 +656,8 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
                 };
                 missing.extend(unknown.into_iter().map(|name| format!("`{name}`")));
             }
-            missing.dedup();
+            let mut once = std::collections::BTreeSet::new();
+            missing.retain(|name: &String| once.insert(name.clone()));
             let text = format!("not known: {}", missing.join(", "));
             let known = spec.figures.as_ref();
             match known.and_then(|figures| figures.unknown(&share.id)) {

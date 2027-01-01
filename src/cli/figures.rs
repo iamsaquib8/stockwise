@@ -19,6 +19,10 @@ use stockwise_venues::edgar::{Company, Edgar, Filer, Report};
 use stockwise_venues::history::saved_dividends;
 use stockwise_venues::{MarketFeed, VenueError};
 
+mod own;
+
+pub(super) use own::{Own, import, list, path as own_path};
+
 /// The source of the figures as it is shown.
 pub(super) const SEC: &str = "SEC EDGAR";
 /// The one name that needs no company.
@@ -34,6 +38,8 @@ pub(super) struct Sources<'a> {
     pub feed: &'a dyn MarketFeed,
     /// Who asks the SEC, from the settings.
     pub edgar: Option<&'a Edgar>,
+    /// What the user loaded from files.
+    pub own: &'a Own,
     /// Where its answers are kept. They can be asked for again.
     pub cache: Option<PathBuf>,
     pub now_ns: i64,
@@ -81,16 +87,21 @@ pub(super) fn check<'a>(
     spec: &TomlStrategySpec,
     ids: impl IntoIterator<Item = &'a InstrumentId>,
     contact: Option<&str>,
+    own: &Own,
 ) -> Result<()> {
     let names = spec.figure_names()?;
     let Some(name) = names.iter().find(|name| **name != DIVIDENDS) else {
         return Ok(());
     };
-    if contact.is_none() && ids.into_iter().any(is_us_company) {
+    if contact.is_none()
+        && ids
+            .into_iter()
+            .any(|id| is_us_company(id) && own.of(id).is_none())
+    {
         bail_invalid!(
             "the rules look at {name}. Figures of US companies come from the SEC, which wants to know who asks: put a \
              mail address at the top of your settings, such as sec_contact = \"Your Name you@example.com\". It is sent \
-             to the SEC only"
+             to the SEC only. Or load a file of your own with `stockwise screen figures import`"
         );
     }
     Ok(())
@@ -157,8 +168,13 @@ async fn add_companies(
         let Some(known) = figures.get_mut(&id.canonical()) else {
             continue;
         };
+        // Never mixed with another source.
+        if let Some(own) = sources.own.of(id) {
+            own.tell(known);
+            continue;
+        }
         let found = if !is_us_company(id) {
-            Err("figures are known for US companies only".to_string())
+            Err("there is no free source for it; load a file with `stockwise screen figures import`".to_string())
         } else if let Some(edgar) = sources.edgar {
             if list.is_none() {
                 list = Some(companies(edgar, sources).await);

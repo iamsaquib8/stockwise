@@ -1,4 +1,4 @@
-use super::{Kept, Loaded, Sources, check, file, load, read};
+use super::{Kept, Loaded, Own, Sources, check, file, load, read};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::json_error;
 use crate::cli::history::DAY_NS;
@@ -200,9 +200,11 @@ async fn loaded(
 ) -> (TomlStrategySpec, Loaded) {
     let ids: Vec<InstrumentId> = symbols.iter().map(|s| s.parse().unwrap()).collect();
     let edgar = sec.edgar();
+    let own = Own::default();
     let sources = Sources {
         feed,
         edgar: Some(&edgar),
+        own: &own,
         cache: Some(folder.0.join("cache")),
         now_ns: ns(now),
     };
@@ -255,7 +257,7 @@ async fn figures_count_from_the_day_after_the_filing_and_know_the_splits() {
             ),
             (
                 "INFY.NS".to_string(),
-                "figures are known for US companies only"
+                "there is no free source for it; load a file with `stockwise screen figures import`"
             ),
         ]
     );
@@ -304,17 +306,19 @@ fn nobody_is_asked_without_a_contact() {
         names.iter().map(|n| n.parse().unwrap()).collect()
     };
     let us = ids(&["INFY.NS", "AAPL"]);
-    let refused = check(&spec("roe > 0.1"), &us, None).unwrap_err();
+    let none = Own::default();
+    let refused = check(&spec("roe > 0.1"), &us, None, &none).unwrap_err();
     assert!(json_error(&refused).contains("\"invalid_input\""));
     assert!(refused.to_string().contains("sec_contact = "), "{refused}");
-    check(&spec("roe > 0.1"), &us, Some("jo@example.com")).unwrap();
+    check(&spec("roe > 0.1"), &us, Some("jo@example.com"), &none).unwrap();
     check(
         &spec("roe > 0.1"),
         &ids(&["INFY.NS", "^GSPC", "BTC-USD"]),
         None,
+        &none,
     )
     .unwrap();
-    check(&spec("dividend_yield > 0.1"), &us, None).unwrap();
+    check(&spec("dividend_yield > 0.1"), &us, None, &none).unwrap();
 
     let read = |text: &str| WorkspaceConfig::load_from_str(text);
     let cfg = read("sec_contact = \" Jo jo@example.com \"").unwrap();

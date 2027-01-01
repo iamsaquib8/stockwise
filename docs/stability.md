@@ -21,7 +21,7 @@ in any release, and the changelog will say so.
 | `screens.db` (saved screens) | A newer StockWise opens a file written since 1.0, converting it if needed. A saved screen never changes | The tables inside. Use `screen list --json`, whose keys are [documented](commands.md#saved-screens) |
 | `alerts.db` (alerts told) | A newer StockWise opens a file written since 1.0, converting it if needed | The tables inside. Use `alert check`, not SQL |
 | `tested.jsonl` (your backtests) | A newer StockWise reads a list written since 1.0 | The keys inside. Use `tested --json`. A line that cannot be read is left out, with a warning |
-| `holdings/*.json`, `holdings/*-trades.json`, `paused.json`, `best-days.json` | A newer StockWise reads files written since 1.0 | The keys inside. Use `holdings`, `pause` and `resume`, not the files directly |
+| `holdings/*.json`, `holdings/*-trades.json`, `paused.json`, `best-days.json`, `figures.json` | A newer StockWise reads files written since 1.0 | The keys inside. Use `holdings`, `pause` and `resume`, not the files directly |
 | TOML strategy files | A file that works keeps loading and means the same | New optional settings. An older StockWise refuses a file that uses them |
 | `stockwise.toml` | Same as strategy files | Same as strategy files |
 | MCP (`stockwise mcp`) | Tool names, resource URIs and URI templates, their arguments, and existing result fields | New tools, resources, arguments and fields; descriptions and error text, but not the error `code`; the bundled agent skills |
@@ -79,7 +79,7 @@ that are gone.
 
 - **Broker connectors.** They have not been checked against real accounts.
 - **`run --live` and `run --yes-live`.** `--live` is refused and `--yes-live` has no effect.
-- **`screen check` and `screen list`**, which are new.
+- **`screen check`, `screen list` and `screen figures`**, which are new.
 - **Practice orders.** `order confirm`, `[practice_orders]` and the three MCP tools for an Alpaca practice
   account.
 - **WASM strategies.** They do not load.

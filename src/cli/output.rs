@@ -219,6 +219,8 @@ mod tests {
         ("tested", "json, csv"),
         ("screen check", "json, csv"),
         ("screen list", "json, csv"),
+        ("screen figures import", "json, csv"),
+        ("screen figures list", "json, csv"),
         ("signal check", "json, csv"),
         ("signal list", "json, csv"),
         ("signal score", "json, csv (one row per signal)"),

@@ -3,6 +3,7 @@ use super::{
     screen, write_list,
 };
 use crate::cli::config::WorkspaceConfig;
+use crate::cli::figures::Own;
 use crate::cli::history::{DAY_NS, day_of};
 use crate::cli::symbol_file::SymbolFile;
 use crate::cli::{Cli, Command};
@@ -184,6 +185,7 @@ async fn screened(
     let cash = StartingCash::default();
     let about = About {
         edgar: None,
+        own: &Own::default(),
         cache: None,
         amount: None,
         cash: &cash,

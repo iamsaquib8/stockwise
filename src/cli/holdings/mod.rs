@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use stockwise_engine::PriceList;
 use stockwise_types::{InstrumentId, Price, Qty, private_fs};
 use stockwise_venues::YahooFeed;
+pub(super) use table::Row as FileRow;
 
 /// The symbol of each ISIN that was matched.
 const SYMBOLS: &str = "symbols.json";
@@ -165,6 +166,16 @@ pub(super) fn folder() -> Result<PathBuf> {
 
 fn snapshot_path(folder: &Path, broker: Broker) -> PathBuf {
     folder.join(format!("{}.json", broker.id()))
+}
+
+/// The lines of a CSV file, or of the only sheet of an `.xlsx`, for other files than those of a broker.
+pub(super) fn file_rows(path: &Path) -> Result<Vec<FileRow>> {
+    let mut tables = table::read(path)?;
+    tables.retain(|rows| !rows.is_empty());
+    match tables.len() {
+        0 | 1 => Ok(tables.pop().unwrap_or_default()),
+        _ => bail_invalid!("`{}` has more than one sheet with data", path.display()),
+    }
 }
 
 /// `None` when there is no such file.
