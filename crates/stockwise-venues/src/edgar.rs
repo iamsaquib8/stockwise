@@ -45,7 +45,8 @@ const DEBT: [&str; 2] = [
 ];
 const DEBT_LATER: &str = "LongTermDebtNoncurrent";
 const DEBT_SOON: &str = "LongTermDebtCurrent";
-/// Borrowed for less than a year. Added where it is reported.
+/// Borrowed for less than a year. Added where it is reported: the total, which has the commercial paper in it already, or that
+/// paper alone.
 const SHORT_DEBT: [&str; 2] = ["ShortTermBorrowings", "CommercialPaper"];
 
 /// A company in the SEC's list of symbols.
@@ -481,10 +482,6 @@ fn reports(answer: &Value) -> Vec<Report> {
         let (income, parts) = (at(&income), at(&parts));
         let long = first(&debt)
             .or_else(|| on_day(&parts[0], period_end)?.checked_add(on_day(&parts[1], period_end)?));
-        let short_total = at(&short)
-            .iter()
-            .filter_map(|k| on_day(k, period_end))
-            .try_fold(Decimal::ZERO, |sum, value| sum.checked_add(value));
         let count = shares
             .iter()
             .filter(|f| f.filed <= filed && days(f.end, filed) <= 200);
@@ -510,7 +507,7 @@ fn reports(answer: &Value) -> Vec<Report> {
             earnings_growth: two_years(&income[0], period_end).and_then(growth),
             net_income: year_to(&income[0], period_end),
             equity: first(&equity),
-            debt: long.and_then(|long| long.checked_add(short_total?)),
+            debt: long.and_then(|long| long.checked_add(first(&short).unwrap_or_default())),
             shares: count.filter(|(_, count)| *count > Decimal::ZERO),
         });
     }
@@ -862,9 +859,9 @@ mod tests {
     }
 
     #[test]
-    fn both_short_debt_tags_are_summed() {
+    fn commercial_paper_is_not_counted_twice() {
         let at = |value| vec![fact("", "2025-03-31", "2025-04-30", value)];
-        let all = [
+        let mut all = vec![
             ("StockholdersEquity", at(50.0)),
             ("LongTermDebt", at(30.0)),
             ("ShortTermBorrowings", at(7.0)),
@@ -872,7 +869,13 @@ mod tests {
         ];
         assert_eq!(
             on(&reports(&answer(&all, vec![])), "2025-04-30").debt,
-            Some(dec!(41))
+            Some(dec!(37))
+        );
+        // Without the total there is only the paper.
+        all.remove(2);
+        assert_eq!(
+            on(&reports(&answer(&all, vec![])), "2025-04-30").debt,
+            Some(dec!(34))
         );
     }
 
