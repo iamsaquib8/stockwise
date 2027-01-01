@@ -97,7 +97,8 @@ fn without_a_day_the_past_stays_unknown() {
 #[test]
 fn a_second_file_adds_days_and_replaces_the_same_one() {
     let mut own = loaded("symbol,roe,published\nAAA.NS,0.1,2026-05-10\nAAA.NS,0.2,2026-08-10\n");
-    let later = "symbol,roe,published,industry\nAAA.NS,0.3,2026-08-10,Paper\nFUND.NS,,,\n";
+    let later =
+        "symbol,roe,published,industry\nAAA.NS,0.3,2026-08-10,Paper\nFUND.NS,,2026-08-10,\n";
     own.add(
         read(&rows(later), "new.csv", day("2026-12-31"))
             .unwrap()
@@ -211,4 +212,52 @@ fn a_damaged_file_stops_only_rules_that_look_at_companies() {
     let refused = Own::needed_at(&path, [&spec("close > 1"), &spec("roe > 0.1")]);
     std::fs::remove_file(&path).unwrap();
     assert!(refused.unwrap_err().to_string().contains("is damaged"));
+}
+
+#[test]
+fn transitioning_company_to_fund_clears_old_entries() {
+    let mut own = loaded("symbol,roe,published\nAAA.NS,0.2,2026-05-10\n");
+    assert_eq!(share(&own, "AAA.NS").entries.len(), 1);
+    let as_fund = "symbol,published,kind\nAAA.NS,,fund\n";
+    own.add(
+        read(&rows(as_fund), "fund.csv", day("2026-12-31"))
+            .unwrap()
+            .lines,
+    );
+    assert!(share(&own, "AAA.NS").fund);
+    assert!(share(&own, "AAA.NS").entries.is_empty());
+    assert_eq!(seen(&own, "roe", "2026-06-01"), None);
+}
+
+#[test]
+fn blank_published_on_company_row_is_rejected_when_column_exists() {
+    let said = refusal("symbol,roe,published\nAAA.NS,0.2,\n");
+    assert!(said.contains("`published` is missing"), "{said}");
+}
+
+#[test]
+fn format_zero_is_rejected_and_damaged_json_includes_parse_error() {
+    let name = format!("stockwise-own-fmt0-{}.json", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, r#"{"format":0,"shares":{}}"#).unwrap();
+    let err = Own::open(&path).unwrap_err().to_string();
+    assert!(err.contains("format version 0"), "{err}");
+    std::fs::write(&path, "{").unwrap();
+    let err = Own::open(&path).unwrap_err().to_string();
+    assert!(err.contains("is damaged (") && err.contains("EOF"), "{err}");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn save_failure_cleans_up_temp_file() {
+    let name = format!("stockwise-own-rename-fail-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    let path = dir.join("figures.json");
+    // Creating a directory at the destination makes rename fail cleanly.
+    std::fs::create_dir_all(&path).unwrap();
+    let own = loaded("symbol,roe,published\nAAA.NS,0.1,2026-05-10\n");
+    assert!(own.save(&path).is_err());
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    assert!(!tmp.exists(), "temp file should be cleaned up on failure");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

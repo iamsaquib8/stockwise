@@ -263,6 +263,8 @@ sec_contact = "Your Name you@example.com"
   `debt_to_equity`.
 - **Several classes of shares**, as Alphabet and Berkshire Hathaway have: the SEC's answer has no single number of shares, so `market_cap` and the two yields are
   missing.
+- **A split on the day for which the number of shares was given** is taken to be in that number already. If it is not, `market_cap` is too small and the two
+  yields are too large by that split, until the next report.
 - **After 400 days without a report** the figures of a company end.
 - **Funds, indices and coins** have no such figures. A [screen](commands.md#screen) says that the rule does not apply to them.
 - **The list of symbols is that of today.** A company that left the market is not found any more, although its filings are still there. So
@@ -270,6 +272,7 @@ sec_contact = "Your Name you@example.com"
 - It works in `backtest` and `screen check`, not yet in `run`, `signal check`, alerts and the AI server. It takes no `[m]`, `on` or `of`.
 
 The SEC's answers are kept in the cache folder. StockWise asks at most five times a second, and for a company only when it may have filed something new.
+The figures of a new report can come some time after the report itself. Until then the older ones count, and a run at least 12 hours later asks again.
 
 ### Company figures from a file
 
@@ -672,9 +675,10 @@ differences between `run` and a backtest did to your own strategy, use
   keeps the cash back that an earlier buy could need at most, so a later one can get less.
 - **A basket of coins and shares cannot use weekly bars**, in a backtest or in `run`. The week of a coin ends on Sunday
   and that of a share on Friday, so there is no day on which all of them have a close. A backtest refuses it. `run`
-  does not, and never trades.
+  does not and never trades, and warns of that when it starts.
 - **`max_positions` with coins and shares together works in `run` only.** In summer New York closes four hours before
-  the day of a coin is over, and `run` then chooses between the shares without it. A backtest would know both.
+  the day of a coin is over, and `run` then chooses between the shares without it. A backtest would know both, so
+  it refuses this, and `run` warns when it starts.
 - **When `run` of a basket of coins and shares starts between their closes**, such as on a Friday evening in New York, it
   can decide on that day. The backtest of [`compare`](paper.md#compare-run-with-its-backtest) has no price of the shares
   yet and refuses their first orders, and later quantities differ too. Start it after midnight UTC to compare both.

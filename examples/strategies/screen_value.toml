@@ -7,4 +7,4 @@ every = "quarter"
 top = 10
 keep = 20
 rank_by = "earnings_yield"
-hold_if = ["earnings_yield > 0.067", "debt_to_equity < 1"]
+hold_if = ["earnings_yield >= 0.067", "debt_to_equity < 1"]
