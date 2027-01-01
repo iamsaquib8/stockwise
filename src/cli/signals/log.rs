@@ -50,7 +50,7 @@ pub(super) fn keep(
             currency: signal.result.initial_cash.currency,
             answer: signal.answer.clone(),
             close: signal.last_bar.close.as_decimal(),
-            official_close: !row.unofficial,
+            official_close: row.is_official(),
             source: route_venue(&signal.instrument).into(),
             strategy: spec.name.clone(),
             settings: settings.clone(),

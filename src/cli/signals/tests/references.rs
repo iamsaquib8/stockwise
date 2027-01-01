@@ -13,11 +13,14 @@ const MARKET_FILTER: &str = "name = 'filtered'\nkind = 'rules'\nsize = '20%'\n\
 fn market_filter_example_and_cross_symbol_rules_load_and_bad_ones_fail() {
     let example =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/strategies/market_filter.toml");
-    let spec = super::super::rule(example.to_str().unwrap()).unwrap();
-    assert_eq!(
-        spec.reference_symbols().unwrap(),
-        vec!["^NSEI".parse().unwrap()]
-    );
+    // The Nix build has no examples.
+    if example.exists() {
+        let spec = super::super::rule(example.to_str().unwrap()).unwrap();
+        assert_eq!(
+            spec.reference_symbols().unwrap(),
+            vec!["^NSEI".parse().unwrap()]
+        );
+    }
 
     let dir = std::env::temp_dir().join(format!("sw-signal-ref-bad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

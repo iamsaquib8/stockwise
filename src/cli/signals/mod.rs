@@ -124,6 +124,8 @@ pub(super) struct Row {
     pub instead: Option<Instead>,
     /// Set when the prices of a symbol the rules look at are from another source than usual.
     pub ref_instead: Vec<Instead>,
+    /// Whether the last close of such a symbol is not official yet.
+    pub ref_unofficial: bool,
     /// Whether the market has opened since the last finished day. `None` when its hours are not known.
     pub opened_since: Option<bool>,
     /// Today's known exchange holiday name, if closed and no regular price exists for today.
@@ -133,6 +135,11 @@ pub(super) struct Row {
 }
 
 impl Row {
+    /// Whether every close that the answer is from is the official one.
+    fn is_official(&self) -> bool {
+        !self.unofficial && !self.ref_unofficial
+    }
+
     /// The source of the prices, for machines.
     fn source(&self) -> &str {
         let other = self.instead.as_ref().map(|instead| instead.source.as_str());
@@ -426,43 +433,25 @@ pub(super) async fn check_with_holidays(
     clock: &(dyn Fn() -> i64 + Sync),
 ) -> Vec<Row> {
     let warmup = spec.warmup_bars();
-    let (Prices { shares, indices }, mut last_days) =
+    let (Prices { shares, indices }, last_days) =
         load_with_days(feed, vault, ids, warmup, from_ns, now_ns).await;
     // `test_share` drops `max_positions` and its `rank_by`, so symbols used only there are not loaded.
-    let mut ref_spec = spec.clone();
-    if ref_spec.max_positions.take().is_some() {
-        ref_spec.rank_by = None;
-    }
+    let mut alone = spec.clone();
+    alone.leave_out_max_positions();
     let references = load_references(
-        feed,
-        vault,
-        &ref_spec,
-        &shares,
-        from_ns,
-        now_ns,
-        &mut last_days,
-    )
-    .await;
-    let (spec_with_refs, ref_warnings, ref_instead, ref_err) = match references {
-        Ok(refs) => {
-            let spec_with_refs = if refs.bars.is_empty() {
-                spec.clone()
-            } else {
-                spec.clone().with_references(refs.bars)
-            };
-            (spec_with_refs, refs.warnings, refs.instead, None)
-        }
-        Err(why) => (spec.clone(), Vec::new(), Vec::new(), Some(why)),
-    };
+        feed, vault, &alone, &shares, from_ns, now_ns, &last_days, extra,
+    );
+    let references = references.await;
+    let bars = references.as_ref().map_or(&[][..], |refs| &refs.bars);
+    let spec_with_refs = spec.clone().with_references(bars.to_vec());
     let loaded_ns = clock();
     let mut rows = Vec::with_capacity(shares.len());
     for (id, loaded) in shares {
         let (mut unofficial, mut opened, mut instead, mut holiday) = (false, None, None, None);
-        let loaded = match (loaded, &ref_err) {
-            (Ok(_), Some(why)) => Err(why.clone()),
-            (loaded, _) => loaded,
-        };
+        let (mut ref_instead, mut ref_unofficial) = (Vec::new(), false);
         let signal = loaded.and_then(|share| {
+            let refs = references.as_ref().map_err(Clone::clone)?;
+            let about = refs.about(&share, extra);
             let index = market_index(from_ref(&share.id))
                 .and_then(|symbol| indices.get(&(symbol, share.dividends.is_total_return())))
                 .cloned()
@@ -495,20 +484,17 @@ pub(super) async fn check_with_holidays(
             signal
                 .assessment
                 .warnings
-                .extend(ref_warnings.iter().cloned());
+                .extend(refs.warnings.iter().cloned().chain(about.warnings));
+            (ref_instead, ref_unofficial) = (refs.instead.clone(), about.unofficial);
             Ok(signal)
         });
-        let ref_instead = if signal.is_ok() {
-            ref_instead.clone()
-        } else {
-            Vec::new()
-        };
         rows.push(Row {
             id,
             signal,
             unofficial,
             instead,
             ref_instead,
+            ref_unofficial,
             opened_since: opened,
             holiday,
             saved: None,

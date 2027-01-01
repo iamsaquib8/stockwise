@@ -625,7 +625,7 @@ fn fields(row: &Row) -> [(&'static str, Value); 28] {
             "currency",
             of(&|s| json!(s.result.initial_cash.currency.code())),
         ),
-        ("official_close", of(&|_| json!(!row.unofficial))),
+        ("official_close", of(&|_| json!(row.is_official()))),
         ("opened_since", of(&|_| json!(row.opened_since))),
         ("full_period", of(&|s| json!(s.full_period))),
         (

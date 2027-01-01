@@ -25,6 +25,7 @@ use stockwise_venues::history::warmup_lead_ns;
 use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 mod for_ai;
+mod looked_at;
 mod references;
 mod saved;
 mod scored;
@@ -892,6 +893,7 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
             unofficial: false,
             instead: None,
             ref_instead: Vec::new(),
+            ref_unofficial: false,
             opened_since: None,
             holiday: None,
             saved: None,
@@ -1544,6 +1546,7 @@ async fn orders_that_the_volume_cut_are_told_everywhere() {
         unofficial: false,
         instead: None,
         ref_instead: Vec::new(),
+        ref_unofficial: false,
         opened_since: None,
         holiday: None,
         saved: None,
