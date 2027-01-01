@@ -130,7 +130,7 @@ It also says when a few shares, or one industry where it is known, made most of 
 ## The saved format
 
 The dashboard reads it, and only this feature writes it. Readers use `screen list --json` or the function behind it, not the tables. Version 1
-is fixed with step 1. Each screen has `format`, `day`, `made_at`, `list`, `kind_of_list`, `currency`, `strategy`, `settings`, `settings_hash`, `version`, `top`, `keep`
+is fixed with step 1. Each screen has `format`, `day`, `made_at_ns`, `list`, `list_kind`, `currency`, `strategy`, `settings`, `settings_hash`, `version`, `top`, `keep`
 and `rows`. Each row has `symbol`, `kind`, `status` (`chosen`, `stays`, `no_room`, `out`, `no_answer`, `does_not_apply`), `place`, `rank`, `why`, `close`,
 `days_to_sell`, `source` and `change` (`new`, `gone` or nothing). Later steps only add keys.
 

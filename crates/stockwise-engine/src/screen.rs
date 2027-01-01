@@ -138,24 +138,29 @@ pub fn judge(
     Ok(conclude((&score, spec.top, spec.keep), &ids, seen, held))
 }
 
-/// Choose between `ids` by what was `seen` of each: what it needs to be held, and the parts of its rank. `held` are those
+/// What was seen of a symbol: what it needs to be held, `None` without a price, and the parts of its rank.
+type Seen = (Option<Vec<Check>>, Option<Vec<f64>>);
+
+/// Choose between `ids` by what was `seen` of each. `held` are those
 /// that are held now. The first value has the parts of the score, `top` and `keep`.
 pub(crate) fn conclude(
     (score, top, keep): (&[(String, f64)], Option<usize>, Option<usize>),
     ids: &[&InstrumentId],
-    seen: Vec<(Vec<Check>, Option<Vec<f64>>)>,
+    seen: Vec<Seen>,
     held: &BTreeSet<InstrumentId>,
 ) -> Vec<Judged> {
     let (mut judged, mut parts) = (
         Vec::with_capacity(seen.len()),
         Vec::with_capacity(seen.len()),
     );
-    for (checks, of_rank) in seen {
+    for (found, of_rank) in seen {
+        let has_prices = found.is_some();
+        let checks = found.unwrap_or_default();
         let status = if checks.iter().any(|check| !check.applies) {
             Status::DoesNotApply
         } else if checks.iter().any(|check| check.holds == Some(false)) {
             Status::Out
-        } else if checks.is_empty() || checks.iter().any(|check| check.holds.is_none()) {
+        } else if !has_prices || checks.iter().any(|check| check.holds.is_none()) {
             Status::NoAnswer
         } else {
             Status::NoRoom
