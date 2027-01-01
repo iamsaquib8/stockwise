@@ -418,7 +418,6 @@ async fn screen(
     let loaded = loaded.map(|share| (&share.id, &share.bars[..], vault));
     let sources = about.sources(feed, began_ns);
     let (spec, _) = figures::load(spec, KIND, loaded, &sources).await?;
-    let (spec, _) = figures::load(spec, KIND, loaded)?;
     if !early.is_empty() {
         warnings.push(format!(
             "the last close of {}, which the rules look at, is not official yet",
