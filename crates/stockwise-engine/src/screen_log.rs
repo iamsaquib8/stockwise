@@ -108,6 +108,17 @@ pub struct SavedRow {
     /// What the rule knew of the company, with the sources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub figures: Vec<SavedFigure>,
+    /// With a score, its place among those that passed in each part, from 0 to 100.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<SavedPart>,
+}
+
+/// One part of a score in a saved screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedPart {
+    /// As the file has it, such as `return(126)`.
+    pub name: String,
+    pub place: f64,
 }
 
 /// One company figure in a saved screen.
@@ -401,6 +412,7 @@ mod tests {
             source: "yahoo".into(),
             change: None,
             figures: Vec::new(),
+            parts: Vec::new(),
         }
     }
 

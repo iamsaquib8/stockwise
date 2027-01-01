@@ -98,14 +98,29 @@ fn free_of_charge() -> ReplayConfig {
 
 #[test]
 fn a_screen_chooses_what_the_basket_holds_after_the_same_day() {
+    same_as_the_basket(
+        "rank_by = 'return(20)'\nhold_if = ['close > sma(30)']",
+        "",
+        3,
+    );
+}
+
+#[test]
+fn a_score_chooses_the_same_in_a_screen_and_in_a_basket() {
+    let rule = "rank_by = 'score'\nhold_if = ['close > sma(30)']";
+    let table = "[score]\n'return(20)' = '60%'\n'-atr(10) / close' = '40%'";
+    same_as_the_basket(rule, table, 0);
+}
+
+fn same_as_the_basket(rule: &str, table: &str, least_stays: usize) {
     let names = [
         "AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III", "JJJ",
     ];
     let days = weekdays(320);
     let shares: Vec<Vec<Bar>> = (1..).zip(names).map(|(n, s)| walk(s, n, &days)).collect();
     let ids: Vec<InstrumentId> = names.iter().map(|s| id(s)).collect();
-    let spec = spec("top = 3\nkeep = 5\nrank_by = 'return(20)'\nhold_if = ['close > sma(30)']\nmin_trade = '0.01%'")
-        .with_symbols(&ids);
+    let body = format!("top = 3\nkeep = 5\n{rule}\nmin_trade = '0.01%'\n{table}");
+    let spec = spec(&body).with_symbols(&ids);
     let mut events: Vec<MarketEvent> = shares.concat().into_iter().map(MarketEvent::Bar).collect();
     events.sort_by_key(MarketEvent::ts_ns);
     let cfg = free_of_charge();
@@ -149,7 +164,7 @@ fn a_screen_chooses_what_the_basket_holds_after_the_same_day() {
         before = chosen;
     }
     assert!(
-        compared > 8 && stayed > 2,
+        compared > 8 && stayed >= least_stays,
         "{compared} months, {stayed} stayed"
     );
 }
@@ -394,6 +409,60 @@ fn money_and_plain_numbers_are_told_apart() {
 }
 
 #[test]
+fn a_score_adds_places_and_not_values() {
+    // return(1) of 1, 2, 3 and 400%, and the volume the other way round.
+    let share = |symbol: &str, close: i64, volume: i64| {
+        let mut bars = series(symbol, &[100, close]);
+        bars[1].volume = Decimal::from(volume);
+        bars
+    };
+    let shares = [
+        share("AAA", 101, 40),
+        share("BBB", 102, 30),
+        share("CCC", 103, 30),
+        share("DDD", 500, 10),
+        share("EEE", 90, 90),
+    ];
+    let table = "top = 2\nrank_by = 'score'\nhold_if = ['close > 100']\n[score]\n'return(1)' = '70%'\n'volume' = '30%'";
+    let found = judged(&spec(table), &shares, &[]);
+    // EEE did not pass, so nobody is compared with it. Places in return: 0, 33.3, 66.7, 100; in volume: 100, 50, 50, 0.
+    let round = |rank: f64| (rank * 10.0).round() / 10.0;
+    let ranks: Vec<Option<f64>> = found.iter().map(|one| one.rank.map(round)).collect();
+    assert_eq!(
+        ranks,
+        [Some(30.0), Some(38.3), Some(61.7), Some(70.0), None]
+    );
+    assert_eq!(found[1].parts[1], ("volume".to_string(), 50.0));
+    assert!(found[4].parts.is_empty());
+    let status: Vec<Status> = found.iter().map(|one| one.status).collect();
+    use Status::{Chosen, NoRoom, Out};
+    assert_eq!(status, [NoRoom, NoRoom, Chosen, Chosen, Out]);
+
+    // Without one part there is no score, and the others are ranked among themselves.
+    let more = [&shares[..2], &[series("NEW", &[150])]].concat();
+    let found = judged(&spec(table), &more, &[]);
+    assert_eq!((found[2].status, found[2].rank), (Status::NoAnswer, None));
+    assert_eq!(found[2].against().next().unwrap().text, "score");
+    assert_eq!(found[0].rank.map(round), Some(30.0));
+}
+
+#[test]
+fn a_score_has_nearby_weights_to_try() {
+    let table = "top = 2\nrank_by = 'score'\n[score]\n'volume' = '33.3%'\n'close / open' = '66.7%'";
+    let spec = spec(table).with_symbols(&[id("AAPL"), id("MSFT")]);
+    let nearby = spec.parameter_neighbourhood();
+    let weights: Vec<String> = nearby.iter().map(|one| one.params_label()).collect();
+    let first = "every=month top=2 score=close/open:33.35%,volume:66.65%";
+    assert!(
+        weights.iter().any(|label| label.starts_with(first)),
+        "{weights:#?}"
+    );
+    for one in &nearby {
+        one.clone().build().unwrap();
+    }
+}
+
+#[test]
 fn files_that_cannot_screen_are_refused() {
     let refusal = |text: &str| {
         let spec = TomlStrategySpec::from_toml(text).unwrap();
@@ -414,6 +483,22 @@ fn files_that_cannot_screen_are_refused() {
             "can't have [weights]",
         ),
         (format!("{basket}keep = 5"), "needs top and rank_by"),
+        (
+            format!("{basket}top = 2\nrank_by = 'score'"),
+            "needs a table",
+        ),
+        (
+            format!("{basket}{ranked}\n[score]\nclose = '100%'"),
+            "only with rank_by = \"score\"",
+        ),
+        (
+            format!("{basket}top = 2\nrank_by = 'score'\n[score]\nclose = '90%'"),
+            "add up to 90%",
+        ),
+        (
+            format!("{basket}top = 2\nrank_by = 'score'\n[score]\n'close >' = '100%'"),
+            "[score] \"close >\"",
+        ),
         (format!("{basket}{ranked}\nkeep = 1"), "less than top"),
         (
             format!("{basket}min_turnover = {{ INR = '5' }}"),

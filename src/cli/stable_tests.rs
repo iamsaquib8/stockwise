@@ -79,6 +79,7 @@ const EXCLUDED_COMMANDS: &[&str] = &[
     "order confirm",
     "screen check",
     "screen list",
+    "screen score",
     "screen figures import",
     "screen figures list",
 ];

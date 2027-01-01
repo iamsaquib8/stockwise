@@ -72,6 +72,7 @@ impl Folder {
             source: "yahoo".into(),
             change: None,
             figures: Vec::new(),
+            parts: Vec::new(),
         };
         let log = ScreenLog::open(&self.0.join("data/screens.db")).unwrap();
         log.add(&SavedScreen {

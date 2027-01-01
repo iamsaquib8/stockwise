@@ -75,7 +75,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Get alerts | `stockwise watch --stream --alert`, `stockwise alert check` | [Commands](docs/commands.md#alerts) |
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
 | See what your rule says today, and how good it has been | `stockwise signal check`, `stockwise signal list` | [Commands](docs/commands.md#signal) |
-| Choose shares, ETFs or coins from your own list by your own rule | `stockwise screen check`, `stockwise screen list` | [Commands](docs/commands.md#screen) |
+| Choose shares, ETFs or coins from your own list by your own rule | `stockwise screen check`, `stockwise screen score` | [Commands](docs/commands.md#screen) |
 | See how your rule's signals turned out | `stockwise signal score` | [Commands](docs/commands.md#how-saved-signals-turned-out) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
 | Compare several strategies | `stockwise backtest sma-cross breakout` | [Compare](docs/backtesting.md#compare-several-strategies) |

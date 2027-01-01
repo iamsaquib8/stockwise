@@ -20,9 +20,9 @@ use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
 use crate::strategies::{market_submit, next_order_id};
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
 use crate::today::session_day;
-use crate::toml_strategy::TomlStrategySpec;
+use crate::toml_strategy::{TomlStrategySpec, is_score};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -57,7 +57,9 @@ pub enum Every {
 impl Every {
     const ALL: [Self; 4] = [Self::Week, Self::Month, Self::Quarter, Self::Year];
 
-    pub(crate) const fn label(self) -> &'static str {
+    /// The word for one period.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Week => "week",
             Self::Month => "month",
@@ -67,7 +69,7 @@ impl Every {
     }
 
     /// Number of the period that `day`, counted from 1970-01-01, falls in.
-    fn period(self, day: i64) -> i64 {
+    pub(crate) fn period(self, day: i64) -> i64 {
         let (year, month) = year_month(day);
         match self {
             // 1970-01-05 was a Monday.
@@ -141,6 +143,8 @@ pub(crate) struct Plan {
     top: Option<usize>,
     /// See [`TomlStrategySpec::keep`].
     keep: Option<usize>,
+    /// See [`TomlStrategySpec::score_parts`].
+    score: Vec<(String, f64)>,
 }
 
 impl Plan {
@@ -180,6 +184,7 @@ impl TomlStrategySpec {
             ("hold_if", self.hold_if.is_some()),
             ("top", self.top.is_some()),
             ("keep", self.keep.is_some()),
+            ("score", self.score.is_some()),
             ("min_turnover", self.min_turnover.is_some()),
             // `max_positions` ranks its symbols too.
             (
@@ -218,7 +223,7 @@ impl TomlStrategySpec {
         match unused.iter().find(|(_, set)| *set) {
             Some((name, _)) => invalid(format!(
                 "`{name}` can't be used with kind = \"rebalance\"; it uses weights, every, drift, \
-                 hold_if, min_turnover, top, keep, rank_by and min_trade"
+                 hold_if, min_turnover, top, keep, rank_by, score and min_trade"
             )),
             None => Ok(()),
         }
@@ -319,6 +324,7 @@ impl TomlStrategySpec {
                     .into(),
             );
         }
+        let score = self.score_parts()?;
         match (self.keep, self.top) {
             (None, _) => {}
             (Some(_), None) => {
@@ -359,7 +365,49 @@ impl TomlStrategySpec {
             weights,
             top: self.top,
             keep: self.keep,
+            score,
         })
+    }
+
+    /// The parts of the score, each with its weight as a part of 1. Empty when the file ranks by something else.
+    pub(crate) fn score_parts(&self) -> Result<Vec<(String, f64)>, EngineError> {
+        let asked = self.rank_by.as_deref().is_some_and(is_score);
+        let parts = match (&self.score, asked) {
+            (None, false) => return Ok(Vec::new()),
+            (Some(parts), true) if !parts.is_empty() => parts,
+            (_, true) => {
+                return invalid(
+                    "rank_by = \"score\" needs a table at the end of the file with its parts, such as\n[score]\n\
+                     \"return(126)\" = \"60%\"\n\"-atr(20) / close\" = \"40%\""
+                        .into(),
+                );
+            }
+            (Some(_), false) => {
+                return invalid("[score] is used only with rank_by = \"score\"".into());
+            }
+        };
+        let mut read = Vec::with_capacity(parts.len());
+        let mut sum = Decimal::ZERO;
+        for (part, raw) in parts {
+            let weight = parse_pct(&format!("the weight of {part:?} in [score]"), raw)
+                .map_err(EngineError::InvalidStrategySpec)?;
+            sum += weight;
+            read.push((part.clone(), weight.to_f64().unwrap_or_default() / 100.0));
+        }
+        if sum != Decimal::ONE_HUNDRED {
+            return invalid(format!(
+                "the parts of [score] add up to {}%; they have to be 100% together",
+                sum.normalize()
+            ));
+        }
+        Ok(read)
+    }
+
+    /// The rank of each symbol from its `parts`, which [`Screen::parts`] gives; `None` for one that takes no part. A
+    /// score puts every part on one scale first: the place of the symbol among all others, from 0 to 100. So one extreme
+    /// value cannot decide, and percentages can be added to prices.
+    pub(crate) fn ranks(&self, parts: &[Option<Vec<f64>>]) -> Vec<Option<f64>> {
+        ranks(&self.score_parts().unwrap_or_default(), parts)
     }
 
     /// `min_turnover` by currency. Empty without one.
@@ -409,6 +457,15 @@ impl TomlStrategySpec {
             let limits: Vec<String> = limits.iter().map(|(c, a)| format!("{c}:{a}")).collect();
             parts.push(format!("min_turnover={}", limits.join(",")));
         }
+        if let Ok(score) = self.score_parts()
+            && !score.is_empty()
+        {
+            let score = score.iter().map(|(part, weight)| {
+                let part: String = part.split_whitespace().collect();
+                format!("{part}:{}%", (weight * 1e4).round() / 1e2)
+            });
+            parts.push(format!("score={}", score.collect::<Vec<_>>().join(",")));
+        }
         let text = self.rule_text();
         if !text.is_empty() {
             parts.push(rules::label(&text).unwrap_or_else(|e| e.to_string()));
@@ -436,9 +493,57 @@ pub(crate) fn neighbours(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
     for text in rules::neighbours(&spec.rule_text()).unwrap_or_default() {
         out.push(TomlStrategySpec {
             hold_if: spec.hold_if.as_ref().map(|_| text.hold_if),
-            rank_by: text.rank_by,
+            rank_by: text.rank_by.or_else(|| spec.rank_by.clone()),
+            score: (spec.score.as_ref()).map(|_| {
+                text.score
+                    .iter()
+                    .map(|(part, w)| (part.clone(), percent(*w)))
+                    .collect()
+            }),
             ..spec.clone()
         });
+    }
+    out.extend(other_weights(spec));
+    out
+}
+
+/// A part of 1 as a percentage with two digits.
+fn percent(weight: f64) -> String {
+    let weight = Decimal::from_f64(weight * 100.0).unwrap_or_default();
+    format!("{}%", weight.round_dp(2).normalize())
+}
+
+/// The score with each part in turn counting half as much and half as much again, and the others making up for it.
+fn other_weights(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
+    let parts = spec.score_parts().unwrap_or_default();
+    if parts.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for changed in 0..parts.len() {
+        for factor in [0.5, 1.5] {
+            let weight = parts[changed].1 * factor;
+            if weight >= 1.0 {
+                continue;
+            }
+            let others = (1.0 - weight) / (1.0 - parts[changed].1);
+            let mut left = Decimal::ONE_HUNDRED;
+            let mut score = BTreeMap::new();
+            for (n, (part, old)) in parts.iter().enumerate() {
+                let new = if n == changed { weight } else { old * others };
+                let new = Decimal::from_f64(new * 100.0)
+                    .unwrap_or_default()
+                    .round_dp(2);
+                // The last one takes what rounding left, so that they are 100% together.
+                let new = if n + 1 == parts.len() { left } else { new };
+                left -= new;
+                score.insert(part.clone(), format!("{}%", new.normalize()));
+            }
+            out.push(TomlStrategySpec {
+                score: Some(score),
+                ..spec.clone()
+            });
+        }
     }
     out
 }
@@ -557,12 +662,12 @@ impl RebalanceStrategy {
             }
         }
         if let Some(top) = self.plan.top {
-            let mut ranked: Vec<(f64, &InstrumentId)> = self
-                .live
-                .iter()
-                .filter(|i| self.screen.passes(i))
-                .filter_map(|i| Some((self.screen.rank(i)?, i)))
-                .collect();
+            let passed: Vec<&InstrumentId> =
+                self.live.iter().filter(|i| self.screen.passes(i)).collect();
+            let parts: Vec<_> = passed.iter().map(|i| self.screen.parts(i)).collect();
+            let ranks = ranks(&self.plan.score, &parts).into_iter().zip(passed);
+            let mut ranked: Vec<(f64, &InstrumentId)> =
+                ranks.filter_map(|(rank, i)| Some((rank?, i))).collect();
             by_rank(&mut ranked);
             let held = ranked.iter().map(|(_, i)| {
                 let position = ctx.ledger.position(i);
@@ -775,6 +880,49 @@ impl RebalanceStrategy {
         self.reasons.push((id.clone(), reason));
         market_submit(id, instrument, side, Qty::new(qty))
     }
+}
+
+/// See [`TomlStrategySpec::ranks`].
+fn ranks(score: &[(String, f64)], parts: &[Option<Vec<f64>>]) -> Vec<Option<f64>> {
+    if score.is_empty() {
+        return parts
+            .iter()
+            .map(|one| one.as_ref()?.first().copied())
+            .collect();
+    }
+    let sum = |places: &Vec<f64>| {
+        places
+            .iter()
+            .zip(score)
+            .map(|(place, (_, w))| place * w)
+            .sum()
+    };
+    places(parts)
+        .iter()
+        .map(|one| one.as_ref().map(sum))
+        .collect()
+}
+
+/// The place of each symbol in each part, from 0 for the lowest to 100 for the highest value. Equal values share the
+/// middle of their places. A symbol on its own is in the middle.
+pub(crate) fn places(parts: &[Option<Vec<f64>>]) -> Vec<Option<Vec<f64>>> {
+    let known: Vec<&Vec<f64>> = parts.iter().flatten().collect();
+    let place = |part: usize, value: f64| {
+        let of_part = || known.iter().filter_map(|one| one.get(part));
+        let below = of_part().filter(|other| **other < value).count() as f64;
+        let equal = of_part().filter(|other| **other == value).count() as f64 - 1.0;
+        match known.len() {
+            0 | 1 => 50.0,
+            n => (below + equal / 2.0) / (n - 1) as f64 * 100.0,
+        }
+    };
+    let all = |one: &Vec<f64>| {
+        one.iter()
+            .enumerate()
+            .map(|(n, value)| place(n, *value))
+            .collect()
+    };
+    parts.iter().map(|one| one.as_ref().map(all)).collect()
 }
 
 /// Put the highest rank first, and equal ones in the order of their names.

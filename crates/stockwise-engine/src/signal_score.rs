@@ -390,7 +390,7 @@ impl SharePrices {
     /// Fees and slippage of buying at the open of the bar at `open_ns` and selling at the same price, in
     /// percent, for 100,000, or 100 times that price if it is more. `signal check` takes the highest price of
     /// its five years, which the log does not have. Only charges with a fixed part can differ.
-    fn round_trip_pct(&self, open_ns: i64, currency: Currency) -> Option<f64> {
+    pub(crate) fn round_trip_pct(&self, open_ns: i64, currency: Currency) -> Option<f64> {
         let price = self.bars[self.first_after(open_ns - 1)].open;
         let account = price
             .as_decimal()

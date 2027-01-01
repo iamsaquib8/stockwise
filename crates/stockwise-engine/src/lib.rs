@@ -38,6 +38,7 @@ mod room;
 pub mod rules;
 pub mod screen;
 pub mod screen_log;
+pub mod screen_score;
 pub mod session;
 mod short;
 pub mod signal;
@@ -85,7 +86,9 @@ pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_r
 pub use risk_gate::RiskGate;
 pub use rules::{Check, RuleCondition, RulesStrategy, Watched};
 pub use screen::{Judged, Status, check_screen, judge};
-pub use screen_log::{Change, KeptAs, ListKind, SavedFigure, SavedRow, SavedScreen, ScreenLog};
+pub use screen_log::{
+    Change, KeptAs, ListKind, SavedFigure, SavedPart, SavedRow, SavedScreen, ScreenLog,
+};
 pub use session::{Broker, end_bars, ends_of_time, step, warm_up};
 pub use short::{Direction, FORCED_ID, ForcedCover, MAINTENANCE_PCT, ShortSummary, ShortTerms};
 pub use signal::{Answer, LastDay, MIN_TRADES, ShareSignal, account_for, read_answer, test_share};

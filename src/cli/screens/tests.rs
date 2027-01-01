@@ -1,9 +1,9 @@
 use super::{
     About, CheckArgs, List, ScreenCommand, Screened, check, lists, log_path, may_write, output,
-    screen, write_list,
+    score, screen, write_list,
 };
 use crate::cli::config::WorkspaceConfig;
-use crate::cli::figures::Own;
+use crate::cli::figures::{Own, Sources};
 use crate::cli::history::{DAY_NS, day_of};
 use crate::cli::symbol_file::SymbolFile;
 use crate::cli::{Cli, Command};
@@ -15,7 +15,9 @@ use rust_decimal_macros::dec;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use stockwise_engine::{KeptAs, ListKind, ScreenLog, Status, TomlStrategySpec};
+use stockwise_engine::{
+    KeptAs, ListKind, PriceList, SavedScreen, ScreenLog, Status, TomlStrategySpec,
+};
 use stockwise_types::{Bar, Dividend, InstrumentId, Price, StartingCash, Tick, private_fs};
 use stockwise_vault::Vault;
 use stockwise_venues::{History, MarketFeed, VenueError};
@@ -695,7 +697,7 @@ fn several_lists_are_read_and_each_keeps_its_name() {
         "--symbols",
         "AAPL",
     ]);
-    let found = lists(&cfg, &asked, &asked.symbols).unwrap();
+    let found = lists(&cfg, (&asked.file, &asked.group, false), &asked.symbols).unwrap();
     let names: Vec<(&str, usize)> = found
         .iter()
         .map(|l| (l.name.as_str(), l.ids.len()))
@@ -706,7 +708,7 @@ fn several_lists_are_read_and_each_keeps_its_name() {
     );
     check(&spec(RULE), &found).unwrap();
     let twice = args(&["--file", a, "--file", a]);
-    let twice = lists(&cfg, &twice, &[]).unwrap();
+    let twice = lists(&cfg, (&twice.file, &[], false), &[]).unwrap();
     let said = check(&spec(RULE), &twice).unwrap_err().to_string();
     assert!(said.contains("two lists are called `a.txt`"), "{said}");
 }
@@ -727,4 +729,122 @@ fn the_command_line_is_checked() {
     let said = check(&spec(RULE), &[list(&long)]).unwrap_err().to_string();
     assert!(said.contains("at most 500"), "{said}");
     assert_eq!(day_of(at("2026-03-06T00:00:00Z")), "2026-03-06");
+}
+
+/// Twenty symbols from `QAA` on. The further on, the faster it rises.
+fn twenty(last: &str) -> (Vec<String>, Vec<Bar>) {
+    let names: Vec<String> = (0..20)
+        .map(|n| format!("QA{}", char::from(b'A' + n)))
+        .collect();
+    let bars = (1..)
+        .zip(&names)
+        .flat_map(|(n, name)| series(name, last, Decimal::new(n, 2), 1000));
+    let bars = bars.chain(series("^GSPC", last, dec!(0.1), 1000)).collect();
+    (names, bars)
+}
+
+async fn scored(folder: &Folder, now: &str, saved: &[SavedScreen], from: &str) -> score::Scored {
+    let (names, bars) = twenty("2026-12-30");
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (now_ns, feed) = (at(now), Feed(bars, Vec::new()));
+    let (vault, own) = (
+        Vault::open(&folder.0.join("vault")).unwrap(),
+        Own::default(),
+    );
+    let ground = score::Ground {
+        feed: &feed,
+        vault: &vault,
+        sources: Sources {
+            feed: &feed,
+            edgar: None,
+            own: &own,
+            cache: None,
+            now_ns,
+        },
+        charges: PriceList::default(),
+        saved,
+        from_ns: at(from),
+    };
+    score::score(spec(RULE), &list(&names), &ground)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_past_and_the_saved_screens_are_scored_apart() {
+    let folder = Folder::new("score");
+    let (names, bars) = twenty("2026-12-30");
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (log, lists) = (folder.log(), [list(&names)]);
+    for day in ["2026-10-05", "2026-11-02", "2026-12-01"] {
+        let bars = bars
+            .iter()
+            .filter(|b| day_of(b.open_ts_ns).as_str() <= day)
+            .cloned()
+            .collect();
+        let now = format!("{day}T22:00:00Z");
+        screened(&folder, bars, &now, &spec(RULE), &lists, Some(&log))
+            .await
+            .unwrap();
+    }
+    let saved = ScreenLog::open_existing(&log)
+        .unwrap()
+        .unwrap()
+        .screens()
+        .unwrap();
+    assert_eq!(saved.len(), 3);
+    let now = "2026-12-30T22:00:00Z";
+    let found = scored(&folder, now, &saved, "2025-10-01T00:00:00Z").await;
+    // October 2025 to November 2026; December is not over.
+    assert_eq!(found.past.found.periods, 14);
+    let best: Vec<f64> = found
+        .past
+        .found
+        .groups
+        .iter()
+        .map(|group| group.average_pct)
+        .collect();
+    assert!(best[0] > best[1] && best[1] > best[2], "{best:?}");
+    let own = found.saved.as_ref().unwrap();
+    assert_eq!((own.found.periods, own.found.tries), (2, 1));
+    let text = score::human(&found);
+    assert!(
+        text.contains("The past, tested again, 1 Oct 2025 to 1 Dec 2026"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Too few to judge: 14 months finished so far"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Your saved screens, 5 Oct 2026 to 1 Dec 2026"),
+        "{text}"
+    );
+    assert!(
+        text.contains("The list is from today. Shares that failed before are missing"),
+        "{text}"
+    );
+    assert!(
+        !text.to_lowercase().contains("alpha") && !text.contains("predict"),
+        "{text}"
+    );
+    let json = score::json(&found);
+    assert_eq!(json["past"]["verdict"], "too_few");
+    assert_eq!(json["past"]["groups"][0]["group"], "best");
+    assert_eq!(json["saved"]["periods"], 2);
+    // Three groups and the list, twice, and the head.
+    assert_eq!(score::csv(&found).lines().count(), 9);
+
+    // Another rule on the same list is one more try, for both.
+    let mut more = saved.clone();
+    more.push(SavedScreen {
+        settings_hash: "other".into(),
+        ..saved[0].clone()
+    });
+    let found = scored(&folder, now, &more, "2025-10-01T00:00:00Z").await;
+    assert_eq!(found.saved.unwrap().found.tries, 2);
+
+    let found = scored(&folder, now, &[], "2025-10-01T00:00:00Z").await;
+    assert!(found.saved.is_none());
+    assert!(score::human(&found).contains("Your saved screens: none yet"));
 }

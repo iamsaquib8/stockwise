@@ -871,6 +871,7 @@ Ready files to copy and change are in `examples/strategies/`. They are examples 
 | `screen_low_swings.toml` | What moves least from day to day |
 | `screen_unusual_volume.toml` | What has far more volume today than usual |
 | `screen_etf_trend.toml` | The four strongest funds, for a short list |
+| `screen_score.toml` | A [score](backtesting.md#a-score-of-several-values) of a rising price and small swings |
 | `screen_dividends.toml` | What paid most in the last year for its price |
 | `screen_growth.toml` | US companies whose revenue and earnings grow |
 | `screen_quality.toml` | US companies that earn much on their equity with little debt |
@@ -917,10 +918,52 @@ add keys and values.
 | `why` | The reason in words. The text can change between versions |
 | `day`, `close`, `source` | The last finished day, its close as text, and where the price is from |
 | `days_to_sell` | See above. `null` when the turnover is not known |
+| `parts` | With a [score](backtesting.md#a-score-of-several-values): each part's `name` and the `place` of the symbol in it, from 0 to 100. Left out without one |
 | `figures` | The [company figures](backtesting.md#rules-on-company-figures) that the rule looks at, each with `name`, `value`, `source`, `period_end` and `published`. Left out when there are none |
 
 `screen check --json` adds `since` (the day it was compared with), `saved` (`new`, `same` or `differs`) and `not_saved`, the reason. `--csv` has a line for
 each symbol.
+
+### Did a high rank do better?
+
+```bash
+stockwise screen score examples/strategies/screen_momentum.toml --file my-list.txt
+```
+
+Shows whether the symbols with a high rank did better than the rest of the same list. It works for a score and for any other `rank_by`.
+
+```text
+growth on my-list.txt, USD: did a high rank do better than the rest of the list?      (made-up numbers)
+
+The past, tested again, 3 Jan 2022 to 1 Dec 2026
+
+  EACH MONTH      SYMBOLS    AVERAGE  AFTER CHARGES  AHEAD OF THE LIST
+  Best                 20       1.3%           1.1%  31 of 59
+  Group 2              20       1.1%           0.9%  28 of 59
+  Last                 20       0.8%           0.6%  25 of 59
+  The whole list      104       1.0%           1.0%  -
+
+  No proof that a high rank did better than the rest of your list. The best group was 0.1 points a
+  month ahead after charges, and that can be luck (score 41, needs 95, counting 12 settings).
+  The list is from today. Shares that failed before are missing, and that can make a ranking look
+  better than it was.
+
+Your saved screens: none yet with this rule and list. `stockwise screen check` saves one, and from
+then on this is the record that counts.
+```
+
+- **Groups.** In each period of `every`, the symbols that passed are cut into three groups of the same size by their rank, or into five when 50 pass. Each group is bought
+  at the first open after the choice and sold at the first one after the next choice.
+- **Two records, never mixed.** The past is tested again on the list that you have today. The saved screens were made before anybody knew what would follow, and nobody
+  can choose their lists afterwards. Only they are out of sample in the full sense, and they need two years of monthly screens before they say anything.
+- **The verdict** needs 24 finished periods and at least 15 symbols that passed in each. The best group has to be ahead of the whole list in equal parts after charges,
+  and by more than the [luckiest of all settings tried](methodology.md#how-a-ranking-is-scored) would be.
+- **It tells you** when half of the lead came from three symbols, when most of the best group was from one industry (if your figures name it), and which symbols lost their
+  prices on the way.
+
+`--from` is the first day of the past to test, five years ago by default. The list has to be in one currency. `--json` has `past` and `saved`, each with `verdict`
+(`too_few`, `no_proof` or `ahead`), `periods`, `from`, `to`, `groups`, `list`, `points`, `tries`, `confidence`, `overfit`, `few`, `gone` and `industry`. `saved` is `null`
+without a saved screen. `--csv` has one line for each group.
 
 ### Your own company figures
 

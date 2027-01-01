@@ -19,11 +19,11 @@ const LEAD_NS: i64 = 15 * DAY_NS;
 
 /// What [`load_past`] found.
 #[derive(Default)]
-pub(super) struct Past {
+pub(in crate::cli) struct Past {
     /// Shares that have any prices.
     pub shares: BTreeMap<InstrumentId, SharePrices>,
     /// What could not be updated, and why.
-    pub not_updated: Vec<(InstrumentId, String)>,
+    pub(in crate::cli) not_updated: Vec<(InstrumentId, String)>,
     /// The indices the shares are compared with.
     pub indices: BTreeSet<InstrumentId>,
     /// Shares whose dividends are not known for all days.
@@ -96,7 +96,7 @@ pub(super) async fn load_past(
 
 impl Past {
     /// The bars of `id`, none when there are not even saved ones.
-    async fn load(
+    pub(in crate::cli) async fn load(
         &mut self,
         feed: &dyn MarketFeed,
         vault: &Vault,

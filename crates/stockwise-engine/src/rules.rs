@@ -156,6 +156,8 @@ pub(crate) struct RuleText {
     pub(crate) hold_if: Vec<RuleCondition>,
     /// The value symbols are ranked by (`kind = "rebalance"`).
     pub(crate) rank_by: Option<String>,
+    /// The parts of a score and how much each counts, instead of `rank_by` (`kind = "rebalance"`).
+    pub(crate) score: Vec<(String, f64)>,
     /// The least turnover a symbol needs to be held, by the currency it trades in (`kind = "rebalance"`).
     pub(crate) min_turnover: BTreeMap<Currency, f64>,
     /// The size of the bars that the rules are judged on, once that is known.
@@ -172,6 +174,7 @@ impl RuleText {
         let lists = [&self.entry, &self.exit, &self.filter, &self.hold_if];
         lists.iter().all(|list| list.is_empty())
             && self.rank_by.is_none()
+            && self.score.is_empty()
             && self.min_turnover.is_empty()
     }
 }
@@ -1010,6 +1013,8 @@ struct Rules {
     filter: Vec<Range<usize>>,
     hold_if: Vec<Range<usize>>,
     rank: Option<Value>,
+    /// The parts of a score.
+    score: Vec<Value>,
     /// Where `turnover(20)` is in `indicators`, and the least it may be.
     min_turnover: Option<(usize, BTreeMap<Currency, f64>)>,
 }
@@ -1023,8 +1028,10 @@ impl Rules {
             figures: text.figures.clone(),
             ..Self::default()
         };
-        let basket =
-            !text.hold_if.is_empty() || text.rank_by.is_some() || !text.min_turnover.is_empty();
+        let basket = !text.hold_if.is_empty()
+            || text.rank_by.is_some()
+            || !text.score.is_empty()
+            || !text.min_turnover.is_empty();
         for (list, items) in [("entry", &text.entry), ("exit", &text.exit)] {
             if items.is_empty() && !basket {
                 return invalid(format!(
@@ -1068,6 +1075,12 @@ impl Rules {
                 parse_rank(text).map_err(|e| invalid_text("rank_by", text, &e))?;
             value.renumber(&rules.share(found.into_iter().map(|(_, i)| i)));
             rules.rank = Some(value);
+        }
+        for (part, _) in &text.score {
+            let (mut value, found) =
+                parse_rank(part).map_err(|e| invalid_text("[score]", part, &e))?;
+            value.renumber(&rules.share(found.into_iter().map(|(_, i)| i)));
+            rules.score.push(value);
         }
         if !text.min_turnover.is_empty() {
             let turnover = Indicator::new("turnover", &[TURNOVER_BARS as f64])
@@ -1339,6 +1352,9 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
             filter: list(&text.filter),
             hold_if: list(&text.hold_if),
             rank_by: text.rank_by.as_deref().map(rewrite),
+            score: (text.score.iter())
+                .map(|(part, weight)| (rewrite(part), *weight))
+                .collect(),
             min_turnover: text.min_turnover.clone(),
             base: text.base,
             symbols: text.symbols.clone(),
@@ -1579,6 +1595,17 @@ impl Screen {
         self.states.get(instrument)?.0.rank
     }
 
+    /// What its rank is made of at the last bar: the parts of the score, or only the value of `rank_by`. `None` while
+    /// one of them is not known, and without a ranking.
+    pub(crate) fn parts(&self, instrument: &InstrumentId) -> Option<Vec<f64>> {
+        let state = &self.states.get(instrument)?.0;
+        if self.rules.score.is_empty() {
+            return state.rank.map(|rank| vec![rank]);
+        }
+        let parts = self.rules.score.iter().map(|part| part.eval(&state.values));
+        parts.collect()
+    }
+
     /// What each thing a symbol needs to be held said at its last bar: the conditions of `hold_if` in the order
     /// of the file, then `min_turnover`, then `rank_by`, which only has to be known.
     pub(crate) fn checks(&self, instrument: &InstrumentId) -> Vec<Check> {
@@ -1643,6 +1670,15 @@ impl Screen {
                 applies: applies(&rank.used()),
                 holds: state.rank.map(|_| true),
                 seen: seen(rank.used()),
+            });
+        }
+        if !rules.score.is_empty() {
+            let used: Vec<usize> = rules.score.iter().flat_map(Value::used).collect();
+            checks.push(Check {
+                text: "score".into(),
+                applies: applies(&used),
+                holds: self.parts(instrument).map(|_| true),
+                seen: seen(used),
             });
         }
         checks

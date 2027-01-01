@@ -52,6 +52,8 @@ pub(super) struct Loaded {
     pub no_dividends: Vec<InstrumentId>,
     /// Symbols of which no company figure is known, with the reason.
     pub no_figures: Vec<(InstrumentId, String)>,
+    /// What each company does, as far as a source says it.
+    pub industries: BTreeMap<InstrumentId, String>,
 }
 
 impl Loaded {
@@ -146,19 +148,19 @@ pub(super) async fn load<'a>(
         // The price times the number of shares needs the splits since that number.
         let sized = ["market_cap", "earnings_yield", "book_yield"];
         let sized = names.iter().any(|name| sized.contains(name));
-        done.no_figures = add_companies(&mut figures, &ids, sized, sources).await;
+        add_companies(&mut figures, &ids, sized, sources, &mut done).await;
     }
     Ok((spec.with_figures(figures), done))
 }
 
-/// Add what the SEC knows of `ids`. Returns those of which nothing is known, with the reason.
+/// Add what the SEC or the user knows of `ids`, and say in `done` of which nothing is known.
 async fn add_companies(
     figures: &mut Figures,
     ids: &[&InstrumentId],
     sized: bool,
     sources: &Sources<'_>,
-) -> Vec<(InstrumentId, String)> {
-    let mut unknown = Vec::new();
+    done: &mut Loaded,
+) {
     let mut list: Option<Result<BTreeMap<String, u64>, String>> = None;
     let counted = ids.len() > 1 && std::io::stderr().is_terminal();
     for (n, id) in ids.iter().enumerate() {
@@ -171,6 +173,9 @@ async fn add_companies(
         // Never mixed with another source.
         if let Some(own) = sources.own.of(id) {
             own.tell(known);
+            if let Some(industry) = &own.industry {
+                done.industries.insert(id.canonical(), industry.clone());
+            }
             continue;
         }
         let found = if !is_us_company(id) {
@@ -189,17 +194,21 @@ async fn add_companies(
         };
         match found {
             Ok(company) if company.filer.fund => known.set_fund(),
-            Ok(company) => add(known, &company),
+            Ok(company) => {
+                add(known, &company);
+                if let Some(industry) = company.filer.industry {
+                    done.industries.insert(id.canonical(), industry);
+                }
+            }
             Err(why) => {
                 known.set_unknown(why.clone());
-                unknown.push(((*id).clone(), why));
+                done.no_figures.push(((*id).clone(), why));
             }
         }
     }
     if counted {
         clear_progress();
     }
-    unknown
 }
 
 /// What is kept of one company.

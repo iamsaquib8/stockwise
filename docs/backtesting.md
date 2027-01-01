@@ -190,6 +190,31 @@ stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS
 - `run` waits up to an hour after the close when the other symbol's bar is late: 20 seconds for minute bars, half an
   hour for bars of 5 minutes to an hour, and two days for weekly ones. Then it decides with the bar before and says so.
 
+### A score of several values
+
+A basket can rank by several values at once:
+
+```toml
+name = "trend_and_calm"
+kind = "rebalance"
+every = "month"
+top = 10
+keep = 20
+rank_by = "score"
+hold_if = ["close > sma(200)"]
+
+[score]                           # at the end of the file
+"return(126)" = "60%"
+"-atr(20) / close" = "40%"        # the minus puts small swings first
+```
+
+- **Each part becomes a place.** On the day of the choice, the symbol with the highest value of a part gets 100 and the lowest 0, among all symbols that passed the
+  conditions. The score adds the places by their weights, which are 100% together. So one extreme value cannot decide.
+- **Without one part there is no score**, and the symbol is not chosen. Nothing is filled in for it.
+- **It is a way to sort, and no prediction.** Whether a high score was worth anything is another question, and
+  [`screen score`](commands.md#did-a-high-rank-do-better) answers it. The weights are yours, and StockWise does not look for good ones.
+- `--cpcv` also tries nearby weights: each part at half of its weight and at one and a half times it.
+
 ### Rules on dividends
 
 `dividend_yield` is everything that went ex-dividend in the 365 days up to a bar, divided by its close:
@@ -341,6 +366,7 @@ min_trade = "0.5%"                # default
 | `min_turnover` | Hold a symbol only if its average turnover of the last 20 bars is at least this: `{ INR = "50000000", USD = "5000000" }`, an amount for each currency. An index has no turnover, so this does not count for it. Needs `every` |
 | `top`, `rank_by` | Hold only the best `top` symbols. Needs `every` |
 | `keep` | A symbol that is held is sold only once it falls below this place, and not as soon as it leaves the `top`. With `top = 10` and `keep = 20`, one on place 14 stays. This saves trades. At least `top` |
+| `score` | What `rank_by = "score"` is [made of](#a-score-of-several-values) |
 | `min_trade` | Leave out orders below this share of the account |
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.

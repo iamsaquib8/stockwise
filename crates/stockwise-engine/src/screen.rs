@@ -4,7 +4,7 @@
 //! `backtest` and `run` would hold after a rebalance on the last finished day.
 
 use crate::error::EngineError;
-use crate::rebalance::{by_rank, chosen};
+use crate::rebalance::{by_rank, chosen, places};
 use crate::rules::{self, Check, Screen, TURNOVER_BARS};
 use crate::toml_strategy::{StrategyKind, TomlStrategySpec};
 use crate::volume::DEFAULT_MAX_VOLUME_PCT;
@@ -61,6 +61,8 @@ pub struct Judged {
     pub rank: Option<f64>,
     /// What it needs to be held, in the order of the file.
     pub checks: Vec<Check>,
+    /// With a score, its place among those that passed in each part: from 0 for the last to 100 for the first.
+    pub parts: Vec<(String, f64)>,
 }
 
 impl Judged {
@@ -121,6 +123,7 @@ pub fn judge(
     let references = spec.known_references()?;
     spec.check_figures()?;
     let mut judged = Vec::with_capacity(shares.len());
+    let mut parts = Vec::with_capacity(shares.len());
     for (id, bars) in shares {
         // One each, because the other symbols are looked up by time, and each share begins anew.
         let mut screen = Screen::new(&text, references)?;
@@ -142,9 +145,31 @@ pub fn judge(
         judged.push(Judged {
             status,
             place: None,
-            rank: screen.rank(id),
+            rank: None,
             checks,
+            parts: Vec::new(),
         });
+        parts.push(screen.parts(id));
+    }
+    // A score compares the symbols that passed with each other. Any other value is that of the symbol alone.
+    let score = spec.score_parts()?;
+    if !score.is_empty() {
+        for (parts, _) in parts
+            .iter_mut()
+            .zip(&judged)
+            .filter(|(_, one)| !one.status.passed())
+        {
+            *parts = None;
+        }
+    }
+    for (one, rank) in judged.iter_mut().zip(spec.ranks(&parts)) {
+        one.rank = rank;
+    }
+    if !score.is_empty() {
+        for (one, places) in judged.iter_mut().zip(places(&parts)) {
+            let names = score.iter().map(|(part, _)| part.clone());
+            one.parts = names.zip(places.into_iter().flatten()).collect();
+        }
     }
     let Some(top) = spec.top else {
         for one in judged.iter_mut().filter(|j| j.status.passed()) {

@@ -5,7 +5,7 @@ mod for_ai;
 mod list;
 mod log;
 mod output;
-mod past;
+pub(super) mod past;
 pub(super) mod prices;
 mod scored;
 mod tell;

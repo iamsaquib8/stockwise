@@ -3,6 +3,7 @@
 
 mod list;
 mod output;
+mod score;
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
@@ -23,8 +24,8 @@ use stockwise_engine::screen::{
 };
 use stockwise_engine::screen_log::SCREEN_FORMAT;
 use stockwise_engine::{
-    DEFAULT_ORDER_QTY, Judged, KeptAs, ListKind, SavedFigure, SavedRow, SavedScreen, ScreenLog,
-    Status, TomlStrategySpec, judge, resolve_strategy_spec,
+    DEFAULT_ORDER_QTY, Judged, KeptAs, ListKind, SavedFigure, SavedPart, SavedRow, SavedScreen,
+    ScreenLog, Status, TomlStrategySpec, judge, resolve_strategy_spec,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, Qty, StartingCash};
 use stockwise_vault::{SegmentKind, Vault};
@@ -60,6 +61,12 @@ pub enum ScreenCommand {
         #[arg(long)]
         strategy: Option<String>,
     },
+    /// Show whether symbols with a high rank did better than the rest of the same list, in the past and since your first
+    /// saved screen.
+    #[command(
+        after_help = "Example: stockwise screen score examples/strategies/screen_momentum.toml --file my-list.txt"
+    )]
+    Score(ScoreArgs),
     /// Load company figures from a file of your own, for companies that the SEC does not have.
     #[command(after_help = "Example: stockwise screen figures import my-figures.csv")]
     Figures {
@@ -67,6 +74,26 @@ pub enum ScreenCommand {
         #[command(subcommand)]
         action: FiguresCommand,
     },
+}
+
+/// What `screen score` is asked for.
+#[derive(Debug, Clone, Args)]
+#[command(group(ArgGroup::new("one_list").required(true).args(["symbols", "group", "file"])))]
+pub struct ScoreArgs {
+    /// A `.toml` file with `kind = "rebalance"` and `rank_by`.
+    strategy: String,
+    /// The symbols of the list, comma separated.
+    #[arg(long, value_delimiter = ',')]
+    symbols: Vec<String>,
+    /// The list is this group in `stockwise.toml`.
+    #[arg(long, value_name = "NAME")]
+    group: Option<String>,
+    /// The list is this text file.
+    #[arg(long, value_name = "LIST")]
+    file: Option<PathBuf>,
+    /// First day of the past to test (`YYYY-MM-DD`). Default: 5 years ago.
+    #[arg(long)]
+    from: Option<String>,
 }
 
 /// Company figures of the user.
@@ -166,6 +193,7 @@ pub(super) async fn execute(
                 .map(|name| Ok::<_, anyhow::Error>(rule(name)?.signal_settings().1));
             list::emit(&saved()?, &ids, hash.transpose()?.as_deref(), format)
         }
+        ScreenCommand::Score(args) => score::run(cfg, args, format).await,
         ScreenCommand::Figures { action } => match action {
             FiguresCommand::Import { file, replace } => {
                 let today = chrono::Local::now().date_naive();
@@ -199,7 +227,7 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
         may_write(out)?;
     }
     let typed = symbols::settle(&args.symbols, symbols::chooser(format)).await?;
-    let lists = lists(cfg, args, &typed)?;
+    let lists = lists(cfg, (&args.file, &args.group, args.holdings), &typed)?;
     let mut spec = rule(&args.strategy)?;
     if args.holdings {
         // Whether a holding meets the conditions does not depend on the others.
@@ -238,9 +266,13 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
 }
 
 /// The lists that were asked for, each with its name.
-fn lists(cfg: &WorkspaceConfig, args: &CheckArgs, typed: &[String]) -> Result<Vec<List>> {
+fn lists(
+    cfg: &WorkspaceConfig,
+    (files, groups, with_holdings): (&[PathBuf], &[String], bool),
+    typed: &[String],
+) -> Result<Vec<List>> {
     let mut lists = Vec::new();
-    for path in &args.file {
+    for path in files {
         let file = SymbolFile::read(path)?;
         lists.push(List {
             name: file.name().to_string(),
@@ -249,7 +281,7 @@ fn lists(cfg: &WorkspaceConfig, args: &CheckArgs, typed: &[String]) -> Result<Ve
             file: Some(file),
         });
     }
-    for name in &args.group {
+    for name in groups {
         lists.push(List {
             name: name.clone(),
             kind: Some(ListKind::Group),
@@ -268,7 +300,7 @@ fn lists(cfg: &WorkspaceConfig, args: &CheckArgs, typed: &[String]) -> Result<Ve
             file: None,
         });
     }
-    if args.holdings {
+    if with_holdings {
         let held = holdings::imported_so_far(cfg)?.cfg;
         let held = crate::cli::portfolio::declared_positions(&held).into_iter();
         let held = held
@@ -571,6 +603,12 @@ fn fill(
             source: route_venue(id).into(),
             change: None,
             figures: sourced(spec, name, bars),
+            parts: (one.parts.iter())
+                .map(|(name, place)| SavedPart {
+                    name: name.clone(),
+                    place: *place,
+                })
+                .collect(),
         });
     }
     let order = |row: &SavedRow| (row.place.is_none(), row.place, row.status);
@@ -628,7 +666,7 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
     let conditions = one
         .checks
         .iter()
-        .filter(|check| check.text != "rank_by")
+        .filter(|check| !["rank_by", "score"].contains(&check.text.as_str()))
         .count();
     let passed = match conditions {
         0 => "has a place".to_string(),

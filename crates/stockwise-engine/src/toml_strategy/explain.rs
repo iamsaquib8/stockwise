@@ -131,6 +131,16 @@ impl TomlStrategySpec {
                 " It holds the {top} symbols with the highest {}.",
                 rank.trim()
             ));
+            if let Some(score) = &self.score {
+                let parts: Vec<String> = score
+                    .iter()
+                    .map(|(part, w)| format!("{w} {part}"))
+                    .collect();
+                held.push_str(&format!(
+                    " The score adds the places of a symbol among the others: {}.",
+                    parts.join(", ")
+                ));
+            }
             if let Some(keep) = self.keep {
                 held.push_str(&format!(
                     " One that it holds is sold only below place {keep}."

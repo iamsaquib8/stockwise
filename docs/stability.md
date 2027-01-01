@@ -79,7 +79,7 @@ that are gone.
 
 - **Broker connectors.** They have not been checked against real accounts.
 - **`run --live` and `run --yes-live`.** `--live` is refused and `--yes-live` has no effect.
-- **`screen check`, `screen list` and `screen figures`**, which are new.
+- **`screen check`, `screen list`, `screen score` and `screen figures`**, which are new.
 - **Practice orders.** `order confirm`, `[practice_orders]` and the three MCP tools for an Alpaca practice
   account.
 - **WASM strategies.** They do not load.

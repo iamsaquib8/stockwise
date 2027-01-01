@@ -132,6 +132,9 @@ pub struct TomlStrategySpec {
     pub min_turnover: Option<BTreeMap<String, String>>,
     /// Value to rank symbols by, such as `"return(126)"` (for `rebalance` and `max_positions`).
     pub rank_by: Option<String>,
+    /// What `rank_by = "score"` is made of (for `rebalance`): values such as `"return(126)"`, each with how much it
+    /// counts, such as `"60%"`. Together they are 100%.
+    pub score: Option<BTreeMap<String, String>>,
     /// Leave out orders below this share of the account (for `rebalance`, default `"0.5%"`).
     pub min_trade: Option<String>,
     /// The symbols of the run, set by [`Self::with_symbols`].
@@ -195,6 +198,7 @@ impl TomlStrategySpec {
             keep: None,
             min_turnover: None,
             rank_by: None,
+            score: None,
             min_trade: None,
             symbols: Vec::new(),
             references: None,
@@ -262,6 +266,12 @@ impl TomlStrategySpec {
         }
         if let Some(text) = &mut self.rank_by {
             *text = rules::renamed(text, old, new);
+        }
+        if let Some(parts) = &mut self.score {
+            let renamed = std::mem::take(parts).into_iter();
+            *parts = renamed
+                .map(|(part, weight)| (rules::renamed(&part, old, new), weight))
+                .collect();
         }
         for symbol in self.symbols.iter_mut().filter(|s| *s == old) {
             *symbol = new.clone();
@@ -605,7 +615,9 @@ impl TomlStrategySpec {
             rank_by: self
                 .rank_by
                 .clone()
-                .filter(|_| self.max_positions.is_none()),
+                .filter(|rank| self.max_positions.is_none() && !is_score(rank)),
+            // Wrong weights are an error of `rebalance_plan`.
+            score: self.score_parts().unwrap_or_default(),
             // A wrong one is an error of `rebalance_plan`.
             min_turnover: self.turnover_limits().unwrap_or_default(),
             base: self.bars,
@@ -1132,6 +1144,11 @@ impl TomlStrategySpec {
     }
 }
 
+/// Whether `rank_by` asks for the parts of `[score]`.
+pub(crate) fn is_score(rank_by: &str) -> bool {
+    rank_by.trim() == "score"
+}
+
 /// Parse an inline TOML strategy definition into a boxed [`Strategy`].
 pub fn parse_toml_strategy(toml_str: &str) -> Result<Box<dyn Strategy>, EngineError> {
     TomlStrategySpec::from_toml(toml_str)?.build()
@@ -1264,6 +1281,7 @@ mod tests {
             keep: _,
             min_turnover: _,
             rank_by: _,
+            score: _,
             min_trade: _,
             // The size of the bars, which each test in the list has beside its settings.
             bars: _,
@@ -1387,6 +1405,11 @@ mod tests {
                 "keep",
                 &format!("{basket}\ntop=2\nrank_by='return(126)'"),
                 &format!("{basket}\ntop=2\nrank_by='return(126)'\nkeep=4"),
+            ),
+            (
+                "score",
+                &format!("{basket}\ntop=2\nrank_by='score'\n[score]\nclose='50%'\nvolume='50%'"),
+                &format!("{basket}\ntop=2\nrank_by='score'\n[score]\nclose='40%'\nvolume='60%'"),
             ),
             (
                 "min_turnover",
