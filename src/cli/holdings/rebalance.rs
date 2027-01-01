@@ -4,7 +4,7 @@
 
 use super::splits::{self, Shown};
 use super::trades::{self, Trade};
-use super::{Broker, folder};
+use super::{Broker, SYMBOLS, folder, read_json};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::portfolio::money;
@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use stockwise_bus::holidays::{exchange_date, last_trading_day_before};
+use stockwise_engine::returns::plain_name;
 use stockwise_engine::{Charges, CostModel, StrategyKind, TomlStrategySpec, sizing::parse_pct};
 use stockwise_types::{Currency, InstrumentId, Price, Qty, Side, Split, SplitRatio};
 use stockwise_venues::history::now_ns;
@@ -182,6 +183,8 @@ struct Share {
     made: Option<(String, i64)>,
     /// The price is from before the last session that is over.
     is_old: bool,
+    /// Why it is not certain how many there are. Then it is not traded.
+    unsure: Option<String>,
     /// The one with the most shares first. Empty for a share that only the target names.
     parts: Vec<Part>,
 }
@@ -429,6 +432,9 @@ fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
     let main = main.map_or(Broker::Csv, |(_, broker)| *broker);
 
     let steady = |share: &Share| {
+        if share.unsure.is_some() {
+            return true;
+        }
         let (Some(target), Some(now)) = (wish.rule.target(&share.id), value(share)) else {
             return true;
         };
@@ -567,6 +573,9 @@ fn note(wish: &Wish, share: &Share, line: &Line, steady: bool, dear: bool) -> Op
     if let Err(why) = &share.price {
         return Some(format!("{why}, so it is in no number here"));
     }
+    if let Some(why) = &share.unsure {
+        return Some(format!("no trade is calculated: {why}"));
+    }
     let Some(target) = line.target_pct else {
         return Some("not in the file, so it stays as it is".into());
     };
@@ -619,8 +628,7 @@ fn lots(
             .parse::<InstrumentId>()
             .is_ok_and(|own| own.canonical() == *id)
     };
-    let mut own: Vec<&Trade> = all.iter().filter(own).collect();
-    own.sort_by_key(|t| (t.date, t.time));
+    let own: Vec<&Trade> = all.iter().filter(own).collect();
     if own.is_empty() {
         return Err("no trades of it are imported".into());
     }
@@ -638,23 +646,36 @@ fn lots(
             for (_, quantity) in lots.iter_mut() {
                 *quantity = ratio.qty(*quantity).ok_or_else(unclear)?;
             }
+            // The broker pays out the fraction that is left, as `trades::held` counts it. It comes off the newest.
+            let sum: Decimal = lots.iter().map(|(_, quantity)| *quantity).sum();
+            let mut fraction = sum.fract();
+            for (_, quantity) in lots.iter_mut().rev() {
+                let part = fraction.min(*quantity);
+                *quantity -= part;
+                fraction -= part;
+            }
         }
         Ok::<(), String>(())
     };
+    // What is bought and sold on one day never reaches the depository, so only the rest of a day counts.
+    let mut days: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
     for trade in own {
-        change(&mut lots, trade.date)?;
-        if trade.side == Side::Buy {
-            lots.push((trade.date, trade.quantity));
-            continue;
-        }
-        if !take(&mut lots, trade.quantity).1.is_zero() {
+        *days.entry(trade.date).or_default() += match trade.side {
+            Side::Buy => trade.quantity,
+            Side::Sell => -trade.quantity,
+        };
+    }
+    for (day, quantity) in days {
+        change(&mut lots, day)?;
+        if quantity > Decimal::ZERO {
+            lots.push((day, quantity));
+        } else if !take(&mut lots, -quantity).1.is_zero() {
             return Err("the imported trades sell more of it than they buy".into());
         }
     }
     change(&mut lots, NaiveDate::MAX)?;
     let sum: Decimal = lots.iter().map(|(_, quantity)| *quantity).sum();
-    // A broker pays out the fraction that a split leaves.
-    if sum != held && sum.floor() != held {
+    if sum != held.floor() {
         return Err(format!(
             "the imported trades make {} shares of it, and the holdings have {}",
             sum.normalize(),
@@ -704,10 +725,33 @@ fn ages(mut lots: Vec<(NaiveDate, Decimal)>, quantity: Decimal, today: NaiveDate
 async fn shares<F: MarketFeed + 'static>(
     feed: &Arc<F>,
     imports: &[(Broker, Shown)],
+    left_out: &BTreeSet<InstrumentId>,
     rule: &Rule,
     now_ns: i64,
     cfg: &WorkspaceConfig,
 ) -> Vec<Share> {
+    let mut unsure: BTreeMap<InstrumentId, String> = BTreeMap::new();
+    for id in left_out {
+        unsure.insert(
+            id.clone(),
+            "you have shares of it that your import left out".into(),
+        );
+    }
+    for (_, shown) in imports {
+        let split = shown.split.iter().filter(|(_, corrected)| !corrected);
+        for (id, _) in split {
+            let why = "its number of shares changed, see the note on its split";
+            unsure.insert(id.canonical(), why.into());
+        }
+        for lot in &shown.cfg.lots {
+            if shown.unknown.contains(&plain_name(&lot.symbol)) {
+                let why = "it is not known whether it was split since your file";
+                unsure
+                    .entry(lot.symbol.canonical())
+                    .or_insert_with(|| why.into());
+            }
+        }
+    }
     let mut parts: BTreeMap<InstrumentId, Vec<Part>> = BTreeMap::new();
     for (broker, shown) in imports {
         for lot in &shown.cfg.lots {
@@ -746,6 +790,7 @@ async fn shares<F: MarketFeed + 'static>(
                 price: quote.map(|quoted| quoted.tick.last),
                 made,
                 is_old: day.zip(last).is_some_and(|(day, last)| day < last),
+                unsure: unsure.get(&id).cloned(),
                 parts,
                 id,
             }
@@ -762,6 +807,8 @@ struct Preview {
     drift: Option<String>,
     #[serde(flatten)]
     plan: Plan,
+    /// Why the numbers can be wrong.
+    warnings: Vec<String>,
     /// How old the imports are, and what was done about splits.
     notes: Vec<String>,
     note: &'static str,
@@ -779,7 +826,54 @@ async fn preview<F: MarketFeed + 'static>(
     if imports.is_empty() {
         bail_invalid!("no shares are imported yet; run `stockwise holdings import` first");
     }
-    let shares = shares(feed, &imports, &wish.rule, now_ns, cfg).await;
+    let mut warnings = Vec::new();
+    let snapshots = splits::saved(folder)?;
+    let known: BTreeMap<String, String> = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    let missing = snapshots.iter().flat_map(|s| &s.left_out);
+    let left_out: BTreeSet<InstrumentId> = missing
+        .clone()
+        .filter_map(|left| known.get(&left.isin)?.parse::<InstrumentId>().ok())
+        .map(|id| id.canonical())
+        .collect();
+    if missing.clone().next().is_some() {
+        warnings.push(format!(
+            "{} share(s) that your import left out are in no number here. If one of them is in your target, what you \
+             have of it is not counted",
+            missing.count()
+        ));
+    }
+    for snapshot in &snapshots {
+        let own = trades::saved(folder, snapshot.broker)?;
+        let newest = own.iter().map(|trade| trade.date).max();
+        if let Some((as_of, newest)) = snapshot
+            .as_of
+            .zip(newest)
+            .filter(|(as_of, newest)| newest > as_of)
+        {
+            warnings.push(format!(
+                "your {} holdings are as of {as_of}, and you imported trades up to {newest}. The later ones are not \
+                 counted; import a new holdings file",
+                snapshot.broker.name()
+            ));
+        }
+    }
+    let shares = shares(feed, &imports, &left_out, &wish.rule, now_ns, cfg).await;
+    let names = |some: &dyn Fn(&Share) -> bool| {
+        let some = shares.iter().filter(|s| !s.parts.is_empty() && some(s));
+        some.map(|s| s.id.symbol()).collect::<Vec<_>>().join(", ")
+    };
+    let (unpriced, unsure) = (names(&|s| s.price.is_err()), names(&|s| s.unsure.is_some()));
+    if !unpriced.is_empty() {
+        warnings.push(format!(
+            "there is no price for {unpriced}, so the other shares seem larger than they are and the trades can be \
+             wrong"
+        ));
+    }
+    if !unsure.is_empty() {
+        warnings.push(format!(
+            "it is not certain how many shares you have of {unsure}, so every weight can be wrong"
+        ));
+    }
     let costs = |broker: Broker, id: &InstrumentId| {
         let list = broker.price_list().unwrap_or(cfg.charges);
         list.for_instrument(id).at(now_ns)
@@ -834,7 +928,7 @@ async fn preview<F: MarketFeed + 'static>(
         .map(|s| s.id.symbol())
         .collect();
     if !old.is_empty() {
-        notes.push(format!(
+        warnings.push(format!(
             "the price is older than the last session for: {}",
             old.join(", ")
         ));
@@ -854,6 +948,7 @@ async fn preview<F: MarketFeed + 'static>(
         rule: args.rule_text(),
         drift: args.drift.clone(),
         plan,
+        warnings,
         notes,
         note: NO_ORDER,
     })
@@ -871,6 +966,9 @@ fn text(preview: &Preview, prices: Option<String>) -> String {
             ", and nothing within {} points of it",
             drift.trim().trim_end_matches('%')
         );
+    }
+    for warning in &preview.warnings {
+        out += &format!("\nWarning: {warning}.");
     }
     out += &format!(
         "\n\n{:<16} {:>10} {:>12} {:>8} {:>8} {:>8} {:>10} {:>8}",

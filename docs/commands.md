@@ -577,7 +577,11 @@ strategy. Made-up example:
 - **Shares that the file does not name stay as they are.** They count in the whole, and so do the weights that are
   missing from 100%, which stay in cash.
 - **The whole is every imported share with a price, and the new money.** Typed `[[lots]]` are not counted. A share without a
-  price is in no number, and is named. So is one whose price is from before the last session.
+  price is in no number, and neither is one that the import left out. Then the others seem larger than they are, so a warning
+  above the table says so. It also names a price from before the last session, and trades that are newer than your holdings
+  file.
+- **No trade without a certain number of shares.** When it is not known whether a share was split since your file, or you have
+  some that the import left out, none of it is sold or bought, and its line says why.
 - **Charges are those of `order --dry-run`** at the last price, with the same slippage: Groww's and Zerodha's own for
   their files, and those of [`charges`](methodology.md#your-brokers-charges) in your settings for a CSV file. Each sale of a
   share includes the flat depository charge, which a broker takes once a day for each share.
@@ -588,7 +592,8 @@ strategy. Made-up example:
 - **What whole shares cannot reach is named**, and what is left over stays in cash. A sale that costs more than it
   brings is left out.
 - **How long they were held.** For each sale it says how many of the shares you bought more than a year ago, and how many
-  later, the oldest first. This comes from your [dated trades](#dated-trades) at that broker, with splits. When these are missing
+  later, the oldest first. This comes from your [dated trades](#dated-trades) at that broker, with splits. What you bought and sold
+  on the same day does not count. When these are missing
   or make another number of shares, it says that. It calculates no tax.
 - **Rupees only.** A symbol in another currency is refused.
 - **What leaves your computer:** the symbols, as for every price, and no quantity or amount. AI apps have no tool for

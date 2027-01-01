@@ -27,6 +27,8 @@ fn id(symbol: &str) -> InstrumentId {
 struct Feed {
     prices: Vec<(&'static str, Decimal, &'static str)>,
     splits: Vec<(&'static str, &'static str, Decimal, Decimal)>,
+    /// The source has prices and does not answer about splits.
+    no_history: bool,
 }
 
 #[async_trait]
@@ -68,6 +70,9 @@ impl MarketFeed for Feed {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<History, VenueError> {
+        if self.no_history {
+            return Err(VenueError::Disconnected("no connection".into()));
+        }
         let own = self
             .splits
             .iter()
@@ -176,6 +181,7 @@ fn three() -> Feed {
             price("GAMMA.NS", dec!(100)),
         ],
         splits: Vec::new(),
+        no_history: false,
     }
 }
 
@@ -400,6 +406,7 @@ async fn a_sale_that_costs_more_than_it_brings_is_left_out() {
     let feed = Feed {
         prices: vec![("ALPHA.NS", dec!(3), NOW), ("BETA.NS", dec!(3), NOW)],
         splits: Vec::new(),
+        no_history: false,
     };
     let seen = see(&folder, feed, &args(Some("50%"), None)).await.unwrap();
     assert!(seen.plan.trades.is_empty(), "{:#?}", seen.plan);
@@ -491,6 +498,26 @@ async fn a_sale_says_how_long_its_shares_were_held() {
             vec![],
             Err("make 15 shares"),
         ),
+        // 5 became 7.5 with three for two, and the broker paid out the half. 7 were sold, so nothing of them is left.
+        (
+            vec![
+                buy("2024-12-02", dec!(5)),
+                ("ALPHA.NS", "2026-02-10", Side::Sell, dec!(7)),
+                buy("2026-03-02", dec!(100)),
+            ],
+            vec![("ALPHA.NS", "2026-02-02", dec!(3), dec!(2))],
+            Ok(facts(dec!(0), dec!(21))),
+        ),
+        // Bought and sold on one day, in the order of the file: the old ones stay.
+        (
+            vec![
+                buy("2024-12-02", dec!(100)),
+                ("ALPHA.NS", "2026-06-01", Side::Sell, dec!(40)),
+                buy("2026-06-01", dec!(40)),
+            ],
+            vec![],
+            Ok(facts(dec!(21), dec!(0))),
+        ),
         (
             vec![("BETA.NS", "2024-12-02", Side::Buy, dec!(50))],
             vec![],
@@ -534,7 +561,7 @@ async fn a_missing_or_old_price_is_said() {
     let old: Vec<_> = seen.plan.shares.iter().map(|l| l.price_is_old).collect();
     assert_eq!(old, [false, true, false]);
     assert!(
-        seen.notes
+        seen.warnings
             .iter()
             .any(|n| n.contains("older than the last session for: BETA.NS"))
     );
@@ -547,6 +574,64 @@ async fn a_missing_or_old_price_is_said() {
             .contains("none of your imported shares has a price"),
         "{none}"
     );
+}
+
+#[tokio::test]
+async fn nothing_is_traded_when_the_number_of_shares_is_not_certain() {
+    let folder = Folder::new("rebalance-unsure");
+    save(&folder, Broker::Groww, &THREE);
+    let feed = Feed {
+        no_history: true,
+        ..three()
+    };
+    let seen = see(&folder, feed, &args(Some("40%"), None)).await.unwrap();
+    assert!(seen.plan.trades.is_empty(), "{:#?}", seen.plan.trades);
+    let note = line(&seen, "ALPHA.NS").note.as_deref().unwrap();
+    assert!(note.contains("not known whether it was split"), "{note}");
+    let warned = |seen: &Preview, part: &str| seen.warnings.iter().any(|w| w.contains(part));
+    assert!(
+        warned(&seen, "not certain how many shares"),
+        "{:?}",
+        seen.warnings
+    );
+    assert!(text(&seen, None).contains("Warning: it is not certain"));
+
+    // DELTA was left out at the import, so the user has some of it.
+    let path = snapshot_path(&folder.saved(), Broker::Groww);
+    let mut saved: Snapshot = super::super::read_json(&path).unwrap().unwrap();
+    saved.left_out.push(super::super::LeftOut {
+        isin: "INE000A00013".into(),
+        name: "OTHER MADE UP LIMITED".into(),
+        quantity: dec!(5),
+        reason: "the file has no average buy price".into(),
+    });
+    write_json(&path, &saved).unwrap();
+    let known = BTreeMap::from([("INE000A00013", "DELTA.NS")]);
+    write_json(&folder.saved().join(SYMBOLS), &known).unwrap();
+    let file = folder.0.join("target.toml");
+    std::fs::write(
+        &file,
+        "[weights]\n\"DELTA.NS\" = \"10%\"\n\"GAMMA.NS\" = \"40%\"\n",
+    )
+    .unwrap();
+    let mut args = args(None, Some(file));
+    args.cash = Some(dec!(50000));
+    let mut feed = three();
+    feed.prices.push(("DELTA.NS", dec!(1500), NOW));
+    bought(
+        &folder,
+        Broker::Groww,
+        &[("BETA.NS", "2026-12-18", Side::Sell, dec!(5))],
+    );
+    let seen = see(&folder, feed, &args).await.unwrap();
+    assert_eq!(line(&seen, "DELTA.NS").change, dec!(0));
+    assert!(line(&seen, "GAMMA.NS").change > dec!(0));
+    for part in [
+        "1 share(s) that your import left out",
+        "trades up to 2026-12-18",
+    ] {
+        assert!(warned(&seen, part), "{part}: {:?}", seen.warnings);
+    }
 }
 
 #[tokio::test]
@@ -635,6 +720,7 @@ fn a_plan_never_spends_or_sells_more_than_there_is() {
                 price: Ok(Price::try_new(Decimal::new(next(most) as i64 + 100, 2)).unwrap()),
                 made: None,
                 is_old: false,
+                unsure: None,
                 parts: [Broker::Zerodha, Broker::Groww][..next(3) as usize]
                     .iter()
                     .map(|broker| Part {
