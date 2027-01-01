@@ -487,6 +487,27 @@ async fn asked(
     Ok((shown(folder, cfg, imports, &known, now_ns)?, failure))
 }
 
+/// The shares of each broker's import, in the shares of today, and why something about splits is not known. It
+/// uses the saved answers and saves none, so it changes no file.
+pub(super) async fn by_broker(
+    feed: &dyn MarketFeed,
+    folder: &Path,
+    now_ns: i64,
+) -> Result<(Vec<(Broker, Shown)>, Option<String>)> {
+    let imports = saved(folder)?;
+    let none = WorkspaceConfig::default();
+    let mut known = Known::path().map(|path| Known::saved(&path));
+    let known = known.get_or_insert_default();
+    let mut shares: Vec<_> = wanted(&none, &imports, now_ns).into_iter().collect();
+    shares.retain(|(id, from)| known.fresh(id, *from, now_ns).is_none());
+    let (_, failure) = look(feed, known, &shares, now_ns).await;
+    let all = imports.into_iter().map(|import| {
+        let broker = import.broker;
+        Ok((broker, shown(folder, &none, vec![import], known, now_ns)?))
+    });
+    Ok((all.collect::<Result<_>>()?, failure))
+}
+
 /// The settings with every imported share added to the typed `[[lots]]`, in the shares of today, and what the
 /// user has to know of them. Asks the price source once a day for each share, which can take some seconds, and
 /// says so in a terminal unless it is `quiet`.

@@ -59,7 +59,7 @@ impl SizeRule {
 }
 
 /// Parse a percentage such as `"25%"`: more than 0 and at most 100.
-pub(crate) fn parse_pct(field: &str, raw: &str) -> Result<Decimal, String> {
+pub fn parse_pct(field: &str, raw: &str) -> Result<Decimal, String> {
     let number = raw
         .trim()
         .strip_suffix('%')

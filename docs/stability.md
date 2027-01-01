@@ -39,7 +39,7 @@ the exchanges' own files, which [are off in this version](data.md#indian-prices)
 option of this list is gone.
 
 - `tui`, `watch`, `dashboard`, `report`, `statusbar`, `backtest`, `tested`, `run`, `pause`, `resume`, `compare`, `mcp`, `connect`, `folder`, `folder copy`
-- `holdings import`, `holdings trades`, `holdings returns`
+- `holdings import`, `holdings trades`, `holdings returns`, `holdings rebalance`
 - `vault pull`, `vault record`, `vault import`, `vault ls`, `vault verify`, `vault check`, `vault export`
 - `signal check`, `signal list`, `signal score`
 - `order buy`, `order sell`, `order cancel`, `order status`, `order positions`, `order note`, `order trades`, `order currency`, `order rename`, `order account new`, `order check`

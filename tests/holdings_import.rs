@@ -302,3 +302,58 @@ fn csv_holdings_and_trades_import_offline_and_never_double_equal_rows() {
         serde_json::from_str(&std::fs::read_to_string(&trades_path).unwrap()).unwrap();
     assert_eq!(saved_json["trades"].as_array().unwrap().len(), 3);
 }
+
+/// Every file below `dir`, with what is in it.
+fn files(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(files(&path));
+        } else {
+            all.insert(path.clone(), std::fs::read(path).unwrap());
+        }
+    }
+    all
+}
+
+#[test]
+fn a_rebalance_without_prices_changes_nothing_and_names_nobody() {
+    let home = Home::new("rebalance");
+    let ask = |more: &[&str]| {
+        let out = home.run(&[&["--json", "holdings", "rebalance"][..], more].concat());
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        error["error"]["message"].as_str().unwrap().to_string()
+    };
+    assert!(ask(&["--max-weight", "20%"]).contains("holdings import"));
+    assert!(home.import(&["--yes"]).status.success());
+    let before = files(&home.0);
+    let said = ask(&["--max-weight", "20%"]);
+    assert!(
+        said.contains("none of your imported shares has a price"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("PERSON") && !said.contains("0000000000"),
+        "{said}"
+    );
+    assert!(ask(&["--max-weight", "20%", "--cash", "5000"]).contains("--target"));
+    assert_eq!(files(&home.0), before);
+    // One of the two has to be given, and not both.
+    for args in [
+        &["holdings", "rebalance"][..],
+        &[
+            "holdings",
+            "rebalance",
+            "--max-weight",
+            "5%",
+            "--target",
+            "x",
+        ],
+    ] {
+        assert_eq!(home.run(args).status.code(), Some(2));
+    }
+    let csv = home.run(&["--csv", "holdings", "rebalance", "--max-weight", "20%"]);
+    assert!(String::from_utf8_lossy(&csv.stderr).contains("--json"));
+}
