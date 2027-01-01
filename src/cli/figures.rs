@@ -288,12 +288,18 @@ async fn company(
         Some(old) if fresh(&old) => old,
         old => {
             // A short answer says whether the long one has changed.
-            let filer = edgar.filer(cik).await.map_err(|e| plain(&e))?;
+            let mut filer = edgar.filer(cik).await.map_err(|e| plain(&e))?;
             let reports = match old {
                 Some(old) if old.filer.newest == filer.newest => old.reports,
                 _ if filer.fund => Vec::new(),
                 _ => edgar.reports(cik).await.map_err(|e| plain(&e))?,
             };
+            // A filing can be in the list some time before its figures are in the long answer. Without its number the next
+            // question does not take it for known, and asks for the long answer again.
+            let has_it = |day| reports.iter().any(|report| report.filed >= day);
+            if !filer.newest_filed.is_some_and(has_it) {
+                filer.newest = None;
+            }
             Kept {
                 format: FORMAT,
                 asked_ns: sources.now_ns,

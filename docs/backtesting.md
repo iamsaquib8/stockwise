@@ -238,6 +238,8 @@ sec_contact = "Your Name you@example.com"
   `debt_to_equity`.
 - **Several classes of shares**, as Alphabet and Berkshire Hathaway have: the SEC's answer has no single number of shares, so `market_cap` and the two yields are
   missing.
+- **A split on the day for which the number of shares was given** is taken to be in that number already. If it is not, `market_cap` is too small and the two
+  yields are too large by that split, until the next report.
 - **After 400 days without a report** the figures of a company end.
 - **Funds, indices and coins** have no such figures. A [screen](commands.md#screen) says that the rule does not apply to them.
 - **The list of symbols is that of today.** A company that left the market is not found any more, although its filings are still there. So
@@ -245,6 +247,7 @@ sec_contact = "Your Name you@example.com"
 - It works in `backtest` and `screen check`, not yet in `run`, `signal check`, alerts and the AI server. It takes no `[m]`, `on` or `of`.
 
 The answers are kept in the cache folder. StockWise asks at most five times a second, and for a company only when it may have filed something new.
+The figures of a new report can come some time after the report itself. Until then the older ones count, and a run at least 12 hours later asks again.
 
 ### Selling short
 
