@@ -31,6 +31,8 @@ const FIGURES: [&str; 7] = [
     "earnings_yield",
     "book_yield",
 ];
+/// Those that are parts of one, where a service can write 18 for 18%. A `debt_to_equity` of 2 is usual, so it is not here.
+const PARTS: [&str; 4] = ["revenue_growth", "earnings_growth", "roe", "earnings_yield"];
 const SYMBOL: &str = "symbol";
 const PUBLISHED: &str = "published";
 const PERIOD_END: &str = "period_end";
@@ -196,6 +198,39 @@ struct Read {
     unused: Vec<String>,
     /// Whether the days of publication are in it.
     dated: bool,
+    /// What looks like a mistake and is loaded all the same.
+    notes: Vec<String>,
+}
+
+/// The values of one column without a percent sign, to see whether they are percents.
+#[derive(Default)]
+struct Plain {
+    count: usize,
+    /// Those above 1 or below -1.
+    large: usize,
+    /// The line of the first of these, and its value.
+    first: Option<(usize, Decimal)>,
+}
+
+impl Plain {
+    fn add(&mut self, line: usize, value: Decimal) {
+        self.count += 1;
+        if value.abs() > Decimal::ONE {
+            self.large += 1;
+            self.first.get_or_insert((line, value));
+        }
+    }
+
+    /// What to say when at least half of the values are so large. Growth of more than 100% exists, so it is no mistake for sure.
+    fn note(&self, name: &str) -> Option<String> {
+        let (line, value) = self.first.filter(|_| self.large * 2 >= self.count)?;
+        let part = value.checked_div(Decimal::ONE_HUNDRED)?.normalize();
+        let percent = value.checked_mul(Decimal::ONE_HUNDRED)?.normalize();
+        Some(format!(
+            "line {line}: `{name}` {value} means {percent}%. If the column has percents, write {value}% or {part} and load the \
+             file again"
+        ))
+    }
 }
 
 /// Read the `rows` of the file `source`. Without a day of publication a line counts from `today` on.
@@ -230,6 +265,7 @@ fn read(rows: &[FileRow], source: &str, today: NaiveDate) -> Result<Read> {
         );
     }
     let (mut lines, mut mistakes) = (Vec::new(), Vec::new());
+    let mut plain: [Plain; PARTS.len()] = Default::default();
     for row in rows {
         // A number such as 1,000,000 would be read as 1.
         if (names.len()..row.cells.len()).any(|n| !row.cell(n).is_empty()) {
@@ -241,7 +277,15 @@ fn read(rows: &[FileRow], source: &str, today: NaiveDate) -> Result<Read> {
         }
         let cell = |name: &str| column(name).map_or("", |n| row.cell(n));
         match line(row.cell(symbol), &cell, source, today) {
-            Ok(line) => lines.push(line),
+            Ok(line) => {
+                for (name, plain) in PARTS.iter().zip(&mut plain) {
+                    let value = line.entry.figures.get(*name);
+                    if let Some(value) = value.filter(|_| !cell(name).ends_with('%')) {
+                        plain.add(row.number, *value);
+                    }
+                }
+                lines.push(line);
+            }
             Err(why) => mistakes.push(format!("line {}: {why:#}", row.number)),
         }
     }
@@ -266,6 +310,9 @@ fn read(rows: &[FileRow], source: &str, today: NaiveDate) -> Result<Read> {
                 .cloned()
                 .collect(),
             dated: column(PUBLISHED).is_some(),
+            notes: (PARTS.iter().zip(&plain))
+                .filter_map(|(name, plain)| plain.note(name))
+                .collect(),
         }),
         n => {
             let shown: Vec<String> = mistakes.into_iter().take(5).collect();
@@ -391,7 +438,7 @@ pub(in crate::cli) fn import(
     let own = add_to(&path, replace, found.lines)?;
     match format {
         OutputFormat::Json => {
-            let out = json!({ "lines": count, "symbols": own.shares.len(), "dated": dated, "unused_columns": found.unused, "path": path });
+            let out = json!({ "lines": count, "symbols": own.shares.len(), "dated": dated, "unused_columns": found.unused, "notes": found.notes, "path": path });
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         OutputFormat::Csv => println!("lines,symbols,dated\n{count},{},{dated}", own.shares.len()),
@@ -404,6 +451,9 @@ pub(in crate::cli) fn import(
                 println!("Columns that are not used: {}", found.unused.join(", "));
             }
         }
+    }
+    for note in &found.notes {
+        eprintln!("note: {note}");
     }
     if !dated {
         eprintln!(

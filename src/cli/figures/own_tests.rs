@@ -252,3 +252,27 @@ fn files_that_are_loaded_at_the_same_time_are_all_kept() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(own.shares.len(), 12);
 }
+
+#[test]
+fn a_column_of_percents_without_their_sign_is_named() {
+    let notes = |text: &str| {
+        let found = read(&rows(text), "mine.csv", day("2026-12-31")).unwrap();
+        found.notes
+    };
+    let said = notes("symbol,roe,debt_to_equity\nAAA.NS,0.9,40\nBBB.NS,18,55\nCCC.NS,-2.5,2\n");
+    assert_eq!(
+        said,
+        [
+            "line 3: `roe` 18 means 1800%. If the column has percents, write 18% or 0.18 and load the file again"
+        ]
+    );
+    // One that more than doubled among others is no such column, and neither are values with the sign.
+    let growth = "symbol,revenue_growth\nAAA.NS,0.1\nBBB.NS,1.8\nCCC.NS,0.2\n";
+    assert_eq!(notes(growth), [""; 0]);
+    let signed = "symbol,roe,earnings_yield\nAAA.NS,18%,6.5%\nBBB.NS,250%,7 %\n";
+    assert_eq!(notes(signed), [""; 0]);
+    // Each column on its own, also when the other values of a line have the sign.
+    let mixed = "symbol,roe,earnings_growth\nAAA.NS,18%,25\nBBB.NS,9%,-30\n";
+    assert_eq!(notes(mixed).len(), 1);
+    assert!(notes(mixed)[0].starts_with("line 2: `earnings_growth` 25 means 2500%"));
+}

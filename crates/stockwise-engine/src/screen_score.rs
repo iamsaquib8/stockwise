@@ -34,6 +34,7 @@ const MANY_SYMBOLS: usize = 50;
 pub const NEEDED: f64 = 0.95;
 /// A symbol without a price for more days is not chosen.
 const LIVE_DAYS: i64 = 7;
+const DAY_NS: i64 = 86_400 * 1_000_000_000;
 /// Parts of the time for the check of nearby settings.
 const PBO_GROUPS: usize = 8;
 /// How many symbols may make half of a result before the reader is told.
@@ -270,6 +271,19 @@ struct Held {
     gone: bool,
 }
 
+/// Whether the period that began with `now` and ended with a choice at `end_ns` is over: each of its symbols could be sold
+/// since then, or has had no price for so long that nobody waits for it any more. The choice of the newest day ends nothing
+/// yet, and a coin that trades on a Saturday says nothing about shares.
+fn is_over(now: &Ranking, end_ns: i64, prices: &BTreeMap<InstrumentId, SharePrices>) -> bool {
+    let last = |share: &SharePrices| share.bars.last().map(|bar| bar.open_ts_ns);
+    let Some(newest) = prices.values().filter_map(last).max() else {
+        return false;
+    };
+    let held = now.symbols.iter().filter_map(|(id, _)| prices.get(id));
+    held.filter_map(last)
+        .all(|last| last > end_ns || newest - last > LIVE_DAYS * DAY_NS)
+}
+
 /// What came of holding `share` from the first open after `from_ns` to the first one after `to_ns`.
 fn held(share: &SharePrices, currency: Currency, from_ns: i64, to_ns: i64) -> Option<Held> {
     let after = |ns: i64| share.bars.partition_point(|bar| bar.open_ts_ns <= ns);
@@ -391,6 +405,9 @@ impl Run {
         };
         for pair in rankings.windows(2) {
             let [now, next] = pair else { continue };
+            if !is_over(now, next.decided_ns, prices) {
+                continue;
+            }
             let change = |id: &InstrumentId| {
                 held(prices.get(id)?, currency, now.decided_ns, next.decided_ns)
             };
