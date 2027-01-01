@@ -8,7 +8,7 @@ use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
     CostModel, DividendSet, FillTiming, OrderTerms, PaperBackplane, PaperBroker, PortfolioLedger,
     ReplayConfig, ReplayResult, SimBroker, SizeRule, SizedStrategy, Strategy, StrategyContext,
-    TomlStrategySpec,
+    TomlStrategySpec, Weights,
     benchmark::{assess, timing_confidence},
     cold_symbols, period_count, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
     session::Broker,
@@ -114,7 +114,10 @@ fn later_prices_never_change_earlier_trades() {
             let mut spec = spec.unwrap();
             // Some choose the best ten of a longer list than this one.
             spec.top = spec.top.map(|top| top.min(4));
-            specs.push(spec);
+            // A table of weights names other symbols than those below.
+            if !matches!(spec.weights, Some(Weights::Table(_))) {
+                specs.push(spec);
+            }
         }
     }
     assert!(specs.len() > 3, "no example strategies found");

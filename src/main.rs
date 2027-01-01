@@ -69,7 +69,7 @@ async fn run() -> ExitCode {
             } else {
                 eprintln!("Error: {err:?}");
             }
-            ExitCode::FAILURE
+            ExitCode::from(cli::error::exit_code(&err))
         }
     }
 }

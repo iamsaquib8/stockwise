@@ -145,6 +145,8 @@ fn count(said: &[String], text: &str) -> usize {
 
 #[path = "run_once_partly_tests.rs"]
 mod partly;
+#[path = "run_once_wait_tests.rs"]
+mod wait;
 
 /// The trades of a `run` that stayed on from just before the close of day 5.
 async fn stayed_on(tag: &str, on: &mut Session1, build: Build, from: i64, to: i64) -> Vec<Trade> {
@@ -806,6 +808,72 @@ async fn a_basket_says_that_it_begins_again_after_an_interrupted_start() {
     );
 }
 
+/// An update must not make the baskets that run already start anew, which would trade at once.
+#[test]
+fn a_file_without_new_settings_is_known_by_the_text_that_0_9_0_wrote() {
+    let text = "name='b'\nkind='rebalance'\nevery='month'\ntop=2\nrank_by='return(126)'\nhold_if=['close > sma(200)']";
+    let label = |text: &str| {
+        let spec: TomlStrategySpec = toml::from_str(text).unwrap();
+        super::once::label(&spec, &[inst(AAPL), inst("MSFT")])
+    };
+    let found = label(text);
+    // The settings that version 0.9.0 had, in its order.
+    let known = [
+        "format_version",
+        "name",
+        "kind",
+        "order_qty",
+        "size",
+        "risk_per_trade",
+        "side",
+        "borrow_rate",
+        "entry",
+        "exit",
+        "filter",
+        "fast",
+        "slow",
+        "period",
+        "oversold",
+        "overbought",
+        "lookback",
+        "trailing_stop_pct",
+        "atr_stop_mult",
+        "atr_period",
+        "stop_loss_pct",
+        "take_profit_pct",
+        "exit_after_bars",
+        "max_drawdown_pct",
+        "wait_after_exit",
+        "max_positions",
+        "every",
+        "drift",
+        "weights",
+        "hold_if",
+        "top",
+        "rank_by",
+        "min_trade",
+        "symbols",
+        "references",
+        "bars",
+        "may_sell_short",
+    ];
+    let mut rest = found.strip_prefix("TomlStrategySpec { ").unwrap();
+    for (n, name) in known.iter().enumerate() {
+        rest = rest
+            .strip_prefix(&format!("{name}: "))
+            .unwrap_or_else(|| panic!("{name}: {rest}"));
+        let next = known
+            .get(n + 1)
+            .map_or(" }".to_string(), |next| format!(", {next}: "));
+        let value = rest
+            .find(&next)
+            .unwrap_or_else(|| panic!("after {name} there is not {next}: {rest}"));
+        assert!(!rest[..value].contains(": None"), "{}", &rest[..value]);
+        rest = rest[value..].trim_start_matches(", ");
+    }
+    assert_ne!(label(&format!("{text}\nkeep=3")), found);
+}
+
 #[test]
 fn the_order_and_the_names_of_the_symbols_are_no_settings() {
     let spec: TomlStrategySpec = toml::from_str(WEEKLY).unwrap();
@@ -1063,6 +1131,7 @@ async fn a_start_that_asks_across_the_open_places_nothing() {
 #[tokio::test(start_paused = true)]
 async fn the_first_download_is_tried_again_while_the_network_fails() {
     let clock = TestClock::at(0, None);
+    let usual = Wait::of(true, None).unwrap();
     let failing = |times: usize, why: fn() -> anyhow::Error| {
         let asked = std::cell::Cell::new(0);
         async move || {
@@ -1076,18 +1145,29 @@ async fn the_first_download_is_tried_again_while_the_network_fails() {
     };
     let offline = || anyhow::Error::from(VenueError::Timeout("slow".into())).context("no bars");
     let wrong = || anyhow::Error::from(VenueError::NotFound("no such share".into()));
-    let patiently = super::once::patiently(&clock, failing(3, offline)).await;
+    let patiently = super::once::patiently(&clock, usual, failing(3, offline)).await;
     assert_eq!(patiently.unwrap(), 4);
     let began = clock.now_ns();
     assert!(
-        super::once::patiently(&clock, failing(9, wrong))
+        super::once::patiently(&clock, usual, failing(9, wrong))
             .await
             .is_err()
     );
     assert_eq!(clock.now_ns(), began);
-    let never = super::once::patiently(&clock, failing(usize::MAX, offline)).await;
+    let never = super::once::patiently(&clock, usual, failing(usize::MAX, offline)).await;
     assert!(format!("{:#}", never.unwrap_err()).contains("slow"));
     assert!((HOUR_NS..2 * HOUR_NS).contains(&(clock.now_ns() - began)));
+    let began = clock.now_ns();
+    for (wait, want) in [
+        (0, "did not answer. "),
+        (600, "did not answer for 10 minutes. "),
+    ] {
+        let wait = Wait::given(Duration::from_secs(wait));
+        let never = super::once::patiently(&clock, wait, failing(usize::MAX, offline)).await;
+        let why = format!("{:#}", never.unwrap_err());
+        assert!(why.contains(want), "{why}");
+    }
+    assert!((600..660).contains(&((clock.now_ns() - began) / SECOND_NS)));
 }
 
 /// The kill switch refuses the order at once, and the start is interrupted. The day is over then, also
