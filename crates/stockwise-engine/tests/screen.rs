@@ -377,18 +377,40 @@ fn one_condition_of_several_is_enough_where_another_cannot_apply() {
 }
 
 #[test]
-fn several_small_dividends_are_added_without_rounding() {
+fn a_yield_at_the_limit_is_not_above_it() {
     let days = weekdays(300);
-    let bars: Vec<Bar> = days
-        .iter()
-        .map(|d| bar("PAYS", *d, dec!(1), dec!(1000)))
-        .collect();
-    let paid = [30, 20, 10].map(|ago| dividend("PAYS", days[299] - ago, dec!(0.1)));
-    let mut figures = Figures::default();
-    figures.insert(id("PAYS"), ShareFigures::with_dividends(0, &paid));
-    let spec = spec("hold_if = ['dividend_yield <= 0.3']").with_figures(figures);
-    let one = judged(&spec, &[bars], &[]).remove(0);
-    assert_eq!(one.status, Status::Chosen, "{:?}", one.checks);
+    let yields = |close: Decimal, paid: &[Decimal], rule: &str| {
+        let bars: Vec<Bar> = days
+            .iter()
+            .map(|d| bar("PAYS", *d, close, dec!(1000)))
+            .collect();
+        let paid: Vec<Dividend> = (1..)
+            .zip(paid)
+            .map(|(n, amount)| dividend("PAYS", days[299] - 10 * n, *amount))
+            .collect();
+        let mut figures = Figures::default();
+        figures.insert(id("PAYS"), ShareFigures::with_dividends(0, &paid));
+        let spec = spec(&format!("hold_if = ['{rule}']")).with_figures(figures);
+        judged(&spec, &[bars], &[])[0].status
+    };
+    assert_eq!(
+        yields(dec!(10), &[dec!(0.1), dec!(0.2)], "dividend_yield > 0.03"),
+        Status::Out
+    );
+    for percent in 1..=9 {
+        for close in [dec!(3.07), dec!(41.3), dec!(77), dec!(1234.5)] {
+            let limit = Decimal::new(percent, 2);
+            let paid = [close * limit];
+            let above = format!("dividend_yield > {limit}");
+            assert_eq!(yields(close, &paid, &above), Status::Out, "{close} {limit}");
+            let least = format!("dividend_yield >= {limit}");
+            assert_eq!(
+                yields(close, &paid, &least),
+                Status::Chosen,
+                "{close} {limit}"
+            );
+        }
+    }
 }
 
 #[test]
