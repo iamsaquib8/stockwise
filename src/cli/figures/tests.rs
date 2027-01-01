@@ -75,7 +75,8 @@ impl MarketFeed for Feed {
     }
 }
 
-/// The SEC on this computer. `newest` is the number of the newest report of `MADE`, and a zero means that it is down.
+/// The SEC on this computer. With a 1 for `newest` it has the first report of `MADE`. With a 2 the second one is in the list
+/// of filings only, with a 3 its figures are there too, and a zero means that it is down.
 struct Sec {
     url: String,
     asked: Arc<Mutex<Vec<String>>>,
@@ -127,7 +128,8 @@ impl Sec {
 fn said(path: &str, newest: usize) -> Option<Value> {
     let filer = |kind: &str| {
         json!({ "entityType": kind, "sic": "3571", "sicDescription": "Computers", "filings": { "recent": {
-            "form": ["10-K"], "accessionNumber": [newest.to_string()] } } })
+            "form": ["10-K"], "accessionNumber": [newest.min(2).to_string()],
+            "filingDate": [if newest == 1 { "2025-02-10" } else { "2025-08-02" }] } } })
     };
     Some(match path {
         "/files/company_tickers_exchange.json" => json!({
@@ -141,11 +143,18 @@ fn said(path: &str, newest: usize) -> Option<Value> {
                 json!({ "start": format!("{year}-01-01"), "end": format!("{year}-12-31"),
                     "filed": format!("{}-02-10", year + 1), "val": value })
             };
-            let at = |value: f64| json!({ "units": { "USD": [{ "end": "2024-12-31", "filed": "2025-02-10", "val": value }] } });
+            let at = |value: f64, later: f64| {
+                let mut all =
+                    vec![json!({ "end": "2024-12-31", "filed": "2025-02-10", "val": value })];
+                if newest == 3 {
+                    all.push(json!({ "end": "2025-06-30", "filed": "2025-08-02", "val": later }));
+                }
+                json!({ "units": { "USD": all } })
+            };
             let years = json!({ "units": { "USD": [year(2023, 100.0), year(2024, 120.0)] } });
             json!({ "facts": {
-                "us-gaap": { "Revenues": years, "NetIncomeLoss": years, "StockholdersEquity": at(600.0),
-                    "LongTermDebt": at(300.0) },
+                "us-gaap": { "Revenues": years, "NetIncomeLoss": years, "StockholdersEquity": at(600.0, 600.0),
+                    "LongTermDebt": at(300.0, 150.0) },
                 "dei": { "EntityCommonStockSharesOutstanding": { "units": { "shares": [
                     { "end": "2025-02-01", "filed": "2025-02-10", "val": 30.0 }] } } }
             } })
@@ -289,7 +298,7 @@ async fn the_sec_is_asked_for_the_long_answer_only_after_a_new_report() {
     assert_eq!(feed.0.load(Ordering::Relaxed), 2);
     loaded(&folder, &sec, &feed, &["MADE"], "2025-08-02").await;
     assert_eq!(sec.asked(), [filer]);
-    sec.newest.store(2, Ordering::Relaxed);
+    sec.newest.store(3, Ordering::Relaxed);
     loaded(&folder, &sec, &feed, &["MADE"], "2025-08-03").await;
     assert_eq!(sec.asked(), [filer, facts]);
 
@@ -303,6 +312,33 @@ async fn the_sec_is_asked_for_the_long_answer_only_after_a_new_report() {
     );
     let kept: Option<Kept> = read(file(Some(&folder.0.join("cache")), "1.json"));
     assert_eq!(kept.unwrap().filer.newest.as_deref(), Some("2"));
+}
+
+#[tokio::test]
+async fn a_report_whose_figures_come_later_is_asked_for_again() {
+    let (folder, sec, feed) = (Folder::new("ahead"), Sec::start().await, Feed::default());
+    let (filer, facts) = (
+        "submissions/CIK0000000001.json",
+        "api/xbrl/companyfacts/CIK0000000001.json",
+    );
+    let debt = |spec: &TomlStrategySpec| figure(spec, "debt_to_equity", "2025-08-03");
+    loaded(&folder, &sec, &feed, &["MADE"], "2025-08-01").await;
+    sec.asked();
+    // Listed, and its figures are not there yet.
+    sec.newest.store(2, Ordering::Relaxed);
+    let (spec, _) = loaded(&folder, &sec, &feed, &["MADE"], "2025-08-03").await;
+    assert_eq!(sec.asked(), [filer, facts]);
+    assert_eq!(debt(&spec), Some(0.5));
+    // Not again on the same day.
+    loaded(&folder, &sec, &feed, &["MADE"], "2025-08-03").await;
+    assert_eq!(sec.asked(), [""; 0]);
+    sec.newest.store(3, Ordering::Relaxed);
+    let (spec, _) = loaded(&folder, &sec, &feed, &["MADE"], "2025-08-04").await;
+    assert_eq!(sec.asked(), [filer, facts]);
+    assert_eq!(debt(&spec), Some(0.25));
+    // From then on the short answer is enough.
+    loaded(&folder, &sec, &feed, &["MADE"], "2025-08-05").await;
+    assert_eq!(sec.asked(), [filer]);
 }
 
 #[tokio::test]
@@ -346,5 +382,19 @@ fn nobody_is_asked_without_a_contact() {
     assert!(
         refused.contains("sec_contact needs a mail address"),
         "{refused}"
+    );
+}
+
+#[test]
+fn reverse_split_multiplies_before_dividing() {
+    let splits = [(day("2025-06-02"), dec!(1), dec!(3))];
+    assert_eq!(
+        super::split_adjusted(day("2025-02-01"), dec!(300), &splits),
+        Some(dec!(100))
+    );
+    // A split on or before the share-count day does not apply again.
+    assert_eq!(
+        super::split_adjusted(day("2025-06-02"), dec!(300), &splits),
+        Some(dec!(300))
     );
 }

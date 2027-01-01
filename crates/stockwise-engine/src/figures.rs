@@ -102,7 +102,7 @@ impl Origin {
 #[derive(Debug, Clone, PartialEq)]
 struct Dated {
     /// `None` when that day's report has it no more, or not in a form that can be used.
-    value: Option<f64>,
+    value: Option<Decimal>,
     origin: Arc<Origin>,
 }
 
@@ -189,13 +189,12 @@ impl ShareFigures {
     }
 
     /// Add what `origin` says. They can come in any order. `None` ends an older value.
-    pub fn add(&mut self, item: Item, value: Option<f64>, origin: &Arc<Origin>) {
+    pub fn add(&mut self, item: Item, value: Option<Decimal>, origin: &Arc<Origin>) {
         let Some(company) = &mut self.company else {
             return;
         };
         let known = company.entry(item).or_default();
         let at = known.partition_point(|one| one.origin.published <= origin.published);
-        let value = value.filter(|value| value.is_finite());
         known.insert(
             at,
             Dated {
@@ -206,7 +205,7 @@ impl ShareFigures {
     }
 
     /// What was known of `item` at `end_ns`, unless it is too old.
-    fn item(&self, item: Item, end_ns: i64) -> Option<(f64, &Origin)> {
+    fn item(&self, item: Item, end_ns: i64) -> Option<(Decimal, &Origin)> {
         let known = self.company.as_ref()?.get(&item)?;
         let counting = known.partition_point(|one| one.origin.counts_from_ns() <= end_ns);
         let one = known[..counting].last()?;
@@ -215,16 +214,16 @@ impl ShareFigures {
     }
 
     /// The figure `name` at `end_ns`, where the share closed at `close`, and where it is from.
-    fn figure(&self, name: &str, end_ns: i64, close: f64) -> Option<(f64, &Origin)> {
+    fn figure(&self, name: &str, end_ns: i64, close: Decimal) -> Option<(Decimal, &Origin)> {
         // What a source gives as a ratio or an amount, it has worked out itself.
         if let Some(given) = self.item(Item::named(name)?, end_ns) {
             return Some(given);
         }
         let (shares, counted) = self.item(Item::Shares, end_ns)?;
-        let size = shares * close;
+        let size = shares.checked_mul(close)?;
         let part = |item| {
             let (amount, origin) = self.item(item, end_ns)?;
-            Some((amount / size, origin))
+            Some((amount.checked_div(size)?, origin))
         };
         match name {
             MARKET_CAP => Some((size, counted)),
@@ -284,8 +283,9 @@ impl Figures {
     /// The figure `name` of the company behind `id` at the end of `bar`, and where it is from.
     #[must_use]
     pub fn sourced(&self, id: &InstrumentId, name: &str, bar: &Bar) -> Option<(f64, &Origin)> {
-        let close = bar.close.as_decimal().to_f64()?;
-        self.0.get(id)?.figure(name, bar.close_ts_ns, close)
+        let close = bar.close.as_decimal();
+        let (value, origin) = self.0.get(id)?.figure(name, bar.close_ts_ns, close)?;
+        Some((value.to_f64()?, origin))
     }
 
     /// The figure `name` of `id` as it was known at the end of a bar that closed at `close`.
@@ -299,7 +299,11 @@ impl Figures {
         let share = self.0.get(id)?;
         match name {
             "dividend_yield" => share.dividend_yield(end_ns, close),
-            _ => share.figure(name, end_ns, close).map(|(value, _)| value),
+            // Amounts stay exact up to here. The rules compare floats.
+            _ => share
+                .figure(name, end_ns, Decimal::from_f64(close)?)?
+                .0
+                .to_f64(),
         }
     }
 }
@@ -373,15 +377,37 @@ mod tests {
                 published: published.parse().unwrap(),
             });
             let mut known = ShareFigures::without_dividends();
-            known.add(Item::Roe, Some(0.2), &origin);
+            known.add(Item::Roe, Some(dec!(0.2)), &origin);
             let now: NaiveDate = "2026-03-06".parse().unwrap();
             let now_ns = i64::from(now.to_epoch_days()) * 86_400 * 1_000_000_000;
-            known.figure("roe", now_ns, 1.0).map(|(value, _)| value)
+            known.figure("roe", now_ns, dec!(1)).map(|(value, _)| value)
         };
-        assert_eq!(value("2026-02-01"), Some(0.2));
+        assert_eq!(value("2026-02-01"), Some(dec!(0.2)));
         // These days do not fit into a time in nanoseconds.
         for day in ["1500-01-01", "0001-01-01"] {
             assert_eq!(value(day), None, "{day}");
         }
+    }
+
+    #[test]
+    fn what_a_company_is_worth_is_exact() {
+        let origin = Arc::new(Origin {
+            source: "made up".into(),
+            period_end: None,
+            published: "2026-02-01".parse().unwrap(),
+        });
+        let mut known = ShareFigures::without_dividends();
+        known.add(Item::Shares, Some(dec!(3)), &origin);
+        known.add(Item::NetIncome, Some(dec!(0.03)), &origin);
+        let mut figures = Figures::default();
+        let id: InstrumentId = "AAPL".parse().unwrap();
+        figures.insert(id.clone(), known);
+        let now: NaiveDate = "2026-03-06".parse().unwrap();
+        let now_ns = i64::from(now.to_epoch_days()) * 86_400 * 1_000_000_000;
+        let value = |name| figures.value(&id, name, now_ns, 0.1);
+        // Three times 0.1 is a little more than 0.3 in floats.
+        assert_eq!(value("market_cap"), Some(0.3));
+        assert_eq!(value("earnings_yield"), Some(0.1));
+        assert_eq!(figures.value(&id, "earnings_yield", now_ns, 0.0), None);
     }
 }
