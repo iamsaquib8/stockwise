@@ -257,7 +257,7 @@ async fn the_index_is_named_when_it_is_why_nothing_is_bought() {
 }
 
 /// Check INFY with a rule on `text`, and save the answer. Returns the row and what the log has.
-async fn checked_and_kept(
+async fn check_and_save(
     tag: &str,
     feed: &Feed,
     text: &str,
@@ -287,7 +287,7 @@ async fn an_index_abroad_that_lacks_its_last_day_is_no_answer() {
 
     // When Mumbai closes on 5 March, the newest session that is over in New York is that of 4 March.
     let feed = feed_with(index("2026-03-04", &[]));
-    let (row, saved) = checked_and_kept("abroad-there", &feed, &text, "INFY.NS", &usual).await;
+    let (row, saved) = check_and_save("abroad-there", &feed, &text, "INFY.NS", &usual).await;
     let signal = row.tested().unwrap();
     assert_eq!((&signal.answer, saved.len()), (&Answer::Hold, 1));
     assert_eq!(signal.assessment.warnings, [] as [String; 0]);
@@ -300,7 +300,7 @@ async fn an_index_abroad_that_lacks_its_last_day_is_no_answer() {
     ] {
         let mut feed = feed_with(bars);
         feed.now_ns = at("2026-03-05T23:00:00Z");
-        let (row, saved) = checked_and_kept("abroad-late", &feed, &text, "INFY.NS", &usual).await;
+        let (row, saved) = check_and_save("abroad-late", &feed, &text, "INFY.NS", &usual).await;
         assert_eq!(row.tested().unwrap_err(), why);
         assert!(saved.is_empty() && row.saved.is_none());
     }
@@ -308,7 +308,7 @@ async fn an_index_abroad_that_lacks_its_last_day_is_no_answer() {
     // On a known holiday there is nothing to wait for.
     let feed = feed_with(index("2026-03-03", &[]));
     let closed = us_holidays(&["2026-03-04"]);
-    let (row, saved) = checked_and_kept("abroad-closed", &feed, &text, "INFY.NS", &closed).await;
+    let (row, saved) = check_and_save("abroad-closed", &feed, &text, "INFY.NS", &closed).await;
     let signal = row.tested().unwrap();
     assert_eq!((&signal.answer, saved.len()), (&Answer::Hold, 1));
     let note = "^GSPC has no price for 4 Mar 2026 because its market was closed (Made up), so the rule uses the \
@@ -345,14 +345,14 @@ async fn the_order_of_the_looked_at_symbols_changes_nothing() {
         let text = ABOVE.replace("filter=['close of ^NSEI > 150']", &two);
         let usual = ExtraDays::default();
         let tag = format!("order-{n}");
-        let (row, saved) = checked_and_kept(&tag, &late, &text, "AAPL", &usual).await;
+        let (row, saved) = check_and_save(&tag, &late, &text, "AAPL", &usual).await;
         assert_eq!(
             row.tested().unwrap_err(),
             "prices for VOD.L, which the rules look at: no price for 5 Mar 2026"
         );
         assert!(saved.is_empty());
         let tag = format!("order-whole-{n}");
-        let (row, _) = checked_and_kept(&tag, &whole, &text, "AAPL", &usual).await;
+        let (row, _) = check_and_save(&tag, &whole, &text, "AAPL", &usual).await;
         assert_eq!(row.tested().unwrap().answer, Answer::Hold);
     }
 }
@@ -368,7 +368,7 @@ async fn a_price_of_the_same_market_wins_over_a_listed_holiday() {
     feed.bars
         .extend(moving("KO", "2026-03-04", &[], &|_| 160.0));
     let closed = us_holidays(&["2026-03-04"]);
-    let (row, _) = checked_and_kept("listed-open", &feed, &text, "INFY.NS", &closed).await;
+    let (row, _) = check_and_save("listed-open", &feed, &text, "INFY.NS", &closed).await;
     let why = "prices for ^GSPC, which the rules look at: no price for 4 Mar 2026";
     assert_eq!(row.tested().unwrap_err(), why);
 }
@@ -383,7 +383,7 @@ async fn a_weekend_of_the_index_is_named_for_a_coin() {
     ];
     let feed = Feed::new("2026-03-08T12:00:00Z", &bars);
     let usual = ExtraDays::default();
-    let (row, _) = checked_and_kept("weekend", &feed, &text, "BTC-USD", &usual).await;
+    let (row, _) = check_and_save("weekend", &feed, &text, "BTC-USD", &usual).await;
     let signal = row.tested().unwrap();
     assert_eq!(signal.answer, Answer::Hold);
     let note = "^GSPC has no price for 7 Mar 2026 because its market was closed, so the rule uses the one of \
@@ -402,7 +402,7 @@ async fn an_index_close_that_is_not_official_is_told_and_saved_as_such() {
     feed.bars.extend(before.to_vec());
     feed.unofficial = Some(last.clone());
     let usual = ExtraDays::default();
-    let (row, saved) = checked_and_kept("unofficial", &feed, &text, "INFY.NS", &usual).await;
+    let (row, saved) = check_and_save("unofficial", &feed, &text, "INFY.NS", &usual).await;
     assert!(!row.unofficial && row.ref_unofficial);
     let share = output::json(&[row], &rule(&text), 0)["shares"][0].clone();
     assert_eq!(share["signal"], "hold");
