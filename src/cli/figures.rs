@@ -15,7 +15,7 @@ use stockwise_engine::{Figures, Item, Origin, ShareFigures, TomlStrategySpec};
 use stockwise_types::{Bar, InstrumentId, Split, private_fs};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::edgar::{Company, Edgar, Filer, Report};
-use stockwise_venues::history::saved_dividends;
+use stockwise_venues::history::{missing, saved_dividends};
 use stockwise_venues::{MarketFeed, VenueError};
 
 mod own;
@@ -59,7 +59,9 @@ impl Loaded {
     /// For a test over many days, where no row names the reason.
     pub(super) fn warnings(&self) -> Vec<String> {
         let paid = self.no_dividends.iter().map(|id| {
-            format!("the dividends of {id} are not known for all days, so the rules leave it out")
+            format!(
+                "the dividends of {id} are not known for all days, so the rules leave it out for a year after each such day"
+            )
         });
         let known = (self.no_figures.iter()).map(|(id, why)| {
             format!("no company figures of {id}, so the rules leave it out: {why}")
@@ -135,9 +137,17 @@ pub(super) async fn load<'a>(
         let mut known = ShareFigures::without_dividends();
         if names.contains(&DIVIDENDS) {
             let (paid, complete) = saved_dividends(vault, id, kind, bars)?;
-            match bars.first().filter(|_| complete) {
-                Some(bar) => known = ShareFigures::with_dividends(bar.open_ts_ns, &paid),
-                None => done.no_dividends.push((*id).clone()),
+            if let (Some(first), Some(last)) = (bars.first(), bars.last()) {
+                let covered = vault.dividend_coverage(id, kind)?;
+                let gaps = missing(&covered, first.open_ts_ns, last.open_ts_ns);
+                let opens = bars.iter().map(|bar| bar.open_ts_ns);
+                let unsure =
+                    opens.filter(|ns| gaps.iter().any(|(from, to)| (from..=to).contains(&ns)));
+                known = ShareFigures::with_dividends(first.open_ts_ns, &paid)
+                    .unsure_on(unsure.collect());
+            }
+            if !complete || bars.is_empty() {
+                done.no_dividends.push((*id).clone());
             }
         }
         figures.insert(id.canonical(), known);
@@ -321,10 +331,8 @@ async fn company(
             };
             // A filing can be in the list some time before its figures are in the long answer. Without its number the next
             // question does not take it for known, and asks for the long answer again.
-            let has_it = |day| reports.iter().any(|report| report.filed >= day);
-            if !filer.newest_filed.is_some_and(has_it) {
-                filer.newest = None;
-            }
+            filer.newest = (filer.newest)
+                .filter(|number| reports.iter().any(|report| report.filings.contains(number)));
             Kept {
                 format: FORMAT,
                 asked_ns: sources.now_ns,
