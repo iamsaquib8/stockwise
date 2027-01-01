@@ -165,6 +165,8 @@ impl Screened {
                     },
                     day: row.close.map(|_| day(choice.day)),
                     close: row.close.map(|close| close.as_decimal()),
+                    // `run` says so itself, but not for each bar.
+                    official_close: None,
                     days_to_sell: usual(id).and_then(|usual| days_to_sell(amount, usual)),
                     source: route_venue(id).into(),
                     change: match (one.status.is_held(), row.held) {
