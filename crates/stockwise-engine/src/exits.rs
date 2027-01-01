@@ -7,7 +7,7 @@ use crate::reason::{Reason, ReasonKind, Reasons};
 use crate::short::Direction;
 use crate::sim::OpenOrder;
 use crate::strategies::event_high_low_close;
-use crate::strategy::{MissedRebalance, Strategy, StrategyContext};
+use crate::strategy::{HeldOff, MissedRebalance, Strategy, StrategyContext};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde_json::Value;
@@ -378,6 +378,10 @@ impl Strategy for TrailingStopStrategy {
         // A signal counts again on the first bar after the ones that are left out.
         let left = self.wait_after?.saturating_add(1).checked_sub(since)?;
         Some(left).filter(|left| *left > 0)
+    }
+
+    fn held_off(&self, instrument: &InstrumentId) -> Option<HeldOff> {
+        self.inner.held_off(instrument)
     }
 
     fn warnings(&self) -> Vec<String> {

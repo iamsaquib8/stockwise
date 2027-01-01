@@ -10,7 +10,7 @@ use chrono::{DateTime, Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::benchmark::{Benchmark, index_name, timing_sentence};
 use stockwise_engine::{Answer, MIN_TRADES, Saved, ShareSignal, StrategyKind, TomlStrategySpec};
 use stockwise_types::{Bar, Side};
@@ -131,6 +131,17 @@ fn open_is_gone(row: &Row, signal: &ShareSignal) -> bool {
     orders && (row.opened_since == Some(true) || still_waits(signal))
 }
 
+/// Why the rule buys nothing, when that is for another symbol that it looks at.
+fn no_buy(signal: &ShareSignal) -> Option<String> {
+    let why = signal.held_off.as_ref()?;
+    let conditions = why.conditions.join(" and ");
+    Some(if why.only {
+        format!("your rule would give a buy signal now, but {conditions}")
+    } else {
+        format!("your rule does not buy while {conditions}")
+    })
+}
+
 /// What to know about the test, but not why the rule never traded, which the trades say.
 fn warnings(signal: &ShareSignal) -> Vec<String> {
     let told = signal.assessment.no_trades_reason.as_ref();
@@ -196,6 +207,9 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     }
     if open_is_gone(row, signal) {
         out.push_str(&line("Note", OPENED));
+    }
+    if let Some(why) = no_buy(signal) {
+        out.push_str(&line("No buy", &why));
     }
     for warning in warnings(signal) {
         out.push_str(&line("Note", &warning));
@@ -524,7 +538,7 @@ fn notes(answered: &[(&Row, &ShareSignal)]) -> String {
         wrapped("  ", &format!("{}: {text}", names.join(", ")))
     };
     let mut out = named(&|row, _| row.unofficial, &format!("close {UNOFFICIAL}"));
-    let mut by_holiday: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    let mut by_holiday: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (row, _) in answered {
         if let Some(holiday) = row.holiday.as_deref() {
             by_holiday.entry(holiday).or_default().push(name(row));
@@ -539,6 +553,16 @@ fn notes(answered: &[(&Row, &ShareSignal)]) -> String {
     out.push_str(&named(&open_is_gone, OPENED));
     for instead in answered.iter().filter_map(|(row, _)| row.instead.as_ref()) {
         out.push_str(&wrapped("  ", &instead.text()));
+    }
+    // Mostly the same index for all.
+    let mut by_reason: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (row, signal) in answered {
+        if let Some(why) = no_buy(signal) {
+            by_reason.entry(why).or_default().push(name(row));
+        }
+    }
+    for (why, names) in by_reason {
+        out.push_str(&wrapped("  ", &format!("{}: {why}", names.join(", "))));
     }
     for (row, signal) in answered {
         let warnings = warnings(signal);
@@ -568,7 +592,7 @@ pub(super) fn json(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Value
 
 /// The keys of a share in JSON, which are the columns in CSV. Without an answer only the first three
 /// have a value, the share is not counted, and there are no warnings.
-fn fields(row: &Row) -> [(&'static str, Value); 26] {
+fn fields(row: &Row) -> [(&'static str, Value); 28] {
     let tested = row.tested();
     let signal = tested.ok();
     let of = |value: &dyn Fn(&ShareSignal) -> Value| signal.map_or(Value::Null, value);
@@ -601,7 +625,7 @@ fn fields(row: &Row) -> [(&'static str, Value); 26] {
             "currency",
             of(&|s| json!(s.result.initial_cash.currency.code())),
         ),
-        ("official_close", of(&|_| json!(!row.unofficial))),
+        ("official_close", of(&|_| json!(row.is_official()))),
         ("opened_since", of(&|_| json!(row.opened_since))),
         ("full_period", of(&|s| json!(s.full_period))),
         (
@@ -644,6 +668,14 @@ fn fields(row: &Row) -> [(&'static str, Value); 26] {
             of(&|_| json!(row.instead.as_ref().map(Instead::text))),
         ),
         ("waits_days", of(&|s| json!(s.waits))),
+        (
+            "no_buy_because",
+            of(&|s| json!(s.held_off.as_ref().map(|why| &why.conditions))),
+        ),
+        (
+            "would_buy_otherwise",
+            of(&|s| json!(s.held_off.as_ref().map(|why| why.only))),
+        ),
     ]
 }
 

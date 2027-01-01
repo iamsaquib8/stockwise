@@ -54,7 +54,7 @@ stockwise venue test massive     # reads the last close of AAPL
   says that it does not know a symbol.
 - **What you see.** The report names Massive, the reason and the newest day. With `--json`, `source` is
   `massive`; a backtest also has `instead`, with the symbol, the reason and the day, and a signal has
-  `source_note`.
+  `source_note`. For a symbol that the rules only look at, it is in `warnings`.
 - **Never mixed.** All prices of a share, and its dividends, then come from Massive. They are adjusted for splits
   and not for dividends, like Yahoo's. In a test of several shares, one can be from Massive and another from
   Yahoo; the report says which.

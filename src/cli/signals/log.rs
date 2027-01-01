@@ -30,7 +30,7 @@ pub(super) fn keep(
     let (from_massive, rows): (Vec<_>, Vec<_>) = rows
         .iter_mut()
         .filter(|row| row.tested().is_ok())
-        .partition(|row| row.instead.is_some());
+        .partition(|row| row.instead.is_some() || !row.ref_instead.is_empty());
     for row in from_massive {
         row.saved = Some(Err(NOT_KEPT));
     }
@@ -50,7 +50,7 @@ pub(super) fn keep(
             currency: signal.result.initial_cash.currency,
             answer: signal.answer.clone(),
             close: signal.last_bar.close.as_decimal(),
-            official_close: !row.unofficial,
+            official_close: row.is_official(),
             source: route_venue(&signal.instrument).into(),
             strategy: spec.name.clone(),
             settings: settings.clone(),
