@@ -3,6 +3,8 @@
 //! Each figure counts from the day on which everybody could know it, so a test never uses one early. A figure that is
 //! missing stays missing: a condition on it does not hold, and nothing is ranked by it.
 
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 use stockwise_types::{Dividend, InstrumentId};
 
@@ -30,7 +32,7 @@ pub struct Figures(BTreeMap<InstrumentId, ShareFigures>);
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ShareFigures {
     /// Its dividends, the oldest first, and since when they are all known. `None` when they are not.
-    dividends: Option<(i64, Vec<(i64, f64)>)>,
+    dividends: Option<(i64, Vec<(i64, Decimal)>)>,
     /// Whether it can pay dividends. An index and a coin cannot.
     pays: bool,
 }
@@ -39,11 +41,8 @@ impl ShareFigures {
     /// A share or a fund whose `dividends` are complete from `since_ns` on.
     #[must_use]
     pub fn with_dividends(since_ns: i64, dividends: &[Dividend]) -> Self {
-        use rust_decimal::prelude::ToPrimitive;
-        let paid = dividends
-            .iter()
-            .filter_map(|d| Some((d.ex_ns, d.amount.to_f64()?)));
-        let mut paid: Vec<(i64, f64)> = paid.collect();
+        let paid = dividends.iter().map(|d| (d.ex_ns, d.amount));
+        let mut paid: Vec<(i64, Decimal)> = paid.collect();
         paid.sort_by_key(|(ex_ns, _)| *ex_ns);
         Self {
             dividends: Some((since_ns, paid)),
@@ -70,7 +69,10 @@ impl ShareFigures {
         let year = paid
             .iter()
             .filter(|(ex_ns, _)| (from_ns + 1..=end_ns).contains(ex_ns));
-        Some(year.map(|(_, amount)| amount).sum::<f64>() / close)
+        let sum = year.fold(Decimal::ZERO, |sum, (_, amount)| {
+            sum.saturating_add(*amount)
+        });
+        Some(sum.to_f64()? / close)
     }
 }
 

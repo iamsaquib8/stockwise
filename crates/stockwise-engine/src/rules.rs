@@ -1608,13 +1608,17 @@ impl Screen {
         };
         let mut checks: Vec<Check> = (rules.hold_if.iter())
             .map(|any| {
-                let judged = &state.judged[any.clone()];
-                let used = rules.conditions[any.clone()]
-                    .iter()
-                    .flat_map(|c| [c.left.used(), c.right.used()].concat());
-                let used: Vec<usize> = used.collect();
+                let used = (rules.conditions[any.clone()].iter())
+                    .map(|c| [c.left.used(), c.right.used()].concat());
+                let used: Vec<Vec<usize>> = used.collect();
+                // One condition of several is enough, so those that cannot apply do not count while another does.
+                let judged = state.judged[any.clone()].iter().zip(&used);
+                let judged: Vec<Option<bool>> = judged
+                    .filter(|(_, used)| applies(used))
+                    .map(|(holds, _)| *holds)
+                    .collect();
                 Check {
-                    applies: applies(&used),
+                    applies: !judged.is_empty(),
                     text: rules.texts[any.clone()].join(" OR "),
                     holds: if judged.contains(&Some(true)) {
                         Some(true)
@@ -1623,7 +1627,7 @@ impl Screen {
                     } else {
                         Some(false)
                     },
-                    seen: seen(used),
+                    seen: seen(used.concat()),
                 }
             })
             .collect();

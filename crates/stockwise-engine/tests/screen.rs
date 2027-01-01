@@ -340,6 +340,43 @@ fn what_cannot_pay_dividends_is_not_called_a_failure() {
 }
 
 #[test]
+fn one_condition_of_several_is_enough_where_another_cannot_apply() {
+    let shares = [series("^GSPC", &[100; 30])];
+    let status = |any: &str, also: &str| {
+        let spec = spec(&format!("hold_if = [{{ any_of = [{any}] }}{also}]"));
+        let spec = spec.with_figures(Figures::default());
+        judged(&spec, &shares, &[])[0].status
+    };
+    let paid = "'dividend_yield > 0'";
+    let with = |other: &str| format!("{paid}, '{other}'");
+    assert_eq!(status(&with("close > 1"), ""), Status::Chosen);
+    assert_eq!(status(&with("close > 200"), ""), Status::Out);
+    assert_eq!(status(&with("close > sma(50)"), ""), Status::NoAnswer);
+    let both = format!("{paid}, 'dividend_yield < 1'");
+    assert_eq!(status(&both, ""), Status::DoesNotApply);
+    // Alone it is still needed.
+    assert_eq!(
+        status(&with("close > 1"), ", 'dividend_yield > 0'"),
+        Status::DoesNotApply
+    );
+}
+
+#[test]
+fn several_small_dividends_are_added_without_rounding() {
+    let days = weekdays(300);
+    let bars: Vec<Bar> = days
+        .iter()
+        .map(|d| bar("PAYS", *d, dec!(1), dec!(1000)))
+        .collect();
+    let paid = [30, 20, 10].map(|ago| dividend("PAYS", days[299] - ago, dec!(0.1)));
+    let mut figures = Figures::default();
+    figures.insert(id("PAYS"), ShareFigures::with_dividends(0, &paid));
+    let spec = spec("hold_if = ['dividend_yield <= 0.3']").with_figures(figures);
+    let one = judged(&spec, &[bars], &[]).remove(0);
+    assert_eq!(one.status, Status::Chosen, "{:?}", one.checks);
+}
+
+#[test]
 fn a_figure_has_no_bars_and_belongs_to_the_symbol() {
     for wrong in [
         "dividend_yield[5] > 0",
