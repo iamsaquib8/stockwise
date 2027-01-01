@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use stockwise_engine::TomlStrategySpec;
 use stockwise_types::{Bar, InstrumentId, Price, Split, SplitRatio, Tick, private_fs};
@@ -25,10 +25,10 @@ fn ns(text: &str) -> i64 {
     i64::from(day(text).to_epoch_days()) * DAY_NS
 }
 
-/// A price source that only knows one split of `MADE`: four for one on 2 June 2025. It counts how often it was asked, and
-/// while the other value is set it does not know the split yet.
+/// A price source that only knows one split of `MADE`: four for one on 2 June 2025. It counts how often it was asked. With a
+/// 1 for the other value it does not know the split yet, with a 2 it does not answer, and with a 3 the ratio is not clear.
 #[derive(Default)]
-struct Feed(AtomicUsize, AtomicBool);
+struct Feed(AtomicUsize, AtomicUsize);
 
 #[async_trait]
 impl MarketFeed for Feed {
@@ -57,15 +57,19 @@ impl MarketFeed for Feed {
         _: i64,
     ) -> Result<History, VenueError> {
         self.0.fetch_add(1, Ordering::Relaxed);
+        let state = self.1.load(Ordering::Relaxed);
+        if state == 2 {
+            return Err(VenueError::Timeout("test".into()));
+        }
         Ok(History {
             bars: Vec::new(),
             unofficial: None,
             dividends: Vec::new(),
-            splits: (!self.1.load(Ordering::Relaxed))
+            splits: (state != 1)
                 .then(|| Split {
                     instrument: id.clone(),
                     ex_ns: ns("2025-06-02"),
-                    ratio: SplitRatio::try_new(dec!(4), dec!(1)),
+                    ratio: SplitRatio::try_new(dec!(4), dec!(1)).filter(|_| state != 3),
                 })
                 .into_iter()
                 .collect(),
@@ -356,14 +360,43 @@ async fn a_report_whose_figures_come_later_is_asked_for_again() {
 #[tokio::test]
 async fn a_split_counts_at_once_also_with_kept_reports() {
     let (folder, sec, feed) = (Folder::new("split"), Sec::start().await, Feed::default());
-    feed.1.store(true, Ordering::Relaxed);
+    feed.1.store(1, Ordering::Relaxed);
     let (spec, _) = loaded(&folder, &sec, &feed, &["MADE"], "2025-06-02").await;
     assert_eq!(figure(&spec, "market_cap", "2025-06-02"), Some(300.0));
     sec.asked();
-    feed.1.store(false, Ordering::Relaxed);
+    feed.1.store(0, Ordering::Relaxed);
     let (spec, _) = loaded(&folder, &sec, &feed, &["MADE"], "2025-06-02").await;
     assert_eq!(sec.asked(), [""; 0]);
     assert_eq!(figure(&spec, "market_cap", "2025-06-02"), Some(1200.0));
+}
+
+#[tokio::test]
+async fn a_company_without_known_splits_has_a_reason_and_its_other_figures() {
+    let (folder, sec, feed) = (
+        Folder::new("no-splits"),
+        Sec::start().await,
+        Feed::default(),
+    );
+    let id: InstrumentId = "MADE".parse().unwrap();
+    for (state, why) in [
+        (
+            2,
+            "nobody said whether it was split: Yahoo Finance did not answer in time. Try again later",
+        ),
+        (3, "the ratio of its split on 2025-06-02 is not clear"),
+    ] {
+        feed.1.store(state, Ordering::Relaxed);
+        let (spec, about) = loaded(&folder, &sec, &feed, &["MADE"], "2025-08-01").await;
+        for name in ["market_cap", "earnings_yield", "book_yield"] {
+            assert_eq!(figure(&spec, name, "2025-07-01"), None, "{name}");
+        }
+        assert_eq!(figure(&spec, "roe", "2025-07-01"), Some(0.2));
+        // A test says it in a warning, and a screen in the row.
+        let said = about.warnings();
+        assert!(said.len() == 1 && said[0].contains(why), "{said:?}");
+        let known = spec.figures.as_ref().unwrap();
+        assert!(known.unknown(&id).unwrap().contains(why));
+    }
 }
 
 #[test]
