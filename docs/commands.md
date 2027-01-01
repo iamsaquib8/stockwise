@@ -924,7 +924,7 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 - **Days to sell** is the value of the position divided by 10% of the average turnover of 20 days, the part of the volume that
   [a backtest allows](methodology.md#large-orders). A share that takes many days is hard to leave when it falls.
 - **No answer** when prices are old, missing, or too few for an average. It is never counted as passed or as failed. Old is a price from before the last
-  day on which the exchange traded, from 30 minutes after its close on. A screen without any price is not saved.
+  day on which the exchange traded, from 30 minutes after its close on. A screen without any price or any answer is not saved.
 - **Does not apply** when a symbol cannot have what the rule asks for, such as the [dividends](backtesting.md#rules-on-dividends) of an index. That is
   not counted as failed either.
 - **Another symbol in the rule**, such as `^GSPC`, has to have the price of the last day on which its own exchange traded. Otherwise nothing is screened. Where the
