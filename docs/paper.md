@@ -501,7 +501,7 @@ not clear, and decides nothing.
   its shares, when you changed its settings, when a `run` was on in between, and after a start that was interrupted.
 - **When a closing price is late** or there is no connection, it tries for up to an hour. Then it fails and names
   the share, and you can start it again until the market opens. The other shares are traded, but a basket needs
-  the prices of all.
+  the prices of all. [`--wait`](#when-a-closing-price-is-missing) makes it wait shorter or longer.
 - **For a long list** use [`--file`](commands.md#symbols-from-a-file), with the full path of the file when the
   computer starts it. A changed list is a changed setting for a basket, so it rebalances at once.
   A sale that is still waiting then is finished first, with its old quantity. That share gets to its new weight at
@@ -524,6 +524,53 @@ trades of missed days.
 
 It keeps what it needs in the folder `run-days` beside `paper.db`. If you delete that, it forgets the missed days
 and a basket begins again. To start again with a new account, remove both.
+
+#### When a closing price is missing
+
+Yahoo sometimes has no closing price for a few shares, and it may not come before the next session. To end without
+waiting an hour for it:
+
+```bash
+stockwise run sma-cross --symbols AAPL,MSFT --once --wait 0s
+```
+
+`--wait` takes a whole number with `s`, `m` or `h`, up to `24h`, such as `10m`. The default is `1h`. It waits this long
+for a connection, and again for closing prices. With `0s` it asks once, so a computer that has just woken up may have no
+connection yet.
+
+What is decided when the wait is over:
+
+- **Rules:** each share that has its closing price is decided on. A share without one is not.
+- **Rules with `max_positions`:** when the wait was shorter than an hour, only shares that you hold are decided on, so
+  sales go on. The others wait, because the missing share could be the one to buy. If you hold the missing share, it
+  takes its place anyway, and all others are decided on.
+- **Rules that look at another share or an index,** whose price is missing: when the wait was shorter than an hour,
+  nothing is decided. The price of the day before is not used instead.
+- **After an hour or more,** and in the last three minutes before an open, it does what a `run` that stays on does:
+  `max_positions` chooses between the shares that have a price, and the rules use the last price of the index.
+- **A basket** needs the prices of all its shares, however long the wait was.
+
+A later start decides on the shares that were left out, once each, if their closing price comes before the next open.
+After that the day is missed for them. Their orders come after those of the others, so when the cash does not pay for
+all buys, they get what is left.
+
+**For a script,** the exit code tells what happened:
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Done. Also when there was nothing to decide, or when it is not clear whether a market opens |
+| `3` | Only with `--wait`: some shares are done, and others were not decided on because a price is missing |
+| `1` | Failed, or nothing was decided because a price is missing. Without `--wait` also when only some shares are missing |
+| `2` | The command was typed wrong |
+
+The message names the shares without a price and those that were not decided on. With `--json` the last line on stderr
+has them as lists. In `missing` there can also be an index that the rules look at:
+
+```json
+{"error": {"code": "prices_missing", "message": "...", "missing": ["AUTO:MSFT"], "not_decided": ["AUTO:MSFT"], "decided": ["AUTO:AAPL"]}}
+```
+
+`notify` tells you about exit codes `1` and `3` alike.
 
 #### Is it still running?
 
