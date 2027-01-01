@@ -703,3 +703,60 @@ async fn the_screen_says_what_is_known_about_money_moved_today() {
         assert!(person.screen.contains(text), "{}", person.screen);
     }
 }
+
+#[test]
+fn the_prompt_is_flushed_before_waiting_for_the_code() {
+    use std::cell::RefCell;
+    use std::io::{self, BufRead, LineWriter, Read, Write};
+    use std::rc::Rc;
+
+    struct Shared(Rc<RefCell<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct CheckingInput<'a> {
+        seen: Rc<RefCell<Vec<u8>>>,
+        expected: &'a str,
+        reply: &'a [u8],
+        pos: usize,
+    }
+    impl Read for CheckingInput<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rem = self.fill_buf()?;
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+    impl BufRead for CheckingInput<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let shown = String::from_utf8_lossy(&self.seen.borrow()).into_owned();
+            assert_eq!(shown, self.expected, "prompt was still buffered on stdout");
+            Ok(&self.reply[self.pos..])
+        }
+        fn consume(&mut self, amt: usize) {
+            self.pos += amt;
+        }
+    }
+
+    let prompt =
+        "\nTo send it to your Alpaca practice account, type 23ABCD. Anything else sends nothing: ";
+    let shown = Rc::new(RefCell::new(Vec::new()));
+    let mut out = LineWriter::new(Shared(Rc::clone(&shown)));
+    let mut input = CheckingInput {
+        seen: shown,
+        expected: prompt,
+        reply: b"23ABCD\n",
+        pos: 0,
+    };
+    let answer = read_answer(prompt, &mut out, &mut input).unwrap();
+    assert_eq!(answer, "23ABCD\n");
+}

@@ -188,7 +188,7 @@ All of this is the output of rules that you chose, not advice, and the answers t
 ### Orders for your Alpaca practice account
 
 These three tools are there only when you add `alpaca = true` under `[practice_orders]` to your settings file,
-and never over HTTP. The account has no real money. See
+and never over HTTP, with `--read-only`, or with `--account`. The account has no real money. See
 [how to set it up](brokers.md#your-alpaca-practice-account).
 
 | Tool | What it does |

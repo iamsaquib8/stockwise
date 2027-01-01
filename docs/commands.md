@@ -1,7 +1,7 @@
 # Commands
 
-Fifteen commands: `tui`, `watch`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
-`signal`, `run`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and
+Eighteen commands: `tui`, `watch`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
+`tested`, `signal`, `run`, `pause`, `resume`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and
 `folder`, which shows where your data is. `stockwise <command> --help` is the
 full reference.
 
@@ -542,6 +542,7 @@ counts is in [What your shares earned](returns.md).
 
 | Option | Meaning |
 |---|---|
+| `--from <DATE>` | First day to count (`YYYY-MM-DD`). Shares held then start at the previous close |
 | `--to <DATE>` | Last day to count. Default: the last day with a closing price |
 
 ## vault

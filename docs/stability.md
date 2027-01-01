@@ -13,15 +13,17 @@ in any release, and the changelog will say so.
 |---|---|---|
 | Commands and flags | Names, arguments and what they do, for [these commands](#the-stable-commands) | New commands, flags and accepted names; help text; the screen layout of `tui` and of normal text output |
 | Exit codes | `0` success, `1` the command failed, `2` the arguments could not be parsed | Nothing |
-| `--json` errors | `{"error": {"code", "message"}}` on stderr. Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`, `rate_limited`, `venue`, `error` | The `message` text. New codes. A failure that is now `error` may get a more exact code. `--csv` errors stay plain text |
+| `--json` errors | `{"error": {"code", "message"}}` as the last line on stderr. Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`, `rate_limited`, `venue`, `error` | The `message` text. New codes. A failure that is now `error` may get a more exact code. `--csv` errors stay plain text |
 | `--json` and `--csv` output | Existing JSON keys and CSV column names, on the commands that offer them, within one [output version](#version-numbers) | New keys and columns, and their order: ignore keys you do not know and find columns by name. Free-text fields |
 | `.swv` files and their index `catalog.db` (vault) | A newer StockWise reads files written since 1.0, converting them if needed | A new format gets a new [number](#version-numbers). Older versions need not read it |
-| `paper.db` (paper ledger) | A newer StockWise opens a ledger written since 1.0, converting it if needed | The tables inside. Use `order` commands, not SQL |
+| `paper.db` and `accounts/<name>/paper.db` (paper ledgers) | A newer StockWise opens a ledger written since 1.0, converting it if needed | The tables inside. Use `order` commands, not SQL |
 | `signals.db` (saved signals) | A newer StockWise opens a log written since 1.0, converting it if needed. A saved signal never changes | The tables inside. Use `signal list`, not SQL |
+| `alerts.db` (alerts told) | A newer StockWise opens a file written since 1.0, converting it if needed | The tables inside. Use `alert check`, not SQL |
 | `tested.jsonl` (your backtests) | A newer StockWise reads a list written since 1.0 | The keys inside. Use `tested --json`. A line that cannot be read is left out, with a warning |
+| `holdings/*.json`, `holdings/*-trades.json`, `paused.json`, `best-days.json` | A newer StockWise reads files written since 1.0 | The keys inside. Use `holdings`, `pause` and `resume`, not the files directly |
 | TOML strategy files | A file that works keeps loading and means the same | New optional settings. An older StockWise refuses a file that uses them |
 | `stockwise.toml` | Same as strategy files | Same as strategy files |
-| MCP (`stockwise mcp`) | Tool and resource names, their arguments, and existing result fields | New tools, resources, arguments and fields; descriptions and error text, but not the error `code`; the bundled agent skills |
+| MCP (`stockwise mcp`) | Tool names, resource URIs and URI templates, their arguments, and existing result fields | New tools, resources, arguments and fields; descriptions and error text, but not the error `code`; the bundled agent skills |
 
 Keys in `--json` output use `snake_case`. The exception is the event name of an
 order event: `Accepted`, `Filled`, `Cancelled` or `Rejected`.
@@ -36,12 +38,12 @@ Their options are stable too, except `run --live`, `--yes-live` and `--headless`
 the exchanges' own files, which [are off in this version](data.md#indian-prices). A test fails when a command or
 option of this list is gone.
 
-- `tui`, `watch`, `dashboard`, `report`, `statusbar`, `backtest`, `run`, `compare`, `mcp`, `connect`, `folder`
+- `tui`, `watch`, `dashboard`, `report`, `statusbar`, `backtest`, `tested`, `run`, `pause`, `resume`, `compare`, `mcp`, `connect`, `folder`, `folder copy`
 - `holdings import`, `holdings trades`, `holdings returns`
-- `vault pull`, `vault record`, `vault import`, `vault ls`, `vault verify`, `vault export`
-- `signal check`, `signal list`
-- `order buy`, `order sell`, `order cancel`, `order status`, `order positions`, `order currency`, `order check`
-- `alert set`, `alert forget`, `alert test`
+- `vault pull`, `vault record`, `vault import`, `vault ls`, `vault verify`, `vault check`, `vault export`
+- `signal check`, `signal list`, `signal score`
+- `order buy`, `order sell`, `order cancel`, `order status`, `order positions`, `order note`, `order trades`, `order currency`, `order rename`, `order account new`, `order check`
+- `alert check`, `alert set`, `alert forget`, `alert test`
 - `venue ls`, `venue login`, `venue status`, `venue test`
 
 The `venue` commands stay. What they say about a broker is as experimental as its connector.
@@ -50,7 +52,7 @@ The `venue` commands stay. What they say about a broker is as experimental as it
 
 Each of these has a number, which goes up only when something changes that older readers would get
 wrong. Adding something does not raise it. **A file with a higher number than your StockWise knows is refused,
-unchanged, with a message to update.**
+unchanged, with a message to update** (except `tested.jsonl`, which leaves out lines from a newer version with a warning).
 
 | What | Where the number is | Without a number |
 |---|---|---|
@@ -62,6 +64,7 @@ unchanged, with a message to update.**
 | `tested.jsonl` | `format` in each line | Left out |
 | `alerts.db` | SQLite's `user_version` | No alert was checked yet |
 | `paper.db` | SQLite's `user_version`, already higher than 1 | [Converted after a copy is saved](paper.md#going-back-to-an-older-version) |
+| `holdings/*.json`, `holdings/*-trades.json`, `paused.json`, `best-days.json` | `format` in the JSON object | Refused as unreadable |
 
 The output does not carry its number. Many commands print a list or one line for each event, where a number has
 no place that today's scripts would not trip over. Today it is version 1. A script that passes `--output-version 1` gets exactly what
@@ -73,7 +76,7 @@ that are gone.
 ## Experimental: may change or be removed in any release
 
 - **Broker connectors.** They have not been checked against real accounts.
-- **`run --live`.** It is refused.
+- **`run --live` and `run --yes-live`.** `--live` is refused and `--yes-live` has no effect.
 - **Practice orders.** `order confirm`, `[practice_orders]` and the three MCP tools for an Alpaca practice
   account.
 - **WASM strategies.** They do not load.
