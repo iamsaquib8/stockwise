@@ -380,3 +380,17 @@ fn nobody_is_asked_without_a_contact() {
         "{refused}"
     );
 }
+
+#[test]
+fn reverse_split_multiplies_before_dividing() {
+    let splits = [(day("2025-06-02"), dec!(1), dec!(3))];
+    assert_eq!(
+        super::split_adjusted(day("2025-02-01"), dec!(300), &splits),
+        Some(dec!(100))
+    );
+    // A split on or before the share-count day does not apply again.
+    assert_eq!(
+        super::split_adjusted(day("2025-06-02"), dec!(300), &splits),
+        Some(dec!(300))
+    );
+}

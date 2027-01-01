@@ -193,10 +193,10 @@ struct Kept {
     asked_ns: i64,
     filer: Filer,
     reports: Vec<Report>,
-    /// Splits since the first number of shares: the day, and how many new ones there are for one. `None` when they
+    /// Splits since the first number of shares: the day, new shares, and old shares. `None` when they
     /// were not asked for, or one of them is not clear. Never kept, because the prices know a split from its first day on.
     #[serde(skip)]
-    splits: Option<Vec<(NaiveDate, Decimal)>>,
+    splits: Option<Vec<(NaiveDate, Decimal, Decimal)>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -330,13 +330,19 @@ async fn splits(
     sources: &Sources<'_>,
     id: &InstrumentId,
     first: NaiveDate,
-) -> Option<Vec<(NaiveDate, Decimal)>> {
+) -> Option<Vec<(NaiveDate, Decimal, Decimal)>> {
     let from_ns = i64::from(first.to_epoch_days()) * DAY_NS;
-    let history = sources
+    let history = match sources
         .feed
         .fetch_history(id, "1d", from_ns, sources.now_ns)
         .await
-        .ok()?;
+    {
+        Ok(history) => history,
+        Err(err) => {
+            eprintln!("note: cannot load splits of {id} to adjust share count: {err}");
+            return None;
+        }
+    };
     let one = |split: &Split| {
         let ratio = split.ratio?;
         let (new, old) = (
@@ -344,9 +350,21 @@ async fn splits(
             Decimal::from(ratio.old_shares()),
         );
         let day = DateTime::from_timestamp_nanos(split.ex_ns).date_naive();
-        Some((day, new.checked_div(old)?))
+        Some((day, new, old))
     };
     history.splits.iter().map(one).collect()
+}
+
+/// Adjust a share count from `day` to today's share basis, multiplying before dividing so ratios like 1:3 stay exact.
+fn split_adjusted(
+    day: NaiveDate,
+    count: Decimal,
+    splits: &[(NaiveDate, Decimal, Decimal)],
+) -> Option<Decimal> {
+    let mut later = splits.iter().filter(|(split, ..)| *split > day);
+    later.try_fold(count, |count, (_, new, old)| {
+        count.checked_mul(*new)?.checked_div(*old)
+    })
 }
 
 /// Add every report of `company` to `known`.
@@ -360,14 +378,10 @@ fn add(known: &mut ShareFigures, company: &Kept) {
         let equity = report.equity.filter(|equity| *equity > Decimal::ZERO);
         let by_equity = |amount: Option<Decimal>| amount?.checked_div(equity?);
         // In the shares of today, as the saved prices are.
-        let shares =
-            report
-                .shares
-                .zip(company.splits.as_ref())
-                .and_then(|((day, count), splits)| {
-                    let mut later = splits.iter().filter(|(split, _)| *split > day);
-                    later.try_fold(count, |count, (_, ratio)| count.checked_mul(*ratio))
-                });
+        let shares = report
+            .shares
+            .zip(company.splits.as_ref())
+            .and_then(|((day, count), splits)| split_adjusted(day, count, splits));
         for (item, value) in [
             (Item::RevenueGrowth, report.revenue_growth),
             (Item::EarningsGrowth, report.earnings_growth),
