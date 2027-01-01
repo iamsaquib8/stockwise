@@ -6,4 +6,4 @@ kind = "rebalance"
 every = "month"
 top = 10
 rank_by = "volume / avg_volume(20)[1]"
-hold_if = ["volume > 2 * avg_volume(20)[1]"]
+hold_if = ["volume >= 2 * avg_volume(20)[1]"]

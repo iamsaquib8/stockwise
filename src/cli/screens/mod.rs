@@ -234,11 +234,13 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     let typed = symbols::settle(&args.symbols, symbols::chooser(format)).await?;
     let lists = lists(cfg, (&args.file, &args.group, args.holdings), &typed)?;
     let mut spec = rule(&args.strategy)?;
-    if args.holdings {
-        // Whether a holding meets the conditions does not depend on the others.
-        (spec.top, spec.keep, spec.rank_by, spec.score) = (None, None, None, None);
-    }
     check(&spec, &lists)?;
+    if args.holdings {
+        only_conditions(&mut spec)?;
+    }
+    if args.out.is_some() {
+        one_table(tables(&lists))?;
+    }
     let ids = lists.iter().flat_map(|list| &list.ids);
     let own = figures::Own::needed_by([&spec])?;
     figures::check(&spec, ids, cfg.sec_contact.as_deref(), &own)?;
@@ -268,6 +270,37 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     let silent = [Status::NoAnswer, Status::DoesNotApply];
     if rows.clone().all(|row| silent.contains(&row.status)) {
         bail!("no symbol has an answer");
+    }
+    Ok(())
+}
+
+/// Whether a holding meets the conditions does not depend on the others, so leave out what compares them.
+fn only_conditions(spec: &mut TomlStrategySpec) -> Result<()> {
+    if spec.hold_if.is_none() && spec.min_turnover.is_none() {
+        bail_invalid!(
+            "the file only ranks symbols, so there is no condition for your holdings to meet; `--holdings` needs hold_if \
+             or min_turnover"
+        );
+    }
+    (spec.top, spec.keep, spec.rank_by, spec.score) = (None, None, None, None);
+    Ok(())
+}
+
+/// How many tables `lists` give, one for each list and currency, as far as the currencies are known before the prices.
+fn tables(lists: &[List]) -> usize {
+    let of_list = |list: &List| {
+        let known = list.ids.iter().filter_map(|id| id.quote_currency().ok());
+        known.collect::<BTreeSet<Currency>>().len().max(1)
+    };
+    lists.iter().map(of_list).sum()
+}
+
+/// Fail when `--out` would have to write more than one list.
+fn one_table(count: usize) -> Result<()> {
+    if count != 1 {
+        bail_invalid!(
+            "`--out` writes the symbols of one list in one currency, and this command has {count}"
+        );
     }
     Ok(())
 }
@@ -503,6 +536,29 @@ async fn screen(
     shares.retain(|(id, _)| ids.contains(id));
     let spec = spec.clone().with_references(references);
     let mut warnings: Vec<String> = late;
+    // When the prices of a whole market are late, the loader has nothing newer to compare them with.
+    let mut perhaps = Vec::new();
+    for (id, share) in &mut shares {
+        let Ok(loaded) = share else { continue };
+        let last = last_day(&loaded.id, &loaded.bars);
+        match day_without_price(&loaded.id, last, began_ns, about.holidays) {
+            Some((day, true)) => *share = Err(format!("no price for {}", day_text(day))),
+            Some((_, false)) => perhaps.push(short(&id.to_string())),
+            None => {}
+        }
+    }
+    if !perhaps.is_empty() {
+        let more = match perhaps.len() {
+            0..=5 => String::new(),
+            n => format!(" and {} more", n - 5),
+        };
+        perhaps.truncate(5);
+        warnings.push(format!(
+            "{}{more}: no price for the last weekday. It is not known here whether that was a holiday, so the price before \
+             it was used",
+            perhaps.join(", ")
+        ));
+    }
     let loaded = shares.iter().filter_map(|(_, share)| share.as_ref().ok());
     let loaded = loaded.map(|share| (&share.id, &share.bars[..], vault));
     let sources = about.sources(feed, began_ns);
@@ -530,7 +586,12 @@ async fn screen(
     for list in lists {
         for (currency, ids) in by_currency(list, &shares) {
             one_meaning(&spec, &list.name, by_currency(list, &shares).into_keys())?;
-            check_screen(&spec, &ids)?;
+            // The price source has named the currencies by now.
+            let named = |id: &InstrumentId| match shares.get(id) {
+                Some(Ok(share)) => share.id.clone(),
+                _ => id.clone(),
+            };
+            check_screen(&spec, &ids.iter().map(named).collect::<Vec<_>>())?;
             let mut one = empty(&spec, list, currency, &ids, &shares, made_at_ns);
             let before = match &log {
                 Some(log) => log.before(&one)?,
@@ -547,6 +608,10 @@ async fn screen(
                 }
             }
             let saved = match &log {
+                // It would take the place of the real screen of that day, because the first one stays.
+                Some(_) if about.save && one.rows.iter().all(|row| row.close.is_none()) => {
+                    Err("there are no prices")
+                }
                 Some(log) if about.save => log.add(&one).map_err(|e| {
                     warnings.push(format!("this screen was not saved: {e}"));
                     "it could not be written"
@@ -660,8 +725,8 @@ fn fill(
     let parts = Decimal::from(spec.top.unwrap_or(chosen).max(1));
     let amount = about
         .amount
-        .unwrap_or_else(|| about.cash.of(screen.currency).amount / parts);
-    screen.amount = Some(amount.round_dp(2));
+        .unwrap_or_else(|| (about.cash.of(screen.currency).amount / parts).round_dp(2));
+    screen.amount = Some(amount);
     for ((name, id), one) in names.iter().zip(ids).zip(&judged) {
         let loaded = shares.get(id);
         let bars = bars(shares, id);
@@ -878,10 +943,7 @@ fn put(path: &Path, text: &str) -> Result<()> {
 /// Write the chosen symbols to `path`, with the day on which they were chosen.
 fn write_list(path: &Path, screens: &[Screened]) -> Result<()> {
     let [one] = screens else {
-        bail_invalid!(
-            "`--out` writes the symbols of one list in one currency, and this command has {}",
-            screens.len()
-        );
+        return one_table(screens.len());
     };
     let held: Vec<String> = (one.screen.rows.iter())
         .filter(|row| row.status.is_held())

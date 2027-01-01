@@ -263,7 +263,11 @@ fn too_little_turnover_is_a_reason_but_not_for_an_index() {
         let judged = judged(&spec, &shares, &[]);
         judged.iter().map(|one| one.status).collect()
     };
-    assert_eq!(status("100000"), [Status::Chosen, Status::NoAnswer]);
+    assert_eq!(status("100000"), [Status::Chosen, Status::Chosen]);
+    let other = spec("min_turnover = { INR = '5' }");
+    check_screen(&other, &[id("^GSPC")]).unwrap();
+    let said = check_screen(&other, &[id("^GSPC"), id("AAPL")]).unwrap_err();
+    assert!(said.to_string().contains("no amount for USD"), "{said}");
     let spec = spec("hold_if = ['close > 1']\nmin_turnover = { USD = '100001' }");
     let judged = judged(&spec, &shares, &[]);
     assert_eq!(judged[0].status, Status::Out);
@@ -630,4 +634,14 @@ fn a_small_change_of_a_weight_makes_another_rule() {
         settings("49.999%", "50.001%").1
     );
     assert_eq!(settings("50.0%", "50%"), settings("50%", "50.00%"));
+}
+
+#[test]
+fn a_limit_on_turnover_is_known_by_its_exact_amount() {
+    let hash = |least: &str| {
+        let rule = format!("min_turnover = {{ USD = '{least}' }}");
+        spec(&rule).signal_settings().1
+    };
+    assert_ne!(hash("50000000.000000001"), hash("50000000.000000002"));
+    assert_eq!(hash("50000000"), hash("50000000.00"));
 }
