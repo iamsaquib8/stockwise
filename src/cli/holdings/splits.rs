@@ -288,9 +288,22 @@ fn correct(
         } else {
             ". Your broker pays out the fraction, so its next file has fewer"
         };
+        let coming: Vec<String> = later
+            .iter()
+            .filter(|s| !s.traded)
+            .map(|s| said(id, s))
+            .collect();
+        let pending = if coming.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ". Also split or bonus issue {}. Its new number shows once the new shares have a price",
+                coming.join(", then ")
+            )
+        };
         let text = format!(
             "{name}: split or bonus issue {}, after your {broker} file of {as_of}. {} shares at {} are shown as {} \
-             at {}{fraction}",
+             at {}{fraction}{pending}",
             done.join(", then "),
             number(quantity),
             number(average),
@@ -485,6 +498,50 @@ async fn asked(
         known.save(cache);
     }
     Ok((shown(folder, cfg, imports, &known, now_ns)?, failure))
+}
+
+/// The shares of each broker's import, in the shares of today, and why something about splits is not known. It
+/// uses the saved answers and saves none, so it changes no file.
+pub(super) async fn by_broker(
+    feed: &dyn MarketFeed,
+    folder: &Path,
+    now_ns: i64,
+) -> Result<ByBroker> {
+    let known = Known::path().map(|path| Known::saved(&path));
+    by_broker_from(feed, folder, known.unwrap_or_default(), now_ns).await
+}
+
+/// The shares of each import, and why something is missing.
+type ByBroker = (Vec<(Broker, Shown)>, Option<String>);
+
+async fn by_broker_from(
+    feed: &dyn MarketFeed,
+    folder: &Path,
+    mut known: Known,
+    now_ns: i64,
+) -> Result<ByBroker> {
+    let imports = saved(folder)?;
+    let none = WorkspaceConfig::default();
+    let mut shares: Vec<_> = wanted(&none, &imports, now_ns).into_iter().collect();
+    shares.retain(|(id, from)| known.fresh(id, *from, now_ns).is_none());
+    // An answer from before today's open does not count when no new one comes.
+    for (id, _) in &shares {
+        known.0.remove(&key(id));
+    }
+    let (_, failure) = look(feed, &mut known, &shares, now_ns).await;
+    let all = imports.into_iter().map(|import| {
+        let broker = import.broker;
+        let mut shown = shown(folder, &none, vec![import], &known, now_ns)?;
+        // A split whose new shares have no price yet is still to come, also after an earlier one that counts.
+        for lot in &shown.cfg.lots {
+            let answer = known.0.get(&key(&lot.symbol));
+            if answer.is_some_and(|answer| answer.splits.iter().any(|s| !s.traded)) {
+                shown.split.push((lot.symbol.clone(), false));
+            }
+        }
+        Ok((broker, shown))
+    });
+    Ok((all.collect::<Result<_>>()?, failure))
 }
 
 /// The settings with every imported share added to the typed `[[lots]]`, in the shares of today, and what the
