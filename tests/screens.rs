@@ -68,6 +68,7 @@ impl Folder {
             why: "made up".into(),
             day: Some(day.parse().unwrap()),
             close: Some(Decimal::new(1005, 1)),
+            official_close: Some(true),
             days_to_sell: Some(0.5),
             source: "yahoo".into(),
             change: None,
