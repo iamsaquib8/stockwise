@@ -1,6 +1,6 @@
 use super::{
     About, CheckArgs, List, ScreenCommand, Screened, check, day_without_price, lists, log_path,
-    may_write, output, screen, write_list,
+    may_write, one_table, only_conditions, output, screen, tables, write_list,
 };
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::history::{DAY_NS, day_of};
@@ -15,8 +15,12 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use stockwise_bus::holidays::ExtraDays;
+use stockwise_engine::screen::{days_to_sell, usual_turnover};
 use stockwise_engine::{KeptAs, ListKind, ScreenLog, Status, TomlStrategySpec};
-use stockwise_types::{Bar, Dividend, InstrumentId, Price, StartingCash, Tick, private_fs};
+use stockwise_types::{
+    Bar, Dividend, InstrumentId, Price, Qty, QuoteUnit, SessionState, StartingCash, Tick,
+    private_fs,
+};
 use stockwise_vault::Vault;
 use stockwise_venues::{History, MarketFeed, VenueError};
 
@@ -35,8 +39,18 @@ impl MarketFeed for Feed {
         "test"
     }
 
-    async fn fetch_quote(&self, _: &InstrumentId) -> Result<Tick, VenueError> {
-        Err(VenueError::Disconnected("test".into()))
+    async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        let bar = self.0.iter().rfind(|bar| bar.instrument == *id);
+        let bar = bar.ok_or_else(|| VenueError::NotFound("test".into()))?;
+        Ok(Tick {
+            instrument: bar.instrument.clone(),
+            ts_ns: bar.close_ts_ns,
+            last: bar.close,
+            size: Qty::ZERO,
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        })
     }
 
     async fn fetch_bars(
@@ -933,4 +947,91 @@ fn the_command_line_is_checked() {
     let said = check(&spec(RULE), &[list(&long)]).unwrap_err().to_string();
     assert!(said.contains("at most 500"), "{said}");
     assert_eq!(day_of(at("2026-03-06T00:00:00Z")), "2026-03-06");
+}
+
+#[tokio::test]
+async fn prices_that_are_late_for_a_whole_market_choose_nothing() {
+    let folder = Folder::new("late-market");
+    let names = ["AAA.NS", "BBB.NS", "CCC.NS"];
+    let (log, lists) = (folder.log(), [list(&names)]);
+    let india = |last: &str| -> Vec<Bar> {
+        let all = names.iter().chain(&["^NSEI"]);
+        all.flat_map(|name| series(name, last, dec!(1), 1000))
+            .collect()
+    };
+    let (friday, rule) = ("2026-03-06T22:00:00Z", spec(RULE));
+    // The index has no newer price either, so the loader sees nothing wrong.
+    let bars = india("2026-03-05");
+    let late = screened(&folder, bars, friday, &rule, &lists, Some(&log));
+    let late = late.await.unwrap();
+    for row in &late[0].screen.rows {
+        assert_eq!((row.status, row.close), (Status::NoAnswer, None));
+        assert_eq!(row.why, "no price for 6 Mar 2026");
+    }
+    // The real screen of the day can still be saved.
+    assert_eq!(late[0].saved, Err("there are no prices"));
+    let (bars, later) = (india("2026-03-06"), Folder::new("late-market-2"));
+    let found = screened(&later, bars, friday, &rule, &lists, Some(&log));
+    let found = found.await.unwrap();
+    assert_eq!(found[0].saved, Ok(KeptAs::New));
+    assert_eq!(results(&found[0])[0].1, Status::Chosen);
+}
+
+#[tokio::test]
+async fn a_currency_that_only_the_prices_name_needs_an_amount_too() {
+    let folder = Folder::new("pence");
+    let pence = QuoteUnit::from_feed("GBp").unwrap();
+    let mut bars = series("VOD.L", "2026-03-06", dec!(1), 1000);
+    for bar in &mut bars {
+        // London opens at 8:00 for 8.5 hours.
+        bar.open_ts_ns -= DAY_NS * 13 / 48;
+        bar.close_ts_ns = bar.open_ts_ns + DAY_NS * 17 / 48;
+        bar.instrument = bar.instrument.clone().with_unit(pence);
+    }
+    let rule = spec("min_turnover = { USD = '5' }");
+    let now = "2026-03-06T22:00:00Z";
+    let refused = screened(&folder, bars, now, &rule, &[list(&["VOD.L"])], None).await;
+    let refused = match refused {
+        Ok(found) => panic!("{:#?}", found[0].screen.rows),
+        Err(why) => why.to_string(),
+    };
+    assert!(refused.contains("no amount for GBP"), "{refused}");
+}
+
+#[tokio::test]
+async fn the_saved_amount_is_the_one_that_was_counted_with() {
+    let folder = Folder::new("amount");
+    let three = spec("top = 3\nrank_by = 'return(20)'");
+    let (bars, now) = (us("2026-03-06"), "2026-03-06T22:00:00Z");
+    let found = screened(&folder, bars.clone(), now, &three, &[list(&US)], None).await;
+    let screen = &found.unwrap()[0].screen;
+    let amount = screen.amount.unwrap();
+    assert_eq!(amount, dec!(33333.33));
+    let row = &screen.rows[0];
+    let own: Vec<Bar> = (bars.into_iter())
+        .filter(|bar| bar.instrument == row.symbol)
+        .collect();
+    let usual = usual_turnover(&own).unwrap();
+    assert_eq!(row.days_to_sell, days_to_sell(amount, usual));
+}
+
+#[test]
+fn holdings_need_a_condition_and_a_file_takes_one_table() {
+    let mut ranked = spec("top = 2\nrank_by = 'return(20)'");
+    let said = only_conditions(&mut ranked).unwrap_err().to_string();
+    assert!(said.contains("needs hold_if or min_turnover"), "{said}");
+    let mut rule = spec(RULE);
+    only_conditions(&mut rule).unwrap();
+    assert_eq!((rule.top, rule.keep, rule.rank_by), (None, None, None));
+
+    assert_eq!(tables(&[list(&US)]), 1);
+    assert_eq!(tables(&[list(&["AAPL", "INFY.NS"])]), 2);
+    assert_eq!(tables(&[list(&US), list(&["KO"])]), 2);
+    one_table(1).unwrap();
+    assert!(
+        one_table(2)
+            .unwrap_err()
+            .to_string()
+            .contains("this command has 2")
+    );
 }

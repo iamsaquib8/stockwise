@@ -129,12 +129,14 @@ pub fn judge(
         }
         // The bars know the currency, also where the symbol does not.
         let id = bars.last().map_or(*id, |bar| &bar.instrument);
-        let checks = screen.checks(id);
+        let found = screen.checks(id);
+        let has_prices = found.is_some();
+        let checks = found.unwrap_or_default();
         let status = if checks.iter().any(|check| !check.applies) {
             Status::DoesNotApply
         } else if checks.iter().any(|check| check.holds == Some(false)) {
             Status::Out
-        } else if checks.is_empty() || checks.iter().any(|check| check.holds.is_none()) {
+        } else if !has_prices || checks.iter().any(|check| check.holds.is_none()) {
             Status::NoAnswer
         } else {
             Status::NoRoom
