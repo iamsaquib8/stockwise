@@ -550,3 +550,69 @@ async fn csv_holdings_without_a_date_name_recent_splits_without_guessing() {
     .await;
     assert_eq!((lots, said), (vec![own], vec![]));
 }
+
+/// A new split shows with the open. So an answer from before it says nothing when the source is down later.
+#[tokio::test]
+async fn an_answer_from_before_the_open_is_not_certain_afterwards() {
+    let folder = Folder::new("splits-by-broker");
+    let day = Some("2026-12-15");
+    save(
+        &folder,
+        Broker::Groww,
+        day,
+        &[("A.NS", dec!(10), dec!(1500))],
+    );
+    for (answered, sure) in [
+        ("2026-12-22T03:00:00Z", false),
+        ("2026-12-22T04:00:00Z", true),
+    ] {
+        let answer = Answer {
+            from: date("2026-12-01"),
+            at_ns: at(answered),
+            splits: Vec::new(),
+        };
+        let known = Known(BTreeMap::from([(key(&id("A.NS")), answer)]));
+        let mut feed = Feed::with(&[]);
+        feed.down = true;
+        let found = by_broker_from(&feed, &folder.saved(), known, at(NOW)).await;
+        let (found, failure) = found.unwrap();
+        assert_eq!(found[0].1.unknown.is_empty(), sure, "{answered}");
+        assert_eq!(failure.is_none(), sure, "{answered}");
+    }
+}
+
+/// One split counts already, and the new shares of a second one have no price yet.
+#[tokio::test]
+async fn a_split_to_come_is_not_certain_also_after_an_earlier_one() {
+    let folder = Folder::new("splits-second");
+    let day = Some("2026-12-01");
+    save(
+        &folder,
+        Broker::Groww,
+        day,
+        &[("A.NS", dec!(10), dec!(1500))],
+    );
+    let first = ("A.NS", "2026-12-10", dec!(2), dec!(1));
+    let second = ("A.NS", "2026-12-22", dec!(5), dec!(1));
+    for (events, sure) in [(vec![first], true), (vec![first, second], false)] {
+        let mut feed = Feed::with(&events);
+        feed.priced = "2026-12-21T09:59:00Z";
+        let found = by_broker_from(&feed, &folder.saved(), Known::default(), at(NOW)).await;
+        let (found, _) = found.unwrap();
+        let shown = &found[0].1;
+        assert_eq!(shown.cfg.lots[0].qty.as_decimal(), dec!(20));
+        assert_eq!(shown.split.iter().all(|(_, corrected)| *corrected), sure);
+        assert_eq!(shown.splits.len(), 1, "{:?}", shown.splits);
+        let note = &shown.splits[0];
+        assert!(note.contains("2 for 1 on 2026-12-10"), "{note}");
+        if sure {
+            assert!(!note.contains("once the new shares have a price"), "{note}");
+        } else {
+            assert!(
+                note.contains("5 for 1 on 2026-12-22")
+                    && note.contains("once the new shares have a price"),
+                "{note}"
+            );
+        }
+    }
+}

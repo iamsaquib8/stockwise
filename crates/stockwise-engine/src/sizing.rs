@@ -74,6 +74,11 @@ pub(crate) fn parse_pct(field: &str, raw: &str) -> Result<Decimal, String> {
     Ok(pct)
 }
 
+/// A percentage that the user gave for `name`, such as `"25%"`: more than 0 and at most 100.
+pub fn percentage(name: &'static str, raw: &str) -> Result<Decimal, EngineError> {
+    parse_pct(name, raw).map_err(|detail| EngineError::InvalidParameter { name, detail })
+}
+
 /// The smallest quantity a buy is rounded to: a whole share, or 0.00000001 of a coin.
 pub(crate) fn quantity_step(instrument: &InstrumentId) -> Decimal {
     if instrument.is_crypto_pair() {
