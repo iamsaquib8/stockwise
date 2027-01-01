@@ -132,8 +132,9 @@ pub(super) async fn connected(
     feed: &dyn MarketFeed,
     id: &InstrumentId,
     clock: &dyn Clock,
+    patience_ns: i64,
 ) -> Result<()> {
-    let asking = patiently(clock, async || {
+    let asking = patiently(clock, patience_ns, async || {
         match feed.fetch_quote(id).await {
             Err(e) if passes(&e) => Err(e.into()),
             // Whatever is wrong with the share itself is said by those who need its price.
@@ -143,8 +144,12 @@ pub(super) async fn connected(
     asking.await
 }
 
-/// Do `ask` until it works, for up to an hour, as long as the reason is the connection.
-pub(super) async fn patiently<T>(clock: &dyn Clock, ask: impl AsyncFn() -> Result<T>) -> Result<T> {
+/// Do `ask` until it works, for up to `patience_ns`, as long as the reason is the connection.
+pub(super) async fn patiently<T>(
+    clock: &dyn Clock,
+    patience_ns: i64,
+    ask: impl AsyncFn() -> Result<T>,
+) -> Result<T> {
     let began_ns = clock.now_ns();
     let mut told = false;
     loop {
@@ -152,10 +157,13 @@ pub(super) async fn patiently<T>(clock: &dyn Clock, ask: impl AsyncFn() -> Resul
             Err(e) if e.chain().any(|e| e.downcast_ref().is_some_and(passes)) => e,
             done => return done,
         };
-        if clock.now_ns() - began_ns >= PATIENCE_NS {
-            return Err(e).with_context(|| {
+        if clock.now_ns() - began_ns >= patience_ns {
+            let msg = if patience_ns == 0 {
+                format!("the price source did not answer. Nothing was decided; {AGAIN}")
+            } else {
                 format!("the price source did not answer for an hour. Nothing was decided; {AGAIN}")
-            });
+            };
+            return Err(e).with_context(|| msg);
         }
         if !std::mem::replace(&mut told, true) {
             eprintln!("warning: the price source does not answer, trying again for an hour: {e:#}");
@@ -189,6 +197,8 @@ pub(super) struct Once {
     notes: Vec<String>,
     /// Why a basket cannot go on from its last start.
     anew: Option<&'static str>,
+    /// How long to wait for missing closing prices before failing (`0` with `--no-wait`).
+    patience_ns: i64,
 }
 
 impl Once {
@@ -201,6 +211,7 @@ impl Once {
         account: &PaperBackplane,
         history: &[Bar],
         decided: &mut BTreeMap<InstrumentId, i64>,
+        patience_ns: i64,
     ) -> Result<Self> {
         let mut once = Self {
             days: Arc::clone(days),
@@ -210,6 +221,7 @@ impl Once {
             shares: keys(ids),
             label,
             in_time: BTreeSet::new(),
+            patience_ns,
         };
         if !decided.is_empty() {
             if once.last_start().is_some() {
@@ -527,7 +539,12 @@ impl Runner<'_> {
             }
             let mut round = self.judge(&fetched).await;
             self.doubt(&mut round)?;
-            let patient = self.clock.now_ns() - began_ns < PATIENCE_NS;
+            let patience_ns = self
+                .settings
+                .once
+                .as_ref()
+                .map_or(PATIENCE_NS, |o| o.patience_ns);
+            let patient = self.clock.now_ns() - began_ns < patience_ns;
             let mut waits = !round.missing.is_empty() || !round.looked_at.is_empty();
             if !waits || !patient || round.hurry {
                 // A rule can wait for a price of a share that it only looks at.
@@ -536,6 +553,9 @@ impl Runner<'_> {
                 if !waits || !patient {
                     self.sum_up(&round)?;
                     if waits {
+                        if patience_ns == 0 {
+                            bail!("the finished day could not be decided on; {AGAIN}");
+                        }
                         bail!("the finished day could not be decided on for an hour; {AGAIN}");
                     }
                     return Ok(Ended::Stopped);
@@ -955,6 +975,17 @@ impl Runner<'_> {
             return Ok(());
         }
         let texts: Vec<_> = round.missing.values().cloned().collect();
+        let patience_ns = self
+            .settings
+            .once
+            .as_ref()
+            .map_or(PATIENCE_NS, |o| o.patience_ns);
+        if patience_ns == 0 {
+            bail!(
+                "{}. Nothing was decided there; {AGAIN}",
+                texts.join(", ")
+            );
+        }
         bail!(
             "{}. That did not change within an hour, so nothing was decided there; {AGAIN}",
             texts.join(", ")

@@ -128,16 +128,18 @@ pub(super) async fn paper(
     size: Option<&str>,
     resolution: &str,
     once: bool,
+    no_wait: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let ids = parse_ids(&default_backtest_symbols_or_fallback(symbols))?;
     let frame = history::time_frame(resolution)?;
+    let patience_ns = if no_wait { 0 } else { once::PATIENCE_NS };
     if once {
         once::ensure_possible(&ids, frame)?;
     }
     let feed = Arc::new(KeylessRouter::new()?);
     if let Some(first) = ids.first().filter(|_| once) {
-        once::connected(&*feed, first, &WallClock::new()).await?;
+        once::connected(&*feed, first, &WallClock::new(), patience_ns).await?;
     }
     let ids = InstrumentId::one_per_listing(ids);
     if let Some(note) = account::told_at_start() {
@@ -227,7 +229,7 @@ pub(super) async fn paper(
     let load =
         async || load_bars(&*feed, &ids, &looked_at, frame, &clock, true, &cfg.holidays).await;
     let (mut history, mut references) = if once {
-        once::patiently(&clock, load).await?
+        once::patiently(&clock, patience_ns, load).await?
     } else {
         load().await?
     };
@@ -325,7 +327,15 @@ pub(super) async fn paper(
         let start = days.as_ref().filter(|_| once);
         let start = start.map(|days| {
             let named = (strategy.name(), basket, label.clone());
-            once::Once::begin(days, &ids, named, &account, &history, &mut decided)
+            once::Once::begin(
+                days,
+                &ids,
+                named,
+                &account,
+                &history,
+                &mut decided,
+                patience_ns,
+            )
         });
         let settings = Settings {
             once: start.transpose()?,
@@ -392,8 +402,13 @@ pub(super) async fn paper(
             };
             match loaded {
                 Ok(loaded) => break loaded,
-                Err(e) if once && clock.now_ns() - loaded_ns >= once::PATIENCE_NS => {
-                    return Err(e.context("the prices after a split did not come for an hour"));
+                Err(e) if once && clock.now_ns() - loaded_ns >= patience_ns => {
+                    let msg = if patience_ns == 0 {
+                        "the prices after a split did not come"
+                    } else {
+                        "the prices after a split did not come for an hour"
+                    };
+                    return Err(e.context(msg));
                 }
                 Err(e) if !std::mem::replace(&mut told, true) => report(Report::Note(format!(
                     "warning: the prices of the new shares are not there yet, so the strategy waits: {e:#}"

@@ -520,7 +520,7 @@ pub enum Command {
         strategy: Option<String>,
         /// Trade nothing. Show whether each paper strategy is still alive, or only the one named.
         #[arg(long, conflicts_with_all = [
-            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "headless",
+            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "no_wait", "headless",
         ])]
         status: bool,
         /// Trade with paper money (the default).
@@ -548,6 +548,10 @@ pub enum Command {
         /// each close and the next open, for example with launchd, cron or systemd.
         #[arg(long, conflicts_with = "live")]
         once: bool,
+        /// With `--once`: fail right away instead of waiting up to an hour when a closing price or the
+        /// price feed is missing. Rule strategies still decide on symbols whose closing price is there.
+        #[arg(long, requires = "once")]
+        no_wait: bool,
         /// Deprecated: has no effect and will be removed.
         #[arg(long)]
         headless: bool,
@@ -1287,6 +1291,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             size,
             live,
             once,
+            no_wait,
             ..
         }) => {
             let strategy = strategy.as_deref().unwrap_or_default();
@@ -1318,6 +1323,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     size.as_deref(),
                     resolution,
                     *once,
+                    *no_wait,
                     format,
                 )
                 .await;
@@ -1954,6 +1960,22 @@ mod tests {
         assert!(Cli::try_parse_from(["stockwise", "venue", "ls", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "mcp"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "connect", "cursor"]).is_ok());
+    }
+
+    #[test]
+    fn run_no_wait_requires_once_and_conflicts_with_status() {
+        let parsed =
+            Cli::try_parse_from(["stockwise", "run", "sma-cross", "--once", "--no-wait"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Run {
+                once: true,
+                no_wait: true,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["stockwise", "run", "sma-cross", "--no-wait"]).is_err());
+        assert!(Cli::try_parse_from(["stockwise", "run", "--status", "--no-wait"]).is_err());
     }
 
     #[test]

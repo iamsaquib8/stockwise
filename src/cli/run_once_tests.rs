@@ -1076,16 +1076,19 @@ async fn the_first_download_is_tried_again_while_the_network_fails() {
     };
     let offline = || anyhow::Error::from(VenueError::Timeout("slow".into())).context("no bars");
     let wrong = || anyhow::Error::from(VenueError::NotFound("no such share".into()));
-    let patiently = super::once::patiently(&clock, failing(3, offline)).await;
+    let patiently =
+        super::once::patiently(&clock, super::once::PATIENCE_NS, failing(3, offline)).await;
     assert_eq!(patiently.unwrap(), 4);
     let began = clock.now_ns();
     assert!(
-        super::once::patiently(&clock, failing(9, wrong))
+        super::once::patiently(&clock, super::once::PATIENCE_NS, failing(9, wrong))
             .await
             .is_err()
     );
     assert_eq!(clock.now_ns(), began);
-    let never = super::once::patiently(&clock, failing(usize::MAX, offline)).await;
+    let never =
+        super::once::patiently(&clock, super::once::PATIENCE_NS, failing(usize::MAX, offline))
+            .await;
     assert!(format!("{:#}", never.unwrap_err()).contains("slow"));
     assert!((HOUR_NS..2 * HOUR_NS).contains(&(clock.now_ns() - began)));
 }

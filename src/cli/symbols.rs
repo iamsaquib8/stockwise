@@ -615,6 +615,7 @@ mod tests {
             None,
             "1d",
             false,
+            false,
             crate::cli::OutputFormat::Json,
         )
         .await
@@ -627,6 +628,7 @@ mod tests {
             &["TEVA.TA".to_string()],
             None,
             "1d",
+            false,
             false,
             crate::cli::OutputFormat::Json,
         )

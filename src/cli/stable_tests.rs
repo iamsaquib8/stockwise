@@ -41,7 +41,7 @@ const STABLE: &[(&str, &str)] = &[
     ("signal score", "--strategy="),
     (
         "run",
-        "--status --paper --symbols= --file= --resolution= --size= --once",
+        "--status --paper --symbols= --file= --resolution= --size= --once --no-wait",
     ),
     ("pause", ""),
     ("resume", ""),

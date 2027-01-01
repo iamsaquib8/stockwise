@@ -546,6 +546,8 @@ struct Session1 {
     risk: Option<ReadLimits>,
     /// It is a start of `run --once`.
     once: bool,
+    /// `run --once --no-wait`.
+    no_wait: bool,
     /// It notes the days it decides on, as `run` does.
     keeps_days: bool,
     /// The settings of the strategy, for `run --once`.
@@ -597,6 +599,7 @@ impl Session1 {
             loading_ns: 0,
             risk: None,
             once: false,
+            no_wait: false,
             keeps_days: false,
             label: "test",
             poll_secs: None,
@@ -714,6 +717,7 @@ impl Session1 {
         let days = days.map(Arc::new);
         let mut decided = self.decided.clone();
         let once = days.as_ref().filter(|_| self.once).map(|days| {
+            let patience_ns = if self.no_wait { 0 } else { once::PATIENCE_NS };
             let once = Once::begin(
                 days,
                 &symbols,
@@ -721,6 +725,7 @@ impl Session1 {
                 &account,
                 &history,
                 &mut decided,
+                patience_ns,
             );
             once.unwrap()
         });
