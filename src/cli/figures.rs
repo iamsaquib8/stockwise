@@ -230,8 +230,8 @@ async fn add_companies(
     }
 }
 
-/// The days of splits, and how many new shares there were for an old one.
-type Splits = Vec<(NaiveDate, Decimal)>;
+/// For each split its day, the new shares and the old ones that they replaced.
+type Splits = Vec<(NaiveDate, Decimal, Decimal)>;
 
 /// What is kept of one company.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,23 +380,34 @@ async fn splits(
     let from_ns = i64::from(first.to_epoch_days()) * DAY_NS;
     let history = sources
         .feed
-        .fetch_history(id, "1d", from_ns, sources.now_ns);
-    let history = history.await.map_err(|error| match error {
-        VenueError::NotFound(_) => NoSplits::NotThere,
-        error => NoSplits::NoAnswer(stockwise_venues::sources::plain(
-            venue_label(route_venue(id)),
-            &error,
-        )),
-    })?;
+        .fetch_history(id, "1d", from_ns, sources.now_ns)
+        .await
+        .map_err(|error| match error {
+            VenueError::NotFound(_) => NoSplits::NotThere,
+            error => NoSplits::NoAnswer(stockwise_venues::sources::plain(
+                venue_label(route_venue(id)),
+                &error,
+            )),
+        })?;
     let one = |split: &Split| {
         let day = DateTime::from_timestamp_nanos(split.ex_ns).date_naive();
-        let times = split.ratio.and_then(|ratio| {
-            let (new, old) = (ratio.new_shares(), ratio.old_shares());
-            Decimal::from(new).checked_div(Decimal::from(old))
-        });
-        Ok((day, times.ok_or(NoSplits::Unclear(day))?))
+        let ratio = split.ratio.ok_or(NoSplits::Unclear(day))?;
+        let (new, old) = (ratio.new_shares(), ratio.old_shares());
+        Ok((day, Decimal::from(new), Decimal::from(old)))
     };
     history.splits.iter().map(one).collect()
+}
+
+/// Adjust a share count from `day` to today's share basis, multiplying before dividing so ratios like 1:3 stay exact.
+fn split_adjusted(
+    day: NaiveDate,
+    count: Decimal,
+    splits: &[(NaiveDate, Decimal, Decimal)],
+) -> Option<Decimal> {
+    let mut later = splits.iter().filter(|(split, ..)| *split > day);
+    later.try_fold(count, |count, (_, new, old)| {
+        count.checked_mul(*new)?.checked_div(*old)
+    })
 }
 
 /// Add every report of `company` to `known`.
@@ -412,16 +423,8 @@ fn add(known: &mut ShareFigures, company: &Kept) {
         // In the shares of today, as the saved prices are.
         let shares = report
             .shares
-            .zip(
-                company
-                    .splits
-                    .as_ref()
-                    .and_then(|splits| splits.as_ref().ok()),
-            )
-            .and_then(|((day, count), splits)| {
-                let mut later = splits.iter().filter(|(split, _)| *split > day);
-                later.try_fold(count, |count, (_, ratio)| count.checked_mul(*ratio))
-            });
+            .zip(company.splits.as_ref().and_then(|s| s.as_ref().ok()))
+            .and_then(|((day, count), splits)| split_adjusted(day, count, splits));
         for (item, value) in [
             (Item::RevenueGrowth, report.revenue_growth),
             (Item::EarningsGrowth, report.earnings_growth),
