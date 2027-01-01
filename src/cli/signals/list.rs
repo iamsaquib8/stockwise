@@ -50,10 +50,10 @@ pub(super) fn emit(saved: &[LogEntry], wanted: &Wanted, format: OutputFormat) ->
 
 /// What the rules of `saved` are called, by the hash of their settings, oldest first. A rule that was
 /// changed under the same name gets a number, which stays the same when others are added.
-pub(super) struct Rules<'a>(Vec<(&'a str, String, &'a str)>);
+pub(in crate::cli) struct Rules<'a>(Vec<(&'a str, String, &'a str)>);
 
 impl<'a> Rules<'a> {
-    pub(super) fn of(saved: &'a [LogEntry]) -> Self {
+    pub(in crate::cli) fn of(saved: &'a [LogEntry]) -> Self {
         let mut rules: Vec<(&str, &str, String, &str)> = Vec::new();
         // Not by the trading day: markets differ in it, and a number must not change later.
         let mut by_time: Vec<&LogEntry> = saved.iter().rev().collect();
@@ -87,7 +87,7 @@ impl<'a> Rules<'a> {
     }
 
     /// The name and the settings of the rule of `entry`.
-    pub(super) fn title(&self, entry: &LogEntry) -> String {
+    pub(in crate::cli) fn title(&self, entry: &LogEntry) -> String {
         let rule = self
             .0
             .iter()

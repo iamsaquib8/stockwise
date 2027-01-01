@@ -2,13 +2,35 @@ use super::*;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::dashboard::facts::tests::{config, rows, see};
 
+/// `html` as it reads when amounts are not hidden.
+pub(crate) fn text(html: &str) -> String {
+    let mut out = String::new();
+    let mut parts = html.split("<span class=\"m\"><i>");
+    out += parts.next().unwrap();
+    for part in parts {
+        let (amount, rest) = part.split_once("</i></span>").unwrap();
+        out += amount;
+        out += rest;
+    }
+    out
+}
+
+/// `html` as it reads when they are hidden.
+pub(crate) fn hidden_text(html: &str) -> String {
+    let mut parts = html.split("<span class=\"m\"><i>");
+    let first = parts.next().unwrap().to_string();
+    parts.fold(first, |out, part| {
+        out + "•" + part.split_once("</i></span>").unwrap().1
+    })
+}
+
 fn ordinary() -> View {
     see(&config(), &rows())
 }
 
 #[test]
 fn the_answer_comes_first() {
-    let html = page(&ordinary());
+    let html = text(&page(&ordinary()));
     let at = |text: &str| html.find(text).unwrap_or_else(|| panic!("{text} missing"));
     assert!(at("Down ₹5,096 today.") < at("What needs my attention?"));
     assert!(at("What needs my attention?") < at("What can I do next?"));
@@ -18,7 +40,7 @@ fn the_answer_comes_first() {
 
 #[test]
 fn every_change_has_a_sign_and_an_arrow() {
-    let html = content(&ordinary());
+    let html = text(&content(&ordinary()));
     assert!(html.contains("<i class=\"down\">▼</i> −₹5,683"), "{html}");
     assert!(html.contains("<i class=\"up\">▲</i> +₹386"), "{html}");
 }
@@ -233,13 +255,17 @@ fn paper_money_is_marked_and_kept_apart() {
     let mut view = ordinary();
     let before = view.changes.clone();
     view.paper = Account::Open(Box::new(sample_paper()));
-    let html = content(&view);
+    let html = text(&content(&view));
     assert!(html.contains("<em>Paper money</em>"));
     assert!(html.contains("$8,336 of $10,000") && html.contains("20.5% of 25%"));
     assert!(html.contains("class=\"near\" width=\"834\""), "{html}");
     assert!(html.contains("<i class=\"down\">▼</i> −$200.00"));
     assert!(html.contains("Buy 5 &lt;b&gt;") && html.contains("Attention: &lt;b&gt;"));
     assert!(html.contains("never added to your holdings"));
+    let hidden = hidden_text(&content(&view));
+    for own in ["NVDA, 20", "$2,200", "$43,224", "Buy 5"] {
+        assert!(html.contains(own) && !hidden.contains(own), "{own}");
+    }
     assert_eq!(view.changes, before);
 }
 
@@ -253,7 +279,7 @@ fn a_paper_account_that_waits_or_is_missing_never_says_yes() {
     paper.positions[0].value = None;
     paper.positions[0].gain = None;
     view.paper = Account::Open(Box::new(paper));
-    let html = content(&view);
+    let html = text(&content(&view));
     assert!(html.contains("waiting, limit $10,000") && html.contains("waiting, limit 25%"));
     view.paper = Account::Unreadable("format 2".into());
     assert!(content(&view).contains("Not known: format 2."));
@@ -281,4 +307,57 @@ fn the_paper_account_is_named_and_the_others_are_not_added() {
         "{html}"
     );
     assert!(html.contains("dashboard --account usual"), "{html}");
+}
+
+#[test]
+fn one_key_hides_every_amount_and_number_of_shares() {
+    let html = content(&ordinary());
+    assert!(text(&html).contains("₹5,683") && text(&html).contains("10 shares"));
+    let hidden = hidden_text(&html);
+    for sign in ["₹", "$", "10 shares"] {
+        assert!(!hidden.contains(sign), "{sign}: {hidden}");
+    }
+    assert!(
+        hidden.contains("61.4%"),
+        "a part of the whole says no amount"
+    );
+}
+
+#[test]
+fn amounts_are_found_in_sentences() {
+    for (text, hidden) in [
+        ("Down ₹5,096 today.", "Down • today."),
+        ("10 shares × −$6.13 = −$61.25, or", "• shares × −• = −•, or"),
+        ("1 share at AUD 1,200.50. Next", "• share at •. Next"),
+        ("0.5 units", "• units"),
+        (
+            "sma(10) in 2026, 4.33%, Nifty 50",
+            "sma(10) in 2026, 4.33%, Nifty 50",
+        ),
+        ("AB10 shares, ₹, NSE: closed", "AB10 shares, ₹, NSE: closed"),
+        ("ü₹1", "ü•"),
+        ("<b>₹1</b>", "&lt;b&gt;•&lt;/b&gt;"),
+    ] {
+        assert_eq!(hidden_text(&told(text)), hidden, "{text}");
+        assert_eq!(super::tests::text(&told(text)), esc(text), "{text}");
+    }
+}
+
+#[test]
+fn the_first_page_leads_to_each_share_by_number() {
+    let mut view = ordinary();
+    for (i, share) in view.shares.iter_mut().enumerate() {
+        share.number = i + 7;
+    }
+    let html = content(&view);
+    assert!(
+        html.contains("<a href=\"share?n=7\">RELIANCE.NS: price over time"),
+        "{html}"
+    );
+    // The bar and the line about its weight.
+    assert_eq!(
+        html.matches("<a href=\"share?n=10\">AAPL: ").count(),
+        2,
+        "{html}"
+    );
 }
