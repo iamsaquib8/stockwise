@@ -170,8 +170,7 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     let lists = lists(cfg, args, &typed)?;
     let mut spec = rule(&args.strategy)?;
     if args.holdings {
-        // Whether a holding meets the conditions does not depend on the others.
-        (spec.top, spec.keep, spec.rank_by) = (None, None, None);
+        for_holdings(&mut spec);
     }
     check(&spec, &lists)?;
     let vault = Vault::open(&paper::vault_dir())?;
@@ -197,6 +196,16 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
         bail!("no symbol has an answer");
     }
     Ok(())
+}
+
+/// Adjust `spec` for `--holdings`: drop ranking when conditions stand on their own, but keep a rank-only
+/// basket whole so `check_screen` does not reject it as having nothing to choose by.
+fn for_holdings(spec: &mut TomlStrategySpec) {
+    let has_conditions =
+        spec.hold_if.as_ref().is_some_and(|h| !h.is_empty()) || spec.min_turnover.is_some();
+    if has_conditions {
+        (spec.top, spec.keep, spec.rank_by) = (None, None, None);
+    }
 }
 
 /// The lists that were asked for, each with its name.
@@ -434,8 +443,9 @@ async fn screen(
             one_meaning(&spec, &list.name, by_currency(list, &shares).into_keys())?;
             check_screen(&spec, &ids)?;
             let mut one = empty(&spec, list, currency, &ids, &shares, made_at_ns);
+            let names: Vec<InstrumentId> = ids.iter().map(InstrumentId::canonical).collect();
             let before = match &log {
-                Some(log) => log.before(&one)?,
+                Some(log) => log.before(&one, &names)?,
                 None => None,
             };
             fill(&mut one, &spec, list, &ids, &shares, before.as_ref(), about)?;
@@ -670,6 +680,7 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
                 };
                 missing.extend(unknown.into_iter().map(|name| format!("`{name}`")));
             }
+            missing.sort();
             missing.dedup();
             format!("too few prices for {}", missing.join(", "))
         }

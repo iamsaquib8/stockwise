@@ -22,7 +22,6 @@ use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
 use crate::today::session_day;
 use crate::toml_strategy::TomlStrategySpec;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -363,7 +362,7 @@ impl TomlStrategySpec {
     }
 
     /// `min_turnover` by currency. Empty without one.
-    pub(crate) fn turnover_limits(&self) -> Result<BTreeMap<Currency, f64>, EngineError> {
+    pub(crate) fn turnover_limits(&self) -> Result<BTreeMap<Currency, Decimal>, EngineError> {
         let mut limits = BTreeMap::new();
         for (name, raw) in self.min_turnover.iter().flatten() {
             let currency: Currency = match name.parse() {
@@ -371,10 +370,7 @@ impl TomlStrategySpec {
                 Err(_) => return invalid(format!("min_turnover: {name:?} is not a currency")),
             };
             let amount = Decimal::from_str(raw.trim()).ok();
-            let Some(amount) = amount
-                .filter(|a| *a > Decimal::ZERO)
-                .and_then(|a| a.to_f64())
-            else {
+            let Some(amount) = amount.filter(|a| *a > Decimal::ZERO) else {
                 return invalid(format!(
                     "min_turnover: {name} needs an amount above 0, such as \"5000000\", got {raw:?}"
                 ));
@@ -406,7 +402,10 @@ impl TomlStrategySpec {
         if let Ok(limits) = self.turnover_limits()
             && !limits.is_empty()
         {
-            let limits: Vec<String> = limits.iter().map(|(c, a)| format!("{c}:{a}")).collect();
+            let limits: Vec<String> = limits
+                .iter()
+                .map(|(c, a)| format!("{c}:{}", a.normalize()))
+                .collect();
             parts.push(format!("min_turnover={}", limits.join(",")));
         }
         let text = self.rule_text();

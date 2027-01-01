@@ -370,6 +370,10 @@ fn new_settings_make_another_rule_and_old_files_stay_the_same_one() {
         settings("min_turnover = { usd = '5.0' }").1,
         settings("min_turnover = { USD = '5' }").1
     );
+    assert_ne!(
+        settings("min_turnover = { USD = '10000000000000000.01' }").1,
+        settings("min_turnover = { USD = '10000000000000000.02' }").1
+    );
 }
 
 #[test]
