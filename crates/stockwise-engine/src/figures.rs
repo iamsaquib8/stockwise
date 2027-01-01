@@ -1,18 +1,102 @@
 //! What rules know of a company besides its prices, such as `dividend_yield`.
 //!
 //! Each figure counts from the day on which everybody could know it, so a test never uses one early. A figure that is
-//! missing stays missing: a condition on it does not hold, and nothing is ranked by it.
+//! missing stays missing: a condition on it does not hold, and nothing is ranked by it. A company that reports no more
+//! has no figures after [`OLDEST_NS`].
 
+use chrono::NaiveDate;
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use stockwise_types::{Dividend, InstrumentId};
+use std::sync::Arc;
+use stockwise_types::{Bar, Dividend, InstrumentId};
 
 /// A year, as `dividend_yield` counts it.
 const YEAR_NS: i64 = 365 * 86_400 * 1_000_000_000;
 /// Daily bars that cover such a year, with some to spare for holidays.
 const YEAR_BARS: usize = 260;
 
+/// How long a figure of a company counts without a newer one. Everybody reports at least once a year.
+const OLDEST_NS: i64 = 400 * 86_400 * 1_000_000_000;
+
 /// What a rule can name, with the bars it needs from before. None of them takes arguments.
-pub(crate) const NAMES: &[(&str, usize)] = &[("dividend_yield", YEAR_BARS)];
+pub(crate) const NAMES: &[(&str, usize)] = &[
+    ("dividend_yield", YEAR_BARS),
+    ("revenue_growth", 1),
+    ("earnings_growth", 1),
+    ("roe", 1),
+    ("debt_to_equity", 1),
+    (MARKET_CAP, 1),
+    (EARNINGS_YIELD, 1),
+    (BOOK_YIELD, 1),
+];
+/// What the company is worth on the market, in the currency of the share.
+pub(crate) const MARKET_CAP: &str = "market_cap";
+const EARNINGS_YIELD: &str = "earnings_yield";
+const BOOK_YIELD: &str = "book_yield";
+
+/// Something that a source says of a company, and that the rules can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Item {
+    /// The last four quarters against the four before: 0.10 is 10% more.
+    RevenueGrowth,
+    EarningsGrowth,
+    /// Net income of the last four quarters, as a part of the equity.
+    Roe,
+    DebtToEquity,
+    /// Amounts of the whole company.
+    MarketCap,
+    NetIncome,
+    Equity,
+    /// The number of shares, in the shares of today: as if every later split had been made already.
+    Shares,
+    /// Ratios to the price, from a source that gives no amounts.
+    EarningsYield,
+    BookYield,
+}
+
+impl Item {
+    /// By the name that the rules use.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "revenue_growth" => Self::RevenueGrowth,
+            "earnings_growth" => Self::EarningsGrowth,
+            "roe" => Self::Roe,
+            "debt_to_equity" => Self::DebtToEquity,
+            MARKET_CAP => Self::MarketCap,
+            EARNINGS_YIELD => Self::EarningsYield,
+            BOOK_YIELD => Self::BookYield,
+            _ => return None,
+        })
+    }
+}
+
+/// Where a figure is from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// Such as `SEC EDGAR`.
+    pub source: String,
+    /// The end of the period that it is about.
+    pub period_end: Option<NaiveDate>,
+    /// The day on which everybody could know it.
+    pub published: NaiveDate,
+}
+
+impl Origin {
+    /// The first moment at which a rule may use it: the day after, because it can be published after the close.
+    fn counts_from_ns(&self) -> i64 {
+        (i64::from(self.published.to_epoch_days()) + 1) * 86_400 * 1_000_000_000
+    }
+}
+
+/// One figure as it was known from a day on.
+#[derive(Debug, Clone, PartialEq)]
+struct Dated {
+    /// `None` when that day's report has it no more, or not in a form that can be used.
+    value: Option<f64>,
+    origin: Arc<Origin>,
+}
 
 /// Whether rules can name `name` as a figure, and how many bars it needs.
 pub(crate) fn bars_for(name: &str) -> Option<usize> {
@@ -33,13 +117,16 @@ pub struct ShareFigures {
     dividends: Option<(i64, Vec<(i64, f64)>)>,
     /// Whether it can pay dividends. An index and a coin cannot.
     pays: bool,
+    /// What is known of the company, the oldest first. `None` for a fund, which has no figures of its own.
+    company: Option<BTreeMap<Item, Vec<Dated>>>,
+    /// Why nothing is known of it, in words.
+    unknown: Option<String>,
 }
 
 impl ShareFigures {
     /// A share or a fund whose `dividends` are complete from `since_ns` on.
     #[must_use]
     pub fn with_dividends(since_ns: i64, dividends: &[Dividend]) -> Self {
-        use rust_decimal::prelude::ToPrimitive;
         let paid = dividends
             .iter()
             .filter_map(|d| Some((d.ex_ns, d.amount.to_f64()?)));
@@ -47,7 +134,7 @@ impl ShareFigures {
         paid.sort_by_key(|(ex_ns, _)| *ex_ns);
         Self {
             dividends: Some((since_ns, paid)),
-            pays: true,
+            ..Self::without_dividends()
         }
     }
 
@@ -57,6 +144,64 @@ impl ShareFigures {
         Self {
             dividends: None,
             pays: true,
+            company: Some(BTreeMap::new()),
+            unknown: None,
+        }
+    }
+
+    /// Say that it is a fund, which has no revenue, earnings or debt like a company.
+    pub fn set_fund(&mut self) {
+        self.company = None;
+    }
+
+    /// Say why nothing is known of the company.
+    pub fn set_unknown(&mut self, why: impl Into<String>) {
+        self.unknown = Some(why.into());
+    }
+
+    /// Add what `origin` says. They can come in any order. `None` ends an older value.
+    pub fn add(&mut self, item: Item, value: Option<f64>, origin: &Arc<Origin>) {
+        let Some(company) = &mut self.company else {
+            return;
+        };
+        let known = company.entry(item).or_default();
+        let at = known.partition_point(|one| one.origin.published <= origin.published);
+        let value = value.filter(|value| value.is_finite());
+        known.insert(
+            at,
+            Dated {
+                value,
+                origin: Arc::clone(origin),
+            },
+        );
+    }
+
+    /// What was known of `item` at `end_ns`, unless it is too old.
+    fn item(&self, item: Item, end_ns: i64) -> Option<(f64, &Origin)> {
+        let known = self.company.as_ref()?.get(&item)?;
+        let counting = known.partition_point(|one| one.origin.counts_from_ns() <= end_ns);
+        let one = known[..counting].last()?;
+        let is_recent = end_ns - one.origin.counts_from_ns() <= OLDEST_NS;
+        Some((one.value.filter(|_| is_recent)?, &one.origin))
+    }
+
+    /// The figure `name` at `end_ns`, where the share closed at `close`, and where it is from.
+    fn figure(&self, name: &str, end_ns: i64, close: f64) -> Option<(f64, &Origin)> {
+        // What a source gives as a ratio or an amount, it has worked out itself.
+        if let Some(given) = self.item(Item::named(name)?, end_ns) {
+            return Some(given);
+        }
+        let (shares, counted) = self.item(Item::Shares, end_ns)?;
+        let size = shares * close;
+        let part = |item| {
+            let (amount, origin) = self.item(item, end_ns)?;
+            Some((amount / size, origin))
+        };
+        match name {
+            MARKET_CAP => Some((size, counted)),
+            EARNINGS_YIELD => part(Item::NetIncome),
+            BOOK_YIELD => part(Item::Equity),
+            _ => None,
         }
     }
 
@@ -80,9 +225,33 @@ impl Figures {
         self.0.insert(id, figures);
     }
 
+    /// What is known of `id`, to add to it.
+    pub fn get_mut(&mut self, id: &InstrumentId) -> Option<&mut ShareFigures> {
+        self.0.get_mut(id)
+    }
+
     /// Whether `id` can have the figure `name`, known or not.
     pub(crate) fn applies(&self, id: &InstrumentId, name: &str) -> bool {
-        name != "dividend_yield" || self.0.get(id).is_some_and(|share| share.pays)
+        self.0.get(id).is_some_and(|share| {
+            if name == "dividend_yield" {
+                share.pays
+            } else {
+                share.company.is_some()
+            }
+        })
+    }
+
+    /// Why nothing is known of the company behind `id`.
+    #[must_use]
+    pub fn unknown(&self, id: &InstrumentId) -> Option<&str> {
+        self.0.get(id)?.unknown.as_deref()
+    }
+
+    /// The figure `name` of the company behind `id` at the end of `bar`, and where it is from.
+    #[must_use]
+    pub fn sourced(&self, id: &InstrumentId, name: &str, bar: &Bar) -> Option<(f64, &Origin)> {
+        let close = bar.close.as_decimal().to_f64()?;
+        self.0.get(id)?.figure(name, bar.close_ts_ns, close)
     }
 
     /// The figure `name` of `id` as it was known at the end of a bar that closed at `close`.
@@ -96,7 +265,7 @@ impl Figures {
         let share = self.0.get(id)?;
         match name {
             "dividend_yield" => share.dividend_yield(end_ns, close),
-            _ => None,
+            _ => share.figure(name, end_ns, close).map(|(value, _)| value),
         }
     }
 }

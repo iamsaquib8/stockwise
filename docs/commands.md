@@ -876,6 +876,9 @@ Ready files to copy and change are in `examples/strategies/`. They are examples 
 | `screen_unusual_volume.toml` | What has far more volume today than usual |
 | `screen_etf_trend.toml` | The four strongest funds, for a short list |
 | `screen_dividends.toml` | What paid most in the last year for its price |
+| `screen_growth.toml` | US companies whose revenue and earnings grow |
+| `screen_quality.toml` | US companies that earn much on their equity with little debt |
+| `screen_value.toml` | US companies that are cheap for what they earn |
 
 ### Saved screens
 
@@ -918,6 +921,7 @@ add keys and values.
 | `why` | The reason in words. The text can change between versions |
 | `day`, `close`, `source` | The last finished day, its close as text, and where the price is from |
 | `days_to_sell` | See above. `null` when the turnover is not known |
+| `figures` | The [company figures](backtesting.md#rules-on-company-figures) that the rule looks at, each with `name`, `value`, `source`, `period_end` and `published`. Left out when there are none |
 
 `screen check --json` adds `since` (the day it was compared with), `saved` (`new`, `same` or `differs`) and `not_saved`, the reason. `--csv` has a line for
 each symbol.
@@ -1156,6 +1160,7 @@ default_mode = "paper"        # "live" is refused
 # quotes = "openalgo"         # ask your own OpenAlgo server first for NSE and BSE prices
 # notify = ["desktop"]        # paper orders, risk limits, price feeds, `run --once`, `signal check --tell-changes`
 # test_log = false            # do not save your backtests, and do not count earlier ones
+# sec_contact = "Your Name you@example.com"  # who asks the SEC for company figures; sent there only
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]

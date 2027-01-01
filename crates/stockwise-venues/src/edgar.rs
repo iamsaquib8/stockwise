@@ -1,0 +1,716 @@
+//! Company figures of US shares from the SEC's EDGAR, each with the day on which it was filed.
+//!
+//! <https://www.sec.gov/search-filings/edgar-application-programming-interfaces>. The data is free to reuse. The SEC
+//! wants to know who asks, at most 10 times a second, so a request carries the contact that the user wrote in the settings.
+//!
+//! Every filing gives one [`Report`]: what was known once it was there. A figure that was corrected later counts
+//! with its old value until the day of the correction.
+
+use crate::http::{USER_AGENT, http_client_builder, map_reqwest_error};
+use crate::traits::VenueError;
+use chrono::{Days, NaiveDate};
+use flate2::read::GzDecoder;
+use reqwest::{Client, StatusCode, header};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::time::Duration;
+use tokio::time::Instant;
+
+const VENUE: &str = "SEC EDGAR";
+/// Half of what the SEC allows.
+const BETWEEN: Duration = Duration::from_millis(200);
+/// The large answers have some megabytes.
+const TIMEOUT_SECS: u64 = 60;
+/// No answer is that large. It keeps a packed one from filling the memory.
+const MOST_BYTES: u64 = 200_000_000;
+
+/// What a company earned, by the names it is reported under. The first one that covers two years counts.
+const REVENUE: [&str; 5] = [
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "Revenues",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+    "SalesRevenueNet",
+    "RevenuesNetOfInterestExpense",
+];
+const INCOME: [&str; 1] = ["NetIncomeLoss"];
+const EQUITY: [&str; 1] = ["StockholdersEquity"];
+/// Long-term debt with the part that is due within a year.
+const DEBT: [&str; 2] = [
+    "LongTermDebt",
+    "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+];
+const DEBT_LATER: &str = "LongTermDebtNoncurrent";
+const DEBT_SOON: &str = "LongTermDebtCurrent";
+/// Borrowed for less than a year. Added where it is reported.
+const SHORT_DEBT: [&str; 2] = ["ShortTermBorrowings", "CommercialPaper"];
+
+/// A company in the SEC's list of symbols.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Company {
+    /// Its number at the SEC.
+    pub cik: u64,
+    /// As in the list, such as `BRK-B`.
+    pub symbol: String,
+}
+
+/// What kind of filer stands behind a symbol, and what it filed last.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filer {
+    /// Whether it is a fund, which has no revenue and no earnings of its own.
+    pub fund: bool,
+    /// The industry as the SEC names it today.
+    pub industry: Option<String>,
+    /// The number of its newest quarterly or yearly report.
+    pub newest: Option<String>,
+}
+
+/// What was known of a company once a filing was there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    /// The day of the filing.
+    pub filed: NaiveDate,
+    /// The end of the newest period in it.
+    pub period_end: NaiveDate,
+    /// The last four quarters against the four before. `None` when one of them is missing or the earlier ones were
+    /// not above zero.
+    pub revenue_growth: Option<f64>,
+    pub earnings_growth: Option<f64>,
+    /// Net income of the last four quarters.
+    pub net_income: Option<f64>,
+    pub equity: Option<f64>,
+    pub debt: Option<f64>,
+    /// How many shares there were, and on which day. `None` for a company with several classes.
+    pub shares: Option<(NaiveDate, f64)>,
+}
+
+/// A contact that can be sent, or what is wrong with it.
+pub fn check_contact(contact: &str) -> Result<&str, String> {
+    let contact = contact.trim();
+    let plain = contact.chars().all(|c| c.is_ascii_graphic() || c == ' ');
+    if contact.is_empty() || contact.len() > 200 || !plain {
+        return Err(
+            "must be plain text of at most 200 letters, such as a name and a mail address".into(),
+        );
+    }
+    if !contact.contains('@') && !contact.contains("://") {
+        return Err("needs a mail address or a web address, by which the SEC can reach you".into());
+    }
+    Ok(contact)
+}
+
+/// Asks the SEC, slowly.
+pub struct Edgar {
+    client: Client,
+    agent: String,
+    www: String,
+    data: String,
+    next: tokio::sync::Mutex<Option<Instant>>,
+}
+
+impl Edgar {
+    /// `contact` is what the user wrote in the settings.
+    pub fn new(contact: &str) -> Result<Self, VenueError> {
+        Self::with_base_urls(contact, "https://www.sec.gov", "https://data.sec.gov")
+    }
+
+    /// The same from other addresses, for tests.
+    pub fn with_base_urls(contact: &str, www: &str, data: &str) -> Result<Self, VenueError> {
+        let contact =
+            check_contact(contact).map_err(|why| VenueError::Http(format!("the contact {why}")))?;
+        let client = http_client_builder(TIMEOUT_SECS).build();
+        Ok(Self {
+            client: client
+                .map_err(|e| VenueError::Http(format!("failed to build HTTP client: {e}")))?,
+            agent: format!("{USER_AGENT} {contact}"),
+            www: www.trim_end_matches('/').into(),
+            data: data.trim_end_matches('/').into(),
+            next: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    async fn get(&self, url: String) -> Result<Value, VenueError> {
+        {
+            let mut next = self.next.lock().await;
+            if let Some(at) = *next {
+                tokio::time::sleep_until(at).await;
+            }
+            *next = Some(Instant::now() + BETWEEN);
+        }
+        // The answers are many times smaller when they are packed.
+        let request = (self.client.get(url))
+            .header(header::USER_AGENT, &self.agent)
+            .header(header::ACCEPT_ENCODING, "gzip");
+        let response = request
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(VENUE, e))?;
+        let status = response.status();
+        let packed = response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|v| v == "gzip");
+        match status {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => {
+                return Err(VenueError::NotFound(format!("{VENUE}: HTTP 404")));
+            }
+            StatusCode::TOO_MANY_REQUESTS => {
+                return Err(VenueError::RateLimited {
+                    venue: VENUE.into(),
+                    retry_after_ms: None,
+                });
+            }
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => {
+                return Err(VenueError::Rejected {
+                    venue: VENUE.into(),
+                    reason: format!("HTTP {}", status.as_u16()),
+                });
+            }
+            _ => {
+                return Err(VenueError::Http(format!(
+                    "{VENUE}: HTTP {}",
+                    status.as_u16()
+                )));
+            }
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| map_reqwest_error(VENUE, e))?;
+        let read = if packed {
+            serde_json::from_reader(GzDecoder::new(&body[..]).take(MOST_BYTES))
+        } else {
+            serde_json::from_slice(&body)
+        };
+        read.map_err(|_| VenueError::Http(format!("{VENUE}: the answer cannot be read")))
+    }
+
+    /// Every symbol that the SEC knows today. Former ones are not in it.
+    pub async fn companies(&self) -> Result<Vec<Company>, VenueError> {
+        let found = companies(
+            &self
+                .get(format!("{}/files/company_tickers_exchange.json", self.www))
+                .await?,
+        );
+        if found.is_empty() {
+            return Err(VenueError::Http(format!(
+                "{VENUE}: the list of symbols cannot be read"
+            )));
+        }
+        Ok(found)
+    }
+
+    /// Who stands behind `cik`.
+    pub async fn filer(&self, cik: u64) -> Result<Filer, VenueError> {
+        Ok(filer(
+            &self
+                .get(format!("{}/submissions/CIK{cik:010}.json", self.data))
+                .await?,
+        ))
+    }
+
+    /// Everything that `cik` reported, by filing. Empty for one that never reported figures.
+    pub async fn reports(&self, cik: u64) -> Result<Vec<Report>, VenueError> {
+        match self
+            .get(format!(
+                "{}/api/xbrl/companyfacts/CIK{cik:010}.json",
+                self.data
+            ))
+            .await
+        {
+            Ok(facts) => Ok(reports(&facts)),
+            Err(VenueError::NotFound(_)) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn companies(answer: &Value) -> Vec<Company> {
+    let column = |name: &str| {
+        let fields = answer["fields"].as_array()?;
+        fields.iter().position(|field| field == name)
+    };
+    let (Some(cik), Some(symbol)) = (column("cik"), column("ticker")) else {
+        return Vec::new();
+    };
+    let rows = answer["data"].as_array().into_iter().flatten();
+    rows.filter_map(|row| {
+        Some(Company {
+            cik: row[cik].as_u64()?,
+            symbol: row[symbol].as_str()?.to_ascii_uppercase(),
+        })
+    })
+    .collect()
+}
+
+fn filer(answer: &Value) -> Filer {
+    // Trusts that hold gold or futures report like a company.
+    const COMMODITY_TRUST: &str = "6221";
+    let sic = answer["sic"].as_str().unwrap_or_default();
+    let recent = &answer["filings"]["recent"];
+    let forms = recent["form"].as_array().into_iter().flatten();
+    let newest = forms
+        .zip(recent["accessionNumber"].as_array().into_iter().flatten())
+        .find(|(form, _)| form.as_str().is_some_and(is_report))
+        .and_then(|(_, number)| number.as_str());
+    Filer {
+        fund: answer["entityType"].as_str() != Some("operating") || sic == COMMODITY_TRUST,
+        industry: answer["sicDescription"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        newest: newest.map(String::from),
+    }
+}
+
+fn is_report(form: &str) -> bool {
+    ["10-Q", "10-K", "20-F", "40-F"]
+        .iter()
+        .any(|kind| form.starts_with(kind))
+}
+
+/// One figure for one period.
+struct Fact {
+    start: Option<NaiveDate>,
+    end: NaiveDate,
+    filed: NaiveDate,
+    value: f64,
+}
+
+fn facts(answer: &Value, family: &str, name: &str, unit: &str) -> Vec<Fact> {
+    let day = |fact: &Value, key: &str| fact[key].as_str()?.parse().ok();
+    let found = answer["facts"][family][name]["units"][unit]
+        .as_array()
+        .into_iter()
+        .flatten();
+    found
+        .filter_map(|fact| {
+            Some(Fact {
+                start: day(fact, "start"),
+                end: day(fact, "end")?,
+                filed: day(fact, "filed")?,
+                value: fact["val"].as_f64()?,
+            })
+        })
+        .collect()
+}
+
+/// What was known of one name on a day: for each period the value that was filed last.
+type Known = BTreeMap<(Option<NaiveDate>, NaiveDate), f64>;
+
+fn known(facts: &[Fact], on: NaiveDate) -> Known {
+    let mut filed: Vec<&Fact> = facts.iter().filter(|fact| fact.filed <= on).collect();
+    filed.sort_by_key(|fact| fact.filed);
+    filed
+        .into_iter()
+        .map(|fact| ((fact.start, fact.end), fact.value))
+        .collect()
+}
+
+fn days(from: NaiveDate, to: NaiveDate) -> i64 {
+    (to - from).num_days()
+}
+
+/// Weeks do not fill a year, so the same quarter can end some days earlier or later.
+const SLACK: i64 = 10;
+
+fn near(a: NaiveDate, b: NaiveDate) -> bool {
+    days(a, b).abs() <= SLACK
+}
+
+/// The sum of the four quarters that end around `end`.
+fn year_to(known: &Known, end: NaiveDate) -> Option<f64> {
+    let periods = || {
+        let all = known
+            .iter()
+            .filter_map(|((start, end), value)| Some(((*start)?, *end, *value)));
+        all.filter(|(start, end, _)| days(*start, *end) > 0)
+    };
+    let is_year = |start, end| (350..=380).contains(&days(start, end));
+    let ends_here = || periods().filter(|(_, e, _)| near(*e, end));
+    if let Some((.., value)) = ends_here().find(|(s, e, _)| is_year(*s, *e)) {
+        return Some(value);
+    }
+    // The year before, with this year's part in the place of the same part of that year.
+    let part = ends_here()
+        .filter(|(s, e, _)| days(*s, *e) < 300)
+        .min_by_key(|(s, ..)| *s);
+    if let Some((start, part_end, value)) = part
+        && let Some((year_start, _, year)) =
+            periods().find(|(s, e, _)| is_year(*s, *e) && near(*e, start))
+        && let Some((.., same_part)) = periods().find(|(s, e, _)| {
+            near(*s, year_start) && (days(*s, *e) - days(start, part_end)).abs() <= SLACK
+        })
+    {
+        return Some(year - same_part + value);
+    }
+    // Four quarters, one after the other.
+    let (mut sum, mut next) = (0.0, end);
+    for _ in 0..4 {
+        let quarter =
+            periods().find(|(s, e, _)| near(*e, next) && (80..=100).contains(&days(*s, *e)));
+        let (start, _, value) = quarter?;
+        sum += value;
+        next = start - Days::new(1);
+    }
+    Some(sum)
+}
+
+/// This year and the one before, up to `end`.
+fn two_years(known: &Known, end: NaiveDate) -> Option<(f64, f64)> {
+    let before = end.checked_sub_days(Days::new(365))?;
+    Some((year_to(known, end)?, year_to(known, before)?))
+}
+
+/// By which part `now` is above `before`. From a loss there is no such part.
+fn growth((now, before): (f64, f64)) -> Option<f64> {
+    (before > 0.0).then(|| now / before - 1.0)
+}
+
+/// What was there on the day `end`.
+fn on_day(known: &Known, end: NaiveDate) -> Option<f64> {
+    known.get(&(None, end)).copied()
+}
+
+fn reports(answer: &Value) -> Vec<Report> {
+    let gaap = |names: &[&str]| -> Vec<Vec<Fact>> {
+        names
+            .iter()
+            .map(|name| facts(answer, "us-gaap", name, "USD"))
+            .collect()
+    };
+    let (revenue, income, equity) = (gaap(&REVENUE), gaap(&INCOME), gaap(&EQUITY));
+    let (debt, short) = (gaap(&DEBT), gaap(&SHORT_DEBT));
+    let parts = gaap(&[DEBT_LATER, DEBT_SOON]);
+    let shares = facts(
+        answer,
+        "dei",
+        "EntityCommonStockSharesOutstanding",
+        "shares",
+    );
+    let of_periods = || [&income, &equity].into_iter().flatten().flatten();
+    let filings: BTreeSet<NaiveDate> = of_periods().map(|fact| fact.filed).collect();
+    let mut reports: Vec<Report> = Vec::new();
+    for filed in filings {
+        let Some(period_end) = of_periods()
+            .filter(|f| f.filed <= filed)
+            .map(|f| f.end)
+            .max()
+        else {
+            continue;
+        };
+        let at =
+            |facts: &[Vec<Fact>]| -> Vec<Known> { facts.iter().map(|f| known(f, filed)).collect() };
+        let first = |facts: &[Vec<Fact>]| at(facts).iter().find_map(|k| on_day(k, period_end));
+        let (income, parts) = (at(&income), at(&parts));
+        let long = first(&debt)
+            .or_else(|| Some(on_day(&parts[0], period_end)? + on_day(&parts[1], period_end)?));
+        let count = shares
+            .iter()
+            .filter(|f| f.filed <= filed && days(f.end, filed) <= 200);
+        // Two numbers for one day are two classes.
+        let newest = count.clone().map(|f| f.end).max();
+        let counts: BTreeSet<u64> = count
+            .filter(|f| Some(f.end) == newest)
+            .map(|f| f.value.to_bits())
+            .collect();
+        let count = match (newest, counts.first(), counts.len()) {
+            (Some(day), Some(count), 1) => Some((day, f64::from_bits(*count))),
+            _ => None,
+        };
+        reports.push(Report {
+            filed,
+            period_end,
+            revenue_growth: at(&revenue)
+                .iter()
+                .find_map(|k| two_years(k, period_end))
+                .and_then(growth),
+            earnings_growth: two_years(&income[0], period_end).and_then(growth),
+            net_income: year_to(&income[0], period_end),
+            equity: first(&equity),
+            debt: long.map(|long| long + first(&short).unwrap_or(0.0)),
+            shares: count.filter(|(_, count)| *count > 0.0),
+        });
+    }
+    reports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn day(text: &str) -> NaiveDate {
+        text.parse().unwrap()
+    }
+
+    /// One reported value: `start` is empty for what was there on a day.
+    fn fact(start: &str, end: &str, filed: &str, value: f64) -> Value {
+        let mut fact = json!({ "end": end, "filed": filed, "val": value, "form": "10-Q" });
+        if !start.is_empty() {
+            fact["start"] = start.into();
+        }
+        fact
+    }
+
+    fn answer(names: &[(&str, Vec<Value>)], shares: Vec<Value>) -> Value {
+        let mut gaap = serde_json::Map::new();
+        for (name, facts) in names {
+            gaap.insert((*name).into(), json!({ "units": { "USD": facts } }));
+        }
+        let shares =
+            json!({ "EntityCommonStockSharesOutstanding": { "units": { "shares": shares } } });
+        json!({ "facts": { "us-gaap": gaap, "dei": shares } })
+    }
+
+    /// Quarters as companies report them: three by themselves and with the year so far, and the fourth only as part
+    /// of the year. Each is filed 30 days after its end.
+    fn quarters(values: [[f64; 4]; 3]) -> Vec<Value> {
+        let ends = ["03-31", "06-30", "09-30", "12-31"];
+        let starts = ["01-01", "04-01", "07-01", "10-01"];
+        let filed = |year: i32, n: usize| match n {
+            0 => format!("{year}-04-30"),
+            1 => format!("{year}-07-30"),
+            2 => format!("{year}-10-30"),
+            _ => format!("{}-01-30", year + 1),
+        };
+        let mut facts = Vec::new();
+        for (year, values) in (2023..).zip(values) {
+            for n in 0..4 {
+                let (end, filed) = (format!("{year}-{}", ends[n]), filed(year, n));
+                let so_far: f64 = values[..=n].iter().sum();
+                facts.push(fact(&format!("{year}-01-01"), &end, &filed, so_far));
+                if n < 3 {
+                    facts.push(fact(
+                        &format!("{year}-{}", starts[n]),
+                        &end,
+                        &filed,
+                        values[n],
+                    ));
+                }
+            }
+        }
+        facts
+    }
+
+    fn on(reports: &[Report], filed: &str) -> Report {
+        reports
+            .iter()
+            .find(|r| r.filed == day(filed))
+            .unwrap()
+            .clone()
+    }
+
+    const YEARS: [[f64; 4]; 3] = [
+        [10.0; 4],
+        [10.0, 12.0, 14.0, 16.0],
+        [20.0, 20.0, 20.0, 20.0],
+    ];
+
+    #[test]
+    fn the_last_four_quarters_are_put_together_from_what_was_filed() {
+        let answer = answer(
+            &[
+                ("Revenues", quarters(YEARS)),
+                ("NetIncomeLoss", quarters(YEARS)),
+            ],
+            vec![],
+        );
+        let reports = reports(&answer);
+        // The whole year 2024 against 2023: 52 against 40.
+        let year = on(&reports, "2025-01-30");
+        assert_eq!(
+            (year.period_end, year.net_income),
+            (day("2024-12-31"), Some(52.0))
+        );
+        assert!((year.revenue_growth.unwrap() - 0.3).abs() < 1e-12);
+        // Up to June 2025: 14 + 16 + 20 + 20, against 10 + 10 + 10 + 12.
+        let summer = on(&reports, "2025-07-30");
+        assert_eq!(summer.net_income, Some(70.0));
+        assert!((summer.earnings_growth.unwrap() - (70.0 / 42.0 - 1.0)).abs() < 1e-12);
+        // At the start there is no year before.
+        let first = on(&reports, "2024-01-30");
+        assert_eq!(
+            (first.net_income, first.earnings_growth),
+            (Some(40.0), None)
+        );
+        assert_eq!(on(&reports, "2023-10-30").net_income, None);
+    }
+
+    #[test]
+    fn a_correction_counts_from_the_day_it_was_filed() {
+        let mut income = quarters(YEARS);
+        income.push(fact("2024-01-01", "2024-12-31", "2025-06-15", 30.0));
+        let reports = reports(&answer(&[("NetIncomeLoss", income)], vec![]));
+        assert_eq!(on(&reports, "2025-01-30").net_income, Some(52.0));
+        // The year is corrected, and the quarters since then are not: 30 - 10 + 20.
+        assert_eq!(on(&reports, "2025-06-15").net_income, Some(40.0));
+    }
+
+    #[test]
+    fn a_name_that_is_no_longer_used_is_not_taken_for_today() {
+        let old: Vec<Value> = quarters(YEARS).into_iter().take(13).collect();
+        let names = [("Revenues", old), ("NetIncomeLoss", quarters(YEARS))];
+        let reports = reports(&answer(&names, vec![]));
+        assert!(on(&reports, "2024-10-30").net_income.is_some());
+        assert!(on(&reports, "2025-01-30").earnings_growth.is_some());
+        assert_eq!(on(&reports, "2025-01-30").revenue_growth, None);
+    }
+
+    #[test]
+    fn growth_from_a_loss_is_no_number() {
+        let values = [[-10.0; 4], [10.0; 4], [20.0; 4]];
+        let reports = reports(&answer(&[("NetIncomeLoss", quarters(values))], vec![]));
+        assert_eq!(on(&reports, "2025-01-30").earnings_growth, None);
+        assert_eq!(on(&reports, "2026-01-30").earnings_growth, Some(1.0));
+    }
+
+    #[test]
+    fn debt_needs_both_of_its_parts() {
+        let at = |value| vec![fact("", "2025-03-31", "2025-04-30", value)];
+        let debt = |names: &[(&str, f64)]| {
+            let mut all = vec![("StockholdersEquity", at(50.0))];
+            all.extend(names.iter().map(|(name, value)| (*name, at(*value))));
+            let report = on(&reports(&answer(&all, vec![])), "2025-04-30");
+            assert_eq!(report.equity, Some(50.0));
+            report.debt
+        };
+        assert_eq!(debt(&[]), None);
+        assert_eq!(debt(&[("LongTermDebt", 30.0)]), Some(30.0));
+        assert_eq!(debt(&[("LongTermDebtNoncurrent", 20.0)]), None);
+        let parts = [
+            ("LongTermDebtNoncurrent", 20.0),
+            ("LongTermDebtCurrent", 5.0),
+        ];
+        assert_eq!(debt(&parts), Some(25.0));
+        assert_eq!(
+            debt(&[("LongTermDebt", 30.0), ("CommercialPaper", 4.0)]),
+            Some(34.0)
+        );
+    }
+
+    #[test]
+    fn the_number_of_shares_is_left_out_when_there_are_several_classes() {
+        let equity = vec![fact("", "2025-03-31", "2025-04-30", 50.0)];
+        let shares = |counts: Vec<Value>| {
+            let answer = answer(&[("StockholdersEquity", equity.clone())], counts);
+            on(&reports(&answer), "2025-04-30").shares
+        };
+        let count = |end: &str, value| fact("", end, "2025-04-30", value);
+        assert_eq!(
+            shares(vec![count("2025-04-20", 7.0)]),
+            Some((day("2025-04-20"), 7.0))
+        );
+        assert_eq!(
+            shares(vec![count("2025-04-20", 7.0), count("2025-04-20", 8.0)]),
+            None
+        );
+        // From long ago, as for a company that began to have several classes.
+        assert_eq!(
+            shares(vec![fact("", "2020-04-20", "2020-04-30", 7.0)]),
+            None
+        );
+    }
+
+    #[test]
+    fn funds_are_told_from_companies() {
+        let of = |kind: &str, sic: &str| {
+            filer(
+                &json!({ "entityType": kind, "sic": sic, "sicDescription": "Made up", "filings": { "recent": {
+                "form": ["8-K", "10-Q/A", "10-K"], "accessionNumber": ["1", "2", "3"] } } }),
+            )
+        };
+        assert!(!of("operating", "3571").fund);
+        assert!(of("other", "").fund && of("investment", "").fund && of("operating", "6221").fund);
+        assert_eq!(of("operating", "1").newest.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_contact_has_to_lead_to_somebody() {
+        assert_eq!(
+            check_contact(" Jo Doe jo@example.com "),
+            Ok("Jo Doe jo@example.com")
+        );
+        assert!(check_contact("https://example.com/me").is_ok());
+        for wrong in ["", "Jo Doe", "jo@example.com\r\nX: y", "jö@example.com"] {
+            assert!(check_contact(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    /// Answers each path once more than it is asked, and keeps the requests.
+    async fn server(
+        answer: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+                log.lock().unwrap().push(request);
+                let (status, body) = answer(&path);
+                let mut packed =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                packed.write_all(body.to_string().as_bytes()).unwrap();
+                let packed = packed.finish().unwrap();
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    packed.len()
+                );
+                let _ = socket.write_all(&[head.as_bytes(), &packed].concat()).await;
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn every_request_says_who_asks() {
+        let (url, seen) = server(|path| match path {
+            "/files/company_tickers_exchange.json" => (
+                200,
+                json!({ "fields": ["cik", "name", "ticker", "exchange"],
+                    "data": [[12, "Made Up Inc.", "made", "NYSE"], [13, "No Symbol", null, null]] }),
+            ),
+            "/submissions/CIK0000000012.json" => (403, json!({})),
+            "/submissions/CIK0000000013.json" => (429, json!({})),
+            _ => (404, json!({})),
+        })
+        .await;
+        let edgar = Edgar::with_base_urls("Jo jo@example.com", &url, &url).unwrap();
+        let found = edgar.companies().await.unwrap();
+        assert_eq!(
+            found,
+            [Company {
+                cik: 12,
+                symbol: "MADE".into()
+            }]
+        );
+        assert!(matches!(
+            edgar.filer(12).await,
+            Err(VenueError::Rejected { .. })
+        ));
+        assert!(matches!(
+            edgar.filer(13).await,
+            Err(VenueError::RateLimited { .. })
+        ));
+        // A fund has no figures at all.
+        assert_eq!(edgar.reports(12).await.unwrap(), []);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        for request in seen.iter() {
+            assert!(
+                request.contains("user-agent: stockwise/0.9 Jo jo@example.com\r\n"),
+                "{request}"
+            );
+        }
+    }
+}

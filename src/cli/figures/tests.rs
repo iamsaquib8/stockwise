@@ -1,0 +1,328 @@
+use super::{Kept, Loaded, Sources, check, file, load, read};
+use crate::cli::config::WorkspaceConfig;
+use crate::cli::error::json_error;
+use crate::cli::history::DAY_NS;
+use async_trait::async_trait;
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use stockwise_engine::TomlStrategySpec;
+use stockwise_types::{Bar, InstrumentId, Price, Split, SplitRatio, Tick, private_fs};
+use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::edgar::Edgar;
+use stockwise_venues::{History, MarketFeed, VenueError};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn day(text: &str) -> NaiveDate {
+    text.parse().unwrap()
+}
+
+fn ns(text: &str) -> i64 {
+    i64::from(day(text).to_epoch_days()) * DAY_NS
+}
+
+/// A price source that only knows one split of `MADE`: four for one on 2 June 2025.
+#[derive(Default)]
+struct Feed(AtomicUsize);
+
+#[async_trait]
+impl MarketFeed for Feed {
+    fn id(&self) -> &str {
+        "test"
+    }
+
+    async fn fetch_quote(&self, _: &InstrumentId) -> Result<Tick, VenueError> {
+        unreachable!()
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        unreachable!()
+    }
+
+    async fn fetch_history(
+        &self,
+        id: &InstrumentId,
+        _: &str,
+        _: i64,
+        _: i64,
+    ) -> Result<History, VenueError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(History {
+            bars: Vec::new(),
+            unofficial: None,
+            dividends: Vec::new(),
+            splits: vec![Split {
+                instrument: id.clone(),
+                ex_ns: ns("2025-06-02"),
+                ratio: SplitRatio::try_new(dec!(4), dec!(1)),
+            }],
+            odd: Vec::new(),
+            hours: None,
+        })
+    }
+}
+
+/// The SEC on this computer. `newest` is the number of the newest report of `MADE`, and a zero means that it is down.
+struct Sec {
+    url: String,
+    asked: Arc<Mutex<Vec<String>>>,
+    newest: Arc<AtomicUsize>,
+}
+
+impl Sec {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (asked, newest) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(1)),
+        );
+        let (log, number) = (Arc::clone(&asked), Arc::clone(&newest));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+                let number = number.load(Ordering::Relaxed);
+                let body = (number > 0).then(|| said(&path, number)).flatten();
+                log.lock().unwrap().push(path);
+                let (status, body) = body.map_or((404, String::new()), |b| (200, b.to_string()));
+                let status = if number == 0 { 403 } else { status };
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        Self { url, asked, newest }
+    }
+
+    fn edgar(&self) -> Edgar {
+        Edgar::with_base_urls("Jo jo@example.com", &self.url, &self.url).unwrap()
+    }
+
+    /// What was asked since the last time, by the last part of each path.
+    fn asked(&self) -> Vec<String> {
+        let asked = std::mem::take(&mut *self.asked.lock().unwrap());
+        let last = |path: String| path.trim_start_matches('/').to_string();
+        asked.into_iter().map(last).collect()
+    }
+}
+
+fn said(path: &str, newest: usize) -> Option<Value> {
+    let filer = |kind: &str| {
+        json!({ "entityType": kind, "sic": "3571", "sicDescription": "Computers", "filings": { "recent": {
+            "form": ["10-K"], "accessionNumber": [newest.to_string()] } } })
+    };
+    Some(match path {
+        "/files/company_tickers_exchange.json" => json!({
+            "fields": ["cik", "name", "ticker", "exchange"],
+            "data": [[1, "Made Up", "MADE", "NYSE"], [2, "A Fund", "FUND", "NYSE"], [3, "Class B", "CLS-B", "NYSE"]]
+        }),
+        "/submissions/CIK0000000001.json" | "/submissions/CIK0000000003.json" => filer("operating"),
+        "/submissions/CIK0000000002.json" => filer("other"),
+        "/api/xbrl/companyfacts/CIK0000000001.json" => {
+            let year = |year: i32, value: f64| {
+                json!({ "start": format!("{year}-01-01"), "end": format!("{year}-12-31"),
+                    "filed": format!("{}-02-10", year + 1), "val": value })
+            };
+            let at = |value: f64| json!({ "units": { "USD": [{ "end": "2024-12-31", "filed": "2025-02-10", "val": value }] } });
+            let years = json!({ "units": { "USD": [year(2023, 100.0), year(2024, 120.0)] } });
+            json!({ "facts": {
+                "us-gaap": { "Revenues": years, "NetIncomeLoss": years, "StockholdersEquity": at(600.0),
+                    "LongTermDebt": at(300.0) },
+                "dei": { "EntityCommonStockSharesOutstanding": { "units": { "shares": [
+                    { "end": "2025-02-01", "filed": "2025-02-10", "val": 30.0 }] } } }
+            } })
+        }
+        _ => return None,
+    })
+}
+
+struct Folder(PathBuf, Vault);
+
+impl Folder {
+    fn new(tag: &str) -> Self {
+        let name = format!("stockwise-figures-{tag}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        private_fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::open(&dir.join("vault")).unwrap();
+        Self(dir, vault)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn bar(symbol: &str, on: &str, close: Decimal) -> Bar {
+    let price = Price::try_new(close).unwrap();
+    Bar {
+        instrument: symbol.parse().unwrap(),
+        open_ts_ns: ns(on) + DAY_NS * 29 / 48,
+        close_ts_ns: ns(on) + DAY_NS * 21 / 24,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: dec!(1000),
+    }
+}
+
+fn spec(condition: &str) -> TomlStrategySpec {
+    let text =
+        format!("name = 'x'\nkind = 'rebalance'\nevery = 'month'\nhold_if = ['{condition}']");
+    TomlStrategySpec::from_toml(&text).unwrap()
+}
+
+const SIZED: &str = "market_cap + roe + revenue_growth + debt_to_equity > 0";
+
+async fn loaded(
+    folder: &Folder,
+    sec: &Sec,
+    feed: &Feed,
+    symbols: &[&str],
+    now: &str,
+) -> (TomlStrategySpec, Loaded) {
+    let ids: Vec<InstrumentId> = symbols.iter().map(|s| s.parse().unwrap()).collect();
+    let edgar = sec.edgar();
+    let sources = Sources {
+        feed,
+        edgar: Some(&edgar),
+        cache: Some(folder.0.join("cache")),
+        now_ns: ns(now),
+    };
+    let shares = ids.iter().map(|id| (id, &[][..], &folder.1));
+    load(spec(SIZED), SegmentKind::Bars1d, shares, &sources)
+        .await
+        .unwrap()
+}
+
+/// The figure `name` of `MADE` on a day on which it closed at 10.
+fn figure(spec: &TomlStrategySpec, name: &str, on: &str) -> Option<f64> {
+    let bar = bar("MADE", on, dec!(10));
+    let figures = spec.figures.as_ref().unwrap();
+    figures
+        .sourced(&bar.instrument, name, &bar)
+        .map(|(value, _)| value)
+}
+
+#[tokio::test]
+async fn figures_count_from_the_day_after_the_filing_and_know_the_splits() {
+    let (folder, sec, feed) = (Folder::new("count"), Sec::start().await, Feed::default());
+    let (spec, about) = loaded(
+        &folder,
+        &sec,
+        &feed,
+        &["MADE", "FUND", "CLS.B", "INFY.NS", "^GSPC"],
+        "2025-08-01",
+    )
+    .await;
+    assert_eq!(figure(&spec, "roe", "2025-02-10"), None);
+    assert_eq!(figure(&spec, "roe", "2025-02-11"), Some(0.2));
+    assert_eq!(figure(&spec, "debt_to_equity", "2025-02-11"), Some(0.5));
+    assert!((figure(&spec, "revenue_growth", "2025-02-11").unwrap() - 0.2).abs() < 1e-12);
+    // Saved prices are in the shares after the split, so the 30 shares are 120 of them, also before it.
+    assert_eq!(figure(&spec, "market_cap", "2025-03-03"), Some(1200.0));
+    assert_eq!(figure(&spec, "earnings_yield", "2025-07-01"), Some(0.1));
+    assert_eq!(figure(&spec, "book_yield", "2025-07-01"), Some(0.5));
+    // Nobody reported for more than a year.
+    assert_eq!(figure(&spec, "roe", "2026-03-31"), None);
+
+    let why: Vec<(String, &str)> = (about.no_figures.iter())
+        .map(|(id, why)| (id.symbol().to_string(), why.as_str()))
+        .collect();
+    assert_eq!(
+        why,
+        [
+            (
+                "CLS.B".to_string(),
+                "the SEC has no figures of it that can be used"
+            ),
+            (
+                "INFY.NS".to_string(),
+                "figures are known for US companies only"
+            ),
+        ]
+    );
+    assert!(
+        about.warnings()[0].starts_with("no company figures of "),
+        "{:?}",
+        about.warnings()
+    );
+}
+
+#[tokio::test]
+async fn the_sec_is_asked_for_the_long_answer_only_after_a_new_report() {
+    let (folder, sec, feed) = (Folder::new("cache"), Sec::start().await, Feed::default());
+    let list = "files/company_tickers_exchange.json";
+    let (filer, facts) = (
+        "submissions/CIK0000000001.json",
+        "api/xbrl/companyfacts/CIK0000000001.json",
+    );
+    loaded(&folder, &sec, &feed, &["MADE"], "2025-08-01").await;
+    assert_eq!(sec.asked(), [list, filer, facts]);
+    // The same day, and then the day after.
+    loaded(&folder, &sec, &feed, &["MADE"], "2025-08-01").await;
+    assert_eq!(sec.asked(), [""; 0]);
+    assert_eq!(feed.0.load(Ordering::Relaxed), 1);
+    loaded(&folder, &sec, &feed, &["MADE"], "2025-08-02").await;
+    assert_eq!(sec.asked(), [filer]);
+    sec.newest.store(2, Ordering::Relaxed);
+    loaded(&folder, &sec, &feed, &["MADE"], "2025-08-03").await;
+    assert_eq!(sec.asked(), [filer, facts]);
+
+    // While it refuses, nothing old is taken for today.
+    sec.newest.store(0, Ordering::Relaxed);
+    let (spec, about) = loaded(&folder, &sec, &feed, &["MADE"], "2025-08-20").await;
+    assert_eq!(figure(&spec, "roe", "2025-08-19"), None);
+    assert!(
+        about.no_figures[0].1.contains("check `sec_contact`"),
+        "{about:?}"
+    );
+    let kept: Option<Kept> = read(file(Some(&folder.0.join("cache")), "1.json"));
+    assert_eq!(kept.unwrap().filer.newest.as_deref(), Some("2"));
+}
+
+#[test]
+fn nobody_is_asked_without_a_contact() {
+    let ids = |names: &[&str]| -> Vec<InstrumentId> {
+        names.iter().map(|n| n.parse().unwrap()).collect()
+    };
+    let us = ids(&["INFY.NS", "AAPL"]);
+    let refused = check(&spec("roe > 0.1"), &us, None).unwrap_err();
+    assert!(json_error(&refused).contains("\"invalid_input\""));
+    assert!(refused.to_string().contains("sec_contact = "), "{refused}");
+    check(&spec("roe > 0.1"), &us, Some("jo@example.com")).unwrap();
+    check(
+        &spec("roe > 0.1"),
+        &ids(&["INFY.NS", "^GSPC", "BTC-USD"]),
+        None,
+    )
+    .unwrap();
+    check(&spec("dividend_yield > 0.1"), &us, None).unwrap();
+
+    let read = |text: &str| WorkspaceConfig::load_from_str(text);
+    let cfg = read("sec_contact = \" Jo jo@example.com \"").unwrap();
+    assert_eq!(cfg.sec_contact.as_deref(), Some("Jo jo@example.com"));
+    assert_eq!(read("").unwrap().sec_contact, None);
+    let refused = read("sec_contact = \"Jo\"").unwrap_err().to_string();
+    assert!(
+        refused.contains("sec_contact needs a mail address"),
+        "{refused}"
+    );
+}

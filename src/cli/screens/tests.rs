@@ -183,6 +183,8 @@ async fn screened(
     let vault = Vault::open(&folder.0.join("vault")).unwrap();
     let cash = StartingCash::default();
     let about = About {
+        edgar: None,
+        cache: None,
         amount: None,
         cash: &cash,
         log,

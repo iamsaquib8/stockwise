@@ -3,6 +3,7 @@
 //! refuses it too, so that a later look at whether a ranking was any good counts all of them as they were.
 
 use crate::error::EngineError;
+use crate::figures::Origin;
 use crate::screen::Status;
 use chrono::NaiveDate;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
@@ -104,6 +105,19 @@ pub struct SavedRow {
     /// Where the price is from, such as `yahoo`.
     pub source: String,
     pub change: Option<Change>,
+    /// What the rule knew of the company, with the sources.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub figures: Vec<SavedFigure>,
+}
+
+/// One company figure in a saved screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedFigure {
+    /// As the rules call it, such as `roe`.
+    pub name: String,
+    pub value: f64,
+    #[serde(flatten)]
+    pub origin: Origin,
 }
 
 /// What a basket file chose from a list on a day.
@@ -386,6 +400,7 @@ mod tests {
             days_to_sell: None,
             source: "yahoo".into(),
             change: None,
+            figures: Vec::new(),
         }
     }
 

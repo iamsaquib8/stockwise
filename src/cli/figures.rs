@@ -1,35 +1,379 @@
-//! What the rules of a strategy file know of a company besides its prices.
+//! What the rules of a strategy file know of a company besides its prices: dividends from the price source, and
+//! figures of US companies from the SEC.
 
-use anyhow::Result;
-use stockwise_engine::{Figures, ShareFigures, TomlStrategySpec};
-use stockwise_types::{Bar, InstrumentId};
+use crate::cli::error::bail_invalid;
+use crate::cli::history::{DAY_NS, clear_progress};
+use anyhow::{Context, Result};
+use chrono::{DateTime, NaiveDate};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use stockwise_engine::{Figures, Item, Origin, ShareFigures, TomlStrategySpec};
+use stockwise_types::{Bar, InstrumentId, Split, private_fs};
 use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::edgar::{Company, Edgar, Filer, Report};
 use stockwise_venues::history::saved_dividends;
+use stockwise_venues::{MarketFeed, VenueError};
 
-/// Give `spec` the figures it looks at, for `shares` with all their bars and the vault these are from. Also returns
-/// the symbols whose figures are not known.
-pub(super) fn load<'a>(
+/// The source of the figures as it is shown.
+pub(super) const SEC: &str = "SEC EDGAR";
+/// The one name that needs no company.
+const DIVIDENDS: &str = "dividend_yield";
+/// An answer of today is not asked for again.
+const FRESH_NS: i64 = 12 * 3_600 * 1_000_000_000;
+/// Raised when a file of the cache would be read wrongly.
+const FORMAT: u32 = 1;
+
+/// Where figures come from.
+pub(super) struct Sources<'a> {
+    /// The price source, for splits.
+    pub feed: &'a dyn MarketFeed,
+    /// Who asks the SEC, from the settings.
+    pub edgar: Option<&'a Edgar>,
+    /// Where its answers are kept. They can be asked for again.
+    pub cache: Option<PathBuf>,
+    pub now_ns: i64,
+}
+
+/// What is left to say after [`load`].
+#[derive(Debug, Default)]
+pub(super) struct Loaded {
+    /// Symbols whose dividends are not known for all days.
+    pub no_dividends: Vec<InstrumentId>,
+    /// Symbols of which no company figure is known, with the reason.
+    pub no_figures: Vec<(InstrumentId, String)>,
+}
+
+impl Loaded {
+    /// For a test over many days, where no row names the reason.
+    pub(super) fn warnings(&self) -> Vec<String> {
+        let paid = self.no_dividends.iter().map(|id| {
+            format!("the dividends of {id} are not known for all days, so the rules leave it out")
+        });
+        let known = (self.no_figures.iter()).map(|(id, why)| {
+            format!("no company figures of {id}, so the rules leave it out: {why}")
+        });
+        paid.chain(known).collect()
+    }
+}
+
+/// Where the answers of the SEC are kept.
+pub(super) fn cache() -> Option<PathBuf> {
+    // A test must not write to the cache of the person who runs it.
+    #[cfg(test)]
+    return Some(crate::cli::account::shared("cache/edgar"));
+    #[cfg(not(test))]
+    stockwise_types::folders::cache_dir().map(|dir| dir.join("edgar"))
+}
+
+/// Who asks the SEC. `None` when the settings have no contact.
+pub(super) fn edgar(contact: Option<&str>) -> Result<Option<Edgar>> {
+    let edgar = contact.map(Edgar::new).transpose();
+    edgar.context("cannot ask the SEC for company figures")
+}
+
+/// Fail before any download when `spec` needs figures of US companies and nobody said who asks for them.
+pub(super) fn check<'a>(
+    spec: &TomlStrategySpec,
+    ids: impl IntoIterator<Item = &'a InstrumentId>,
+    contact: Option<&str>,
+) -> Result<()> {
+    let names = spec.figure_names()?;
+    let Some(name) = names.iter().find(|name| **name != DIVIDENDS) else {
+        return Ok(());
+    };
+    if contact.is_none() && ids.into_iter().any(is_us_company) {
+        bail_invalid!(
+            "the rules look at {name}. Figures of US companies come from the SEC, which wants to know who asks: put a \
+             mail address at the top of your settings, such as sec_contact = \"Your Name you@example.com\". It is sent \
+             to the SEC only"
+        );
+    }
+    Ok(())
+}
+
+fn is_us_company(id: &InstrumentId) -> bool {
+    id.is_us_listing() && !has_no_company(id)
+}
+
+/// An index and a coin.
+fn has_no_company(id: &InstrumentId) -> bool {
+    id.is_crypto_pair() || id.symbol().starts_with('^')
+}
+
+/// Give `spec` the figures it looks at, for `shares` with all their bars and the vault these are from.
+pub(super) async fn load<'a>(
     spec: TomlStrategySpec,
     kind: SegmentKind,
     shares: impl Iterator<Item = (&'a InstrumentId, &'a [Bar], &'a Vault)>,
-) -> Result<(TomlStrategySpec, Vec<InstrumentId>)> {
-    if !spec.looks_at_figures()? {
-        return Ok((spec, Vec::new()));
+    sources: &Sources<'_>,
+) -> Result<(TomlStrategySpec, Loaded)> {
+    let names = spec.figure_names()?;
+    let mut done = Loaded::default();
+    if names.is_empty() {
+        return Ok((spec, done));
     }
-    let (mut figures, mut unknown) = (Figures::default(), Vec::new());
-    for (id, bars, vault) in shares {
-        // Nobody gets a dividend of these.
-        if id.is_crypto_pair() || id.symbol().starts_with('^') {
-            continue;
+    let shares: Vec<_> = shares.filter(|(id, ..)| !has_no_company(id)).collect();
+    let mut figures = Figures::default();
+    for (id, bars, vault) in &shares {
+        let mut known = ShareFigures::without_dividends();
+        if names.contains(&DIVIDENDS) {
+            let (paid, complete) = saved_dividends(vault, id, kind, bars)?;
+            match bars.first().filter(|_| complete) {
+                Some(bar) => known = ShareFigures::with_dividends(bar.open_ts_ns, &paid),
+                None => done.no_dividends.push((*id).clone()),
+            }
         }
-        let (paid, complete) = saved_dividends(vault, id, kind, bars)?;
-        let first = bars.first().filter(|_| complete);
-        let known = first.map(|bar| ShareFigures::with_dividends(bar.open_ts_ns, &paid));
-        if known.is_none() {
-            unknown.push(id.clone());
-        }
-        let known = known.unwrap_or_else(ShareFigures::without_dividends);
         figures.insert(id.canonical(), known);
     }
-    Ok((spec.with_figures(figures), unknown))
+    if names.iter().any(|name| *name != DIVIDENDS) {
+        let ids: Vec<&InstrumentId> = shares.iter().map(|(id, ..)| *id).collect();
+        // The price times the number of shares needs the splits since that number.
+        let sized = ["market_cap", "earnings_yield", "book_yield"];
+        let sized = names.iter().any(|name| sized.contains(name));
+        done.no_figures = add_companies(&mut figures, &ids, sized, sources).await;
+    }
+    Ok((spec.with_figures(figures), done))
 }
+
+/// Add what the SEC knows of `ids`. Returns those of which nothing is known, with the reason.
+async fn add_companies(
+    figures: &mut Figures,
+    ids: &[&InstrumentId],
+    sized: bool,
+    sources: &Sources<'_>,
+) -> Vec<(InstrumentId, String)> {
+    let mut unknown = Vec::new();
+    let mut list: Option<Result<BTreeMap<String, u64>, String>> = None;
+    let counted = ids.len() > 1 && std::io::stderr().is_terminal();
+    for (n, id) in ids.iter().enumerate() {
+        if counted {
+            eprint!("\r\x1b[Kcompany figures: {} of {} ", n + 1, ids.len());
+        }
+        let Some(known) = figures.get_mut(&id.canonical()) else {
+            continue;
+        };
+        let found = if !is_us_company(id) {
+            Err("figures are known for US companies only".to_string())
+        } else if let Some(edgar) = sources.edgar {
+            if list.is_none() {
+                list = Some(companies(edgar, sources).await);
+            }
+            match list.as_ref() {
+                Some(Ok(list)) => company(edgar, list, id, sized, sources).await,
+                Some(Err(why)) => Err(why.clone()),
+                None => Err("the list of companies is missing".into()),
+            }
+        } else {
+            Err("there is no `sec_contact` in the settings".into())
+        };
+        match found {
+            Ok(company) if company.filer.fund => known.set_fund(),
+            Ok(company) => add(known, &company),
+            Err(why) => {
+                known.set_unknown(why.clone());
+                unknown.push(((*id).clone(), why));
+            }
+        }
+    }
+    if counted {
+        clear_progress();
+    }
+    unknown
+}
+
+/// What is kept of one company.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Kept {
+    format: u32,
+    /// When the SEC was asked for news.
+    asked_ns: i64,
+    filer: Filer,
+    reports: Vec<Report>,
+    /// Splits since the first number of shares: the day, and how many new ones there are for one. `None` when they
+    /// were not asked for, or one of them is not clear.
+    splits: Option<Vec<(NaiveDate, f64)>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct KeptList {
+    format: u32,
+    asked_ns: i64,
+    companies: Vec<Company>,
+}
+
+fn read<T: serde::de::DeserializeOwned>(path: Option<PathBuf>) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path?).ok()?).ok()
+}
+
+/// Best effort: without the file it is asked for again.
+fn write<T: Serialize>(path: Option<PathBuf>, value: &T) {
+    let (Some(path), Ok(text)) = (path, serde_json::to_vec(value)) else {
+        return;
+    };
+    let new = path.with_extension(format!("{}.tmp", std::process::id()));
+    let saved = (path.parent().map_or(Ok(()), private_fs::create_dir_all))
+        .and_then(|()| private_fs::write(&new, &text))
+        .and_then(|()| std::fs::rename(&new, &path));
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+}
+
+fn file(cache: Option<&Path>, name: &str) -> Option<PathBuf> {
+    Some(cache?.join(name))
+}
+
+fn plain(error: &VenueError) -> String {
+    match error {
+        VenueError::Rejected { .. } => {
+            "the SEC refused to answer; check `sec_contact` in your settings".into()
+        }
+        VenueError::RateLimited { .. } => {
+            "the SEC has no time for more questions now; try again later".into()
+        }
+        VenueError::Disconnected(_) | VenueError::Timeout(_) => {
+            "the SEC could not be reached".into()
+        }
+        _ => "the SEC gave no answer that can be used".into(),
+    }
+}
+
+/// The number of each symbol at the SEC.
+async fn companies(edgar: &Edgar, sources: &Sources<'_>) -> Result<BTreeMap<String, u64>, String> {
+    let path = file(sources.cache.as_deref(), "companies.json");
+    let kept: Option<KeptList> = read(path.clone()).filter(|kept: &KeptList| kept.format == FORMAT);
+    let fresh = |kept: &KeptList| (0..7 * DAY_NS).contains(&(sources.now_ns - kept.asked_ns));
+    let companies = match kept {
+        Some(kept) if fresh(&kept) => kept.companies,
+        old => match edgar.companies().await {
+            Ok(companies) => {
+                let kept = KeptList {
+                    format: FORMAT,
+                    asked_ns: sources.now_ns,
+                    companies,
+                };
+                write(path, &kept);
+                kept.companies
+            }
+            // A number at the SEC never changes, so an old list is good for all but new symbols.
+            Err(error) => old.map(|old| old.companies).ok_or_else(|| plain(&error))?,
+        },
+    };
+    Ok(companies
+        .into_iter()
+        .map(|one| (one.symbol, one.cik))
+        .collect())
+}
+
+async fn company(
+    edgar: &Edgar,
+    list: &BTreeMap<String, u64>,
+    id: &InstrumentId,
+    sized: bool,
+    sources: &Sources<'_>,
+) -> Result<Kept, String> {
+    let symbol = id.symbol().to_ascii_uppercase().replace('.', "-");
+    let cik = *list
+        .get(&symbol)
+        .ok_or("the SEC's list of symbols does not have it")?;
+    let path = file(sources.cache.as_deref(), &format!("{cik}.json"));
+    let old: Option<Kept> = read(path.clone()).filter(|kept: &Kept| kept.format == FORMAT);
+    let fresh = |kept: &Kept| (0..FRESH_NS).contains(&(sources.now_ns - kept.asked_ns));
+    let mut kept = match old {
+        Some(old) if fresh(&old) => old,
+        old => {
+            // A short answer says whether the long one has changed.
+            let filer = edgar.filer(cik).await.map_err(|e| plain(&e))?;
+            let reports = match old {
+                Some(old) if old.filer.newest == filer.newest => old.reports,
+                _ if filer.fund => Vec::new(),
+                _ => edgar.reports(cik).await.map_err(|e| plain(&e))?,
+            };
+            Kept {
+                format: FORMAT,
+                asked_ns: sources.now_ns,
+                filer,
+                reports,
+                splits: None,
+            }
+        }
+    };
+    let first = kept
+        .reports
+        .iter()
+        .filter_map(|report| report.shares)
+        .map(|(day, _)| day)
+        .min();
+    if let (true, None, Some(first)) = (sized, &kept.splits, first) {
+        kept.splits = splits(sources, id, first).await;
+    }
+    write(path, &kept);
+    if !kept.filer.fund && kept.reports.is_empty() {
+        return Err("the SEC has no figures of it that can be used".into());
+    }
+    Ok(kept)
+}
+
+/// The splits of `id` since `first`. `None` when they cannot be had, or one has no clear ratio.
+async fn splits(
+    sources: &Sources<'_>,
+    id: &InstrumentId,
+    first: NaiveDate,
+) -> Option<Vec<(NaiveDate, f64)>> {
+    let from_ns = i64::from(first.to_epoch_days()) * DAY_NS;
+    let history = sources
+        .feed
+        .fetch_history(id, "1d", from_ns, sources.now_ns)
+        .await
+        .ok()?;
+    let one = |split: &Split| {
+        let ratio = split.ratio?;
+        let (new, old) = (
+            Decimal::from(ratio.new_shares()),
+            Decimal::from(ratio.old_shares()),
+        );
+        let day = DateTime::from_timestamp_nanos(split.ex_ns).date_naive();
+        Some((day, new.to_f64()? / old.to_f64()?))
+    };
+    history.splits.iter().map(one).collect()
+}
+
+/// Add every report of `company` to `known`.
+fn add(known: &mut ShareFigures, company: &Kept) {
+    for report in &company.reports {
+        let origin = Arc::new(Origin {
+            source: SEC.into(),
+            period_end: Some(report.period_end),
+            published: report.filed,
+        });
+        let equity = report.equity.filter(|equity| *equity > 0.0);
+        let by_equity = |amount: Option<f64>| Some(amount? / equity?);
+        // In the shares of today, as the saved prices are.
+        let shares = report
+            .shares
+            .zip(company.splits.as_ref())
+            .map(|((day, count), splits)| {
+                let later = splits.iter().filter(|(split, _)| *split > day);
+                later.fold(count, |count, (_, ratio)| count * ratio)
+            });
+        for (item, value) in [
+            (Item::RevenueGrowth, report.revenue_growth),
+            (Item::EarningsGrowth, report.earnings_growth),
+            (Item::Roe, by_equity(report.net_income)),
+            (Item::DebtToEquity, by_equity(report.debt)),
+            (Item::NetIncome, report.net_income),
+            (Item::Equity, report.equity),
+            (Item::Shares, shares),
+        ] {
+            known.add(item, value, &origin);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,6 +6,7 @@ mod output;
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
+use crate::cli::figures::Sources;
 use crate::cli::history::{DAY_NS, now_ns};
 use crate::cli::signals::prices::{Loaded, Prices, day_text, load_references, load_with_days};
 use crate::cli::symbol_file::{CHOSEN_ON, SymbolFile};
@@ -21,11 +22,12 @@ use stockwise_engine::screen::{
 };
 use stockwise_engine::screen_log::SCREEN_FORMAT;
 use stockwise_engine::{
-    DEFAULT_ORDER_QTY, Judged, KeptAs, ListKind, SavedRow, SavedScreen, ScreenLog, Status,
-    TomlStrategySpec, judge, resolve_strategy_spec,
+    DEFAULT_ORDER_QTY, Judged, KeptAs, ListKind, SavedFigure, SavedRow, SavedScreen, ScreenLog,
+    Status, TomlStrategySpec, judge, resolve_strategy_spec,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, Qty, StartingCash};
 use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::edgar::Edgar;
 use stockwise_venues::{KeylessRouter, MarketFeed, route_venue};
 
 /// Symbols load one after another, so a longer list would take hours the first time.
@@ -169,10 +171,15 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
         (spec.top, spec.keep, spec.rank_by) = (None, None, None);
     }
     check(&spec, &lists)?;
+    let ids = lists.iter().flat_map(|list| &list.ids);
+    figures::check(&spec, ids, cfg.sec_contact.as_deref())?;
     let vault = Vault::open(&paper::vault_dir())?;
     let feed = KeylessRouter::new()?;
     let log = (!args.no_log && !args.holdings).then(log_path);
+    let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
     let about = About {
+        edgar: edgar.as_ref(),
+        cache: figures::cache(),
         amount: args.amount,
         cash: &cfg.starting_cash,
         log: log.as_deref(),
@@ -298,10 +305,24 @@ fn one_meaning(
 
 /// What a screen needs besides the rule and the lists.
 struct About<'a> {
+    edgar: Option<&'a Edgar>,
+    /// Where the SEC's answers are kept.
+    cache: Option<PathBuf>,
     amount: Option<Decimal>,
     cash: &'a StartingCash,
     /// Where to save it, if at all.
     log: Option<&'a Path>,
+}
+
+impl<'a> About<'a> {
+    fn sources(&self, feed: &'a dyn MarketFeed, now_ns: i64) -> Sources<'a> {
+        Sources {
+            feed,
+            edgar: self.edgar,
+            cache: self.cache.clone(),
+            now_ns,
+        }
+    }
 }
 
 /// Load the prices, choose from each list in each currency, and save the result. Also returns what the user has to
@@ -332,7 +353,7 @@ async fn screen(
     }
     let loaded = shares.iter().filter_map(|(_, share)| share.as_ref().ok());
     let loaded = loaded.map(|share| (&share.id, &share.bars[..], vault));
-    (spec, _) = figures::load(spec, KIND, loaded)?;
+    (spec, _) = figures::load(spec, KIND, loaded, &about.sources(feed, began_ns)).await?;
     let shares: BTreeMap<InstrumentId, Result<Loaded, String>> = shares.into_iter().collect();
     let made_at_ns = clock();
     let log = about.log.map(ScreenLog::open).transpose();
@@ -490,6 +511,7 @@ fn fill(
             days_to_sell: usual_turnover(bars).and_then(|usual| days_to_sell(amount, usual)),
             source: route_venue(id).into(),
             change: None,
+            figures: sourced(spec, name, bars),
         });
     }
     let order = |row: &SavedRow| (row.place.is_none(), row.place, row.status);
@@ -498,6 +520,23 @@ fn fill(
         screen.compare(before);
     }
     Ok(())
+}
+
+/// The company figures that the rule looks at, with their sources.
+fn sourced(spec: &TomlStrategySpec, name: &InstrumentId, bars: &[Bar]) -> Vec<SavedFigure> {
+    let (Some(known), Some(bar), Ok(names)) = (&spec.figures, bars.last(), spec.figure_names())
+    else {
+        return Vec::new();
+    };
+    let one = |figure: &str| {
+        let (value, origin) = known.sourced(name, figure, bar)?;
+        Some(SavedFigure {
+            name: figure.into(),
+            value,
+            origin: origin.clone(),
+        })
+    };
+    names.into_iter().filter_map(one).collect()
 }
 
 fn kind(id: &InstrumentId) -> &'static str {
@@ -578,9 +617,24 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
                 missing.extend(unknown.into_iter().map(|name| format!("`{name}`")));
             }
             missing.dedup();
-            format!("not known: {}", missing.join(", "))
+            let text = format!("not known: {}", missing.join(", "));
+            let known = spec.figures.as_ref();
+            match known.and_then(|figures| figures.unknown(&share.id)) {
+                Some(why) => format!("{text} ({why})"),
+                None => text,
+            }
         }
     };
+    let filed = sourced(spec, &share.id, &share.bars)
+        .into_iter()
+        .map(|one| one.origin);
+    if let Some(newest) = filed.max_by_key(|origin| origin.published) {
+        text.push_str(&format!(
+            "; figures: {} of {}",
+            newest.source,
+            day_text(newest.published)
+        ));
+    }
     let side = match locked(&share.bars) {
         LimitDay::Up => Some(("upper", "buy")),
         LimitDay::Down => Some(("lower", "sell")),

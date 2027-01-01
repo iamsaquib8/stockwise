@@ -71,6 +71,7 @@ impl Folder {
             days_to_sell: Some(0.5),
             source: "yahoo".into(),
             change: None,
+            figures: Vec::new(),
         };
         let log = ScreenLog::open(&self.0.join("data/screens.db")).unwrap();
         log.add(&SavedScreen {

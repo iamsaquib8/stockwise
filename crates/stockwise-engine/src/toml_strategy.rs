@@ -354,15 +354,14 @@ impl TomlStrategySpec {
         self
     }
 
-    /// Whether the rules look at something known of a company, such as `dividend_yield`. Give it to them with
+    /// What the rules look at that is known of a company, such as `dividend_yield`. Give it to them with
     /// [`Self::with_figures`].
-    pub fn looks_at_figures(&self) -> Result<bool, EngineError> {
-        Ok(self.first_figure()?.is_some())
-    }
-
-    fn first_figure(&self) -> Result<Option<&'static str>, EngineError> {
-        let found = rules::first_figure(&self.rule_text())?;
-        Ok(found.or(rules::first_figure(&self.rank_text())?))
+    pub fn figure_names(&self) -> Result<Vec<&'static str>, EngineError> {
+        let mut names = rules::figure_names(&self.rule_text())?;
+        names.extend(rules::figure_names(&self.rank_text())?);
+        names.sort_unstable();
+        names.dedup();
+        Ok(names)
     }
 
     /// Give the rules what is known of the companies.
@@ -374,7 +373,11 @@ impl TomlStrategySpec {
 
     /// Fail when the rules need figures and got none.
     pub(crate) fn check_figures(&self) -> Result<(), EngineError> {
-        match self.first_figure()?.filter(|_| self.figures.is_none()) {
+        match self
+            .figure_names()?
+            .first()
+            .filter(|_| self.figures.is_none())
+        {
             Some(name) => Err(EngineError::InvalidStrategySpec(format!(
                 "the rules look at {name}, which this command does not know; `stockwise screen check` and \
                  `stockwise backtest` do"

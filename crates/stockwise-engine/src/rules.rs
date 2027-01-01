@@ -305,7 +305,11 @@ impl Indicator {
             "stoch_k",
             "stoch_d",
         ];
-        i32::from(self.of.is_none() && !plain.contains(&self.name) && !self.is_figure())
+        i32::from(
+            self.of.is_none()
+                && !plain.contains(&self.name)
+                && (!self.is_figure() || self.name == figures::MARKET_CAP),
+        )
     }
 
     /// Whether both are lines of one indicator, such as `macd(12, 26, 9)` and its signal.
@@ -1204,17 +1208,14 @@ pub(crate) fn in_one_currency(text: &RuleText) -> Result<Option<String>, EngineE
     Ok(found.map(|i| rules.texts[i].clone()))
 }
 
-/// The first figure of a company that the rules look at, such as `dividend_yield`.
-pub(crate) fn first_figure(text: &RuleText) -> Result<Option<&'static str>, EngineError> {
+/// The figures of a company that the rules look at, such as `dividend_yield`.
+pub(crate) fn figure_names(text: &RuleText) -> Result<Vec<&'static str>, EngineError> {
     if text.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let rules = Rules::parse(text)?;
-    Ok(rules
-        .indicators
-        .iter()
-        .find(|i| i.is_figure())
-        .map(|i| i.name))
+    let figures = rules.indicators.iter().filter(|i| i.is_figure());
+    Ok(figures.map(|i| i.name).collect())
 }
 
 /// The sizes of the larger bars that the rules look at.

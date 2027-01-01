@@ -1,0 +1,10 @@
+# Screen: the 10 US companies that earn most for their price, at least 6.7% (a price of 15 times the earnings).
+# Cheap shares are often cheap for a reason. Company figures need sec_contact in your settings.
+#   stockwise screen check examples/strategies/screen_value.toml --file my-list.txt
+name = "screen_value"
+kind = "rebalance"
+every = "quarter"
+top = 10
+keep = 20
+rank_by = "earnings_yield"
+hold_if = ["earnings_yield > 0.067", "debt_to_equity < 1"]

@@ -351,7 +351,7 @@ fn a_figure_has_no_bars_and_belongs_to_the_symbol() {
         assert!(said.contains("no `[n]`, `on` or `of`"), "{said}");
     }
     let spec = spec("hold_if = ['dividend_yield > 0.03']");
-    assert!(spec.looks_at_figures().unwrap() && spec.warmup_bars() >= 253);
+    assert!(spec.figure_names().unwrap() == ["dividend_yield"] && spec.warmup_bars() >= 253);
     let said = spec
         .with_symbols(&[id("AAPL")])
         .build()

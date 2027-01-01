@@ -127,6 +127,7 @@ conditions, or group them with `any_of`.
 | `return(n)` | Change of the close over `n` bars (0.10 is 10%) |
 | `stoch_k(n, k)`, `stoch_d(n, k, d)` | Stochastic oscillator, including the current bar: raw = 100 * (close - LL) / (HH - LL) over the last `n` bars, `stoch_k` is the `k`-bar simple average of raw, `stoch_d` is the `d`-bar simple average of `stoch_k`. Unknown when HH equals LL |
 | `dividend_yield` | [Dividends of the last year](#rules-on-dividends) as a part of the close (0.03 is 3%) |
+| `revenue_growth`, `earnings_growth`, `roe`, `debt_to_equity`, `market_cap`, `earnings_yield`, `book_yield` | [Figures of the company](#rules-on-company-figures), US only |
 | any of these, then `[m]` | The value `m` finished bars ago (`m` is 0 to 1000; `[0]` is the current bar). `highest(5)[1]` is what `highest(5)` was one bar ago. With another symbol, write `[m]` before `of`: `close[1] of ^NSEI` |
 | any of these, then `on 1w` | The same on [larger bars](#rules-that-look-at-larger-bars), such as weeks in a test on days |
 | any of these, then `of SYMBOL` | The same for [another symbol](#rules-that-look-at-another-symbol) |
@@ -205,6 +206,44 @@ rank_by = "dividend_yield"
 - It works in `backtest` and `screen check`, not yet in `run`, `signal check`, alerts and the AI server. It takes no `[m]`, `on` or `of`.
   Your own prices and those of a CSV file have no dividends, so it is refused with `--own-prices`.
 - **A high figure is often a warning.** It rises when the price falls, and the price falls when people expect a smaller dividend.
+
+### Rules on company figures
+
+For US companies, rules can use what the company filed with the SEC:
+
+```toml
+hold_if = ["revenue_growth > 0.15", "roe > 0.15", "debt_to_equity < 1"]
+```
+
+| Name | Meaning |
+|---|---|
+| `revenue_growth`, `earnings_growth` | The last four quarters against the four before (0.15 is 15% more). Earnings are net income |
+| `roe` | Net income of the last four quarters divided by the equity |
+| `debt_to_equity` | Long-term debt with the part that is due soon, and short-term borrowing where it is reported, divided by the equity |
+| `market_cap` | Shares of the company times the close |
+| `earnings_yield`, `book_yield` | Net income of four quarters, and equity, divided by `market_cap`. 0.05 is a price of 20 times the earnings |
+
+**The SEC wants to know who asks.** Put a mail or web address at the top of your settings. StockWise never fills it in, and sends it to the SEC only:
+
+```toml
+sec_contact = "Your Name you@example.com"
+```
+
+- **A figure counts from the day after it was filed**, and with the value that it had then. A later correction counts from the day of the
+  correction. So a test never knows a figure early.
+- **Missing stays missing.** A condition on it does not hold. That happens often: in a look at 5,536 companies, 79% had a revenue figure for 2025 under
+  the usual names and about half a figure for debt. Banks often report no revenue. No figure for debt can mean no debt, but does not say so.
+- **No growth from a loss.** When the four quarters before were at zero or below, there is no growth figure. With negative equity there is no `roe` and no
+  `debt_to_equity`.
+- **Several classes of shares**, as Alphabet and Berkshire Hathaway have: the SEC's answer has no single number of shares, so `market_cap` and the two yields are
+  missing.
+- **After 400 days without a report** the figures of a company end.
+- **Funds, indices and coins** have no such figures. A [screen](commands.md#screen) says that the rule does not apply to them.
+- **The list of symbols is that of today.** A company that left the market is not found any more, although its filings are still there. So
+  [the trap of today's list](#the-trap-of-todays-list) stays.
+- It works in `backtest` and `screen check`, not yet in `run`, `signal check`, alerts and the AI server. It takes no `[m]`, `on` or `of`.
+
+The answers are kept in the cache folder. StockWise asks at most five times a second, and for a company only when it may have filed something new.
 
 ### Selling short
 
@@ -581,9 +620,9 @@ differences between `run` and a backtest did to your own strategy, use
 - **A list of today's shares leaves out those that failed** and left an index or the market, so a backtest on
   it looks better than it was. The report says so, but cannot correct it. See
   [the trap of today's list](#the-trap-of-todays-list).
-- **A screen knows prices and dividends only.** Company figures such as growth, debt or earnings are not in the rules yet
-  ([issue 682](https://github.com/iamsaquib8/stockwise/issues/682)). It reads daily prices of Yahoo, Binance and Coinbase and never uses the
-  second source. A list of 500 symbols took about 6 seconds each the first time in our try, which is most of an hour.
+- **Company figures are known for US companies only**, and [many are missing](#rules-on-company-figures). They were checked against one real answer of the
+  SEC, and the list of symbols only against an imitation. Banks and insurers need other figures than these.
+- **A screen reads daily prices** of Yahoo, Binance and Coinbase and never uses the second source. A list of 500 symbols took about 6 seconds each the first time in our try, which is most of an hour.
 - **A basket in `run` needs the closing prices of all its symbols.** With a long list one of them is often late, and
   then nothing is decided that day. And a share that you take out of the list while the basket holds it is not sold: sell
   it yourself.

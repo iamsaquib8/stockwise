@@ -62,7 +62,7 @@ pub use costs::{Brokerage, Charges, CostEstimate, CostModel, Least, PriceList, S
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
-pub use figures::{Figures, ShareFigures};
+pub use figures::{Figures, Item, Origin, ShareFigures};
 pub use file_format::{FormatVersion, SETTINGS_FILE_FORMAT, STRATEGY_FILE_FORMAT, newer_format};
 pub use indicators::{
     AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, PriorExtremeState,
@@ -84,7 +84,7 @@ pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_r
 pub use risk_gate::RiskGate;
 pub use rules::{Check, RuleCondition, RulesStrategy, Watched};
 pub use screen::{Judged, Status, check_screen, judge};
-pub use screen_log::{Change, KeptAs, ListKind, SavedRow, SavedScreen, ScreenLog};
+pub use screen_log::{Change, KeptAs, ListKind, SavedFigure, SavedRow, SavedScreen, ScreenLog};
 pub use session::{Broker, end_bars, ends_of_time, step, warm_up};
 pub use short::{Direction, FORCED_ID, ForcedCover, MAINTENANCE_PCT, ShortSummary, ShortTerms};
 pub use signal::{Answer, LastDay, MIN_TRADES, ShareSignal, account_for, read_answer, test_share};
