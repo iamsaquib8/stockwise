@@ -1,6 +1,6 @@
 use super::{
-    About, CheckArgs, List, ScreenCommand, Screened, check, lists, log_path, may_write, output,
-    score, screen, write_list,
+    About, CheckArgs, List, ScreenCommand, Screened, check, day_without_price, lists, log_path,
+    may_write, output, score, screen, write_list,
 };
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::figures::{Own, Sources};
@@ -8,13 +8,14 @@ use crate::cli::history::{DAY_NS, day_of};
 use crate::cli::symbol_file::SymbolFile;
 use crate::cli::{Cli, Command};
 use async_trait::async_trait;
-use chrono::{DateTime, Datelike, Weekday};
+use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use clap::Parser;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use stockwise_bus::holidays::ExtraDays;
 use stockwise_engine::{
     KeptAs, ListKind, PriceList, SavedScreen, ScreenLog, Status, TomlStrategySpec,
 };
@@ -194,6 +195,7 @@ async fn screened(
     let vault = Vault::open(&folder.0.join("vault")).unwrap();
     let cash = StartingCash::default();
     let about = About {
+        holidays: &ExtraDays::default(),
         edgar: None,
         own: &Own::default(),
         cache: None,
@@ -474,6 +476,90 @@ async fn a_symbol_that_the_rule_only_looks_at_has_to_be_as_new_as_the_list() {
         said.contains("the rules look at ^DJI") && said.contains("no price for 6 Mar 2026"),
         "{said}"
     );
+}
+
+#[tokio::test]
+async fn a_late_price_from_another_market_is_not_passed_over() {
+    let now = "2026-03-06T22:00:00Z";
+    let us_list = [list(&["FAST", "SLOW"])];
+    let indian = [list(&["AAA.NS"])];
+    let of_nifty = spec("hold_if = ['return(20) > return(20) of ^NSEI']");
+    let of_index = spec("hold_if = ['return(20) > return(20) of ^GSPC']");
+    let bars = |other: &str, last: &str| {
+        let own = [
+            us("2026-03-06"),
+            series("AAA.NS", "2026-03-06", dec!(1), 1000),
+        ];
+        let index = ["^NSEI", "^DJI"].map(|id| {
+            let last = if id == other { last } else { "2026-03-06" };
+            series(id, last, dec!(0.1), 1000)
+        });
+        [own.concat(), index.concat()].concat()
+    };
+    // No share of the list trades in Mumbai, so only the calendar says that Friday is missing.
+    let folder = Folder::new("abroad");
+    let late = bars("^NSEI", "2026-03-05");
+    let late = screened(&folder, late, now, &of_nifty, &us_list, None).await;
+    let said = late.err().unwrap().to_string();
+    assert!(
+        said.contains("^NSEI") && said.contains("no price for 6 Mar 2026"),
+        "{said}"
+    );
+    let folder = Folder::new("abroad-there");
+    let there = bars("^NSEI", "2026-03-06");
+    screened(&folder, there, now, &of_nifty, &us_list, None)
+        .await
+        .unwrap();
+
+    // The holidays of New York in 2026 are not known here, so it can be one. The user hears of it.
+    let folder = Folder::new("abroad-unknown");
+    let mut late = bars("", "");
+    let friday = at("2026-03-06T00:00:00Z");
+    late.retain(|bar| bar.instrument.symbol() != "^GSPC" || bar.open_ts_ns < friday);
+    let found = screened(&folder, late, now, &of_index, &indian, None)
+        .await
+        .unwrap();
+    assert!(found[0].screen.rows[0].close.is_some());
+}
+
+#[test]
+fn a_missing_day_is_told_from_a_holiday() {
+    let day = |text: &str| text.parse::<NaiveDate>().unwrap();
+    let missing = |id: &str, last: &str, now: &str| {
+        let (id, none) = (id.parse().unwrap(), ExtraDays::default());
+        day_without_price(&id, Some(day(last)), at(now), &none)
+    };
+    // Tuesday evening in New York, with the price of Monday.
+    let evening = "2027-01-05T22:30:00Z";
+    for id in ["^GSPC", "^DJI", "AAPL"] {
+        assert_eq!(
+            missing(id, "2027-01-04", evening),
+            Some((day("2027-01-05"), true)),
+            "{id}"
+        );
+        assert_eq!(missing(id, "2027-01-05", evening), None);
+        // While it trades, and shortly after the close, the day before is the newest.
+        assert_eq!(missing(id, "2027-01-04", "2027-01-05T18:00:00Z"), None);
+        assert_eq!(missing(id, "2027-01-04", "2027-01-05T21:10:00Z"), None);
+    }
+    // Monday, 18 January, is a holiday in New York, and 26 January one in Mumbai.
+    assert_eq!(missing("^GSPC", "2027-01-15", "2027-01-18T23:00:00Z"), None);
+    assert_eq!(missing("^NSEI", "2027-01-25", "2027-01-26T15:00:00Z"), None);
+    assert_eq!(
+        missing("^NSEI", "2027-01-22", "2027-01-26T15:00:00Z"),
+        Some((day("2027-01-25"), true))
+    );
+    // For 2026 only those of India are known here.
+    let friday = "2026-03-06T22:30:00Z";
+    assert_eq!(
+        missing("^GSPC", "2026-03-05", friday),
+        Some((day("2026-03-06"), false))
+    );
+    assert_eq!(
+        missing("^NSEI", "2026-03-05", friday),
+        Some((day("2026-03-06"), true))
+    );
+    assert_eq!(missing("BTC-USD", "2026-03-01", friday), None);
 }
 
 #[tokio::test]
