@@ -913,6 +913,7 @@ add keys and values.
 | `place`, `rank` | Its place among those that passed, and the value of `rank_by`. `null` without one |
 | `why` | The reason in words. The text can change between versions |
 | `day`, `close`, `source` | The last finished day, its close as text, and where the price is from |
+| `official_close` | `false` when that close, or the last one of a symbol that the rule looks at, was not official yet, so that it could still change. `null` when it is not known |
 | `days_to_sell` | See above. `null` when the turnover is not known |
 
 `screen check --json` adds `since` (the day it was compared with), `saved` (`new`, `same` or `differs`) and `not_saved`, the reason. `--csv` has a line for
