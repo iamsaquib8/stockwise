@@ -227,7 +227,7 @@ pub(super) fn name_shares(trades: &mut [Trade], known: &BTreeMap<String, String>
 }
 
 /// The day in India at a moment.
-pub(super) fn india(ns: i64) -> NaiveDate {
+pub(in crate::cli) fn india(ns: i64) -> NaiveDate {
     let zone = FixedOffset::east_opt(19_800).expect("5:30 is a valid offset");
     DateTime::from_timestamp_nanos(ns)
         .with_timezone(&zone)

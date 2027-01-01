@@ -261,6 +261,8 @@ mod tests {
         ("dashboard", "json (once, then it exits); csv is refused"),
         ("holdings returns", "json; csv is refused"),
         ("holdings rebalance", "json; csv is refused"),
+        #[cfg(feature = "personal")]
+        ("holdings tax", "json, csv"),
         ("report", "json (saves and opens no page); csv is refused"),
         ("mcp", "none: stdout carries the MCP protocol"),
         ("connect", "json, csv"),
