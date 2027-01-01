@@ -49,6 +49,22 @@ type AskingPast = Pin<Box<dyn Future<Output = Result<History>> + Send>>;
 type AskPast = Arc<dyn Fn(InstrumentId, i64) -> AskingPast + Send + Sync>;
 type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
 
+#[derive(Default)]
+struct Pasts {
+    next_turn: u64,
+    entries: BTreeMap<InstrumentId, PastEntry>,
+}
+
+#[derive(Clone, Default)]
+struct PastEntry {
+    asked_at: i64,
+    latest_turn: u64,
+    answered_turn: u64,
+    past: Past,
+    /// Why the latest refresh of cached `Past::Known` failed.
+    refresh_error: Option<String>,
+}
+
 /// Everything behind the page. It holds the last settings that could be read.
 struct App {
     config: Option<PathBuf>,
@@ -63,10 +79,11 @@ struct App {
     /// Where daily prices are saved. Only read, and not made when it is not there.
     vault: PathBuf,
     signals: PathBuf,
-    trades: PathBuf,
+    /// Folder with imported trades, or why it cannot be found.
+    trades: Result<PathBuf, String>,
     past: AskPast,
     /// What the price source said of the past of a share. Only here and never on disk.
-    pasts: Mutex<BTreeMap<InstrumentId, (i64, Past)>>,
+    pasts: Mutex<Pasts>,
     /// The shares in the order in which this run first saw them. Addresses have the number, never the name.
     numbers: std::sync::Mutex<Vec<InstrumentId>>,
     now: fn() -> i64,
@@ -114,7 +131,7 @@ impl App {
             paper: paper::db_path(),
             vault: stockwise_vault::Vault::default_dir(),
             signals: super::signals::log_path(),
-            trades: holdings::folder().unwrap_or_default(),
+            trades: holdings::folder().map_err(|err| format!("{err:#}")),
             past: Arc::new(|id, now| {
                 Box::pin(async move {
                     let feed = KeylessRouter::new()?;
@@ -124,7 +141,7 @@ impl App {
                     Ok(tokio::time::timeout(PAST_PATIENCE, ask).await??)
                 })
             }),
-            pasts: Mutex::new(BTreeMap::new()),
+            pasts: Mutex::new(Pasts::default()),
             numbers: std::sync::Mutex::new(Vec::new()),
             now: || chrono::Utc::now().timestamp(),
             last: Mutex::new(Last {
@@ -169,25 +186,31 @@ impl App {
             .id
             .clone();
         let now = (self.now)();
-        let past = {
+        let (past, past_error) = {
             let mut pasts = self.pasts.lock().await;
-            let known = pasts.get(&id);
-            let due = known.is_none_or(|(at, past)| {
-                let wait = match past {
+            let known = pasts.entries.get(&id);
+            let due = known.is_none_or(|entry| {
+                let wait = match &entry.past {
                     // Asking ends after `PAST_PATIENCE`. After that the answer got lost.
                     Past::Asking | Past::Failed(_) => PAST_RETRY_SECS,
                     Past::Known(_) => PAST_SECS,
                 };
-                !(0..wait).contains(&(now - at))
+                !(0..wait).contains(&(now - entry.asked_at))
             });
-            let past = known.map(|(_, past)| past.clone()).unwrap_or_default();
+            let (past, past_error) = known
+                .map(|entry| (entry.past.clone(), entry.refresh_error.clone()))
+                .unwrap_or_default();
             if due {
+                pasts.next_turn += 1;
+                let turn = pasts.next_turn;
+                let entry = pasts.entries.entry(id.clone()).or_default();
                 // What is known stays until there is something newer.
-                pasts.insert(id.clone(), (now, past.clone()));
+                entry.asked_at = now;
+                entry.latest_turn = turn;
                 let (app, id) = (Arc::clone(self), id.clone());
-                tokio::spawn(async move { app.ask_past(id, now).await });
+                tokio::spawn(async move { app.ask_past(id, now, turn).await });
             }
-            past
+            (past, past_error)
         };
         let (vault, signals, trades, paper) = (
             self.vault.clone(),
@@ -204,7 +227,10 @@ impl App {
                 Ok(Vec::new())
             },
             past,
-            trades: holdings::chart_trades(&trades).map_err(|err| format!("{err:#}")),
+            past_error,
+            trades: trades.and_then(|folder| {
+                holdings::chart_trades(&folder).map_err(|err| format!("{err:#}"))
+            }),
             signals: share::saved_signals(&signals),
             notes: share::saved_notes(&paper),
         });
@@ -212,24 +238,46 @@ impl App {
         share::story(asked, &view.shares, from.await.ok()?, today)
     }
 
-    async fn ask_past(&self, id: InstrumentId, now: i64) {
+    async fn ask_past(&self, id: InstrumentId, now: i64, turn: u64) {
         let answer = (self.past)(id.clone(), now).await;
         let mut pasts = self.pasts.lock().await;
-        let past = match answer {
-            Ok(history) => Past::Known(Box::new(history)),
-            Err(err) => match pasts.remove(&id) {
-                // An older answer is better than none, and is asked for again sooner.
-                Some((_, Past::Known(known))) => {
-                    pasts.insert(id, (now - PAST_SECS + PAST_RETRY_SECS, Past::Known(known)));
+        let entry = pasts.entries.entry(id).or_default();
+        // A newer response already landed; do not overwrite it.
+        if turn < entry.answered_turn {
+            return;
+        }
+        match answer {
+            Ok(history) => {
+                entry.answered_turn = turn;
+                entry.past = Past::Known(Box::new(history));
+                entry.refresh_error = None;
+                if turn == entry.latest_turn {
+                    entry.asked_at = now;
+                }
+            }
+            Err(err) => {
+                // A newer request is already in flight; do not flash an older failure.
+                if turn < entry.latest_turn {
                     return;
                 }
-                _ => Past::Failed(match err.downcast_ref() {
+                let reason = match err.downcast_ref() {
                     Some(VenueError::NotFound(_)) => "it does not know this share".into(),
                     _ => format!("{err:#}"),
-                }),
-            },
-        };
-        pasts.insert(id, (now, past));
+                };
+                entry.answered_turn = turn;
+                match &entry.past {
+                    // An older answer is better than none, and is asked for again sooner.
+                    Past::Known(_) => {
+                        entry.refresh_error = Some(reason);
+                        entry.asked_at = now - PAST_SECS + PAST_RETRY_SECS;
+                    }
+                    _ => {
+                        entry.past = Past::Failed(reason);
+                        entry.asked_at = now;
+                    }
+                }
+            }
+        }
     }
 
     /// With current prices.

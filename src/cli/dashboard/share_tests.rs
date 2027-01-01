@@ -89,6 +89,7 @@ fn sources() -> Sources {
     Sources {
         saved: Ok(Vec::new()),
         past: known(past(&"TCS.NS".parse().unwrap(), NOW)),
+        past_error: None,
         trades: Ok(Vec::new()),
         signals: Ok(Vec::new()),
         notes: Ok(Vec::new()),
@@ -379,7 +380,12 @@ fn a_source_without_prices_leaves_the_saved_ones() {
         past: known(History::default()),
         ..sources()
     };
-    assert!(tell(TCS, from).chart.is_some());
+    let story = tell(TCS, from);
+    assert!(story.chart.is_some());
+    assert!(
+        story.chart.as_ref().unwrap().marks.is_empty(),
+        "empty known past must not draw trades against unverified saved bars"
+    );
 }
 
 /// A fund such as LIQUIDBEES closes at the same price every day, which can lie on a line of the grid.
@@ -450,4 +456,47 @@ fn hidden_amounts_cannot_be_read_from_the_chart() {
         let other = hidden_text(&drawn_when_hidden(&chart(cost, paid)));
         assert_eq!(hidden, other, "{cost} {paid}");
     }
+}
+
+#[test]
+fn trade_price_is_hidden_when_currency_is_none() {
+    let mut shares = view().shares;
+    shares[1].currency = None;
+    let from = Sources {
+        trades: Ok(vec![trade("2026-08-03", Side::Buy, dec!(8), dec!(1517.25))]),
+        ..sources()
+    };
+    let story = story(TCS, &shares, from, day("2026-12-22")).unwrap();
+    let html = share_page::share(&view(), &story);
+    assert!(
+        text(&html).contains("You bought 8 shares at 1517.25"),
+        "{html}"
+    );
+    let hidden = hidden_text(&html);
+    assert!(
+        hidden.contains("You bought • shares at •"),
+        "expected bare trade price to be hidden: {hidden}"
+    );
+    assert!(!hidden.contains("1517.25"), "{hidden}");
+}
+
+#[test]
+fn empty_known_past_does_not_draw_trades_against_saved_bars() {
+    let id: InstrumentId = "TCS.NS".parse().unwrap();
+    let bars = past(&id, NOW).bars;
+    let from = Sources {
+        saved: Ok(bars),
+        past: known(History::default()),
+        trades: Ok(vec![trade("2026-08-03", Side::Buy, dec!(2), dec!(1650))]),
+        ..sources()
+    };
+    let story = tell(TCS, from);
+    let chart = story.chart.as_ref().unwrap();
+    assert!(chart.marks.is_empty(), "{:?}", chart.marks);
+    assert_eq!(story.trades.len(), 1);
+    assert!(
+        story.missing.iter().any(|m| m.contains("split")),
+        "{:?}",
+        story.missing
+    );
 }

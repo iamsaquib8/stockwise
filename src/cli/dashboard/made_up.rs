@@ -323,7 +323,7 @@ async fn a_page_to_look_at() {
         paper: dir.join("paper.db"),
         vault: dir.join("vault"),
         signals: dir.join("signals.db"),
-        trades: dir.join("holdings"),
+        trades: Ok(dir.join("holdings")),
         past: Arc::new(|id, now| {
             Box::pin(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;

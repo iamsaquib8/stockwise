@@ -2,7 +2,7 @@
 
 use super::facts::{Own, Share, View};
 use super::page::{esc, hidden, markets, signed, told};
-use super::share::{Asked, Chart, Mark, Period, Point, Step, Story, What, date, shown};
+use super::share::{Asked, Chart, Mark, Period, Point, Step, Story, What, date, own_words, shown};
 use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -645,7 +645,17 @@ fn table(chart: &Chart, share: &Share, scale: &Scale) -> String {
         let what = on.get(&i).into_iter().flatten().map(|mark| {
             // A share pays everybody the same dividend: only trades are the user's own.
             let text = match mark.what {
-                What::Buy | What::Sell => told(&mark.text),
+                What::Buy | What::Sell => match (mark.qty, mark.price) {
+                    (Some(qty), Some(price)) => {
+                        let (done, shares) = own_words(mark.what, qty);
+                        format!(
+                            "You {done} {} {shares} at {}",
+                            hidden(&qty.normalize().to_string()),
+                            hidden(&shown(price, share.currency))
+                        )
+                    }
+                    _ => told(&mark.text),
+                },
                 _ => esc(&mark.text),
             };
             if mark.day == point.day {
