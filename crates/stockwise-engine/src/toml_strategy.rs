@@ -349,8 +349,7 @@ impl TomlStrategySpec {
         }
         match self.reference_symbols()?.first() {
             Some(symbol) => Err(EngineError::InvalidStrategySpec(format!(
-                "the rules look at {}, and this command does not load its prices; use `stockwise \
-                 backtest` or `stockwise run`",
+                "the rules look at {}, and its prices were not loaded",
                 symbol.to_string().trim_start_matches("AUTO:")
             ))),
             None => Ok(&[]),
@@ -546,7 +545,7 @@ impl TomlStrategySpec {
     }
 
     /// Forget `max_positions` and what ranks the symbols for it. Returns whether the file had it.
-    pub(crate) fn leave_out_max_positions(&mut self) -> bool {
+    pub fn leave_out_max_positions(&mut self) -> bool {
         let had = self.max_positions.take().is_some();
         if had {
             self.rank_by = None;

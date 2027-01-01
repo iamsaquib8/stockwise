@@ -72,7 +72,7 @@ pub(super) struct Noted {
     pub stale: Option<String>,
     pub unofficial: Option<Bar>,
     /// The source that took over.
-    instead: Option<Instead>,
+    pub instead: Option<Instead>,
     /// Why no other source could.
     not_instead: Option<String>,
 }

@@ -25,6 +25,7 @@ use stockwise_venues::history::warmup_lead_ns;
 use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 mod for_ai;
+mod looked_at;
 mod saved;
 mod scored;
 mod told;
@@ -890,6 +891,7 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
             signal: Ok(signal),
             unofficial: false,
             instead: None,
+            looked_at_instead: false,
             opened_since: None,
             holiday: None,
             saved: None,
@@ -1359,6 +1361,8 @@ async fn json_has_the_documented_keys() {
         "source",
         "source_note",
         "waits_days",
+        "no_buy_because",
+        "would_buy_otherwise",
     ];
     let (held, failed) = (&json["shares"][0], &json["shares"][1]);
     assert_eq!(keys(held), share_keys);
@@ -1539,6 +1543,7 @@ async fn orders_that_the_volume_cut_are_told_everywhere() {
         id,
         unofficial: false,
         instead: None,
+        looked_at_instead: false,
         opened_since: None,
         holiday: None,
         saved: None,
@@ -1964,20 +1969,4 @@ async fn a_signal_over_more_than_two_years_says_what_to_ask_for() {
     let oldest = day_of(stockwise_venues::feeds::massive::oldest_ns(now_ns));
     assert!(why.starts_with("prices could not be loaded: Yahoo Finance could not be reached; no"));
     assert!(why.contains(&format!("`--from {oldest}`")), "{why}");
-}
-
-/// So a saved signal can have prices of Massive only through its own share, see `log::keep`.
-#[test]
-fn rules_that_look_at_another_symbol_are_refused_before_any_price_is_loaded() {
-    let file = std::env::temp_dir().join(format!("sw-signal-other-{}.toml", std::process::id()));
-    let text =
-        "name='a'\nkind='rules'\norder_qty='1'\nentry=['close of KO > 1']\nexit=['close < 1']\n";
-    std::fs::write(&file, text).unwrap();
-    let refused = super::rule(file.to_str().unwrap()).unwrap_err();
-    std::fs::remove_file(&file).unwrap();
-    let why = format!("{refused:#}");
-    assert!(
-        why.contains("this command does not load its prices"),
-        "{why}"
-    );
 }
