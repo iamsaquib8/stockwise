@@ -1583,11 +1583,10 @@ impl Screen {
     }
 
     /// What each thing a symbol needs to be held said at its last bar: the conditions of `hold_if` in the order
-    /// of the file, then `min_turnover`, then `rank_by`, which only has to be known.
-    pub(crate) fn checks(&self, instrument: &InstrumentId) -> Vec<Check> {
-        let Some((state, _)) = self.states.get(instrument) else {
-            return Vec::new();
-        };
+    /// of the file, then `min_turnover`, then `rank_by`, which only has to be known. `None` without any bar. An index can
+    /// have nothing to check, because it has no turnover.
+    pub(crate) fn checks(&self, instrument: &InstrumentId) -> Option<Vec<Check>> {
+        let (state, _) = self.states.get(instrument)?;
         let rules = &self.rules;
         let seen = |used: Vec<usize>| -> Vec<(String, Option<f64>)> {
             let mut once = Vec::new();
@@ -1633,7 +1632,7 @@ impl Screen {
                 seen: seen(rank.used()),
             });
         }
-        checks
+        Some(checks)
     }
 }
 
