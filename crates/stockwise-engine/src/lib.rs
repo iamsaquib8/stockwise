@@ -90,7 +90,7 @@ pub use sim::{ByVolume, FillTiming, NewPrice, OpenOrder, OrderTerms, SimBroker};
 pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
 pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, event_price_f64};
-pub use strategy::{MissedRebalance, Strategy, StrategyContext};
+pub use strategy::{HeldOff, MissedRebalance, Strategy, StrategyContext};
 pub use test_log::{
     ONLY_THIS_LOG, SavedTests, TestCommand, TestEntry, TestLog, TestResults, TestedAs,
     TestedBefore, different, share, shell_quote, tested_before,
