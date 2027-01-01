@@ -11,3 +11,5 @@ rank_by = "return(126)"
 hold_if = ["close > sma(200)"]
 # Leave out what trades too little. Choose the amounts yourself; they are for one day.
 # min_turnover = { USD = "5000000", INR = "50000000" }
+# For a paper strategy that follows this screen with `run --once`, see docs/paper.md:
+# screen = true

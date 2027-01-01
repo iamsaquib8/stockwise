@@ -572,3 +572,19 @@ async fn a_csv_share_with_a_known_isin_gets_the_symbol_that_is_known_for_it() {
     save(&folder.saved(), &found).unwrap();
     assert!(asked.lock().unwrap().is_empty());
 }
+
+#[test]
+fn a_sheet_without_text_is_no_second_table() {
+    let sheet = |cells: &[&str]| {
+        let row = FileRow {
+            number: 1,
+            cells: cells.iter().map(ToString::to_string).collect(),
+        };
+        vec![row]
+    };
+    let (full, blank) = (sheet(&["symbol", "roe"]), sheet(&["", "  "]));
+    let found = only_table(vec![blank.clone(), full.clone(), Vec::new()]);
+    assert_eq!(found, Some(full.clone()));
+    assert_eq!(only_table(vec![blank]), Some(Vec::new()));
+    assert_eq!(only_table(vec![full.clone(), full]), None);
+}

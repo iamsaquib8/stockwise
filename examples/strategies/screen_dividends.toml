@@ -1,0 +1,10 @@
+# Screen: the 10 symbols that paid most in the last year for their price, at least 3%.
+# A high figure often means that the price fell because the next dividend is in doubt. Test the rule first.
+#   stockwise screen check examples/strategies/screen_dividends.toml --file my-list.txt
+name = "screen_dividends"
+kind = "rebalance"
+every = "month"
+top = 10
+keep = 20
+rank_by = "dividend_yield"
+hold_if = ["dividend_yield >= 0.03"]

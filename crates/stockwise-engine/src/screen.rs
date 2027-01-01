@@ -4,7 +4,7 @@
 //! `backtest` and `run` would hold after a rebalance on the last finished day.
 
 use crate::error::EngineError;
-use crate::rebalance::{by_rank, chosen};
+use crate::rebalance::{by_rank, chosen, places, ranks};
 use crate::rules::{self, Check, Screen, TURNOVER_BARS};
 use crate::toml_strategy::{StrategyKind, TomlStrategySpec};
 use crate::volume::DEFAULT_MAX_VOLUME_PCT;
@@ -30,6 +30,8 @@ pub enum Status {
     Out,
     /// Too little is known.
     NoAnswer,
+    /// A condition names something that it cannot have, such as the dividends of an index.
+    DoesNotApply,
     /// One that a newer StockWise wrote down and this one does not know.
     #[serde(other)]
     NotKnown,
@@ -59,6 +61,8 @@ pub struct Judged {
     pub rank: Option<f64>,
     /// What it needs to be held, in the order of the file.
     pub checks: Vec<Check>,
+    /// With a score, its place among those that passed in each part: from 0 for the last to 100 for the first.
+    pub parts: Vec<(String, f64)>,
 }
 
 impl Judged {
@@ -68,7 +72,10 @@ impl Judged {
             Status::Out => Some(false),
             _ => None,
         };
-        self.checks.iter().filter(move |check| check.holds == holds)
+        let applies = self.status != Status::DoesNotApply;
+        let fits =
+            move |check: &&Check| check.applies == applies && (!applies || check.holds == holds);
+        self.checks.iter().filter(fits)
     }
 }
 
@@ -114,7 +121,8 @@ pub fn judge(
 ) -> Result<Vec<Judged>, EngineError> {
     let text = spec.rule_text();
     let references = spec.known_references()?;
-    let mut judged = Vec::with_capacity(shares.len());
+    spec.check_figures()?;
+    let mut seen = Vec::with_capacity(shares.len());
     for (id, bars) in shares {
         // One each, because the other symbols are looked up by time, and each share begins anew.
         let mut screen = Screen::new(&text, references)?;
@@ -123,10 +131,34 @@ pub fn judge(
         }
         // The bars know the currency, also where the symbol does not.
         let id = bars.last().map_or(*id, |bar| &bar.instrument);
-        let found = screen.checks(id);
+        seen.push((screen.checks(id), screen.parts(id)));
+    }
+    let ids: Vec<&InstrumentId> = shares.iter().map(|(id, _)| *id).collect();
+    let score = spec.score_parts()?;
+    Ok(conclude((&score, spec.top, spec.keep), &ids, seen, held))
+}
+
+/// What was seen of a symbol: what it needs to be held, `None` without a price, and the parts of its rank.
+type Seen = (Option<Vec<Check>>, Option<Vec<f64>>);
+
+/// Choose between `ids` by what was `seen` of each. `held` are those
+/// that are held now. The first value has the parts of the score, `top` and `keep`.
+pub(crate) fn conclude(
+    (score, top, keep): (&[(String, f64)], Option<usize>, Option<usize>),
+    ids: &[&InstrumentId],
+    seen: Vec<Seen>,
+    held: &BTreeSet<InstrumentId>,
+) -> Vec<Judged> {
+    let (mut judged, mut parts) = (
+        Vec::with_capacity(seen.len()),
+        Vec::with_capacity(seen.len()),
+    );
+    for (found, of_rank) in seen {
         let has_prices = found.is_some();
         let checks = found.unwrap_or_default();
-        let status = if checks.iter().any(|check| check.holds == Some(false)) {
+        let status = if checks.iter().any(|check| !check.applies) {
+            Status::DoesNotApply
+        } else if checks.iter().any(|check| check.holds == Some(false)) {
             Status::Out
         } else if !has_prices || checks.iter().any(|check| check.holds.is_none()) {
             Status::NoAnswer
@@ -136,26 +168,40 @@ pub fn judge(
         judged.push(Judged {
             status,
             place: None,
-            rank: screen.rank(id),
+            rank: None,
             checks,
+            parts: Vec::new(),
         });
+        // A score compares the symbols that passed with each other. Any other value is that of the symbol alone.
+        parts.push(of_rank.filter(|_| score.is_empty() || status.passed()));
     }
-    let Some(top) = spec.top else {
+    for (one, rank) in judged.iter_mut().zip(ranks(score, &parts)) {
+        one.rank = rank;
+    }
+    if !score.is_empty() {
+        for (one, places) in judged.iter_mut().zip(places(&parts)) {
+            let names = score.iter().map(|(part, _)| part.clone());
+            one.parts = names.zip(places.into_iter().flatten()).collect();
+        }
+    }
+    let Some(top) = top else {
         for one in judged.iter_mut().filter(|j| j.status.passed()) {
             one.status = Status::Chosen;
         }
-        return Ok(judged);
+        return judged;
     };
-    let passed = shares.iter().zip(&judged);
+    let passed = ids
+        .iter()
+        .zip(&judged)
+        .filter(|(_, one)| one.status.passed());
     let mut ranked: Vec<(f64, &InstrumentId)> = passed
-        .filter(|(_, one)| one.status.passed())
-        .filter_map(|((id, _), one)| Some((one.rank?, *id)))
+        .filter_map(|(id, one)| Some((one.rank?, *id)))
         .collect();
     by_rank(&mut ranked);
-    let held: Vec<bool> = ranked.iter().map(|(_, id)| held.contains(id)).collect();
-    let chosen = chosen(&held, top, spec.keep);
+    let held: Vec<bool> = ranked.iter().map(|(_, id)| held.contains(*id)).collect();
+    let chosen = chosen(&held, top, keep);
     for (place, (_, id)) in ranked.iter().enumerate() {
-        let Some(at) = shares.iter().position(|(share, _)| share == id) else {
+        let Some(at) = ids.iter().position(|share| share == id) else {
             continue;
         };
         judged[at].place = Some(place + 1);
@@ -167,7 +213,7 @@ pub fn judge(
             };
         }
     }
-    Ok(judged)
+    judged
 }
 
 /// The average of price times volume of the last 20 `bars`. `None` when there are fewer or none was traded, and for

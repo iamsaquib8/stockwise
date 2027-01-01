@@ -1,0 +1,12 @@
+# Screen: the 10 US companies whose revenue grew most, when earnings grew too and the price is above its 200-day average.
+# Company figures come from the SEC and need sec_contact in your settings, see docs/backtesting.md.
+#   stockwise screen check examples/strategies/screen_growth.toml --file my-list.txt
+name = "screen_growth"
+kind = "rebalance"
+every = "month"
+top = 10
+keep = 20
+rank_by = "revenue_growth"
+hold_if = ["revenue_growth > 0.15", "earnings_growth > 0.15", "close > sma(200)"]
+# For companies of some size only, leave out the # below:
+# min_turnover = { USD = "5000000" }

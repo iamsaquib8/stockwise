@@ -25,7 +25,7 @@ use stockwise_venues::history::{
 use stockwise_venues::references::{Needed, name as ref_name, no_prices_text};
 use stockwise_venues::{Instead, MarketFeed, VenueError, route_venue, sources, venue_label};
 
-pub(super) const KIND: SegmentKind = SegmentKind::Bars1d;
+pub(in crate::cli) const KIND: SegmentKind = SegmentKind::Bars1d;
 /// When the newest price of a market is older than this many days, none of its shares has an answer.
 const OLDEST_DAYS: i64 = 5;
 /// How long after its close a session counts as finished. Free prices can be 15 minutes late, and a

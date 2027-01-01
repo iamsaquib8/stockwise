@@ -91,13 +91,30 @@ pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[Instrument
     // The loss limit is no part of what the strategy remembers.
     let spec = stockwise_engine::TomlStrategySpec {
         max_drawdown_pct: None,
+        // What is known of the companies changes each day, and what left the list is no setting.
+        figures: None,
+        leaving: Vec::new(),
         ..spec.clone()
     };
     let text = format!("{:?}", spec.with_symbols(&ids));
     // Version 0.9.0 wrote the settings without these. While a file does not use them it has to be the same text, or every
     // basket would start anew after an update and trade on a day that is none of its own.
     let unset = SINCE_0_9_0.iter().map(|name| format!(" {name}: None,"));
+    let unset = unset.chain([" leaving: [],".to_string()]);
     without(&text, &unset.collect::<Vec<_>>())
+}
+
+/// Under what a start keeps its state and finds that of the last one, and the text of the settings. `listed` are the symbols
+/// of the user. For every other basket they are part of both. The list of a screen can change while it goes on.
+pub(super) fn known_by(
+    spec: &stockwise_engine::TomlStrategySpec,
+    listed: &[InstrumentId],
+) -> (String, String) {
+    if spec.is_screen() {
+        (SCREEN.into(), label(spec, &[]))
+    } else {
+        (keys(listed), label(spec, listed))
+    }
 }
 
 /// `text`, a struct as `Debug` writes it, without those of its own fields that are written like one of `fields`. The same
@@ -128,8 +145,11 @@ fn without(text: &str, fields: &[String]) -> String {
     out
 }
 
+/// No key of other baskets reads so: those have the names of their shares.
+const SCREEN: &str = "a list that can change";
+
 /// Settings of a strategy file that came after version 0.9.0.
-const SINCE_0_9_0: &[&str] = &["keep", "min_turnover"];
+const SINCE_0_9_0: &[&str] = &["keep", "min_turnover", "figures", "score", "screen"];
 
 /// The date of a daily bar at its exchange. Sydney opens on the evening before in UTC.
 fn day_of(id: &InstrumentId, open_ns: i64) -> String {
@@ -285,7 +305,7 @@ fn passes(error: &VenueError) -> bool {
 pub(super) struct Once {
     days: Arc<Days>,
     saved: Saved,
-    /// The shares it trades, from [`keys`].
+    /// Under what its state is kept, from [`known_by`].
     shares: String,
     /// The settings of the strategy.
     label: String,
@@ -309,7 +329,7 @@ impl Once {
     pub(super) fn begin(
         days: &Arc<Days>,
         ids: &[InstrumentId],
-        (strategy, basket, label): (&str, bool, String),
+        (strategy, basket, (shares, label)): (&str, bool, (String, String)),
         account: &PaperBackplane,
         history: &[Bar],
         decided: &mut BTreeMap<InstrumentId, i64>,
@@ -320,7 +340,7 @@ impl Once {
             notes: Vec::new(),
             anew: None,
             saved: days.read()?,
-            shares: keys(ids),
+            shares,
             label,
             in_time: BTreeSet::new(),
         };
@@ -332,6 +352,7 @@ impl Once {
             return Ok(once);
         }
         once.leave_other_account(account)?;
+        once.take_in(ids, history);
         once.see_orders(ids, (strategy, basket), account, history)?;
         for id in ids {
             let mut opens = history.iter().filter(|b| b.instrument == *id);
@@ -354,6 +375,47 @@ impl Once {
             decided.insert(id.clone(), open_ns);
         }
         Ok(once)
+    }
+
+    /// The days that the basket of a screen decided on without a symbol, because it was not in the list yet or had no price.
+    /// They are over for it too, so that it is neither late nor decided on again.
+    fn take_in(&mut self, ids: &[InstrumentId], history: &[Bar]) {
+        let screen = |kept: &&Kept| kept.label == self.label && self.shares == SCREEN;
+        let Some(kept) = self.last_start().filter(screen) else {
+            return;
+        };
+        let decided = |id: &InstrumentId| {
+            let share = self.saved.shares.get(&key(id))?;
+            let day = local_date(id, share.decided_ns);
+            (kept.opens.contains_key(&key(id))).then(|| (day, share.clone()))
+        };
+        let Some((day, last)) = ids.iter().filter_map(decided).max_by_key(|(day, _)| *day) else {
+            return;
+        };
+        let mut over = Vec::new();
+        for id in ids {
+            let own = history.iter().filter(|bar| bar.instrument == *id);
+            let own = own.map(|bar| bar.open_ts_ns);
+            let newest = own.filter(|ns| local_date(id, *ns) <= day).max();
+            let known = self
+                .saved
+                .shares
+                .get(&key(id))
+                .map(|share| share.decided_ns);
+            if let Some(newest) = newest.filter(|ns| known.is_none_or(|known| known < *ns)) {
+                over.push((key(id), newest, known));
+            }
+        }
+        for (share, newest, known) in over {
+            let own = self.saved.shares.entry(share.clone()).or_default();
+            own.decided(newest, last.last_order.clone());
+            if let Some(kept) = self.saved.strategies.get_mut(&self.shares)
+                && let Some(open) = kept.opens.get_mut(&share)
+                && Some(*open) == known
+            {
+                *open = newest;
+            }
+        }
     }
 
     /// Forget what was decided when the paper account was removed to start again.
@@ -554,6 +616,7 @@ impl Runner<'_> {
         let mut notes = std::mem::take(&mut once.notes);
         let shares = &once.saved.shares;
         let mut anew = once.anew.take();
+        let mut added = Vec::new();
         if let Some(kept) = once.last_start() {
             // A split since then changes the prices the strategy knows.
             self.settings.loaded_ns = self.settings.loaded_ns.min(kept.loaded_ns);
@@ -567,6 +630,11 @@ impl Runner<'_> {
             } else {
                 if let Some(state) = &kept.state {
                     self.strategy.restore(state)?;
+                }
+                if self.settings.screen.is_some() {
+                    let new = self.tracks.iter().filter(|t| !t.reference);
+                    let new = new.filter(|t| !kept.opens.contains_key(&key(&t.id)));
+                    added.extend(new.map(|t| crate::cli::report::short(&t.id.to_string())));
                 }
                 for (id, instrument) in &kept.orders {
                     let Some(own) = waiting::strategy_order_id(id) else {
@@ -594,6 +662,29 @@ impl Runner<'_> {
                     }
                 }
             }
+        }
+        if anew.is_none()
+            && self.settings.screen.is_some()
+            && once.last_start().is_none()
+            && !once.saved.strategies.is_empty()
+        {
+            anew = Some("its settings changed");
+        }
+        if !added.is_empty() {
+            let more = match added.len() {
+                0..=5 => String::new(),
+                n => format!(" and {} more", n - 5),
+            };
+            let take = if added.len() == 1 {
+                "It takes"
+            } else {
+                "They take"
+            };
+            added.truncate(5);
+            notes.push(format!(
+                "new in the list: {}{more}. {take} part in the next choice",
+                added.join(", ")
+            ));
         }
         if let Some(why) = anew.filter(|_| self.settings.basket) {
             notes.push(format!(
@@ -856,6 +947,30 @@ impl Runner<'_> {
         kept.cloned().collect()
     }
 
+    /// The shares without a closing price that the basket of a screen can be decided without: those that it neither holds
+    /// nor has ordered.
+    fn skippable(&self, round: &Round) -> Result<Vec<InstrumentId>> {
+        if self.settings.screen.is_none() || round.missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ordered: BTreeSet<InstrumentId> = self
+            .broker
+            .paper
+            .open_orders()?
+            .into_iter()
+            .map(|order| order.instrument)
+            .collect();
+        let held = |id: &InstrumentId| {
+            let position = self.broker.paper.ledger().position(id);
+            position.is_some_and(|p| !p.net_qty().is_zero())
+        };
+        let free = round
+            .missing
+            .keys()
+            .filter(|id| !held(id) && !ordered.contains(*id));
+        Ok(free.cloned().collect())
+    }
+
     /// Show the bars to the strategy and place the orders of those in time, without the shares in `kept`.
     /// Returns the shares that could not be shown yet.
     fn trade(
@@ -867,7 +982,9 @@ impl Runner<'_> {
     ) -> Result<BTreeSet<InstrumentId>> {
         let unclear = |id: &InstrumentId| round.days.get(id) == Some(&Day::Unclear);
         // A basket weighs its shares against each other, so it needs all of them.
-        let held_up = !round.missing.is_empty() || round.days.keys().any(unclear);
+        let skipped = self.skippable(round)?;
+        let missing = round.missing.keys().any(|id| !skipped.contains(id));
+        let held_up = missing || round.days.keys().any(unclear);
         if self.settings.basket && (held_up || !kept.is_empty()) {
             return Ok(kept.clone());
         }
@@ -901,7 +1018,8 @@ impl Runner<'_> {
             }
         }
         // One of a basket that is over makes the day over for all.
-        if self.settings.basket && round.days.values().any(|day| *day == Day::Over) {
+        let over = |(id, day): (&InstrumentId, &Day)| *day == Day::Over && !skipped.contains(id);
+        if self.settings.basket && round.days.iter().any(over) {
             once.in_time.clear();
             let newest = opens.iter().filter_map(|(share, open)| {
                 let i = self.tracks.iter().position(|t| key(&t.id) == *share)?;
@@ -921,7 +1039,44 @@ impl Runner<'_> {
             .iter()
             .map(|(i, _, bars)| (*i, newest(bars)))
             .collect();
+        let of_days = |(i, _, bars): &Fetched| {
+            let bar = bars.as_ref().ok()?.last()?.clone();
+            (!self.tracks[*i].reference).then(|| (self.tracks[*i].id.clone(), bar))
+        };
+        let newest_bars: BTreeMap<InstrumentId, Bar> = fetched.iter().filter_map(of_days).collect();
+        if let Some(bar) = newest_bars.values().max_by_key(|bar| bar.open_ts_ns)
+            && self.settings.screen.is_some()
+        {
+            self.strategy.leave_out(&skipped, bar);
+        }
+        let in_time = self
+            .settings
+            .once
+            .as_ref()
+            .is_some_and(|once| !once.in_time.is_empty());
+        let orders_before: BTreeSet<String> = if self.settings.screen.is_some() {
+            let open = self.broker.paper.open_orders()?.into_iter();
+            open.map(|order| order.client_order_id).collect()
+        } else {
+            BTreeSet::new()
+        };
         self.on_bars(fetched);
+        // One of a day that is over was not traded, so it is no choice.
+        let choice = self.strategy.take_choice();
+        if let (Some(screen), true) = (&self.settings.screen, in_time) {
+            let lines = match choice {
+                Some(choice) => screen.tell(&choice, &newest_bars, self.clock.now_ns()),
+                None => {
+                    // The day still has to be noted, so a failure here only costs this line.
+                    let mut placed = self.broker.paper.open_orders().unwrap_or_default();
+                    placed.retain(|order| !orders_before.contains(&order.client_order_id));
+                    screen.sold(&placed)
+                }
+            };
+            for line in lines {
+                self.note(line);
+            }
+        }
         // Otherwise the strategy has not heard yet what became of its orders.
         if opens_of(&self.tracks) != before {
             late.retain(|(i, open_ns)| self.tracks[*i].last_open_ns >= *open_ns);
@@ -1101,10 +1256,23 @@ impl Runner<'_> {
         // The last look, for a pause that came while the orders were placed.
         self.broker.read_pause()?;
         self.report_executions();
-        if round.missing.is_empty() && held_back.is_empty() {
+        let skipped = if round.days.is_empty() {
+            Vec::new()
+        } else {
+            self.skippable(round)?
+        };
+        let mut lacking = round.missing.clone();
+        lacking.retain(|id, _| !skipped.contains(id));
+        if !skipped.is_empty() && lacking.is_empty() {
+            let names: Vec<String> = skipped.iter().map(ToString::to_string).collect();
+            self.note(format!(
+                "note: decided without {}: no closing price yet",
+                names.join(", ")
+            ));
+        }
+        if lacking.is_empty() && held_back.is_empty() {
             return Ok(());
         }
-        let mut lacking = round.missing.clone();
         if !held_back.is_empty() {
             lacking.extend(round.looked_at.clone());
         }

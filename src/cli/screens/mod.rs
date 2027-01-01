@@ -2,15 +2,18 @@
 //! symbols that were left out, so that there is a list of each day that nobody chose afterwards.
 
 mod list;
+pub(super) mod once;
 mod output;
+mod score;
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
+use crate::cli::figures::{Own, Sources};
 use crate::cli::history::{DAY_NS, now_ns};
 use crate::cli::report::short;
 use crate::cli::signals::prices::{Loaded, day_text, load};
 use crate::cli::symbol_file::{CHOSEN_ON, SymbolFile};
-use crate::cli::{OutputFormat, account, exchange_time, holdings, paper, symbols};
+use crate::cli::{OutputFormat, account, exchange_time, figures, holdings, paper, symbols};
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, NaiveDate};
 use clap::{ArgGroup, Args, Subcommand};
@@ -19,7 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use stockwise_bus::holidays::{ExtraDays, closed_holiday, exchange_date, is_trading_day};
+use stockwise_bus::holidays::{
+    ExtraDays, closed_holiday, exchange_date, is_trading_day, session_window_ns,
+};
 use stockwise_bus::hours::{close_final_ns, session_ns};
 use stockwise_engine::price_limit::LimitDay;
 use stockwise_engine::screen::{
@@ -27,11 +32,12 @@ use stockwise_engine::screen::{
 };
 use stockwise_engine::screen_log::SCREEN_FORMAT;
 use stockwise_engine::{
-    DEFAULT_ORDER_QTY, Judged, KeptAs, ListKind, SavedRow, SavedScreen, ScreenLog, Status,
-    TomlStrategySpec, judge, resolve_strategy_spec,
+    DEFAULT_ORDER_QTY, Judged, KeptAs, ListKind, SavedFigure, SavedPart, SavedRow, SavedScreen,
+    ScreenLog, Status, TomlStrategySpec, judge, resolve_strategy_spec,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, Qty, StartingCash};
-use stockwise_vault::Vault;
+use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::edgar::Edgar;
 use stockwise_venues::{KeylessRouter, MarketFeed, route_venue};
 
 /// Symbols load one after another, so a longer list would take hours the first time.
@@ -40,6 +46,7 @@ const MAX_SYMBOLS: usize = 500;
 const LOOK_BACK_DAYS: i64 = 30;
 /// The turnover needs so many bars, whatever the rule looks at.
 const LEAST_BARS: usize = 21;
+const KIND: SegmentKind = SegmentKind::Bars1d;
 /// The name under which holdings are shown.
 const HOLDINGS: &str = "your holdings";
 
@@ -62,6 +69,59 @@ pub enum ScreenCommand {
         #[arg(long)]
         strategy: Option<String>,
     },
+    /// Show whether symbols with a high rank did better than the rest of the same list, in the past and since your first
+    /// saved screen.
+    #[command(
+        after_help = "Example: stockwise screen score examples/strategies/screen_momentum.toml --file my-list.txt"
+    )]
+    Score(ScoreArgs),
+    /// Load company figures from a file of your own, for companies that the SEC does not have.
+    #[command(after_help = "Example: stockwise screen figures import my-figures.csv")]
+    Figures {
+        /// What to do with them.
+        #[command(subcommand)]
+        action: FiguresCommand,
+    },
+}
+
+/// What `screen score` is asked for.
+#[derive(Debug, Clone, Args)]
+#[command(group(ArgGroup::new("one_list").required(true).args(["symbols", "group", "file"])))]
+pub struct ScoreArgs {
+    /// A `.toml` file with `kind = "rebalance"` and `rank_by`.
+    strategy: String,
+    /// The symbols of the list, comma separated.
+    #[arg(long, value_delimiter = ',')]
+    symbols: Vec<String>,
+    /// The list is this group in `stockwise.toml`.
+    #[arg(long, value_name = "NAME")]
+    group: Option<String>,
+    /// The list is this text file.
+    #[arg(long, value_name = "LIST")]
+    file: Option<PathBuf>,
+    /// First day of the past to test (`YYYY-MM-DD`). Default: 5 years ago.
+    #[arg(long)]
+    from: Option<String>,
+}
+
+/// Company figures of the user.
+#[derive(Debug, Clone, Subcommand)]
+pub enum FiguresCommand {
+    /// Load a CSV file with a column `symbol` and columns such as `roe` and `revenue_growth`.
+    ///
+    /// A column `published` has the day on which the figures came out. Without it they count from tomorrow on, and a
+    /// backtest of earlier days does not know them. You have to be allowed to use the file.
+    #[command(after_help = "Example: stockwise screen figures import my-figures.csv")]
+    Import {
+        /// The CSV or .xlsx file.
+        file: PathBuf,
+        /// Forget everything that was loaded before.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Show what you loaded.
+    #[command(after_help = "Example: stockwise screen figures list")]
+    List,
 }
 
 /// What `screen check` is asked for.
@@ -141,6 +201,14 @@ pub(super) async fn execute(
                 .map(|name| Ok::<_, anyhow::Error>(rule(name)?.signal_settings().1));
             list::emit(&saved()?, &ids, hash.transpose()?.as_deref(), format)
         }
+        ScreenCommand::Score(args) => score::run(cfg, args, format).await,
+        ScreenCommand::Figures { action } => match action {
+            FiguresCommand::Import { file, replace } => {
+                let today = chrono::Local::now().date_naive();
+                figures::import(file, *replace, today, format)
+            }
+            FiguresCommand::List => figures::list(format),
+        },
     }
 }
 
@@ -167,7 +235,7 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
         may_write(out)?;
     }
     let typed = symbols::settle(&args.symbols, symbols::chooser(format)).await?;
-    let lists = lists(cfg, args, &typed)?;
+    let lists = lists(cfg, (&args.file, &args.group, args.holdings), &typed)?;
     let mut spec = rule(&args.strategy)?;
     check(&spec, &lists)?;
     if args.holdings {
@@ -176,11 +244,18 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     if args.out.is_some() {
         one_table(tables(&lists))?;
     }
+    let ids = lists.iter().flat_map(|list| &list.ids);
+    let own = figures::Own::needed_by([&spec])?;
+    figures::check(&spec, ids, cfg.sec_contact.as_deref(), &own)?;
     let vault = Vault::open(&paper::vault_dir())?;
     let feed = KeylessRouter::new()?;
     let log = (!args.holdings).then(log_path);
+    let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
     let about = About {
         holidays: &cfg.holidays,
+        edgar: edgar.as_ref(),
+        own: &own,
+        cache: figures::cache(),
         amount: args.amount,
         cash: &cfg.starting_cash,
         log: log.as_deref(),
@@ -195,7 +270,8 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
         write_list(out, &screens)?;
     }
     let rows = screens.iter().flat_map(|one| &one.screen.rows);
-    if rows.clone().all(|row| row.status == Status::NoAnswer) {
+    let silent = [Status::NoAnswer, Status::DoesNotApply];
+    if rows.clone().all(|row| silent.contains(&row.status)) {
         bail!("no symbol has an answer");
     }
     Ok(())
@@ -226,14 +302,18 @@ fn for_holdings(spec: &mut TomlStrategySpec) {
     let has_conditions =
         spec.hold_if.as_ref().is_some_and(|h| !h.is_empty()) || spec.min_turnover.is_some();
     if has_conditions {
-        (spec.top, spec.keep, spec.rank_by) = (None, None, None);
+        (spec.top, spec.keep, spec.rank_by, spec.score) = (None, None, None, None);
     }
 }
 
 /// The lists that were asked for, each with its name.
-fn lists(cfg: &WorkspaceConfig, args: &CheckArgs, typed: &[String]) -> Result<Vec<List>> {
+fn lists(
+    cfg: &WorkspaceConfig,
+    (files, groups, with_holdings): (&[PathBuf], &[String], bool),
+    typed: &[String],
+) -> Result<Vec<List>> {
     let mut lists = Vec::new();
-    for path in &args.file {
+    for path in files {
         let file = SymbolFile::read(path)?;
         lists.push(List {
             name: file.name().to_string(),
@@ -242,7 +322,7 @@ fn lists(cfg: &WorkspaceConfig, args: &CheckArgs, typed: &[String]) -> Result<Ve
             file: Some(file),
         });
     }
-    for name in &args.group {
+    for name in groups {
         lists.push(List {
             name: name.clone(),
             kind: Some(ListKind::Group),
@@ -261,7 +341,7 @@ fn lists(cfg: &WorkspaceConfig, args: &CheckArgs, typed: &[String]) -> Result<Ve
             file: None,
         });
     }
-    if args.holdings {
+    if with_holdings {
         let held = holdings::imported_so_far(cfg)?.cfg;
         let held = crate::cli::portfolio::declared_positions(&held).into_iter();
         let held = held
@@ -345,8 +425,11 @@ fn day_without_price(
     /// Free prices can be so late. A day that has just ended is not asked for.
     const SETTLED_NS: i64 = 30 * 60 * 1_000_000_000;
     let is_over = |day: NaiveDate| {
-        let session = session_ns(id, i64::from(day.to_epoch_days()))?;
-        Some(close_final_ns(id, session.start, session.end) + SETTLED_NS <= now_ns)
+        let special = session_window_ns(id, day, holidays);
+        let session = special.or_else(|| session_ns(id, i64::from(day.to_epoch_days())))?;
+        // In India the official close takes as long by itself.
+        let last = close_final_ns(id, session.start, session.end).max(session.end + SETTLED_NS);
+        Some(last <= now_ns)
     };
     let today = exchange_date(id, now_ns);
     let days = today.iter_days().rev().take(14);
@@ -367,12 +450,29 @@ fn day_without_price(
 struct About<'a> {
     /// Holidays that the user added.
     holidays: &'a ExtraDays,
+    edgar: Option<&'a Edgar>,
+    /// Company figures of the user.
+    own: &'a Own,
+    /// Where the SEC's answers are kept.
+    cache: Option<PathBuf>,
     amount: Option<Decimal>,
     cash: &'a StartingCash,
     /// The file of screens, which also knows what was chosen before. `None` for holdings.
     log: Option<&'a Path>,
     /// Whether to save it there. Otherwise the file is only read, and not created.
     save: bool,
+}
+
+impl<'a> About<'a> {
+    fn sources(&self, feed: &'a dyn MarketFeed, now_ns: i64) -> Sources<'a> {
+        Sources {
+            feed,
+            edgar: self.edgar,
+            own: self.own,
+            cache: self.cache.clone(),
+            now_ns,
+        }
+    }
 }
 
 /// Load the prices, choose from each list in each currency, and save the result. Also returns what the user has to
@@ -463,6 +563,10 @@ async fn screen(
             perhaps.join(", ")
         ));
     }
+    let loaded = shares.iter().filter_map(|(_, share)| share.as_ref().ok());
+    let loaded = loaded.map(|share| (&share.id, &share.bars[..], vault));
+    let sources = about.sources(feed, began_ns);
+    let (spec, _) = figures::load(spec, KIND, loaded, &sources).await?;
     if !early.is_empty() {
         warnings.push(format!(
             "the last close of {}, which the rules look at, is not official yet",
@@ -512,6 +616,11 @@ async fn screen(
                 // It would take the place of the real screen of that day, because the first one stays.
                 Some(_) if about.save && one.rows.iter().all(|row| row.close.is_none()) => {
                     Err("there are no prices")
+                }
+                Some(_)
+                    if about.save && one.rows.iter().all(|row| row.status == Status::NoAnswer) =>
+                {
+                    Err("no symbol has an answer")
                 }
                 Some(log) if about.save => log.add(&one).map_err(|e| {
                     warnings.push(format!("this screen was not saved: {e}"));
@@ -654,6 +763,8 @@ fn fill(
             days_to_sell: usual_turnover(bars).and_then(|usual| days_to_sell(amount, usual)),
             source: route_venue(id).into(),
             change: None,
+            figures: sourced(spec, name, bars),
+            parts: saved_parts(one),
         });
     }
     let order = |row: &SavedRow| (row.place.is_none(), row.place, row.status);
@@ -662,6 +773,32 @@ fn fill(
         screen.compare(before);
     }
     Ok(())
+}
+
+/// The company figures that the rule looks at, with their sources.
+fn sourced(spec: &TomlStrategySpec, name: &InstrumentId, bars: &[Bar]) -> Vec<SavedFigure> {
+    let (Some(known), Some(bar), Ok(names)) = (&spec.figures, bars.last(), spec.figure_names())
+    else {
+        return Vec::new();
+    };
+    let one = |figure: &str| {
+        let (value, origin) = known.sourced(name, figure, bar)?;
+        Some(SavedFigure {
+            name: figure.into(),
+            value,
+            origin: origin.clone(),
+        })
+    };
+    names.into_iter().filter_map(one).collect()
+}
+
+/// The places of `one` in the parts of its score.
+fn saved_parts(one: &Judged) -> Vec<SavedPart> {
+    let part = |(name, place): &(String, f64)| SavedPart {
+        name: name.clone(),
+        place: *place,
+    };
+    one.parts.iter().map(part).collect()
 }
 
 fn kind(id: &InstrumentId) -> &'static str {
@@ -690,18 +827,19 @@ fn number(value: f64) -> String {
 }
 
 /// Why `one` has its status, in words.
-fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
+fn reason(spec: &TomlStrategySpec, one: &Judged, id: &InstrumentId) -> String {
     let conditions = one
         .checks
         .iter()
-        .filter(|check| check.text != "rank_by")
+        .filter(|check| !["rank_by", "score"].contains(&check.text.as_str()))
         .count();
     let passed = match conditions {
         0 => "has a place".to_string(),
         1 => "passed the condition".into(),
+        2 => "passed both conditions".into(),
         n => format!("passed all {n} conditions"),
     };
-    let mut text = match one.status {
+    match one.status {
         Status::Chosen => passed,
         Status::Stays => {
             let keep = spec.keep.unwrap_or_default();
@@ -722,6 +860,13 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
             });
             failed.collect::<Vec<_>>().join("; ")
         }
+        Status::DoesNotApply => {
+            let what: Vec<String> = one
+                .against()
+                .map(|check| format!("`{}`", check.text))
+                .collect();
+            format!("does not apply to it: {}", what.join(", "))
+        }
         Status::NoAnswer | Status::NotKnown => {
             let mut missing = Vec::new();
             for check in one.against() {
@@ -736,9 +881,29 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
             }
             missing.sort();
             missing.dedup();
-            format!("too few prices for {}", missing.join(", "))
+            let text = format!("not known: {}", missing.join(", "));
+            let known = spec.figures.as_ref();
+            match known.and_then(|figures| figures.unknown(id)) {
+                Some(why) => format!("{text} ({why})"),
+                None => text,
+            }
         }
-    };
+    }
+}
+
+/// [`reason`], and what else there is to know of the last day.
+fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
+    let mut text = reason(spec, one, &share.id);
+    let filed = sourced(spec, &share.id, &share.bars)
+        .into_iter()
+        .map(|one| one.origin);
+    if let Some(newest) = filed.max_by_key(|origin| origin.published) {
+        text.push_str(&format!(
+            "; figures: {} of {}",
+            newest.source,
+            day_text(newest.published)
+        ));
+    }
     let side = match locked(&share.bars) {
         LimitDay::Up => Some(("upper", "buy")),
         LimitDay::Down => Some(("lower", "sell")),

@@ -5,6 +5,7 @@
 
 use crate::error::EngineError;
 use crate::reason::Reasons;
+use crate::rebalance::BasketChoice;
 use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
 use crate::sim::OpenOrder;
 use crate::strategy::{HeldOff, MissedRebalance, Strategy, StrategyContext};
@@ -230,6 +231,14 @@ impl Strategy for LossLimited {
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
         self.inner.on_execution(env, ctx);
+    }
+
+    fn take_choice(&mut self) -> Option<BasketChoice> {
+        self.inner.take_choice()
+    }
+
+    fn leave_out(&mut self, symbols: &[InstrumentId], newest: &Bar) {
+        self.inner.leave_out(symbols, newest);
     }
 
     fn on_reference(&mut self, bar: &Bar) {

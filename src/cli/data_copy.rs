@@ -303,6 +303,9 @@ impl Draft {
             let files = self.files(folder, Path::new("holdings"), "json")?;
             self.add("holdings", files);
         }
+        let own = places.signals.with_file_name("figures.json");
+        let own = self.file(&own, Path::new("figures.json"))?;
+        self.add("company_figures", usize::from(own));
         let log = TestLog::beside(&places.account);
         let log = self.file(log.path(), Path::new("tested.jsonl"))?;
         self.add("tested", usize::from(log));
@@ -487,6 +490,7 @@ fn human(report: &Report) -> String {
             "paper_account" => ("paper account", ""),
             "saved_signals" => ("saved signals", ""),
             "saved_screens" => ("saved screens", ""),
+            "company_figures" => ("company figures from your own files", ""),
             "alert_notes" => ("alerts that were told", ""),
             "holdings" => ("imported holdings and trades", "files"),
             "tested" => ("list of your backtests", ""),

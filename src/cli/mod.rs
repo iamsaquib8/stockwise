@@ -13,6 +13,7 @@ mod data_copy;
 pub mod deprecated;
 pub mod error;
 mod exchange_time;
+mod figures;
 mod folder;
 pub mod history;
 mod holdings;
@@ -1333,6 +1334,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     cli.config.as_deref(),
                     strategy,
                     &list,
+                    file.as_ref().map(SymbolFile::name),
                     size.as_deref(),
                     resolution,
                     run::Wait::of(*once, *wait),

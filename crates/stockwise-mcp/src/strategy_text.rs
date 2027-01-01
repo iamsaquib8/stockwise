@@ -147,7 +147,11 @@ fn read(text: &str, size: Option<&str>) -> Result<Source, ToolError> {
 
 /// All that is known of a strategy without symbols and prices, with the `size` of a test in place of its own.
 pub(crate) fn check(spec: &TomlStrategySpec, size: Option<&str>) -> Result<(), EngineError> {
-    let mut spec = spec.clone().with_references(Vec::new()).for_backtest();
+    // A rule on dividends is valid too, although the tools here cannot test it.
+    let mut spec = (spec.clone())
+        .with_references(Vec::new())
+        .with_figures(stockwise_engine::Figures::default())
+        .for_backtest();
     // The size of the bars comes with the test. On the smallest ones a rule can look at all others.
     spec.bars = BarSize::parse("1m");
     // A size that does not fit is refused with the test, as for a file.
@@ -235,6 +239,13 @@ pub(crate) fn check_strategy(args: &Map<String, Value>) -> Result<Value, ToolErr
     } else {
         ""
     };
+    // No tool of this server loads dividends or company figures.
+    let next = if !spec.figure_names().map_err(failed)?.is_empty() {
+        "tell the user to test it with `stockwise backtest` in a terminal: it looks at dividends or company figures, which \
+         run_backtest does not know."
+    } else {
+        "give the same text to run_backtest."
+    };
     // A rule for smaller bars than days needs a number that depends on them.
     let daily = spec.check_symbols().is_ok();
     Ok(json!({
@@ -247,7 +258,7 @@ pub(crate) fn check_strategy(args: &Map<String, Value>) -> Result<Value, ToolErr
         "note": format!(
             "Only the text was checked. Nothing was downloaded, tested or saved. Every decision is made \
              when a bar has finished, and the order fills at the next bar's open.{short} Ask the user whether \
-             `understood` is what they meant, then give the same text to run_backtest."
+             `understood` is what they meant, then {next}"
         ),
         "disclaimer": DISCLAIMER,
     }))

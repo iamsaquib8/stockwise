@@ -80,6 +80,9 @@ const EXCLUDED_COMMANDS: &[&str] = &[
     "holdings rebalance",
     "screen check",
     "screen list",
+    "screen score",
+    "screen figures import",
+    "screen figures list",
 ];
 
 /// Options on stable commands that are intentionally excluded (experimental, deprecated, or hidden).

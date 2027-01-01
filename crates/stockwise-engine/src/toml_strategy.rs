@@ -7,6 +7,7 @@ pub use explain::Explained;
 use crate::calendar::BarSize;
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
+use crate::figures::Figures;
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
 use crate::loss_limit::{LossLimit, LossLimited, parse_max_drawdown};
 use crate::periods::has_coins_and_shares;
@@ -135,14 +136,26 @@ pub struct TomlStrategySpec {
     pub min_turnover: Option<BTreeMap<String, String>>,
     /// Value to rank symbols by, such as `"return(126)"` (for `rebalance` and `max_positions`).
     pub rank_by: Option<String>,
+    /// What `rank_by = "score"` is made of (for `rebalance`): values such as `"return(126)"`, each with how much it
+    /// counts, such as `"60%"`. Together they are 100%.
+    pub score: Option<BTreeMap<String, String>>,
+    /// Treat the basket as a screen in `run --once` (for `rebalance`): decide without a symbol that has no price yet and
+    /// is not held, sell what left the list, and save each choice with its reasons. It changes no backtest.
+    pub screen: Option<bool>,
     /// Leave out orders below this share of the account (for `rebalance`, default `"0.5%"`).
     pub min_trade: Option<String>,
     /// The symbols of the run, set by [`Self::with_symbols`].
     #[serde(skip)]
     pub symbols: Vec<InstrumentId>,
+    /// Those of `symbols` that are no longer in the user's list and are still held, set by [`Self::with_leaving`].
+    #[serde(skip)]
+    pub leaving: Vec<InstrumentId>,
     /// Bars of the other symbols that the rules look at, set by [`Self::with_references`].
     #[serde(skip)]
     pub references: Option<Arc<[Bar]>>,
+    /// What is known of the companies, set by [`Self::with_figures`].
+    #[serde(skip)]
+    pub figures: Option<Arc<Figures>>,
     /// The size of the bars it is run on, set by [`Self::on_bars`]. A day until then.
     #[serde(skip)]
     pub bars: Option<BarSize>,
@@ -234,9 +247,13 @@ impl TomlStrategySpec {
             keep: None,
             min_turnover: None,
             rank_by: None,
+            score: None,
+            screen: None,
             min_trade: None,
             symbols: Vec::new(),
+            leaving: Vec::new(),
             references: None,
+            figures: None,
             bars: None,
             may_sell_short: false,
         }
@@ -278,6 +295,19 @@ impl TomlStrategySpec {
         self
     }
 
+    /// Name those of the symbols that the basket has to sell, because they are no longer in the list.
+    #[must_use]
+    pub fn with_leaving(mut self, leaving: &[InstrumentId]) -> Self {
+        self.leaving = leaving.to_vec();
+        self
+    }
+
+    /// Whether `run --once` treats the basket as a screen.
+    #[must_use]
+    pub fn is_screen(&self) -> bool {
+        self.screen == Some(true)
+    }
+
     /// The strategy with the symbol `new` wherever it names `old`: in its weights and in its rules.
     #[must_use]
     pub fn renamed(mut self, old: &InstrumentId, new: &InstrumentId) -> Self {
@@ -300,6 +330,12 @@ impl TomlStrategySpec {
         }
         if let Some(text) = &mut self.rank_by {
             *text = rules::renamed(text, old, new);
+        }
+        if let Some(parts) = &mut self.score {
+            let renamed = std::mem::take(parts).into_iter();
+            *parts = renamed
+                .map(|(part, weight)| (rules::renamed(&part, old, new), weight))
+                .collect();
         }
         for symbol in self.symbols.iter_mut().filter(|s| *s == old) {
             *symbol = new.clone();
@@ -414,6 +450,38 @@ impl TomlStrategySpec {
         bars.sort_by_key(|bar| bar.close_ts_ns);
         self.references = Some(bars.into());
         self
+    }
+
+    /// What the rules look at that is known of a company, such as `dividend_yield`. Give it to them with
+    /// [`Self::with_figures`].
+    pub fn figure_names(&self) -> Result<Vec<&'static str>, EngineError> {
+        let mut names = rules::figure_names(&self.rule_text())?;
+        names.extend(rules::figure_names(&self.rank_text())?);
+        names.sort_unstable();
+        names.dedup();
+        Ok(names)
+    }
+
+    /// Give the rules what is known of the companies.
+    #[must_use]
+    pub fn with_figures(mut self, figures: Figures) -> Self {
+        self.figures = Some(figures.into());
+        self
+    }
+
+    /// Fail when the rules need figures and got none.
+    pub(crate) fn check_figures(&self) -> Result<(), EngineError> {
+        match self
+            .figure_names()?
+            .first()
+            .filter(|_| self.figures.is_none())
+        {
+            Some(name) => Err(EngineError::InvalidStrategySpec(format!(
+                "the rules look at {name}, which this command does not know; `stockwise screen`, \
+                 `stockwise backtest` and `stockwise run --once` do"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// The bars for the rules. Fails when they need some and got none.
@@ -612,11 +680,14 @@ impl TomlStrategySpec {
             rank_by: self
                 .rank_by
                 .clone()
-                .filter(|_| self.max_positions.is_none()),
+                .filter(|rank| self.max_positions.is_none() && !is_score(rank)),
+            // Wrong weights are an error of `rebalance_plan`.
+            score: self.score_parts().unwrap_or_default(),
             // A wrong one is an error of `rebalance_plan`.
             min_turnover: self.turnover_limits().unwrap_or_default(),
             base: self.bars,
             symbols: self.symbols.clone(),
+            figures: self.figures.clone(),
         }
     }
 
@@ -638,6 +709,7 @@ impl TomlStrategySpec {
                 .filter(|_| self.max_positions.is_some()),
             base: self.bars,
             symbols: self.symbols.clone(),
+            figures: self.figures.clone(),
             ..RuleText::default()
         }
     }
@@ -1006,6 +1078,7 @@ impl TomlStrategySpec {
             ));
         }
         self.check_fields()?;
+        self.check_figures()?;
         if self.kind == StrategyKind::Rebalance {
             let plan = self.rebalance_plan()?;
             let text = self.rule_text();
@@ -1136,6 +1209,11 @@ impl TomlStrategySpec {
     }
 }
 
+/// Whether `rank_by` asks for the parts of `[score]`.
+pub(crate) fn is_score(rank_by: &str) -> bool {
+    rank_by.trim() == "score"
+}
+
 /// Parse an inline TOML strategy definition into a boxed [`Strategy`].
 pub fn parse_toml_strategy(toml_str: &str) -> Result<Box<dyn Strategy>, EngineError> {
     TomlStrategySpec::from_toml(toml_str)?.build()
@@ -1235,6 +1313,7 @@ mod tests {
             // Not in a file: which shares are tested, and their bars.
             symbols: _,
             references: _,
+            figures: _,
             // Not in a file: a backtest sets it.
             may_sell_short: _,
             // Each of these has a pair below.
@@ -1267,6 +1346,10 @@ mod tests {
             keep: _,
             min_turnover: _,
             rank_by: _,
+            score: _,
+            // It changes what `run --once` does and not what the rule chooses.
+            screen: _,
+            leaving: _,
             min_trade: _,
             // The size of the bars, which each test in the list has beside its settings.
             bars: _,
@@ -1390,6 +1473,11 @@ mod tests {
                 "keep",
                 &format!("{basket}\ntop=2\nrank_by='return(126)'"),
                 &format!("{basket}\ntop=2\nrank_by='return(126)'\nkeep=4"),
+            ),
+            (
+                "score",
+                &format!("{basket}\ntop=2\nrank_by='score'\n[score]\nclose='50%'\nvolume='50%'"),
+                &format!("{basket}\ntop=2\nrank_by='score'\n[score]\nclose='40%'\nvolume='60%'"),
             ),
             (
                 "min_turnover",

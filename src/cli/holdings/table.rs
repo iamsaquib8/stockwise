@@ -18,7 +18,7 @@ const MAX_COLUMNS: usize = 256;
 
 /// One line of a table with its number in the file, counted from 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Row {
+pub(in crate::cli) struct Row {
     pub number: usize,
     pub cells: Vec<String>,
 }

@@ -239,6 +239,15 @@ async fn a_text_that_sells_short_is_refused_where_a_file_is() {
     let said = call(&server, "check_strategy", json!({ "strategy": short })).await;
     let said = said.unwrap()["note"].to_string();
     assert!(said.contains("backtests only") && said.contains("Indian"));
+    let paying = DIP.replace("close > sma(20)", "dividend_yield > 0.02");
+    assert_ne!(paying, DIP);
+    let said = call(&server, "check_strategy", json!({ "strategy": paying }));
+    let said = said.await.unwrap();
+    let note = said["note"].as_str().unwrap();
+    assert!(
+        note.contains("`stockwise backtest` in a terminal") && !note.contains("give the same text"),
+        "{note}"
+    );
     let said = call(&server, "check_strategy", json!({ "strategy": DIP })).await;
     assert!(!said.unwrap()["note"].to_string().contains("short"));
 }

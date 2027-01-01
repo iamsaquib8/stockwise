@@ -407,6 +407,7 @@ mod unix {
             ("saved_prices", "vault"),
             ("signal_log", "signals.db"),
             ("screens", "screens.db"),
+            ("company_figures", "figures.json"),
             ("alert_notes", "alerts.db"),
             ("holdings", "holdings"),
             ("cache", "cache"),
