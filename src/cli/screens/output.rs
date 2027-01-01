@@ -271,6 +271,7 @@ pub(super) fn csv<'a>(
         "why",
         "source",
         "price_day",
+        "official_close",
     ];
     let mut out = format!("{}\n", head.map(csv_escape).join(","));
     for screen in screens {
@@ -291,6 +292,7 @@ pub(super) fn csv<'a>(
                 json!(row.why),
                 json!(row.source),
                 json!(row.day),
+                json!(row.official_close),
             ]));
         }
     }

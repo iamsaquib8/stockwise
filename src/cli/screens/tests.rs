@@ -22,6 +22,9 @@ use stockwise_venues::{History, MarketFeed, VenueError};
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const FIRST: &str = "2025-06-02";
 
+/// Symbols whose last close is not official yet.
+const EARLY: [&str; 2] = ["SOON", "^IXIC"];
+
 /// A price source in memory.
 struct Feed(Vec<Bar>);
 
@@ -55,9 +58,14 @@ impl MarketFeed for Feed {
             return Err(VenueError::NotFound("test".into()));
         }
         let asked = |b: &&Bar| b.instrument == *id && (from_ns..=to_ns).contains(&b.open_ts_ns);
+        let mut bars: Vec<Bar> = self.0.iter().filter(asked).cloned().collect();
+        // The close of the last day of these two is not out yet.
+        let newest = self.0.iter().rfind(|bar| bar.instrument == *id);
+        let late = EARLY.contains(&id.symbol()) && bars.last() == newest;
+        let unofficial = late.then(|| bars.pop()).flatten();
         Ok(History {
-            bars: self.0.iter().filter(asked).cloned().collect(),
-            unofficial: None,
+            bars,
+            unofficial,
             dividends: Vec::new(),
             splits: Vec::new(),
             odd: Vec::new(),
@@ -417,6 +425,58 @@ async fn a_symbol_that_the_rule_only_looks_at_has_to_be_as_new_as_the_list() {
 }
 
 #[tokio::test]
+async fn a_close_that_is_not_official_is_saved_as_that() {
+    let folder = Folder::new("unofficial");
+    let (now, last) = ("2026-03-06T22:00:00Z", "2026-03-06");
+    let bars = [
+        us(last),
+        series("SOON", last, dec!(1), 1000),
+        series("^IXIC", last, dec!(0.3), 1000),
+    ]
+    .concat();
+    let lists = [list(&["FAST", "SOON"])];
+    let official = |found: &[Screened]| -> Vec<(String, Option<bool>, bool)> {
+        let rows = found[0].screen.rows.iter();
+        let said = "is not official yet";
+        rows.map(|r| {
+            (
+                r.symbol.symbol().to_string(),
+                r.official_close,
+                r.why.contains(said),
+            )
+        })
+        .collect()
+    };
+    let own = spec("hold_if = ['close > 1']");
+    let found = screened(&folder, bars.clone(), now, &own, &lists, None)
+        .await
+        .unwrap();
+    assert_eq!(found[0].screen.day.to_string(), last);
+    let row = |symbol: &str, official, said| (symbol.to_string(), Some(official), said);
+    assert_eq!(
+        official(&found),
+        [row("FAST", true, false), row("SOON", false, true)]
+    );
+
+    // One that the rule only looks at decides about every symbol.
+    // These days are long ago, so a second look at the same prices would ask for nothing.
+    let fresh = Folder::new("unofficial-other");
+    let other = spec("hold_if = ['return(20) > return(20) of ^IXIC']");
+    let found = screened(&fresh, bars, now, &other, &lists, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        official(&found),
+        [row("FAST", false, true), row("SOON", false, true)]
+    );
+    assert!(
+        found[0].screen.rows[0]
+            .why
+            .ends_with("the last close of ^IXIC is not official yet")
+    );
+}
+
+#[tokio::test]
 async fn holdings_are_shown_and_never_saved() {
     let folder = Folder::new("holdings");
     let lists = [List {
@@ -545,6 +605,7 @@ async fn the_table_says_what_is_not_shown_and_the_json_has_all() {
             "day",
             "days_to_sell",
             "kind",
+            "official_close",
             "place",
             "rank",
             "source",

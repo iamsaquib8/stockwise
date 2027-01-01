@@ -328,10 +328,15 @@ async fn screen(
     let mut shares = load(feed, vault, &all, bars, from_ns, began_ns)
         .await
         .shares;
-    let mut references = Vec::new();
+    let (mut references, mut early) = (Vec::new(), Vec::new());
     for id in &looked_at {
         match shares.iter().find(|(share, _)| share == id) {
-            Some((_, Ok(share))) => references.extend(share.bars.iter().cloned()),
+            Some((_, Ok(share))) => {
+                if share.unofficial.is_some() {
+                    early.push(short(&id.to_string()));
+                }
+                references.extend(share.bars.iter().cloned());
+            }
             Some((_, Err(why))) => {
                 bail!(
                     "the rules look at {}, and it has no current price: {why}",
@@ -347,6 +352,12 @@ async fn screen(
     shares.retain(|(id, _)| ids.contains(id));
     let spec = spec.clone().with_references(references);
     let mut warnings = Vec::new();
+    if !early.is_empty() {
+        warnings.push(format!(
+            "the last close of {}, which the rules look at, is not official yet",
+            early.join(", ")
+        ));
+    }
     let shares: BTreeMap<InstrumentId, Result<Loaded, String>> = shares.into_iter().collect();
     let made_at_ns = clock();
     let log = about.log.map(ScreenLog::open).transpose();
@@ -365,6 +376,15 @@ async fn screen(
                 None => None,
             };
             fill(&mut one, &spec, list, &ids, &shares, before.as_ref(), about)?;
+            if !early.is_empty() {
+                // A saved screen never changes, so it has to say by itself that this close can.
+                let early = early.join(", ");
+                for row in one.rows.iter_mut().filter(|row| row.close.is_some()) {
+                    row.official_close = Some(false);
+                    row.why
+                        .push_str(&format!("; the last close of {early} is not official yet"));
+                }
+            }
             let saved = match &log {
                 Some(log) => log.add(&one).map_err(|e| {
                     warnings.push(format!("this screen was not saved: {e}"));
@@ -501,6 +521,9 @@ fn fill(
             why,
             day: last_day(id, bars),
             close: bars.last().map(|bar| bar.close.as_decimal()),
+            official_close: loaded
+                .and_then(|share| share.as_ref().ok())
+                .map(|share| share.unofficial.is_none()),
             days_to_sell: usual_turnover(bars).and_then(|usual| days_to_sell(amount, usual)),
             source: route_venue(id).into(),
             change: None,

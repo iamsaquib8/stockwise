@@ -49,6 +49,10 @@ pub enum StrategyKind {
 }
 
 /// Strictly validated TOML declarative strategy specification (`deny_unknown_fields`).
+///
+/// **Adding a field?** `run --once` knows a basket again by the `Debug` text of this struct. A new field changes that
+/// text, and then every basket that runs already starts anew after an update and trades at once. So also add the name to
+/// `SINCE_0_9_0` in `src/cli/run_once.rs`, which leaves it out while it is `None`. Do not rename, remove or move a field.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TomlStrategySpec {
