@@ -4,7 +4,6 @@
 mod for_ai;
 mod list;
 mod log;
-mod looked_at;
 mod output;
 mod past;
 mod prices;
@@ -26,7 +25,7 @@ use list::Wanted;
 pub(super) use log::log_path;
 use log::{IS_OTHER_PERIOD, NOT_ASKED, keep, leave_out};
 pub(super) use output::{csv_line, wrapped};
-use prices::{Prices, load};
+use prices::{Prices, load_references, load_with_days};
 use std::path::PathBuf;
 use std::slice::from_ref;
 use stockwise_bus::holidays::{
@@ -123,8 +122,8 @@ pub(super) struct Row {
     pub unofficial: bool,
     /// Set when the prices are from another source than usual.
     pub instead: Option<Instead>,
-    /// Whether those of a symbol that the rule looks at are.
-    pub looked_at_instead: bool,
+    /// Set when the prices of a symbol the rules look at are from another source than usual.
+    pub ref_instead: Vec<Instead>,
     /// Whether the market has opened since the last finished day. `None` when its hours are not known.
     pub opened_since: Option<bool>,
     /// Today's known exchange holiday name, if closed and no regular price exists for today.
@@ -405,9 +404,10 @@ fn rule(strategy: &str) -> Result<TomlStrategySpec> {
         );
     }
     let spec = spec.with_size("100%").with_context(failed)?;
-    // The bars of other symbols follow with those of the shares.
-    let built = spec.clone().with_references(Vec::new()).build();
-    built.with_context(failed)?;
+    spec.check_symbols()
+        .and_then(|()| spec.reference_symbols())
+        .and_then(|_| spec.clone().with_references(Vec::new()).build())
+        .with_context(failed)?;
     Ok(spec)
 }
 
@@ -426,20 +426,43 @@ pub(super) async fn check_with_holidays(
     clock: &(dyn Fn() -> i64 + Sync),
 ) -> Vec<Row> {
     let warmup = spec.warmup_bars();
-    let Prices { shares, indices } = load(feed, vault, ids, warmup, from_ns, now_ns).await;
-    // `max_positions` is not counted, and neither is what ranks the shares for it.
-    let mut alone = spec.clone();
-    alone.leave_out_max_positions();
-    let looked_at = looked_at::load(feed, vault, &alone, &shares, from_ns, now_ns).await;
+    let (Prices { shares, indices }, mut last_days) =
+        load_with_days(feed, vault, ids, warmup, from_ns, now_ns).await;
+    // `test_share` drops `max_positions` and its `rank_by`, so symbols used only there are not loaded.
+    let mut ref_spec = spec.clone();
+    if ref_spec.max_positions.take().is_some() {
+        ref_spec.rank_by = None;
+    }
+    let references = load_references(
+        feed,
+        vault,
+        &ref_spec,
+        &shares,
+        from_ns,
+        now_ns,
+        &mut last_days,
+    )
+    .await;
+    let (spec_with_refs, ref_warnings, ref_instead, ref_err) = match references {
+        Ok(refs) => {
+            let spec_with_refs = if refs.bars.is_empty() {
+                spec.clone()
+            } else {
+                spec.clone().with_references(refs.bars)
+            };
+            (spec_with_refs, refs.warnings, refs.instead, None)
+        }
+        Err(why) => (spec.clone(), Vec::new(), Vec::new(), Some(why)),
+    };
     let loaded_ns = clock();
     let mut rows = Vec::with_capacity(shares.len());
     for (id, loaded) in shares {
         let (mut unofficial, mut opened, mut instead, mut holiday) = (false, None, None, None);
-        let mut looked_at_instead = false;
+        let loaded = match (loaded, &ref_err) {
+            (Ok(_), Some(why)) => Err(why.clone()),
+            (loaded, _) => loaded,
+        };
         let signal = loaded.and_then(|share| {
-            let ready = looked_at.ready(&alone, &share, from_ns)?;
-            looked_at_instead = ready.instead;
-            let spec = &spec.clone().with_references(ready.bars);
             let index = market_index(from_ref(&share.id))
                 .and_then(|symbol| indices.get(&(symbol, share.dividends.is_total_return())))
                 .cloned()
@@ -460,26 +483,32 @@ pub(super) async fn check_with_holidays(
             if !has_today_bar {
                 holiday = closed_holiday(&share.id, today, extra);
             }
-            test_share(
-                spec,
+            let mut signal = test_share(
+                &spec_with_refs,
                 &share.id,
                 share.bars,
                 prices::start_of_day(&share.id, from_ns),
                 share.dividends,
                 index,
                 charges,
-            )
-            .map(|mut signal| {
-                signal.assessment.warnings.extend(ready.warnings);
-                signal
-            })
+            )?;
+            signal
+                .assessment
+                .warnings
+                .extend(ref_warnings.iter().cloned());
+            Ok(signal)
         });
+        let ref_instead = if signal.is_ok() {
+            ref_instead.clone()
+        } else {
+            Vec::new()
+        };
         rows.push(Row {
             id,
             signal,
             unofficial,
             instead,
-            looked_at_instead,
+            ref_instead,
             opened_since: opened,
             holiday,
             saved: None,

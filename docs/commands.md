@@ -667,11 +667,11 @@ Name the shares in one of three ways, at most 100 in one check:
   An Indian share that did not trade on that day has no price for it, and so no answer.
 - **Futures get NO ANSWER, and so do indices that StockWise does not know**, because their currency is not known.
 - Baskets (`rebalance`) are refused: they compare shares with each other.
-- **Rules that look at [another symbol](backtesting.md#rules-that-look-at-another-symbol),** such as the filter in
-  `examples/strategies/market_filter.toml`, get the same answer as in a backtest on the same prices. When your rule does
-  not buy because of the other symbol, the answer names the condition, and says whether your rule would buy without it.
-  On a day without a price of the other symbol, the price before it counts, and the answer says so. If
-  the other symbol's prices cannot be updated, there is no answer.
+- Rules that look at [another symbol](backtesting.md#rules-that-look-at-another-symbol) (such as
+  `close of ^NSEI > sma(200) of ^NSEI`) are loaded and checked the same way as the shares: their bars must be finished
+  and up to date, or the shares get NO ANSWER. A bar of the other symbol counts only once it has ended, and if it came
+  from the [second source](data.md#a-second-source-for-daily-us-prices), the signal is not saved. Symbols used only in
+  `rank_by` with `max_positions` are not loaded, because `signal check` looks at each share alone.
 - When the market has opened since the signal, ENTER and EXIT say so: the price your rule would get is gone. On a
   known holiday (NSE and BSE 2026–2027, NYSE 2027, and days added under `[[holidays]]` in `stockwise.toml`), `signal check`
   names the holiday and does not say the market has opened; on listed weekend or holiday sessions such as Budget Sunday
@@ -690,9 +690,7 @@ where StockWise does not know the hours of the exchange, as in Tel Aviv. `counte
 `counted`: it is `false` for a short history, for too little trading and for `no_answer`. `warnings` lists what to know
 about the test, such as cut orders or why your rule never traded. `saved` is `new`, `earlier` when the log already
 had an answer for that day, or `null`, and then `not_saved` says why unless there was no answer. `saved_signal` is the
-answer that the log has. `waits_days` says how many more days a rule with `wait_after_exit` waits after a sale. `no_buy_because` lists the
-conditions on another symbol that keep the rule from buying, and `would_buy_otherwise` says whether nothing else does;
-both are `null` when there is none. `--csv` prints one row for each share, with the same
+answer that the log has. `waits_days` says how many more days a rule with `wait_after_exit` waits after a sale. `--csv` prints one row for each share, with the same
 names as columns. The exit code is 1 when no share has an answer.
 
 [How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.

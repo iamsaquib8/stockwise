@@ -18,7 +18,7 @@ pub(in crate::cli) fn log_path() -> PathBuf {
     account::shared("signals.db")
 }
 
-/// Save every answer among `rows` in the log at `path`, but none that Massive's prices gave, also those of a symbol that the rule looks at: an entry has a
+/// Save every answer among `rows` in the log at `path`, but none that Massive's prices gave: an entry has a
 /// close and is there for good. The signals are shown also when that fails, so
 /// this returns a warning instead of an error.
 pub(super) fn keep(
@@ -30,7 +30,7 @@ pub(super) fn keep(
     let (from_massive, rows): (Vec<_>, Vec<_>) = rows
         .iter_mut()
         .filter(|row| row.tested().is_ok())
-        .partition(|row| row.instead.is_some() || row.looked_at_instead);
+        .partition(|row| row.instead.is_some() || !row.ref_instead.is_empty());
     for row in from_massive {
         row.saved = Some(Err(NOT_KEPT));
     }
