@@ -54,7 +54,7 @@
         const id = active.closest("details").dataset.id;
         return () => all("details").find((d) => d.dataset.id === id)?.querySelector("summary");
       }
-      for (const kind of ["a", ".copy", ".chart"]) {
+      for (const kind of ["a", ".copy", ".chart", "input"]) {
         const at = all(kind).indexOf(active);
         if (at >= 0) return () => all(kind)[at];
       }
@@ -75,8 +75,38 @@
       content.innerHTML = html;
       for (const line of content.querySelectorAll("details")) line.open = open.has(line.dataset.id);
       content.querySelectorAll(".scroll").forEach((s, i) => (s.scrollLeft = scrolled[i] ?? 0));
+      prepare();
       place?.()?.focus({ preventScroll: true });
       if (headline() !== before) said.textContent = headline();
+    }
+
+    // What needs this script, which is hidden without it.
+    let sought = "";
+    function sift() {
+      const field = content.querySelector(".filter input");
+      if (!field) return;
+      let found = 0;
+      for (const row of content.querySelectorAll(".shares tbody tr")) {
+        row.hidden = !row.cells[0].textContent.toLowerCase().includes(sought.trim().toLowerCase());
+        if (!row.hidden) found += 1;
+      }
+      // The sum is that of the whole group.
+      content.querySelector(".shares tfoot").hidden = sought.trim() !== "";
+      content.querySelector(".none").hidden = found > 0;
+    }
+    function prepare() {
+      for (const part of content.querySelectorAll(".filter, .slide")) part.hidden = false;
+      const field = content.querySelector(".filter input");
+      if (field) field.value = sought;
+      sift();
+    }
+
+    // Shows another order, group, line, period or rule: only the content changes.
+    function go(address) {
+      history.replaceState(null, "", address);
+      from = `content/${address}`;
+      unread();
+      refresh();
     }
 
     async function refresh() {
@@ -129,16 +159,13 @@
     content.addEventListener("click", async (event) => {
       const way = event.target.closest("a.stay");
       if (way && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-        // Another period or rule of the same share: only the content changes.
         event.preventDefault();
-        const address = way.getAttribute("href");
-        history.replaceState(null, "", address);
-        from = `content/${address}`;
         // At once, so that the next key starts from here.
-        for (const other of way.parentElement.children) other.removeAttribute("aria-current");
-        way.setAttribute("aria-current", "true");
-        unread();
-        refresh();
+        if (way.closest(".pick")) {
+          for (const other of way.parentElement.children) other.removeAttribute("aria-current");
+          way.setAttribute("aria-current", "true");
+        }
+        go(way.getAttribute("href"));
         return;
       }
       const button = event.target.closest(".copy");
@@ -151,6 +178,20 @@
         getSelection().selectAllChildren(text);
         button.textContent = "Selected, now copy it";
       }
+    });
+
+    content.addEventListener("input", (event) => {
+      if (event.target.closest(".filter")) {
+        sought = event.target.value;
+        sift();
+      }
+      const slide = event.target.closest(".slide");
+      if (slide) slide.querySelector("output").textContent = `${event.target.value}%`;
+    });
+    // When the line is let go, because the content around it is replaced.
+    content.addEventListener("change", (event) => {
+      if (!event.target.closest(".slide")) return;
+      go(event.target.dataset.address.replace(/line=\d+/, `line=${event.target.value}`));
     });
 
     // Reading the chart: a line follows the pointer or the arrow keys, and names the row of the table below.
@@ -172,17 +213,15 @@
       hair.style.left = `${x}px`;
       const tip = document.createElement("div");
       tip.className = "tip";
-      const [day, close, average, happened] = row.cells;
-      const line = (cell, before) => {
-        if (!cell.textContent) return;
+      const heads = row.closest("table").tHead.rows[0].cells;
+      for (const [i, cell] of [...row.cells].entries()) {
+        if (!cell.textContent) continue;
         const text = document.createElement("div");
-        text.append(before, ...[...cell.childNodes].map((node) => node.cloneNode(true)));
+        // The day and what happened on it name themselves.
+        const name = i === 0 || "plain" in heads[i].dataset ? "" : `${heads[i].textContent} `;
+        text.append(name, ...[...cell.childNodes].map((node) => node.cloneNode(true)));
         tip.append(text);
-      };
-      line(day, "");
-      line(close, "Close ");
-      line(average, "200-day average ");
-      line(happened, "");
+      }
       chart.append(hair, tip);
       const width = tip.offsetWidth;
       tip.style.left = `${x + 12 + width > chart.clientWidth ? Math.max(0, x - width - 12) : x + 12}px`;
@@ -276,7 +315,7 @@
       }
       if (event.key === "Escape") content.querySelector(".back a")?.click();
       if (event.key === "[" || event.key === "]") {
-        const all = [...content.querySelectorAll(".pick a")];
+        const all = [...content.querySelectorAll("#chart .pick a")];
         const at = all.findIndex((a) => a.hasAttribute("aria-current"));
         all[at + (event.key === "]" ? 1 : -1)]?.click();
       }
@@ -286,6 +325,7 @@
       all[Math.max(0, Math.min(all.length - 1, at))]?.focus();
     });
 
+    prepare();
     refresh();
   };
   document.addEventListener("DOMContentLoaded", begin);

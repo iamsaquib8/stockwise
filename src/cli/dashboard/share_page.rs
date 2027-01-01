@@ -1,9 +1,10 @@
-//! The list of holdings and the page of one share, as finished HTML.
+//! The page of one share, as finished HTML.
 
-use super::facts::{Own, Share, View};
+use super::chart::{BOTTOM, Line, Scale, as_table, frame, key};
+use super::facts::{Share, View};
 use super::page::{esc, hidden, markets, signed, told};
 use super::share::{Asked, Chart, Mark, Period, Point, Step, Story, What, date, shown};
-use chrono::{Datelike, NaiveDate};
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
@@ -11,79 +12,9 @@ use std::fmt::Write as _;
 use stockwise_engine::insights::{money, share_text};
 use stockwise_types::{Side, fmt_age};
 
-const DASH: &str = "not known";
-
-/// What a refresh of the list replaces.
-pub(super) fn holdings(view: &View) -> String {
-    let held: Vec<(&Share, &Own)> = view
-        .shares
-        .iter()
-        .filter_map(|s| Some((s, s.held.as_ref()?)))
-        .collect();
-    let paper: Vec<&Share> = view.shares.iter().filter(|s| s.held.is_none()).collect();
-    let title = match held.len() {
-        0 => "No holdings yet.".to_string(),
-        1 => "You hold 1 share.".into(),
-        n => format!("You hold {n} different shares."),
-    };
-    let mut out = markets(view);
-    let _ = write!(
-        out,
-        "<div class=\"lead\"><h1>{title}</h1><p>Open one to see its price over time, with your own trades on it.</p></div></div></div>"
-    );
-    out += "<section class=\"wrap piece\">";
-    if held.is_empty() {
-        out += "<p>Import your broker's file, or add <code>[[lots]]</code> to stockwise.toml.</p><div><pre>stockwise holdings import holdings.xlsx --broker groww</pre><button type=\"button\" class=\"copy\">Copy</button></div>";
-    } else {
-        out += "<div class=\"scroll\"><table class=\"shares\"><thead><tr><th>Share</th><th>Part</th><th>Value</th><th>Latest day</th><th>Price</th><th>Average cost</th><th>Against cost</th></tr></thead><tbody>";
-        for (share, own) in &held {
-            let amount = |amount: Option<Decimal>| match (amount, share.currency) {
-                (Some(amount), Some(currency)) => hidden(&money(amount, currency)),
-                _ => DASH.into(),
-            };
-            let gain = own.gain.zip(share.currency).map_or_else(
-                || DASH.to_string(),
-                |(gain, currency)| signed(gain, &hidden(&money(gain.abs(), currency))),
-            );
-            let _ = write!(
-                out,
-                "<tr><td><a href=\"share?n={}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{gain}</td></tr>",
-                share.number,
-                esc(&share.symbol),
-                own.part.map_or_else(String::new, |p| share_text(p, 1)),
-                amount(own.value),
-                day(share),
-                share
-                    .last
-                    .map_or_else(|| DASH.into(), |p| esc(&shown(p, share.currency))),
-                own.cost
-                    .map_or_else(|| DASH.into(), |c| hidden(&shown(c, share.currency))),
-            );
-        }
-        out += "</tbody></table></div><p class=\"small\">The same numbers as in <code>stockwise watch --portfolio</code>. Against cost counts no charges and no dividends; <code>stockwise holdings returns</code> does.</p>";
-    }
-    out += "</section>";
-    if !paper.is_empty() {
-        out += "<section class=\"wrap piece\"><h2>Only in your paper account <em>Paper money</em></h2><ul class=\"links\">";
-        for share in paper {
-            let _ = write!(
-                out,
-                "<li><a href=\"share?n={}\">{}</a></li>",
-                share.number,
-                esc(&share.symbol)
-            );
-        }
-        out += "</ul></section>";
-    }
-    out
-}
-
-fn day(share: &Share) -> String {
-    share.day_pct.map_or_else(
-        || DASH.into(),
-        |pct| signed(pct.round_dp(2), &format!("{:.2}%", pct.abs())),
-    )
-}
+/// From here on dividends and splits are not drawn in a narrow window.
+const MANY_EVENTS: usize = 12;
+pub(super) const DASH: &str = "not known";
 
 /// What a refresh of the page of a share replaces.
 pub(super) fn share(view: &View, story: &Story) -> String {
@@ -284,155 +215,36 @@ fn notes(story: &Story) -> String {
 }
 
 /// `1 Mar 2026`.
-fn long(day: NaiveDate) -> String {
+pub(super) fn long(day: NaiveDate) -> String {
     day.format("%-d %b %Y").to_string()
 }
 
-const HEIGHT: f64 = 320.0;
-const TOP: f64 = 22.0;
-const BOTTOM: f64 = 290.0;
-/// From here on dividends and splits are not drawn in a narrow window.
-const MANY_EVENTS: usize = 12;
-
-/// Where days and prices are on the drawing. Across it counts in percent, so that it fits every window.
-struct Scale {
-    from: NaiveDate,
-    days: f64,
-    low: f64,
-    high: f64,
-    step: f64,
-}
-
-impl Scale {
-    /// From what everybody knows. What the user paid must not move the axis, where it could be read.
-    fn new(points: &[Point]) -> Option<Self> {
-        let (first, last) = (points.first()?, points.last()?);
-        let closes = points.iter().filter_map(|p| p.close.to_f64());
-        let (low, high) = closes
-            .chain(points.iter().filter_map(|p| p.average))
-            .filter(|v| v.is_finite())
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
-                (a.min(v), b.max(v))
-            });
-        let step = round_step((high - low).max(high.abs() * 0.01))?;
-        let (mut low, mut high) = ((low / step).floor(), (high / step).ceil());
-        // A price that never changes can lie on a line of the grid.
-        if high - low < 1.0 {
-            (low, high) = (low - 1.0, high + 1.0);
-        }
-        Some(Self {
-            from: first.day,
-            days: (last.day - first.day).num_days().max(1).to_f64()?,
-            low: low * step,
-            high: high * step,
-            step,
-        })
-    }
-
-    /// In percent of the width, a little away from both edges.
-    fn x(&self, day: NaiveDate) -> f64 {
-        let days = (day - self.from).num_days().to_f64().unwrap_or(0.0);
-        1.0 + days / self.days * 98.0
-    }
-
-    fn y(&self, value: f64) -> f64 {
-        BOTTOM - (value - self.low) / (self.high - self.low) * (BOTTOM - TOP)
-    }
-}
-
-/// A round step that gives three to six lines.
-fn round_step(span: f64) -> Option<f64> {
-    let rough = span / 5.0;
-    let unit = 10_f64.powf(rough.log10().floor());
-    let step = [1.0, 2.0, 5.0, 10.0]
-        .into_iter()
-        .find(|m| rough <= m * unit)?
-        * unit;
-    (step.is_finite() && step > 0.0).then_some(step)
-}
-
 fn chart_html(chart: &Chart, share: &Share) -> String {
-    let Some(scale) = Scale::new(&chart.points) else {
+    let closes = || {
+        chart
+            .points
+            .iter()
+            .filter_map(|p| Some((p.day, p.close.to_f64()?)))
+    };
+    let averages = || {
+        chart
+            .points
+            .iter()
+            .filter_map(|p| Some((p.day, p.average?)))
+    };
+    // From what everybody knows. What the user paid must not move the axis, where it could be read.
+    let Some(scale) = Scale::new(closes().chain(averages())) else {
         return "<p>These prices cannot be drawn.</p>".into();
     };
     let cost = share.held.as_ref().and_then(|own| own.cost);
     let near = cost
         .and_then(|c| c.to_f64())
         .filter(|c| (scale.low..=scale.high).contains(c));
-    let mut out = format!(
-        "<div class=\"chart\" tabindex=\"0\" role=\"group\" aria-label=\"Chart of the closing price of {}. Left and right read it day by day; the table below has the same numbers.\">\
-         <svg class=\"levels\" width=\"72\" height=\"{HEIGHT}\" aria-hidden=\"true\">",
-        esc(&share.symbol)
-    );
-    let count = ((scale.high - scale.low) / scale.step)
-        .round()
-        .to_i32()
-        .unwrap_or(0);
-    let levels: Vec<f64> = (0..=count)
-        .map(|i| scale.low + f64::from(i) * scale.step)
-        .collect();
-    for level in &levels {
-        let _ = write!(
-            out,
-            "<text class=\"end\" x=\"64\" y=\"{:.1}\">{}</text>",
-            scale.y(*level) + 4.0,
-            level_text(*level, share)
-        );
-    }
-    let _ = write!(
-        out,
-        "</svg><svg class=\"plot\" width=\"100%\" height=\"{HEIGHT}\" aria-hidden=\"true\">"
-    );
-    for level in &levels {
-        let y = scale.y(*level);
-        let _ = write!(
-            out,
-            "<line class=\"grid\" x1=\"0\" x2=\"100%\" y1=\"{y:.1}\" y2=\"{y:.1}\"/>"
-        );
-    }
-    for (day, name, narrow) in day_names(chart) {
-        let _ = write!(
-            out,
-            "<text class=\"mid{}\" x=\"{:.2}%\" y=\"{}\">{name}</text>",
-            if narrow { "" } else { " wide" },
-            scale.x(day),
-            HEIGHT - 8.0
-        );
-    }
-    let line = |class: &str, points: Vec<(NaiveDate, f64)>| {
-        let points: Vec<String> = points
-            .iter()
-            .map(|(day, v)| format!("{:.1},{:.1}", scale.x(*day) * 10.0, scale.y(*v)))
-            .collect();
-        format!(
-            "<polyline class=\"line {class}\" points=\"{}\"/>",
-            points.join(" ")
-        )
-    };
-    let _ = write!(
-        out,
-        "<svg viewBox=\"0 0 1000 {HEIGHT}\" preserveAspectRatio=\"none\" width=\"100%\" height=\"{HEIGHT}\">{}{}</svg>",
-        line(
-            "s2",
-            chart
-                .points
-                .iter()
-                .filter_map(|p| Some((p.day, p.average?)))
-                .collect()
-        ),
-        line(
-            "s0",
-            chart
-                .points
-                .iter()
-                .filter_map(|p| Some((p.day, p.close.to_f64()?)))
-                .collect()
-        ),
-    );
+    let mut over = String::new();
     if let Some(near) = near {
         let y = scale.y(near);
         let _ = write!(
-            out,
+            over,
             "<g class=\"paid\"><line class=\"cost\" x1=\"0\" x2=\"100%\" y1=\"{y:.1}\" y2=\"{y:.1}\"/><text class=\"name\" x=\"1%\" y=\"{:.1}\">Your average cost</text></g>",
             y - 6.0
         );
@@ -444,11 +256,21 @@ fn chart_html(chart: &Chart, share: &Share) -> String {
     let own = |m: &&Mark| matches!(m.what, What::Buy | What::Sell);
     let others = chart.marks.iter().filter(|m| !own(m));
     for mark in others.chain(chart.marks.iter().filter(own)) {
-        out += &mark_html(mark, &scale, line_at(&chart.points, mark.day), crowded);
+        over += &mark_html(mark, &scale, line_at(&chart.points, mark.day), crowded);
     }
-    out += "</svg></div><p class=\"keys\"><span><svg viewBox=\"0 0 24 4\" aria-hidden=\"true\"><path class=\"line s0\" d=\"M0 2H24\"/></svg>Close</span>";
+    let days: Vec<NaiveDate> = chart.points.iter().map(|p| p.day).collect();
+    let mut out = frame(
+        &format!("Chart of the closing price of {}", share.symbol),
+        &scale,
+        |level| level_text(level, share),
+        &days,
+        &[Line::new("s2", averages()), Line::new("s0", closes())],
+        &over,
+    );
+    out += "<p class=\"keys\">";
+    out += &key("s0", "Close");
     if chart.points.iter().any(|p| p.average.is_some()) {
-        out += "<span><svg viewBox=\"0 0 24 4\" aria-hidden=\"true\"><path class=\"line s2\" d=\"M0 2H24\"/></svg>200-day average</span>";
+        out += &key("s2", "200-day average");
     }
     for (what, sign, name) in [
         (
@@ -591,44 +413,7 @@ fn mark_html(mark: &Mark, scale: &Scale, close: Option<f64>, crowded: bool) -> S
     }
 }
 
-/// The names under the chart, and whether they also fit a narrow window.
-fn day_names(chart: &Chart) -> Vec<(NaiveDate, String, bool)> {
-    let (Some(first), Some(last)) = (chart.points.first(), chart.points.last()) else {
-        return Vec::new();
-    };
-    let span = (last.day - first.day).num_days();
-    if span <= 45 {
-        let weeks = chart.points.iter().step_by(5).enumerate();
-        return weeks
-            .map(|(i, p)| (p.day, p.day.format("%-d %b").to_string(), i % 2 == 0))
-            .collect();
-    }
-    let every = match span {
-        ..=200 => 1,
-        201..=400 => 2,
-        401..=1_200 => 6,
-        _ => 12,
-    };
-    let months = (first.day.year()..=last.day.year())
-        .flat_map(|year| (1..=12).filter_map(move |m| NaiveDate::from_ymd_opt(year, m, 1)))
-        .filter(|day| (day.month0() % every == 0) && first.day < *day && *day < last.day);
-    // A name at the very edge would be cut off.
-    let edge = (span / 25).max(3);
-    let fits = months
-        .filter(|day| (*day - first.day).num_days() > edge && (last.day - *day).num_days() > edge);
-    fits.enumerate()
-        .map(|(i, day)| {
-            let name = if day.month() == 1 {
-                day.format("%Y")
-            } else {
-                day.format("%b")
-            };
-            (day, name.to_string(), i % 2 == 0)
-        })
-        .collect()
-}
-
-/// The same numbers as a table. The script reads the chart from it too.
+/// The same numbers as a table, with what happened on each day.
 fn table(chart: &Chart, share: &Share, scale: &Scale) -> String {
     let mut on: BTreeMap<usize, Vec<&Mark>> = BTreeMap::new();
     for mark in &chart.marks {
@@ -638,10 +423,7 @@ fn table(chart: &Chart, share: &Share, scale: &Scale) -> String {
             .or_default()
             .push(mark);
     }
-    let mut out = String::from(
-        "<details class=\"as-table\" data-id=\"table\"><summary>The same as a table</summary><div class=\"scroll\"><table class=\"points\"><thead><tr><th>Day</th><th>Close</th><th>200-day average</th><th>What happened</th></tr></thead><tbody>",
-    );
-    for (i, point) in chart.points.iter().enumerate().rev() {
+    let rows = chart.points.iter().enumerate().map(|(i, point)| {
         let what = on.get(&i).into_iter().flatten().map(|mark| {
             // A share pays everybody the same dividend: only trades are the user's own.
             let text = match mark.what {
@@ -656,15 +438,13 @@ fn table(chart: &Chart, share: &Share, scale: &Scale) -> String {
         });
         let what: Vec<String> = what.collect();
         let average = point.average.and_then(Decimal::from_f64_retain);
-        let _ = write!(
-            out,
-            "<tr data-x=\"{:.2}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            scale.x(point.day),
-            long(point.day),
+        let cells = vec![
             esc(&shown(point.close, share.currency)),
             average.map_or_else(String::new, |a| esc(&shown(a, share.currency))),
-            what.join("; ")
-        );
-    }
-    out + "</tbody></table></div></details>"
+            what.join("; "),
+        ];
+        (point.day, cells)
+    });
+    let rows: Vec<(NaiveDate, Vec<String>)> = rows.collect();
+    as_table("closes", &["Close", "200-day average", ""], &rows, scale)
 }

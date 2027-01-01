@@ -1,7 +1,10 @@
 //! `stockwise dashboard`: a private, read-only page about the holdings in `stockwise.toml`.
 
+mod chart;
 mod facts;
 mod limits;
+mod list;
+mod list_page;
 mod page;
 mod server;
 mod share;
@@ -12,29 +15,33 @@ pub(super) use server::open_file;
 use super::broker::{self, Held};
 use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
+use super::returns::{self, Report};
 use super::statusbar::{self, Row};
 use super::{OutputFormat, account, holdings, last_test, load_config, paper};
 use anyhow::Result;
 use facts::{Sources, View, view, wanted};
+use list::{Earned, Later};
 use share::{Asked, Past, Story};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use stockwise_engine::PriceList;
 use stockwise_engine::insights::{Insight, Kind};
 use stockwise_types::InstrumentId;
-use stockwise_venues::{History, KeylessRouter, MarketFeed, VenueError};
+use stockwise_venues::{History, KeylessRouter, MarketFeed, VenueError, YahooFeed};
 use tokio::sync::Mutex;
 
 pub(super) const DEFAULT_PORT: u16 = 8788;
 /// Prices younger than this are not asked for again, whoever asks.
 const FRESH_SECS: i64 = 5;
-/// Older prices of a share are asked for again after this long, and sooner when there was no answer.
+/// Older prices, and what the trades earned, are asked for again after this long, and sooner when there was no answer.
 const PAST_SECS: i64 = 3_600;
 const PAST_RETRY_SECS: i64 = 60;
 const NS_PER_SEC: i64 = 1_000_000_000;
-/// How long the price source may take for the older prices of a share.
+/// How long the price source may take for the older prices of a share, and for those of all traded shares.
 const PAST_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+const EARNED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
 /// The broker is asked for the holdings at most this often.
 const HELD_SECS: i64 = 60;
 
@@ -47,6 +54,9 @@ type Look = Arc<dyn Fn(Option<PathBuf>) -> Pin<Box<dyn Future<Output = ()> + Sen
 type AskingPast = Pin<Box<dyn Future<Output = Result<History>> + Send>>;
 /// Asks for the older daily prices of a share, up to this time in Unix seconds.
 type AskPast = Arc<dyn Fn(InstrumentId, i64) -> AskingPast + Send + Sync>;
+type AskingEarned = Pin<Box<dyn Future<Output = Result<Report>> + Send>>;
+/// Works out what the trades in this folder earned, with the price list of the settings.
+type AskEarned = Arc<dyn Fn(PathBuf, PriceList, i64) -> AskingEarned + Send + Sync>;
 type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
 
 /// Everything behind the page. It holds the last settings that could be read.
@@ -67,6 +77,8 @@ struct App {
     past: AskPast,
     /// What the price source said of the past of a share. Only here and never on disk.
     pasts: Mutex<BTreeMap<InstrumentId, (i64, Past)>>,
+    earn: AskEarned,
+    earned: Mutex<Option<(i64, Later<Report>)>>,
     /// The shares in the order in which this run first saw them. Addresses have the number, never the name.
     numbers: std::sync::Mutex<Vec<InstrumentId>>,
     now: fn() -> i64,
@@ -125,6 +137,15 @@ impl App {
                 })
             }),
             pasts: Mutex::new(BTreeMap::new()),
+            earn: Arc::new(|folder, charges, now| {
+                Box::pin(async move {
+                    let feed = YahooFeed::new()?;
+                    let charges = returns::named_price_list(charges);
+                    let report = returns::report_daily(&feed, &folder, now * NS_PER_SEC, charges);
+                    tokio::time::timeout(EARNED_PATIENCE, report).await?
+                })
+            }),
+            earned: Mutex::new(None),
             numbers: std::sync::Mutex::new(Vec::new()),
             now: || chrono::Utc::now().timestamp(),
             last: Mutex::new(Last {
@@ -172,15 +193,8 @@ impl App {
         let past = {
             let mut pasts = self.pasts.lock().await;
             let known = pasts.get(&id);
-            let due = known.is_none_or(|(at, past)| {
-                let wait = match past {
-                    // Asking ends after `PAST_PATIENCE`. After that the answer got lost.
-                    Past::Asking | Past::Failed(_) => PAST_RETRY_SECS,
-                    Past::Known(_) => PAST_SECS,
-                };
-                !(0..wait).contains(&(now - at))
-            });
-            let past = known.map(|(_, past)| past.clone()).unwrap_or_default();
+            let due = known.is_none_or(|(at, past)| is_due(*at, past, now, PAST_PATIENCE));
+            let past = known.map_or(Past::Asking, |(_, past)| past.clone());
             if due {
                 // What is known stays until there is something newer.
                 pasts.insert(id.clone(), (now, past.clone()));
@@ -215,21 +229,34 @@ impl App {
     async fn ask_past(&self, id: InstrumentId, now: i64) {
         let answer = (self.past)(id.clone(), now).await;
         let mut pasts = self.pasts.lock().await;
-        let past = match answer {
-            Ok(history) => Past::Known(Box::new(history)),
-            Err(err) => match pasts.remove(&id) {
-                // An older answer is better than none, and is asked for again sooner.
-                Some((_, Past::Known(known))) => {
-                    pasts.insert(id, (now - PAST_SECS + PAST_RETRY_SECS, Past::Known(known)));
-                    return;
-                }
-                _ => Past::Failed(match err.downcast_ref() {
-                    Some(VenueError::NotFound(_)) => "it does not know this share".into(),
-                    _ => format!("{err:#}"),
-                }),
-            },
-        };
-        pasts.insert(id, (now, past));
+        let before = pasts.remove(&id).map(|(_, past)| past);
+        pasts.insert(id, settle(answer, before, now));
+    }
+
+    /// What the imported trades earned, from what is known. It is worked out behind the page, like older prices.
+    async fn earned(self: &Arc<Self>) -> Earned {
+        // A damaged file is told by the report.
+        if holdings::saved_trades(&self.trades).is_ok_and(|all| all.is_empty()) {
+            return Earned::NoTrades;
+        }
+        let now = (self.now)();
+        let mut earned = self.earned.lock().await;
+        let due = earned
+            .as_ref()
+            .is_none_or(|(at, known)| is_due(*at, known, now, EARNED_PATIENCE));
+        let known = earned.as_ref().map_or(Later::Asking, |(_, k)| k.clone());
+        if due {
+            *earned = Some((now, known.clone()));
+            let app = Arc::clone(self);
+            tokio::spawn(async move {
+                let charges = app.last.lock().await.cfg.charges;
+                let answer = (app.earn)(app.trades.clone(), charges, now).await;
+                let mut earned = app.earned.lock().await;
+                let before = earned.take().map(|(_, known)| known);
+                *earned = Some(settle(answer, before, now));
+            });
+        }
+        Earned::Later(known)
     }
 
     /// With current prices.
@@ -350,6 +377,35 @@ impl App {
                 detail: said.clone(),
             }));
         view
+    }
+}
+
+/// Whether an answer of `at` is asked for again. One that takes longer than `patience` got lost.
+fn is_due<T>(at: i64, known: &Later<T>, now: i64, patience: std::time::Duration) -> bool {
+    let patience = i64::try_from(patience.as_secs()).unwrap_or(PAST_SECS);
+    let wait = match known {
+        Later::Asking => patience.max(PAST_RETRY_SECS),
+        Later::Failed(_) => PAST_RETRY_SECS,
+        Later::Known(_) => PAST_SECS,
+    };
+    !(0..wait).contains(&(now - at))
+}
+
+/// What to keep of `answer`, asked for at `now`, and the time from which it counts. An older answer is better than
+/// none, and is asked for again sooner.
+fn settle<T>(answer: Result<T>, before: Option<Later<T>>, now: i64) -> (i64, Later<T>) {
+    match (answer, before) {
+        (Ok(known), _) => (now, Later::Known(Arc::new(known))),
+        (Err(_), Some(Later::Known(known))) => {
+            (now - PAST_SECS + PAST_RETRY_SECS, Later::Known(known))
+        }
+        (Err(err), _) => {
+            let why = match err.downcast_ref() {
+                Some(VenueError::NotFound(_)) => "it does not know this share".into(),
+                _ => format!("{err:#}"),
+            };
+            (now, Later::Failed(why))
+        }
     }
 }
 

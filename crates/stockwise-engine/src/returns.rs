@@ -103,6 +103,27 @@ pub struct IndexResult {
     pub ran_out: Option<NaiveDate>,
 }
 
+/// The shares and the same money in the index fund at the end of one day.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DayValue {
+    pub day: NaiveDate,
+    pub value: Decimal,
+    /// `None` without a fund, or without its price.
+    pub index: Option<Decimal>,
+    /// What one rupee that was in from the first day became. Money that is put in or taken out does not change it.
+    pub growth: f64,
+    /// The same in the fund, for the same money at the same times.
+    pub index_growth: Option<f64>,
+}
+
+/// What [`measure_daily`] adds to [`Returns`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Daily {
+    pub days: Vec<DayValue>,
+    /// What the money of each share earned in the fund. All of them add up to the profit of the fund.
+    pub in_index: BTreeMap<InstrumentId, Decimal>,
+}
+
 /// What happened in the calendar month of the last day.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MonthResult {
@@ -939,6 +960,98 @@ pub fn measure(
     measure_from(trades, histories, fund, left_out, None, None, as_of)
 }
 
+/// [`measure`], or [`measure_period`] with a `from`, and the value at the end of each day on which the fund or a
+/// traded share has a price.
+pub fn measure_daily(
+    trades: &[DatedTrade],
+    histories: &BTreeMap<InstrumentId, ShareHistory>,
+    fund: Option<&ShareHistory>,
+    left_out: Vec<LeftOut>,
+    from: Option<NaiveDate>,
+    as_of: NaiveDate,
+) -> Result<(Returns, Daily), EngineError> {
+    if let Some(from) = from.filter(|from| *from > as_of) {
+        return Err(EngineError::InvalidParameter {
+            name: "from",
+            detail: format!("{from} is after {as_of}"),
+        });
+    }
+    let mut daily = Daily::default();
+    let returns = measure_with(
+        trades,
+        histories,
+        fund,
+        left_out,
+        None,
+        from,
+        as_of,
+        Some(&mut daily),
+    )?;
+    Ok((returns, daily))
+}
+
+/// What the shares and the same money in the fund were worth on each day, and how they grew.
+fn day_values(
+    account: &Account<'_>,
+    moves: &BTreeMap<NaiveDate, Moves>,
+    flows: &BTreeMap<NaiveDate, Decimal>,
+    fund: Option<&Fund<'_>>,
+    as_of: NaiveDate,
+) -> Result<Vec<DayValue>, EngineError> {
+    let Some(first) = moves.keys().next().copied() else {
+        return Ok(Vec::new());
+    };
+    let shares = account.shares.iter().map(|s| s.history);
+    let days: BTreeSet<NaiveDate> = shares
+        .chain(fund.map(|f| f.history))
+        .flat_map(|h| h.prices.range(first..=as_of).map(|(day, _)| *day))
+        .chain([as_of])
+        .collect();
+    let mut out: Vec<DayValue> = Vec::with_capacity(days.len());
+    let mut flows = flows.iter().peekable();
+    let mut units = Some(Decimal::ZERO);
+    let (mut own, mut index) = (1.0, 1.0);
+    let mut before = first.pred_opt().ok_or_else(overflow)?;
+    for day in days {
+        if let Some(fund) = fund {
+            while let Some((on, amount)) = flows.next_if(|(on, _)| **on <= day) {
+                units = match (units, fund.level(*on)) {
+                    (Some(units), Some((_, level))) => Some(plus(
+                        units,
+                        amount.checked_div(level).ok_or_else(overflow)?,
+                    )?),
+                    _ => None,
+                };
+            }
+        }
+        // A day whose price is missing is left out, and the next one is measured from the day before it.
+        let Some(value) = account.value_at(day) else {
+            continue;
+        };
+        let Some(grown) = growth(account, moves, fund, before, day) else {
+            continue;
+        };
+        if let Some(grown) = grown {
+            own *= grown.own;
+            index *= grown.index;
+        }
+        before = day;
+        let level = fund.and_then(|f| f.level(day)).map(|(_, level)| level);
+        let index_value = match units.zip(level) {
+            Some((units, level)) => Some(times(units, level)?.round_dp(8).normalize()),
+            None => None,
+        };
+        out.push(DayValue {
+            day,
+            value,
+            index: index_value,
+            growth: own,
+            index_growth: fund.map(|_| index),
+        });
+    }
+    Ok(out)
+}
+
 fn measure_from(
     trades: &[DatedTrade],
     histories: &BTreeMap<InstrumentId, ShareHistory>,
@@ -947,6 +1060,20 @@ fn measure_from(
     begun: Option<NaiveDate>,
     from: Option<NaiveDate>,
     as_of: NaiveDate,
+) -> Result<Returns, EngineError> {
+    measure_with(trades, histories, fund, left_out, begun, from, as_of, None)
+}
+
+#[expect(clippy::too_many_arguments, reason = "the public functions name them")]
+fn measure_with(
+    trades: &[DatedTrade],
+    histories: &BTreeMap<InstrumentId, ShareHistory>,
+    fund: Option<&ShareHistory>,
+    left_out: Vec<LeftOut>,
+    begun: Option<NaiveDate>,
+    from: Option<NaiveDate>,
+    as_of: NaiveDate,
+    daily: Option<&mut Daily>,
 ) -> Result<Returns, EngineError> {
     let mut by_share: BTreeMap<&InstrumentId, Vec<&DatedTrade>> = BTreeMap::new();
     for trade in trades.iter().filter(|t| t.day <= as_of) {
@@ -1197,6 +1324,27 @@ fn measure_from(
                 missing = Some(format!("the price of the index fund on {day}"));
             }
         }
+    }
+    if let Some(daily) = daily {
+        let mut fund = fund.filter(|_| out.index.is_some()).map(|history| Fund {
+            history,
+            older: BTreeSet::new(),
+        });
+        if let Some(fund) = &mut fund {
+            for one in &account.shares {
+                let mut flows: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
+                for (day, amount) in &one.flows {
+                    let sum = flows.entry(*day).or_default();
+                    *sum = plus(*sum, *amount)?;
+                }
+                if let Ok(index) = fund.result(&flows, opening_day, as_of, days)? {
+                    daily
+                        .in_index
+                        .insert(one.result.instrument.clone(), index.profit);
+                }
+            }
+        }
+        daily.days = day_values(&account, &moves, &flows, fund.as_ref(), as_of)?;
     }
     if out.index.is_none() && !flows.is_empty() {
         out.month = last_month(&account, &moves, None, as_of);

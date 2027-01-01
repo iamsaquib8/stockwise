@@ -121,6 +121,9 @@ pub enum HoldingsCommand {
         /// Last day to count (`YYYY-MM-DD`). Default: the last day with a closing price.
         #[arg(long)]
         to: Option<String>,
+        /// The value on each day too, with `--json` or `--csv`.
+        #[arg(long)]
+        daily: bool,
     },
 }
 
@@ -677,10 +680,10 @@ pub(super) async fn run(
         HoldingsCommand::Trades { file, broker, yes } => {
             return trades::run(file, *broker, *yes, format).await;
         }
-        HoldingsCommand::Returns { from, to } => {
+        HoldingsCommand::Returns { from, to, daily } => {
             let charges = super::returns::named_price_list(cfg.charges);
             let (from, to) = (from.as_deref(), to.as_deref());
-            return super::returns::run(&folder()?, from, to, charges, format).await;
+            return super::returns::run(&folder()?, from, to, *daily, charges, format).await;
         }
     };
     let folder = folder()?;
