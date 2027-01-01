@@ -853,7 +853,7 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 |---|---|
 | `--file <LIST>`, `--group <NAME>`, `--symbols` | What to choose from: [a text file](#symbols-from-a-file), a group of your settings, or symbols. The first two can be given several times. Each list is ranked and saved on its own. At most 500 symbols together |
 | `--holdings` | Instead of a list: which of your imported holdings meet the conditions. `top` and `rank_by` are not used, unless the file has no condition: then your holdings are ranked by it |
-| `--amount <MONEY>` | The value of a position for "days to sell". Default: the starting cash of the paper account, divided by `top`. Without `top`, and with `--holdings`, it is divided by the number of chosen symbols |
+| `--amount <MONEY>` | The value of a position for "days to sell". Default: the starting cash of the paper account, divided by `top`. Without `top`, and with `--holdings`, it is divided by the number of chosen symbols, at least 1 |
 | `--all` | Every symbol with its reason. Without it a list of more than 25 shows the chosen ones and those that are gone. `--json` and `--csv` always have all |
 | `--out <LIST>` | Write the chosen symbols to a file for `--file`. Only for one list in one currency. It replaces only a file that it wrote itself |
 | `--no-log` | Do not save the screen. What was chosen before still counts for `keep` |

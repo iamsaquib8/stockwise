@@ -7,4 +7,4 @@ every = "month"
 top = 10
 keep = 20
 rank_by = "dividend_yield"
-hold_if = ["dividend_yield > 0.03"]
+hold_if = ["dividend_yield >= 0.03"]
