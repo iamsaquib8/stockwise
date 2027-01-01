@@ -1751,11 +1751,12 @@ async fn no_wait_fails_fast_when_reference_bar_is_missing() {
     let db = Db::new("no-wait-ref");
     let mut once = session(&days, false);
     once.no_wait = true;
-    let opens = days.iter().map(|b| b.open_ts_ns);
+    let opens = days.iter().map(|b| b.open_ts_ns - MINUTE_NS);
     once.references = walk("MSFT", 6, opens, 13 * HOUR_NS / 2);
     once.late = Some((once.references[6].open_ts_ns, 9 * HOUR_NS));
     let (ended, said) = start(&mut once, &db, looks, after(&days, 6)).await;
     let why = format!("{:#}", ended.unwrap_err());
+    assert!(why.contains("MSFT") && !why.contains("AAPL"), "{why}");
     assert!(!why.contains("for an hour"), "{why}");
     assert_eq!(count(&said, "waiting up to an hour"), 0, "{said:#?}");
     assert!(db.open().open_orders().unwrap().is_empty(), "{said:#?}");

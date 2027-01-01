@@ -554,6 +554,13 @@ impl Runner<'_> {
                     self.sum_up(&round)?;
                     if waits {
                         if patience_ns == 0 {
+                            if !round.looked_at.is_empty() {
+                                let texts: Vec<_> = round.looked_at.values().cloned().collect();
+                                bail!(
+                                    "{}. The finished day could not be decided on; {AGAIN}",
+                                    texts.join(", ")
+                                );
+                            }
                             bail!("the finished day could not be decided on; {AGAIN}");
                         }
                         bail!("the finished day could not be decided on for an hour; {AGAIN}");

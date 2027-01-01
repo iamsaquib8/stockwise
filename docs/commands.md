@@ -826,7 +826,7 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
 it [once a day](paper.md#once-a-day). With `--once`, `--no-wait` fails right away instead of waiting up to an hour
 when a closing price or the price feed is missing; rule strategies still decide on symbols whose closing price is there
-and name the skipped ones, while baskets wait for all symbols. `--status` trades nothing and shows whether each paper strategy is
+and fail naming the skipped ones, while baskets need all symbols and place nothing. `--status` trades nothing and shows whether each paper strategy is
 [still running](paper.md#is-it-still-running). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` has no
 effect and is [deprecated](stability.md#how-changes-are-announced).
