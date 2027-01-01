@@ -714,6 +714,17 @@ async fn a_share_left_out_at_one_broker_is_found_at_another() {
         reason: "the file has no average buy price".into(),
     });
     write_json(&path, &saved).unwrap();
+    // It has a new symbol since, which the other file does not know yet.
+    let known = BTreeMap::from([("INE000A00005", "DELTA.NS")]);
+    write_json(&folder.saved().join(SYMBOLS), &known).unwrap();
+    let file = folder.0.join("target.toml");
+    std::fs::write(&file, "[weights]\n\"DELTA.NS\" = \"10%\"\n").unwrap();
+    let mut feed = three();
+    feed.prices.push(("DELTA.NS", dec!(1500), NOW));
+    let mut renamed = args(None, Some(file));
+    renamed.cash = Some(dec!(50000));
+    let seen = see(&folder, feed, &renamed).await.unwrap();
+    assert!(seen.plan.trades.is_empty(), "{:#?}", seen.plan.trades);
     let seen = see(&folder, three(), &args(Some("5%"), None))
         .await
         .unwrap();

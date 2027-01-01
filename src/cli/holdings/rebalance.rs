@@ -864,17 +864,24 @@ async fn preview<F: MarketFeed + 'static>(
     }
     let mut warnings = Vec::new();
     let snapshots = splits::saved(folder)?;
-    let mut known: BTreeMap<String, String> = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
-    // A share that one broker's file left out can be in that of another one.
+    let saved: BTreeMap<String, String> = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    // A share that one broker's file left out can be in that of another one, also under an older symbol.
+    let mut known: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (isin, symbol) in saved {
+        known.entry(isin).or_default().insert(symbol);
+    }
     let held = snapshots.iter().flat_map(|s| &s.holdings);
     let held = held.filter(|h| !h.isin.is_empty());
     for share in held.clone() {
-        known.insert(share.isin.clone(), share.symbol.clone());
+        let symbols = known.entry(share.isin.clone()).or_default();
+        symbols.insert(share.symbol.clone());
     }
     let missing = snapshots.iter().flat_map(|s| &s.left_out);
     let left_out: BTreeSet<InstrumentId> = missing
         .clone()
-        .filter_map(|left| known.get(&left.isin)?.parse::<InstrumentId>().ok())
+        .filter_map(|left| known.get(&left.isin))
+        .flatten()
+        .filter_map(|symbol| symbol.parse::<InstrumentId>().ok())
         .map(|id| id.canonical())
         .collect();
     if missing.clone().next().is_some() {
