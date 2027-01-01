@@ -279,6 +279,7 @@ fn saved_screens_count_once_in_a_period_and_from_when_they_were_made() {
         why: String::new(),
         day: None,
         close,
+        official_close: None,
         days_to_sell: None,
         source: "yahoo".into(),
         change: None,
