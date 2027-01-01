@@ -452,11 +452,25 @@ async fn a_basket_is_not_sold_because_the_sec_does_not_answer() {
     about.ensure_answers(&[id("INFY.NS")], 2).unwrap();
     let said = about.ensure_answers(&[made], 2).unwrap_err().to_string();
     assert!(
-        said.contains("MADE, which is held: the SEC refused to answer")
+        said.contains("MADE, which is held, are not known: the SEC refused to answer")
             && said.contains("Nothing was decided"),
         "{said}"
     );
+    // The price source did not say whether it was split. A split without a clear ratio will have none tomorrow either.
+    sec.newest.store(1, Ordering::Relaxed);
+    feed.1.store(2, Ordering::Relaxed);
+    let held = [id("MADE")];
+    let (_, about) = loaded(&folder, &sec, &feed, &["MADE", "CLS.B"], "2025-08-04").await;
+    let said = about.ensure_answers(&held, 2).unwrap_err().to_string();
+    assert!(said.contains("nobody said whether it was split"), "{said}");
+    about.ensure_answers(&[], 2).unwrap();
+    feed.1.store(3, Ordering::Relaxed);
+    let (_, about) = loaded(&folder, &sec, &feed, &["MADE", "CLS.B"], "2025-08-04").await;
+    assert_eq!((about.no_size.len(), about.no_answer.len()), (1, 0));
+    about.ensure_answers(&held, 2).unwrap();
+    sec.newest.store(0, Ordering::Relaxed);
+
     // With no answer at all there is nothing to choose from.
-    let (_, about) = loaded(&folder, &sec, &feed, &["MADE"], "2025-08-03").await;
+    let (_, about) = loaded(&folder, &sec, &feed, &["MADE"], "2025-08-05").await;
     assert!(about.ensure_answers(&[], 1).is_err());
 }

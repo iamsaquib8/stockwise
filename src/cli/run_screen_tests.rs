@@ -471,3 +471,49 @@ async fn the_day_after_a_late_price_is_a_day_like_any_other() {
         assert!(!said.contains("nothing to decide"), "{late_day}: {said}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_share_that_is_sold_for_unknown_dividends_is_said_to_be_not_known() {
+    use stockwise_engine::{Figures, ShareFigures};
+    let bars = prices(30);
+    let db = Db::new("screen-dividends");
+    let text = rule(true).replace("close > 1", "dividend_yield >= 0");
+    let with = |unknown: Option<&str>| {
+        let mut figures = Figures::default();
+        for symbol in LIST {
+            let known = if unknown == Some(symbol) {
+                ShareFigures::without_dividends()
+            } else {
+                ShareFigures::with_dividends(0, &[])
+            };
+            figures.insert(inst(symbol).canonical(), known);
+        }
+        spec_of(&text, &LIST, &[]).with_figures(figures)
+    };
+    for n in 6..10 {
+        let spec = with(None);
+        let (ended, said) = evening(&db, &session(&bars, &spec), &spec, n).await;
+        ended.unwrap();
+        assert!(!said.contains("target weights again"), "{said}");
+    }
+    let own = holdings(&db);
+    let gone = LIST.into_iter().find(|s| own.contains(inst(s).symbol()));
+    let gone = gone.unwrap();
+    // Monday, with a choice.
+    let spec = with(Some(gone));
+    let (ended, said) = evening(&db, &session(&bars, &spec), &spec, 10).await;
+    ended.unwrap();
+    let name = inst(gone).symbol().to_string();
+    let line = format!("  out: {name}: not known: `dividend_yield`");
+    assert!(said.contains(&line), "{said}");
+    assert!(!said.contains("does not hold"), "{said}");
+    let screens = saved(&db);
+    let row = screens[0].rows.iter().find(|row| row.symbol == inst(gone));
+    let row = row.unwrap();
+    assert_eq!(row.status, Status::NoAnswer);
+    assert!(
+        row.why.starts_with("not known: `dividend_yield`"),
+        "{}",
+        row.why
+    );
+}

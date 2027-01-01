@@ -51,7 +51,7 @@ pub(super) struct Loaded {
     pub no_dividends: Vec<InstrumentId>,
     /// Symbols of which no company figure is known, with the reason.
     pub no_figures: Vec<(InstrumentId, String)>,
-    /// Those of them for which the source did not answer, so that it can know them at the next try.
+    /// Those of both for which a source did not answer, so that it can know them at the next try.
     pub no_answer: Vec<InstrumentId>,
     /// What each company does, as far as a source says it.
     pub industries: BTreeMap<InstrumentId, String>,
@@ -118,14 +118,20 @@ impl Loaded {
         let Some(id) = (self.no_answer.iter()).find(|id| all || held.contains(id)) else {
             return Ok(());
         };
-        let why = self.no_figures.iter().find(|(of, _)| of == id);
-        let why = why.map_or("there was no answer", |(_, why)| why.as_str());
+        let figures = self.no_figures.iter().find(|(of, _)| of == id);
+        let size = self.no_size.iter().find(|(of, _)| of == id);
+        let why = (figures.map(|(_, why)| why.clone()))
+            .or_else(|| size.map(|(_, why)| why.to_string()))
+            .unwrap_or_else(|| "there was no answer".into());
         let of = if all {
             "all symbols".to_string()
         } else {
-            format!("{id}, which is held")
+            format!(
+                "{}, which is held,",
+                crate::cli::report::short(&id.to_string())
+            )
         };
-        bail!("no company figures of {of}: {why}. Nothing was decided")
+        bail!("the company figures of {of} are not known: {why}. Nothing was decided")
     }
 
     /// For a test over many days, where no row names the reason.
@@ -285,6 +291,9 @@ async fn add_companies(
                 }
                 if let Some(Err(why)) = company.splits {
                     known.set_unknown(why.to_string());
+                    if matches!(why, NoSplits::NoAnswer(_)) {
+                        done.no_answer.push((*id).clone());
+                    }
                     done.no_size.push(((*id).clone(), why));
                 }
             }
