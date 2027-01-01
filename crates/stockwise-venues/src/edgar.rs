@@ -11,10 +11,12 @@ use crate::traits::VenueError;
 use chrono::{Days, NaiveDate};
 use flate2::read::GzDecoder;
 use reqwest::{Client, StatusCode, header};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::str::FromStr;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -75,14 +77,14 @@ pub struct Report {
     pub period_end: NaiveDate,
     /// The last four quarters against the four before. `None` when one of them is missing or the earlier ones were
     /// not above zero.
-    pub revenue_growth: Option<f64>,
-    pub earnings_growth: Option<f64>,
+    pub revenue_growth: Option<Decimal>,
+    pub earnings_growth: Option<Decimal>,
     /// Net income of the last four quarters.
-    pub net_income: Option<f64>,
-    pub equity: Option<f64>,
-    pub debt: Option<f64>,
+    pub net_income: Option<Decimal>,
+    pub equity: Option<Decimal>,
+    pub debt: Option<Decimal>,
     /// How many shares there were, and on which day. `None` for a company with several classes.
-    pub shares: Option<(NaiveDate, f64)>,
+    pub shares: Option<(NaiveDate, Decimal)>,
 }
 
 /// What is wrong with a contact.
@@ -283,7 +285,15 @@ struct Fact {
     start: Option<NaiveDate>,
     end: NaiveDate,
     filed: NaiveDate,
-    value: f64,
+    value: Decimal,
+}
+
+/// A number with all the digits that it was sent with.
+fn amount(value: &Value) -> Option<Decimal> {
+    let text = value.as_number()?.to_string();
+    Decimal::from_str(&text)
+        .or_else(|_| Decimal::from_scientific(&text))
+        .ok()
 }
 
 fn facts(answer: &Value, family: &str, name: &str, unit: &str) -> Vec<Fact> {
@@ -298,14 +308,14 @@ fn facts(answer: &Value, family: &str, name: &str, unit: &str) -> Vec<Fact> {
                 start: day(fact, "start"),
                 end: day(fact, "end")?,
                 filed: day(fact, "filed")?,
-                value: fact["val"].as_f64()?,
+                value: amount(&fact["val"])?,
             })
         })
         .collect()
 }
 
 /// What was known of one name on a day: for each period the value that was filed last.
-type Known = BTreeMap<(Option<NaiveDate>, NaiveDate), f64>;
+type Known = BTreeMap<(Option<NaiveDate>, NaiveDate), Decimal>;
 
 fn known(facts: &[Fact], on: NaiveDate) -> Known {
     let mut filed: Vec<&Fact> = facts.iter().filter(|fact| fact.filed <= on).collect();
@@ -328,7 +338,7 @@ fn near(a: NaiveDate, b: NaiveDate) -> bool {
 }
 
 /// The sum of the four quarters that end around `end`.
-fn year_to(known: &Known, end: NaiveDate) -> Option<f64> {
+fn year_to(known: &Known, end: NaiveDate) -> Option<Decimal> {
     let periods = || {
         let all = known
             .iter()
@@ -351,33 +361,34 @@ fn year_to(known: &Known, end: NaiveDate) -> Option<f64> {
             near(*s, year_start) && (days(*s, *e) - days(start, part_end)).abs() <= SLACK
         })
     {
-        return Some(year - same_part + value);
+        return year.checked_sub(same_part)?.checked_add(value);
     }
     // Four quarters, one after the other.
-    let (mut sum, mut next) = (0.0, end);
+    let (mut sum, mut next) = (Decimal::ZERO, end);
     for _ in 0..4 {
         let quarter =
             periods().find(|(s, e, _)| near(*e, next) && (80..=100).contains(&days(*s, *e)));
         let (start, _, value) = quarter?;
-        sum += value;
+        sum = sum.checked_add(value)?;
         next = start - Days::new(1);
     }
     Some(sum)
 }
 
 /// This year and the one before, up to `end`.
-fn two_years(known: &Known, end: NaiveDate) -> Option<(f64, f64)> {
+fn two_years(known: &Known, end: NaiveDate) -> Option<(Decimal, Decimal)> {
     let before = end.checked_sub_days(Days::new(365))?;
     Some((year_to(known, end)?, year_to(known, before)?))
 }
 
 /// By which part `now` is above `before`. From a loss there is no such part.
-fn growth((now, before): (f64, f64)) -> Option<f64> {
-    (before > 0.0).then_some(now / before - 1.0)
+fn growth((now, before): (Decimal, Decimal)) -> Option<Decimal> {
+    let times = now.checked_div(before).filter(|_| before > Decimal::ZERO)?;
+    times.checked_sub(Decimal::ONE)
 }
 
 /// What was there on the day `end`.
-fn on_day(known: &Known, end: NaiveDate) -> Option<f64> {
+fn on_day(known: &Known, end: NaiveDate) -> Option<Decimal> {
     known.get(&(None, end)).copied()
 }
 
@@ -413,18 +424,18 @@ fn reports(answer: &Value) -> Vec<Report> {
         let first = |facts: &[Vec<Fact>]| at(facts).iter().find_map(|k| on_day(k, period_end));
         let (income, parts) = (at(&income), at(&parts));
         let long = first(&debt)
-            .or_else(|| Some(on_day(&parts[0], period_end)? + on_day(&parts[1], period_end)?));
+            .or_else(|| on_day(&parts[0], period_end)?.checked_add(on_day(&parts[1], period_end)?));
         let count = shares
             .iter()
             .filter(|f| f.filed <= filed && days(f.end, filed) <= 200);
-        // Two numbers for one day are two classes.
-        let newest = count.clone().map(|f| f.end).max();
-        let counts: BTreeSet<u64> = count
-            .filter(|f| Some(f.end) == newest)
-            .map(|f| f.value.to_bits())
+        // A later filing can correct the number of a day. Two numbers for one day in the same filing are two classes.
+        let newest = count.clone().map(|f| (f.end, f.filed)).max();
+        let counts: BTreeSet<Decimal> = count
+            .filter(|f| Some((f.end, f.filed)) == newest)
+            .map(|f| f.value)
             .collect();
         let count = match (newest, counts.first(), counts.len()) {
-            (Some(day), Some(count), 1) => Some((day, f64::from_bits(*count))),
+            (Some((day, _)), Some(count), 1) => Some((day, *count)),
             _ => None,
         };
         reports.push(Report {
@@ -437,8 +448,8 @@ fn reports(answer: &Value) -> Vec<Report> {
             earnings_growth: two_years(&income[0], period_end).and_then(growth),
             net_income: year_to(&income[0], period_end),
             equity: first(&equity),
-            debt: long.map(|long| long + first(&short).unwrap_or(0.0)),
-            shares: count.filter(|(_, count)| *count > 0.0),
+            debt: long.and_then(|long| long.checked_add(first(&short).unwrap_or_default())),
+            shares: count.filter(|(_, count)| *count > Decimal::ZERO),
         });
     }
     reports
@@ -447,6 +458,7 @@ fn reports(answer: &Value) -> Vec<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_decimal_macros::dec;
     use serde_json::json;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
@@ -533,18 +545,21 @@ mod tests {
         let year = on(&reports, "2025-01-30");
         assert_eq!(
             (year.period_end, year.net_income),
-            (day("2024-12-31"), Some(52.0))
+            (day("2024-12-31"), Some(dec!(52)))
         );
-        assert!((year.revenue_growth.unwrap() - 0.3).abs() < 1e-12);
+        assert_eq!(year.revenue_growth, Some(dec!(0.3)));
         // Up to June 2025: 14 + 16 + 20 + 20, against 10 + 10 + 10 + 12.
         let summer = on(&reports, "2025-07-30");
-        assert_eq!(summer.net_income, Some(70.0));
-        assert!((summer.earnings_growth.unwrap() - (70.0 / 42.0 - 1.0)).abs() < 1e-12);
+        assert_eq!(summer.net_income, Some(dec!(70)));
+        assert_eq!(
+            summer.earnings_growth,
+            Some(dec!(70) / dec!(42) - Decimal::ONE)
+        );
         // At the start there is no year before.
         let first = on(&reports, "2024-01-30");
         assert_eq!(
             (first.net_income, first.earnings_growth),
-            (Some(40.0), None)
+            (Some(dec!(40)), None)
         );
         assert_eq!(on(&reports, "2023-10-30").net_income, None);
     }
@@ -554,9 +569,9 @@ mod tests {
         let mut income = quarters(YEARS);
         income.push(fact("2024-01-01", "2024-12-31", "2025-06-15", 30.0));
         let reports = reports(&answer(&[("NetIncomeLoss", income)], vec![]));
-        assert_eq!(on(&reports, "2025-01-30").net_income, Some(52.0));
+        assert_eq!(on(&reports, "2025-01-30").net_income, Some(dec!(52)));
         // The year is corrected, and the quarters since then are not: 30 - 10 + 20.
-        assert_eq!(on(&reports, "2025-06-15").net_income, Some(40.0));
+        assert_eq!(on(&reports, "2025-06-15").net_income, Some(dec!(40)));
     }
 
     #[test]
@@ -574,7 +589,7 @@ mod tests {
         let values = [[-10.0; 4], [10.0; 4], [20.0; 4]];
         let reports = reports(&answer(&[("NetIncomeLoss", quarters(values))], vec![]));
         assert_eq!(on(&reports, "2025-01-30").earnings_growth, None);
-        assert_eq!(on(&reports, "2026-01-30").earnings_growth, Some(1.0));
+        assert_eq!(on(&reports, "2026-01-30").earnings_growth, Some(dec!(1)));
     }
 
     #[test]
@@ -584,20 +599,20 @@ mod tests {
             let mut all = vec![("StockholdersEquity", at(50.0))];
             all.extend(names.iter().map(|(name, value)| (*name, at(*value))));
             let report = on(&reports(&answer(&all, vec![])), "2025-04-30");
-            assert_eq!(report.equity, Some(50.0));
+            assert_eq!(report.equity, Some(dec!(50)));
             report.debt
         };
         assert_eq!(debt(&[]), None);
-        assert_eq!(debt(&[("LongTermDebt", 30.0)]), Some(30.0));
+        assert_eq!(debt(&[("LongTermDebt", 30.0)]), Some(dec!(30)));
         assert_eq!(debt(&[("LongTermDebtNoncurrent", 20.0)]), None);
         let parts = [
             ("LongTermDebtNoncurrent", 20.0),
             ("LongTermDebtCurrent", 5.0),
         ];
-        assert_eq!(debt(&parts), Some(25.0));
+        assert_eq!(debt(&parts), Some(dec!(25)));
         assert_eq!(
             debt(&[("LongTermDebt", 30.0), ("CommercialPaper", 4.0)]),
-            Some(34.0)
+            Some(dec!(34))
         );
     }
 
@@ -611,12 +626,23 @@ mod tests {
         let count = |end: &str, value| fact("", end, "2025-04-30", value);
         assert_eq!(
             shares(vec![count("2025-04-20", 7.0)]),
-            Some((day("2025-04-20"), 7.0))
+            Some((day("2025-04-20"), dec!(7)))
         );
         assert_eq!(
             shares(vec![count("2025-04-20", 7.0), count("2025-04-20", 8.0)]),
             None
         );
+        // A later filing corrects it, and until then the first number counts.
+        let corrected = vec![
+            count("2025-04-20", 30.0),
+            fact("", "2025-04-20", "2025-06-01", 31.0),
+        ];
+        let mut both = equity.clone();
+        both.push(fact("", "2025-03-31", "2025-06-01", 50.0));
+        let corrected = reports(&answer(&[("StockholdersEquity", both)], corrected));
+        let of = |filed: &str| on(&corrected, filed).shares.map(|(_, count)| count);
+        assert_eq!(of("2025-04-30"), Some(dec!(30)));
+        assert_eq!(of("2025-06-01"), Some(dec!(31)));
         // From long ago, as for a company that began to have several classes.
         assert_eq!(
             shares(vec![fact("", "2020-04-20", "2020-04-30", 7.0)]),
@@ -719,5 +745,14 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    #[test]
+    fn amounts_keep_all_their_digits() {
+        let read = |text: &str| amount(&serde_json::from_str(text).unwrap());
+        assert_eq!(read("9007199254740993"), Some(dec!(9007199254740993)));
+        assert_eq!(read("0.1"), Some(dec!(0.1)));
+        assert_eq!(read("-2.5e3"), Some(dec!(-2500)));
+        assert_eq!(read("\"7\""), None);
     }
 }
