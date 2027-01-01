@@ -989,7 +989,7 @@ stockwise screen figures list
 ```
 
 Loads [company figures from a file](backtesting.md#company-figures-from-a-file) for rules such as `roe > 0.15`. `--replace` forgets what was loaded before.
-`--json` of `import` has `lines`, `symbols`, `dated` (whether the file has the days of publication), `unused_columns` and `path`.
+`--json` of `import` has `lines`, `symbols`, `dated` (whether the file has the days of publication), `unused_columns`, `notes` (what looks like a mistake, such as percents without their sign) and `path`.
 
 ## run
 

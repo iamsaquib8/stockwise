@@ -293,7 +293,9 @@ BBB.NS,9%,,1.2,2026-03-31,2026-05-28
 - **`published` is the day on which everybody could know the figures**, and they count from the day after. Without this column they count from tomorrow on, and a
   backtest of earlier days does not know them. Exports with today's figures rarely have such a day. Do not fill in the end of the period: the figures came
   out weeks later, and the test would know them early.
-- **0.15 or 15%** both mean 15%. Write 1000000 and not 1,000,000. `market_cap` is in the currency of the share, and stays as it is until the next line.
+- **0.15 or 15%** both mean 15%, and 15 means 1500%. Many services write percents without the sign. When at least half of the values of `roe`,
+  `earnings_yield` or a growth column are so large, the command says so and loads the file all the same. It cannot tell for `debt_to_equity`, where 2 is usual: look
+  yourself whether 40 stands for 40%. Write 1000000 and not 1,000,000. `market_cap` is in the currency of the share, and stays as it is until the next line.
 - **A later line replaces an earlier one** of the same symbol from its day on, also where it is empty. A file adds to what is there; `--replace` forgets everything
   first. When a line has a mistake, nothing of the file is loaded.
 - **A fund** has no such figures. A line that calls a company a fund ends its figures from that day on, and its earlier days stay.
