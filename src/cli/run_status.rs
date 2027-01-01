@@ -686,7 +686,14 @@ async fn status(
         .filter(|g| !g.replaced)
         .flat_map(|g| g.shares.iter().map(|id| g.typed(id)))
         .collect();
+    let about_coins = groups.iter().filter(|g| !g.replaced).filter_map(|group| {
+        let settings = &group.newest.settings;
+        let warning = settings.spec().ok()?.warning_for_run()?;
+        Some(format!("`{}`: {warning}", settings.name))
+    });
+    let about_coins: Vec<String> = about_coins.collect();
     found.notes.extend(list_ended_notes(&active_ids, now_ns));
+    found.notes.extend(about_coins);
     let current = strategies.iter().filter(|s| !s.replaced);
     Ok(Status {
         as_of: time(now_ns),

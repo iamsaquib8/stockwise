@@ -6,6 +6,7 @@
 mod groww;
 pub(super) mod isin;
 mod own;
+mod rebalance;
 mod splits;
 mod table;
 pub(super) mod trades;
@@ -123,6 +124,12 @@ pub enum HoldingsCommand {
         #[arg(long)]
         to: Option<String>,
     },
+    /// Show which whole shares would bring your imported shares to weights that you choose, and the charges.
+    ///
+    /// A preview only: it places, prepares and saves no order and changes no file. The weights are yours, and it
+    /// gives no advice.
+    #[command(after_help = "Example: stockwise holdings rebalance --max-weight 20%")]
+    Rebalance(rebalance::RebalanceArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -699,6 +706,7 @@ pub(super) async fn run(
             let (from, to) = (from.as_deref(), to.as_deref());
             return super::returns::run(&folder()?, from, to, charges, format).await;
         }
+        HoldingsCommand::Rebalance(args) => return rebalance::run(args, cfg, format).await,
     };
     let folder = folder()?;
     let found = look(&YahooFeed::new()?, &folder, cfg, broker, file, matches).await?;
