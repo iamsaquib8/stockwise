@@ -219,7 +219,15 @@ pub(super) async fn paper(
         .try_for_each(|id| history::ensure_frame(frame, id))?;
     let build = |spec: &stockwise_engine::TomlStrategySpec| {
         // The bars follow, those of the past included.
-        let built = spec.clone().with_references(Vec::new()).build();
+        let mut s = spec.clone().with_references(Vec::new());
+        if s.has_earnings_guardrail() && s.earnings.is_none() {
+            let (cal, warnings) = stockwise_engine::EarningsCalendar::load_default_checked();
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            s = s.with_earnings(std::sync::Arc::new(cal));
+        }
+        let built = s.build();
         built.with_context(|| format!("failed to load strategy `{strategy_spec}`"))
     };
     let knows_companies = !spec.figure_names()?.is_empty();

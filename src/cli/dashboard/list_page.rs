@@ -230,10 +230,16 @@ fn row(line: &Line<'_>, limit: u32, not_measured: &str) -> String {
     } else {
         String::new()
     };
+    let earnings = share
+        .earnings_badge
+        .as_deref()
+        .map_or_else(String::new, |b| {
+            format!(" <span class=\"earn\">{}</span>", esc(b))
+        });
     let value = own.value.zip(share.currency);
     let inr = Some(Currency::INR);
     format!(
-        "<tr><td><a href=\"share?n={}\">{}</a></td><td>{}{over}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+        "<tr><td><a href=\"share?n={}\">{}</a>{earnings}</td><td>{}{over}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
         share.number,
         esc(&share.symbol),
         own.part.map_or_else(|| DASH.into(), |p| share_text(p, 1)),

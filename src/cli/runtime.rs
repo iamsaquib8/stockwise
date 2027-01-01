@@ -785,12 +785,30 @@ fn test_strategy(
 ) -> Result<BacktestOutput> {
     let alone = args.others.is_empty();
     let replay_cfg = &spec.config(replay_cfg)?;
+    let mut cal_warnings = Vec::new();
+    let owned_spec;
+    let spec = if spec.has_earnings_guardrail() && spec.earnings.is_none() {
+        let (cal, warnings) = stockwise_engine::EarningsCalendar::load_default_checked();
+        cal_warnings.extend(warnings);
+        let missing = cal.missing_symbols(spec.symbols.iter());
+        if !missing.is_empty() {
+            let names: Vec<String> = missing.iter().map(ToString::to_string).collect();
+            cal_warnings.push(format!(
+                "earnings dates unavailable for {}; avoid_earnings_days did not guard them",
+                names.join(", ")
+            ));
+        }
+        owned_spec = spec.clone().with_earnings(std::sync::Arc::new(cal));
+        &owned_spec
+    } else {
+        spec
+    };
     let mut strat = spec
         .build_warm(earlier, replay_cfg.initial_cash)
         .with_context(|| format!("failed to load strategy `{name}`"))?;
     let result = run_replay_after(strat.as_mut(), earlier, events, replay_cfg)
         .with_context(|| format!("backtest replay failed for `{name}`"))?;
-    let warnings = [strat.warnings(), strat.left_out()].concat();
+    let warnings = [cal_warnings, strat.warnings(), strat.left_out()].concat();
     for warning in &warnings {
         if alone {
             eprintln!("warning: {warning}");
@@ -1091,6 +1109,7 @@ pub(super) fn desk_state(
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
     state.holidays = cfg.holidays.clone();
+    state.earnings = std::sync::Arc::new(stockwise_engine::EarningsCalendar::load_default());
     Ok(state)
 }
 

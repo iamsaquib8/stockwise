@@ -544,6 +544,10 @@ What is decided when the wait is over:
 - **Rules with `max_positions`:** when the wait was shorter than an hour, only shares that you hold are decided on, so
   sales go on. The others wait, because the missing share could be the one to buy. If you hold the missing share, it
   takes its place anyway, and all others are decided on.
+- **Rules with `avoid_earnings_days` or `exit_before_earnings_days`:** `run` loads the local corporate-event cache
+  and TOML/CSV overrides from your StockWise folders, suppresses new entries within `N` trading days of a known
+  earnings date (recording `blocked: earnings in N trading days (YYYY-MM-DD)`), and optionally closes open
+  positions within `M` trading days.
 - **Rules that look at another share or an index,** whose price is missing: when the wait was shorter than an hour,
   nothing is decided. The price of the day before is not used instead.
 - **After an hour or more,** and in the last three minutes before an open, it does what a `run` that stays on does:

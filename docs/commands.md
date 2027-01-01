@@ -785,7 +785,9 @@ about the test, such as cut orders or why your rule never traded. `saved` is `ne
 had an answer for that day, or `null`, and then `not_saved` says why unless there was no answer. `saved_signal` is the
 answer that the log has. `waits_days` says how many more days a rule with `wait_after_exit` waits after a sale. `no_buy_because` lists the
 conditions on another symbol that keep the rule from buying, and `would_buy_otherwise` says whether nothing else does;
-both are `null` when there is none. `--csv` prints one row for each share, with the same
+both are `null` when there is none. `blocked_reason` records the explicit refusal reason when `avoid_earnings_days`
+suppressed an entry (such as `blocked: earnings in 2 trading days (2026-01-29)`), and `earnings_badge` holds the
+upcoming earnings countdown (such as `E: 3d`) when an earnings date is within the display horizon. `--csv` prints one row for each share, with the same
 names as columns. The exit code is 1 when no share has an answer.
 
 [How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.

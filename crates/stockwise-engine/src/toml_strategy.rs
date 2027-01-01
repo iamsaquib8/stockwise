@@ -5,6 +5,7 @@ mod explain;
 pub use explain::Explained;
 
 use crate::calendar::BarSize;
+use crate::earnings::{EarningsCalendar, EarningsGuardrail};
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::figures::Figures;
@@ -144,6 +145,10 @@ pub struct TomlStrategySpec {
     pub screen: Option<bool>,
     /// Leave out orders below this share of the account (for `rebalance`, default `"0.5%"`).
     pub min_trade: Option<String>,
+    /// Suppress new entries within this many trading days of a known upcoming earnings date.
+    pub avoid_earnings_days: Option<usize>,
+    /// Exit an open position when within this many trading days of a known upcoming earnings date.
+    pub exit_before_earnings_days: Option<usize>,
     /// The symbols of the run, set by [`Self::with_symbols`].
     #[serde(skip)]
     pub symbols: Vec<InstrumentId>,
@@ -156,6 +161,9 @@ pub struct TomlStrategySpec {
     /// What is known of the companies, set by [`Self::with_figures`].
     #[serde(skip)]
     pub figures: Option<Arc<Figures>>,
+    /// Upcoming or historical corporate events, set by [`Self::with_earnings`].
+    #[serde(skip)]
+    pub earnings: Option<Arc<EarningsCalendar>>,
     /// The size of the bars it is run on, set by [`Self::on_bars`]. A day until then.
     #[serde(skip)]
     pub bars: Option<BarSize>,
@@ -250,10 +258,13 @@ impl TomlStrategySpec {
             score: None,
             screen: None,
             min_trade: None,
+            avoid_earnings_days: None,
+            exit_before_earnings_days: None,
             symbols: Vec::new(),
             leaving: Vec::new(),
             references: None,
             figures: None,
+            earnings: None,
             bars: None,
             may_sell_short: false,
         }
@@ -467,6 +478,20 @@ impl TomlStrategySpec {
     pub fn with_figures(mut self, figures: Figures) -> Self {
         self.figures = Some(figures.into());
         self
+    }
+
+    /// Give the strategy a corporate-event calendar for `avoid_earnings_days` /
+    /// `exit_before_earnings_days`.
+    #[must_use]
+    pub fn with_earnings(mut self, calendar: Arc<EarningsCalendar>) -> Self {
+        self.earnings = Some(calendar);
+        self
+    }
+
+    /// Whether the strategy specifies any earnings guardrail.
+    #[must_use]
+    pub const fn has_earnings_guardrail(&self) -> bool {
+        self.avoid_earnings_days.is_some() || self.exit_before_earnings_days.is_some()
     }
 
     /// Fail when the rules need figures and got none.
@@ -843,6 +868,12 @@ impl TomlStrategySpec {
         if let Some(bars) = self.wait_after_exit {
             label.push_str(&format!(" wait_after_exit={bars}"));
         }
+        if let Some(days) = self.avoid_earnings_days {
+            label.push_str(&format!(" avoid_earnings_days={days}"));
+        }
+        if let Some(days) = self.exit_before_earnings_days {
+            label.push_str(&format!(" exit_before_earnings_days={days}"));
+        }
         if let (Some("short"), Some(rate)) = (self.side.as_deref(), &self.borrow_rate) {
             // Without spaces, because the settings of a label are apart by one.
             let rate: String = rate.split_whitespace().collect();
@@ -1093,12 +1124,22 @@ impl TomlStrategySpec {
             ("exit_after_bars", self.exit_after_bars),
             ("wait_after_exit", self.wait_after_exit),
             ("max_positions", self.max_positions),
+            ("avoid_earnings_days", self.avoid_earnings_days),
+            ("exit_before_earnings_days", self.exit_before_earnings_days),
         ] {
             if bars == Some(0) {
                 return Err(EngineError::InvalidStrategySpec(format!(
                     "{name} must be 1 or more"
                 )));
             }
+        }
+        if let (Some(avoid), Some(exit_before)) =
+            (self.avoid_earnings_days, self.exit_before_earnings_days)
+            && exit_before > avoid
+        {
+            return Err(EngineError::InvalidStrategySpec(format!(
+                "exit_before_earnings_days ({exit_before}) cannot exceed avoid_earnings_days ({avoid})"
+            )));
         }
         let direction = match self.short_terms()? {
             Some(_) => Direction::Short,
@@ -1202,9 +1243,19 @@ impl TomlStrategySpec {
             }
             None => stopped,
         };
-        Ok(match size_rule {
+        let sized: Box<dyn Strategy> = match size_rule {
             Some(rule) => Box::new(SizedStrategy::new(chosen, rule).with_direction(direction)),
             None => chosen,
+        };
+        Ok(match (self.has_earnings_guardrail(), self.earnings) {
+            (true, Some(calendar)) => Box::new(EarningsGuardrail::new(
+                sized,
+                calendar,
+                self.avoid_earnings_days,
+                self.exit_before_earnings_days,
+                direction,
+            )),
+            _ => sized,
         })
     }
 }
@@ -1352,6 +1403,9 @@ mod tests {
             leaving: _,
             min_trade: _,
             // The size of the bars, which each test in the list has beside its settings.
+            avoid_earnings_days: _,
+            exit_before_earnings_days: _,
+            earnings: _,
             bars: _,
         } = resolve_strategy_spec("sma-cross", Qty::new(dec!(1))).unwrap();
 
