@@ -249,6 +249,13 @@ mod tests {
         ("order rename", "json, csv"),
         ("order confirm", "refused: it is for a person at a terminal"),
         ("venue ls", "json, csv"),
+        ("watchlist ls", "json, csv"),
+        ("watchlist create", "json, csv"),
+        ("watchlist add", "json, csv"),
+        ("watchlist remove", "json, csv"),
+        ("watchlist delete", "json, csv"),
+        ("watchlist rename", "json, csv"),
+        ("watchlist move", "json, csv"),
         (
             "venue login",
             "none: reads credentials from stdin, prints text",

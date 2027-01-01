@@ -55,6 +55,7 @@ mod symbol_file;
 pub mod symbols;
 mod tested;
 mod vault_check;
+mod watchlist;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -645,6 +646,17 @@ pub enum Command {
         #[arg(long)]
         read_only: bool,
     },
+    /// Change the watchlists of the desk: create, add to, remove from, rename, move and delete them.
+    ///
+    /// The `[[groups]]` of your settings file are where they start. The first change saves every list in
+    /// `watchlists.json` in the data folder, which then decides them; the settings file is never changed. An
+    /// open desk shows a change within seconds, also one made by an AI app.
+    #[command(after_help = "Example: stockwise watchlist add bse-smallcaps SHILCTECH.BO NETWEB.BO")]
+    Watchlist {
+        /// What to do.
+        #[command(subcommand)]
+        action: watchlist::WatchlistCommand,
+    },
     /// Show where the paper account, saved prices and settings are.
     #[command(after_help = "Example: stockwise folder")]
     Folder {
@@ -1121,6 +1133,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     }
 
     let (cfg, used) = load_config_from(cli.config.as_deref())?;
+    let settings_lists = watchlist::settings_lists(&cfg);
+    if let Some(Command::Watchlist { action }) = &cli.command {
+        return watchlist::execute(&settings_lists, action, format);
+    }
+    let cfg = watchlist::with_saved(cfg);
     // Orders and limits go only where the user said themselves.
     let used = used.and_then(|path| std::path::absolute(path).ok());
     let own_webhook = cfg.account_webhook(used.as_deref());
@@ -1139,7 +1156,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             if format == OutputFormat::Human {
                 let (cfg, _, notes) = holdings::imported(&cfg, false).await?;
-                runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols, notes).await
+                let desk = runtime::Desk {
+                    config: cli.config.as_deref(),
+                    symbols: &effective_symbols,
+                    settings_lists,
+                };
+                runtime::run_tui(&cfg, desk, notes).await
             } else {
                 runtime::run_watch(&cfg, &effective_symbols, false, format, None).await
             }
@@ -1494,6 +1516,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 &cfg,
                 (config, real),
                 &watch,
+                settings_lists,
                 &transport_norm,
                 *port,
                 *read_only,
@@ -1503,7 +1526,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Connect { .. } | Command::Folder { .. }) => {
             unreachable!("handled before loading config")
         }
-        Some(Command::Alert { .. }) => unreachable!("handled after loading config"),
+        Some(Command::Alert { .. } | Command::Watchlist { .. }) => {
+            unreachable!("handled after loading config")
+        }
     }
 }
 

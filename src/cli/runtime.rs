@@ -973,21 +973,24 @@ pub async fn run_venue_test(
     Ok(())
 }
 
+/// Settings for launching the live terminal desk.
+pub struct Desk<'a> {
+    /// `--config` path, whose risk limits are read again while the desk is open.
+    pub config: Option<&'a std::path::Path>,
+    /// Effective symbols resolved from `-w` or the merged watchlists.
+    pub symbols: &'a [String],
+    /// `[[groups]]` from `stockwise.toml`, before `watchlists.json` is merged.
+    pub settings_lists: Vec<stockwise_types::watchlists::Watchlist>,
+}
+
 /// Launch the live terminal desk.
-///
-/// `config` is the `--config` file, whose risk limits are read again while the desk is open.
-pub async fn run_tui(
-    cfg: &WorkspaceConfig,
-    config: Option<&std::path::Path>,
-    symbols: &[String],
-    changes: Vec<String>,
-) -> Result<()> {
+pub async fn run_tui(cfg: &WorkspaceConfig, desk: Desk<'_>, changes: Vec<String>) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         bail_invalid!(
             "the desk needs an interactive terminal; use `stockwise watch` to print quotes"
         );
     }
-    let mut state = desk_state(cfg, symbols)?;
+    let mut state = desk_state(cfg, desk.symbols)?;
     // One line is all there is. The other command lists the rest.
     let mut held_note = changes.first().map(|first| match changes.len() {
         1 => first.clone(),
@@ -1009,8 +1012,20 @@ pub async fn run_tui(
     state.account = account::label();
     // Ensure default paper cash is seeded before opening the desk.
     let _ = paper::open_account(cfg)?;
-    let risk = super::risk::live(cfg, config);
-    stockwise_tui::run_desk(state, router, risk, paper_path, cfg.starting_cash.clone()).await
+    let risk = super::risk::live(cfg, desk.config);
+    let watchlists = Some(stockwise_tui::WatchlistSource {
+        path: stockwise_types::watchlists::path(),
+        settings: desk.settings_lists,
+    });
+    stockwise_tui::run_desk(
+        state,
+        router,
+        risk,
+        paper_path,
+        cfg.starting_cash.clone(),
+        watchlists,
+    )
+    .await
 }
 
 /// Give the chart the imported trades and the names of the strategies. A damaged file must not keep the desk
@@ -1072,6 +1087,7 @@ pub async fn run_mcp(
     cfg: &WorkspaceConfig,
     (config, real): (Option<&std::path::Path>, Option<std::path::PathBuf>),
     watch: &[String],
+    settings_lists: Vec<stockwise_types::watchlists::Watchlist>,
     transport: &str,
     port: Option<u16>,
     read_only: bool,
@@ -1096,6 +1112,10 @@ pub async fn run_mcp(
         })
     };
     let mut server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))
+        .with_watchlists(stockwise_mcp::WatchlistStore::new(
+            stockwise_types::watchlists::path(),
+            settings_lists,
+        ))
         .comparing_runs(std::sync::Arc::new(compare))
         .reading_signals(std::sync::Arc::new(signals))
         .in_account(account::label())

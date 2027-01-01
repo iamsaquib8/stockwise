@@ -47,6 +47,7 @@ fn offered() -> Vec<(&'static str, Value)> {
         ("get_paper_positions", json!({})),
         ("get_paper_fills", json!({})),
         ("preview_order", order),
+        ("list_watchlists", json!({})),
     ]
 }
 
@@ -60,6 +61,16 @@ fn hidden() -> Vec<(&'static str, Value)> {
         ("stage_practice_order", practice),
         ("list_practice_orders", json!({})),
         ("cancel_practice_order", json!({ "id": "abc123" })),
+        ("create_watchlist", json!({ "name": "test" })),
+        (
+            "add_to_watchlist",
+            json!({ "name": "test", "symbols": ["AAPL"] }),
+        ),
+        (
+            "remove_from_watchlist",
+            json!({ "name": "test", "symbols": ["AAPL"] }),
+        ),
+        ("delete_watchlist", json!({ "name": "test" })),
     ]
 }
 

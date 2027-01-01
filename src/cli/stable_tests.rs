@@ -80,6 +80,13 @@ const EXCLUDED_COMMANDS: &[&str] = &[
     "holdings rebalance",
     "screen check",
     "screen list",
+    "watchlist ls",
+    "watchlist create",
+    "watchlist add",
+    "watchlist remove",
+    "watchlist delete",
+    "watchlist rename",
+    "watchlist move",
 ];
 
 /// Options on stable commands that are intentionally excluded (experimental, deprecated, or hidden).

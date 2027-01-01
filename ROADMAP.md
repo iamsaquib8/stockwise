@@ -92,7 +92,7 @@ Effort: S under a day, M a few days, L a week or more.
   your order size limit and kill switch
 - ✅ Your day in one page: `dashboard` says which holdings moved the total and what needs attention. Only
   your computer can open it
-- ✅ An MCP server with 20 tools for AI apps: paper orders only, or [only reading](docs/ai.md#reading-only). An app can test baskets
+- ✅ An MCP server with 25 tools for AI apps: paper orders only, or [only reading](docs/ai.md#reading-only). An app can test baskets
   ([#512](https://github.com/iamsaquib8/stockwise/issues/512)), compare several strategies in one backtest, with all of them
   counted in the luck checks, see how far a paper run has drifted from its
   backtest, trade by trade, find a symbol ([#617](https://github.com/iamsaquib8/stockwise/issues/617)), and test a rule that you wrote in the
