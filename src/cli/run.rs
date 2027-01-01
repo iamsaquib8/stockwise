@@ -274,7 +274,6 @@ pub(super) async fn paper(
             ready => ready?,
         }
     }
-    let mut ids = ids;
     ids.retain(|id| !unknown.contains(id));
     history.retain(|bar| !unknown.contains(&bar.instrument));
     if ids.is_empty() {
@@ -504,12 +503,15 @@ fn ensure_ready(frame: TimeFrame, id: &InstrumentId, bars: &[Bar], warmup: usize
 /// Symbols that the rules look at, with their bars.
 type References = Vec<(InstrumentId, Vec<Bar>)>;
 
+/// Whether a symbol has to have prices, for [`load_bars`].
+type Needed<'a> = &'a (dyn Fn(&InstrumentId) -> bool + Sync);
+
 /// The finished bars of the symbols to trade, and of those the rules only look at. Only the `first` time
 /// can a symbol be a wrong name, so only then are matches searched for it.
 /// A symbol that is not `needed` is left out when it has no prices, with a note.
 async fn load_bars(
     feed: &dyn MarketFeed,
-    (ids, needed): (&[InstrumentId], &(dyn Fn(&InstrumentId) -> bool + Sync)),
+    (ids, needed): (&[InstrumentId], Needed<'_>),
     looked_at: &[InstrumentId],
     frame: TimeFrame,
     clock: &dyn Clock,
