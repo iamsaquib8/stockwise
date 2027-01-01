@@ -239,6 +239,13 @@ pub(crate) fn check_strategy(args: &Map<String, Value>) -> Result<Value, ToolErr
     } else {
         ""
     };
+    // No tool of this server loads dividends or company figures.
+    let next = if spec.looks_at_figures().map_err(failed)? {
+        "tell the user to test it with `stockwise backtest` in a terminal: it looks at dividends or company figures, which \
+         run_backtest does not know."
+    } else {
+        "give the same text to run_backtest."
+    };
     // A rule for smaller bars than days needs a number that depends on them.
     let daily = spec.check_symbols().is_ok();
     Ok(json!({
@@ -251,7 +258,7 @@ pub(crate) fn check_strategy(args: &Map<String, Value>) -> Result<Value, ToolErr
         "note": format!(
             "Only the text was checked. Nothing was downloaded, tested or saved. Every decision is made \
              when a bar has finished, and the order fills at the next bar's open.{short} Ask the user whether \
-             `understood` is what they meant, then give the same text to run_backtest."
+             `understood` is what they meant, then {next}"
         ),
         "disclaimer": DISCLAIMER,
     }))
