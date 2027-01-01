@@ -844,7 +844,7 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 | `--amount <MONEY>` | The value of a position for "days to sell". Default: the starting cash of the paper account, divided by `top` |
 | `--all` | Every symbol with its reason. Without it a list of more than 25 shows the chosen ones and those that are gone. `--json` and `--csv` always have all |
 | `--out <LIST>` | Write the chosen symbols to a file for `--file`. It replaces only a file that it wrote itself |
-| `--no-log` | Do not save the screen |
+| `--no-log` | Do not save the screen. What was chosen before still counts for `keep` |
 
 - **You bring the list.** StockWise ships no lists of an index, because they need a licence and go out of date. Today's members are also those
   that [did well](backtesting.md#the-trap-of-todays-list).

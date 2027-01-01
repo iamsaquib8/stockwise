@@ -31,11 +31,12 @@ impl SymbolFile {
         let name = name.to_string_lossy().into_owned();
         let mut entries: Vec<(usize, InstrumentId)> = Vec::new();
         let mut mistakes = Vec::new();
+        // Some editors put a byte order mark at the start.
+        let text = text.trim_start_matches('\u{feff}');
         let chosen_on = text
             .strip_prefix(CHOSEN_ON)
             .and_then(|rest| rest.lines().next()?.trim().parse().ok());
-        // Some editors put a byte order mark at the start.
-        for (n, line) in (1..).zip(text.trim_start_matches('\u{feff}').lines()) {
+        for (n, line) in (1..).zip(text.lines()) {
             let symbols = line.split('#').next().unwrap_or_default();
             for typed in symbols.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 match symbols::parse(typed) {
@@ -185,6 +186,15 @@ mod tests {
         ];
         assert_eq!(names(&file), expected);
         assert_eq!(file.label(), "5 from `list.txt`");
+    }
+
+    #[test]
+    fn the_day_of_a_screen_is_read_also_after_a_byte_order_mark() {
+        let text = "\u{feff}# stockwise screen of 2026-03-06\nAAPL\n";
+        let file = read("mark", text).unwrap();
+        assert_eq!(names(&file), ["AUTO:AAPL"]);
+        let later = file.chosen_later("2026-03-05".parse().unwrap());
+        assert!(later.unwrap().contains("on 2026-03-06"));
     }
 
     #[test]

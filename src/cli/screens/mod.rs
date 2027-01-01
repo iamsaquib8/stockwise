@@ -17,6 +17,8 @@ use chrono::{Datelike, NaiveDate};
 use clap::{ArgGroup, Args, Subcommand};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use stockwise_bus::holidays::{ExtraDays, closed_holiday, exchange_date, is_trading_day};
 use stockwise_bus::hours::{close_final_ns, session_ns};
@@ -214,7 +216,7 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     figures::check(&spec, ids, cfg.sec_contact.as_deref(), &own)?;
     let vault = Vault::open(&paper::vault_dir())?;
     let feed = KeylessRouter::new()?;
-    let log = (!args.no_log && !args.holdings).then(log_path);
+    let log = (!args.holdings).then(log_path);
     let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
     let about = About {
         holidays: &cfg.holidays,
@@ -224,6 +226,7 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
         amount: args.amount,
         cash: &cfg.starting_cash,
         log: log.as_deref(),
+        save: !args.no_log,
     };
     let (screens, warnings) = screen(&feed, &vault, &spec, &lists, &about, &now_ns).await?;
     for warning in &warnings {
@@ -385,8 +388,10 @@ struct About<'a> {
     cache: Option<PathBuf>,
     amount: Option<Decimal>,
     cash: &'a StartingCash,
-    /// Where to save it, if at all.
+    /// The file of screens, which also knows what was chosen before. `None` for holdings.
     log: Option<&'a Path>,
+    /// Whether to save it there. Otherwise the file is only read, and not created.
+    save: bool,
 }
 
 impl<'a> About<'a> {
@@ -478,11 +483,17 @@ async fn screen(
     }
     let shares: BTreeMap<InstrumentId, Result<Loaded, String>> = shares.into_iter().collect();
     let made_at_ns = clock();
-    let log = about.log.map(ScreenLog::open).transpose();
-    let log = log.unwrap_or_else(|e| {
-        warnings.push(format!("the screens of today were not saved: {e}"));
-        None
-    });
+    let log = match about.log {
+        Some(path) if about.save => ScreenLog::open(path).map(Some).unwrap_or_else(|e| {
+            warnings.push(format!("the screens of today were not saved: {e}"));
+            None
+        }),
+        Some(path) => ScreenLog::open_existing(path).unwrap_or_else(|e| {
+            warnings.push(format!("the saved screens could not be read: {e}"));
+            None
+        }),
+        None => None,
+    };
     let mut done = Vec::new();
     for list in lists {
         for (currency, ids) in by_currency(list, &shares) {
@@ -504,13 +515,13 @@ async fn screen(
                 }
             }
             let saved = match &log {
-                Some(log) => log.add(&one).map_err(|e| {
+                Some(log) if about.save => log.add(&one).map_err(|e| {
                     warnings.push(format!("this screen was not saved: {e}"));
                     "it could not be written"
                 }),
-                None if list.kind.is_none() => Err("holdings are never saved"),
-                None if about.log.is_some() => Err("it could not be written"),
-                None => Err("because of `--no-log`"),
+                _ if list.kind.is_none() => Err("holdings are never saved"),
+                _ if about.save && about.log.is_some() => Err("it could not be written"),
+                _ => Err("because of `--no-log`"),
             };
             done.push(Screened {
                 screen: one,
@@ -792,12 +803,38 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
 fn may_write(path: &Path) -> Result<()> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.starts_with(CHOSEN_ON) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => bail_invalid!(
-            "`{}` is there already and is not from `--out`, so it is left alone; choose another name",
-            path.display()
-        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        _ => not_from_here(path),
     }
+}
+
+fn not_from_here<T>(path: &Path) -> Result<T> {
+    bail_invalid!(
+        "`{}` is there already and is not from `--out`, so it is left alone; choose another name",
+        path.display()
+    )
+}
+
+/// Write `text` to `path`. The prices took a while, so somebody can have put another file there since [`may_write`].
+fn put(path: &Path, text: &str) -> Result<()> {
+    let cannot = || format!("cannot write `{}`", path.display());
+    let mut options = OpenOptions::new();
+    let mut file = match options.write(true).create_new(true).open(path) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let old = OpenOptions::new().read(true).write(true).open(path);
+            let mut old = old.with_context(cannot)?;
+            let mut before = String::new();
+            // The file that was looked at is the one that is emptied.
+            if old.read_to_string(&mut before).is_err() || !before.starts_with(CHOSEN_ON) {
+                return not_from_here(path);
+            }
+            old.set_len(0).with_context(cannot)?;
+            old.rewind().with_context(cannot)?;
+            old
+        }
+        new => new.with_context(cannot)?,
+    };
+    file.write_all(text.as_bytes()).with_context(cannot)
 }
 
 /// Write the chosen symbols to `path`, with the day on which they were chosen.
@@ -829,7 +866,7 @@ fn write_list(path: &Path, screens: &[Screened]) -> Result<()> {
         clean(&one.screen.list),
         held.join("\n")
     );
-    std::fs::write(path, text).with_context(|| format!("cannot write `{}`", path.display()))
+    put(path, &text)
 }
 
 #[cfg(test)]

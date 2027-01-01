@@ -85,17 +85,24 @@ pub struct Report {
     pub shares: Option<(NaiveDate, f64)>,
 }
 
-/// A contact that can be sent, or what is wrong with it.
-pub fn check_contact(contact: &str) -> Result<&str, String> {
+/// What is wrong with a contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ContactError {
+    #[error("must be plain text of at most 200 letters, such as a name and a mail address")]
+    NotPlain,
+    #[error("needs a mail address or a web address, by which the SEC can reach you")]
+    NoAddress,
+}
+
+/// A contact that can be sent.
+pub fn check_contact(contact: &str) -> Result<&str, ContactError> {
     let contact = contact.trim();
     let plain = contact.chars().all(|c| c.is_ascii_graphic() || c == ' ');
     if contact.is_empty() || contact.len() > 200 || !plain {
-        return Err(
-            "must be plain text of at most 200 letters, such as a name and a mail address".into(),
-        );
+        return Err(ContactError::NotPlain);
     }
     if !contact.contains('@') && !contact.contains("://") {
-        return Err("needs a mail address or a web address, by which the SEC can reach you".into());
+        return Err(ContactError::NoAddress);
     }
     Ok(contact)
 }
@@ -366,7 +373,7 @@ fn two_years(known: &Known, end: NaiveDate) -> Option<(f64, f64)> {
 
 /// By which part `now` is above `before`. From a loss there is no such part.
 fn growth((now, before): (f64, f64)) -> Option<f64> {
-    (before > 0.0).then(|| now / before - 1.0)
+    (before > 0.0).then_some(now / before - 1.0)
 }
 
 /// What was there on the day `end`.

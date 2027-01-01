@@ -211,7 +211,8 @@ struct Kept {
     filer: Filer,
     reports: Vec<Report>,
     /// Splits since the first number of shares: the day, and how many new ones there are for one. `None` when they
-    /// were not asked for, or one of them is not clear.
+    /// were not asked for, or one of them is not clear. Never kept, because the prices know a split from its first day on.
+    #[serde(skip)]
     splits: Option<Vec<(NaiveDate, f64)>>,
 }
 

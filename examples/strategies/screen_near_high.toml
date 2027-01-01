@@ -6,4 +6,4 @@ every = "month"
 top = 10
 keep = 20
 rank_by = "close / highest(252)"
-hold_if = ["close > 0.95 * highest(252)"]
+hold_if = ["close >= 0.95 * highest(252)"]
