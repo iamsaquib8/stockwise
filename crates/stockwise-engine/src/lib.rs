@@ -11,6 +11,7 @@ pub mod costs;
 pub mod dividends;
 pub mod error;
 pub mod exits;
+pub mod figures;
 pub mod file_format;
 pub mod fill;
 pub mod indicators;
@@ -61,6 +62,7 @@ pub use costs::{Brokerage, Charges, CostEstimate, CostModel, Least, PriceList, S
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
+pub use figures::{Figures, ShareFigures};
 pub use file_format::{FormatVersion, SETTINGS_FILE_FORMAT, STRATEGY_FILE_FORMAT, newer_format};
 pub use indicators::{
     AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, PriorExtremeState,

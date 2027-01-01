@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::price_limit::LimitDay;
 use stockwise_engine::screen::{days_to_sell, in_one_currency, locked, usual_turnover};
 use stockwise_engine::{
-    CostModel, FillModel, FillTiming, Judged, ReplayConfig, Status, TomlStrategySpec, check_screen,
-    judge, run_replay,
+    CostModel, Figures, FillModel, FillTiming, Judged, ReplayConfig, ShareFigures, Status,
+    TomlStrategySpec, check_screen, judge, run_replay,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Price, RiskLimits, Side};
+use stockwise_types::{
+    Bar, Currency, Dividend, InstrumentId, MarketEvent, Money, Price, RiskLimits, Side,
+};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 /// Thursday, 2 January 2025, counted from 1970-01-01.
@@ -275,6 +277,90 @@ fn a_basket_with_a_limit_on_turnover_leaves_out_what_trades_too_little() {
     assert_eq!(bought, BTreeSet::from(["BUSY"]));
 }
 
+fn dividend(symbol: &str, day: i64, amount: Decimal) -> Dividend {
+    Dividend {
+        instrument: id(symbol),
+        ex_ns: day * DAY_NS + DAY_NS * 29 / 48,
+        amount,
+    }
+}
+
+#[test]
+fn the_dividends_of_the_last_year_count_from_their_day() {
+    let days = weekdays(300);
+    let bars: Vec<Bar> = days
+        .iter()
+        .map(|d| bar("PAYS", *d, dec!(50), dec!(1000)))
+        .collect();
+    // One more than a year before the last bar, one within it, and one on the day after.
+    let last = days[299];
+    let paid = [
+        dividend("PAYS", last - 365, dec!(9)),
+        dividend("PAYS", last - 100, dec!(1)),
+        dividend("PAYS", last, dec!(0.5)),
+        dividend("PAYS", last + 1, dec!(7)),
+    ];
+    let seen = |first: i64, upto: usize, figures: Option<ShareFigures>| {
+        let known = figures.unwrap_or_else(|| ShareFigures::with_dividends(first * DAY_NS, &paid));
+        let mut figures = Figures::default();
+        figures.insert(id("PAYS"), known);
+        let spec = spec("hold_if = ['dividend_yield > 0.02']").with_figures(figures);
+        let one = judged(&spec, &[bars[..upto].to_vec()], &[]).remove(0);
+        (one.status, one.checks[0].seen[0].1)
+    };
+    assert_eq!(seen(days[0], 300, None), (Status::Chosen, Some(0.03)));
+    // The day before, the last dividend was not paid yet and the first one still counted.
+    let (status, paid_before) = seen(days[0], 299, None);
+    assert_eq!(status, Status::Chosen);
+    assert!((paid_before.unwrap() - 0.2).abs() < 1e-9, "{paid_before:?}");
+    // Dividends that are known for less than a year, or not at all, are not taken for none.
+    assert_eq!(seen(last - 364, 300, None), (Status::NoAnswer, None));
+    let unknown = Some(ShareFigures::without_dividends());
+    assert_eq!(seen(days[0], 300, unknown), (Status::NoAnswer, None));
+}
+
+#[test]
+fn what_cannot_pay_dividends_is_not_called_a_failure() {
+    let shares = [series("^GSPC", &[100; 30]), series("AAA", &[100; 30])];
+    let mut figures = Figures::default();
+    figures.insert(id("AAA"), ShareFigures::with_dividends(0, &[]));
+    let rule =
+        "top = 2\nrank_by = 'dividend_yield'\nhold_if = ['dividend_yield >= 0', 'close > 200']";
+    let spec = spec(rule);
+    let without = judge(&spec, &[], &BTreeSet::new()).unwrap_err().to_string();
+    assert!(
+        without.contains("the rules look at dividend_yield"),
+        "{without}"
+    );
+    let judged = judged(&spec.with_figures(figures), &shares, &[]);
+    assert_eq!(judged[0].status, Status::DoesNotApply);
+    let why: Vec<&str> = judged[0].against().map(|c| c.text.as_str()).collect();
+    assert_eq!(why, ["dividend_yield >= 0", "rank_by"]);
+    assert_eq!(judged[1].status, Status::Out);
+}
+
+#[test]
+fn a_figure_has_no_bars_and_belongs_to_the_symbol() {
+    for wrong in [
+        "dividend_yield[5] > 0",
+        "dividend_yield on 1w > 0",
+        "dividend_yield of KO > 0",
+    ] {
+        let spec = spec(&format!("hold_if = ['{wrong}']"));
+        let said = check_screen(&spec, &[id("AAPL")]).unwrap_err().to_string();
+        assert!(said.contains("no `[n]`, `on` or `of`"), "{said}");
+    }
+    let spec = spec("hold_if = ['dividend_yield > 0.03']");
+    assert!(spec.looks_at_figures().unwrap() && spec.warmup_bars() >= 253);
+    let said = spec
+        .with_symbols(&[id("AAPL")])
+        .build()
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(said.contains("this command does not know"), "{said}");
+}
+
 #[test]
 fn money_and_plain_numbers_are_told_apart() {
     let found = |condition: &str| {
@@ -301,6 +387,7 @@ fn money_and_plain_numbers_are_told_apart() {
         "volume > 2 * avg_volume(20)[1]",
         "atr(20) / close < 0.03",
         "close - sma(20) > atr(14)",
+        "dividend_yield > 0.03",
     ] {
         assert_eq!(found(condition), None, "{condition}");
     }

@@ -30,6 +30,8 @@ pub enum Status {
     Out,
     /// Too little is known.
     NoAnswer,
+    /// A condition names something that it cannot have, such as the dividends of an index.
+    DoesNotApply,
     /// One that a newer StockWise wrote down and this one does not know.
     #[serde(other)]
     NotKnown,
@@ -68,7 +70,10 @@ impl Judged {
             Status::Out => Some(false),
             _ => None,
         };
-        self.checks.iter().filter(move |check| check.holds == holds)
+        let applies = self.status != Status::DoesNotApply;
+        let fits =
+            move |check: &&Check| check.applies == applies && (!applies || check.holds == holds);
+        self.checks.iter().filter(fits)
     }
 }
 
@@ -114,6 +119,7 @@ pub fn judge(
 ) -> Result<Vec<Judged>, EngineError> {
     let text = spec.rule_text();
     let references = spec.known_references()?;
+    spec.check_figures()?;
     let mut judged = Vec::with_capacity(shares.len());
     for (id, bars) in shares {
         // One each, because the other symbols are looked up by time, and each share begins anew.
@@ -124,7 +130,9 @@ pub fn judge(
         // The bars know the currency, also where the symbol does not.
         let id = bars.last().map_or(*id, |bar| &bar.instrument);
         let checks = screen.checks(id);
-        let status = if checks.iter().any(|check| check.holds == Some(false)) {
+        let status = if checks.iter().any(|check| !check.applies) {
+            Status::DoesNotApply
+        } else if checks.iter().any(|check| check.holds == Some(false)) {
             Status::Out
         } else if checks.is_empty() || checks.iter().any(|check| check.holds.is_none()) {
             Status::NoAnswer

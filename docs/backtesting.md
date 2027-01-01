@@ -126,6 +126,7 @@ conditions, or group them with `any_of`.
 | `bb_upper(n[, k])`, `bb_lower(n[, k])` | Bollinger bands, `k` is 2 by default |
 | `return(n)` | Change of the close over `n` bars (0.10 is 10%) |
 | `stoch_k(n, k)`, `stoch_d(n, k, d)` | Stochastic oscillator, including the current bar: raw = 100 * (close - LL) / (HH - LL) over the last `n` bars, `stoch_k` is the `k`-bar simple average of raw, `stoch_d` is the `d`-bar simple average of `stoch_k`. Unknown when HH equals LL |
+| `dividend_yield` | [Dividends of the last year](#rules-on-dividends) as a part of the close (0.03 is 3%) |
 | any of these, then `[m]` | The value `m` finished bars ago (`m` is 0 to 1000; `[0]` is the current bar). `highest(5)[1]` is what `highest(5)` was one bar ago. With another symbol, write `[m]` before `of`: `close[1] of ^NSEI` |
 | any of these, then `on 1w` | The same on [larger bars](#rules-that-look-at-larger-bars), such as weeks in a test on days |
 | any of these, then `of SYMBOL` | The same for [another symbol](#rules-that-look-at-another-symbol) |
@@ -187,6 +188,23 @@ stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS
   for it too.
 - `run` waits up to an hour after the close when the other symbol's bar is late: 20 seconds for minute bars, half an
   hour for bars of 5 minutes to an hour, and two days for weekly ones. Then it decides with the bar before and says so.
+
+### Rules on dividends
+
+`dividend_yield` is everything that went ex-dividend in the 365 days up to a bar, divided by its close:
+
+```toml
+hold_if = ["dividend_yield > 0.03"]
+rank_by = "dividend_yield"
+```
+
+- **A dividend counts from its ex-date**, so a test never uses one early. Special dividends count like all others.
+- **Unknown is not zero.** When the source does not have the dividends of the whole year, the condition does not hold, and the
+  backtest names the share. A share that paid nothing has 0.
+- **An index or a coin pays none.** A [screen](commands.md#screen) says that the rule does not apply to it, and a backtest never buys it.
+- It works in `backtest` and `screen check`, not yet in `run`, `signal check`, alerts and the AI server. It takes no `[m]`, `on` or `of`.
+  Your own prices and those of a CSV file have no dividends, so it is refused with `--own-prices`.
+- **A high figure is often a warning.** It rises when the price falls, and the price falls when people expect a smaller dividend.
 
 ### Selling short
 
@@ -563,7 +581,7 @@ differences between `run` and a backtest did to your own strategy, use
 - **A list of today's shares leaves out those that failed** and left an index or the market, so a backtest on
   it looks better than it was. The report says so, but cannot correct it. See
   [the trap of today's list](#the-trap-of-todays-list).
-- **A screen knows prices only.** Company figures such as growth, debt or earnings are not in the rules yet
+- **A screen knows prices and dividends only.** Company figures such as growth, debt or earnings are not in the rules yet
   ([issue 682](https://github.com/iamsaquib8/stockwise/issues/682)). It reads daily prices of Yahoo, Binance and Coinbase and never uses the
   second source. A list of 500 symbols took about 6 seconds each the first time in our try, which is most of an hour.
 - **A basket in `run` needs the closing prices of all its symbols.** With a long list one of them is often late, and

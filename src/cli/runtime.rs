@@ -6,6 +6,7 @@ use crate::cli::compare::{self, Comparison};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::exchange_time::local_date;
+use crate::cli::figures;
 use crate::cli::history;
 use crate::cli::last_test;
 use crate::cli::quotes::{self, QuoteRow, emit_quotes};
@@ -648,7 +649,26 @@ async fn backtest(
                 unofficial_closes.push(bar);
             }
         }
-        about_references.push(loaded.warnings);
+        let mut warnings = loaded.warnings;
+        if spec.looks_at_figures()? {
+            if let Some(why) = query.no_dividends() {
+                bail_invalid!("`{name}` looks at dividends, and they are not known here: {why}");
+            }
+            let all = [&earlier[..], &events[..]].concat();
+            let bars: Vec<Vec<Bar>> = ids.iter().map(|id| bars_of(id, &all)).collect();
+            let shares = ids
+                .iter()
+                .zip(&bars)
+                .map(|(id, bars)| (id, &bars[..], vault_of(id)));
+            let unknown;
+            (*spec, unknown) = figures::load(spec.clone(), kind, shares)?;
+            warnings.extend(unknown.iter().map(|id| {
+                format!(
+                    "the dividends of {id} are not known for all days, so the rules leave it out"
+                )
+            }));
+        }
+        about_references.push(warnings);
     }
     let ready = period_count(&earlier);
     let replay_cfg = ReplayConfig {

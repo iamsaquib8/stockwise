@@ -7,6 +7,7 @@ pub use explain::Explained;
 use crate::calendar::BarSize;
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
+use crate::figures::Figures;
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
 use crate::loss_limit::{LossLimit, LossLimited, parse_max_drawdown};
 use crate::rebalance::{self, Every, RebalanceStrategy, Weights};
@@ -138,6 +139,9 @@ pub struct TomlStrategySpec {
     /// Bars of the other symbols that the rules look at, set by [`Self::with_references`].
     #[serde(skip)]
     pub references: Option<Arc<[Bar]>>,
+    /// What is known of the companies, set by [`Self::with_figures`].
+    #[serde(skip)]
+    pub figures: Option<Arc<Figures>>,
     /// The size of the bars it is run on, set by [`Self::on_bars`]. A day until then.
     #[serde(skip)]
     pub bars: Option<BarSize>,
@@ -193,6 +197,7 @@ impl TomlStrategySpec {
             min_trade: None,
             symbols: Vec::new(),
             references: None,
+            figures: None,
             bars: None,
             may_sell_short: false,
         }
@@ -347,6 +352,35 @@ impl TomlStrategySpec {
         bars.sort_by_key(|bar| bar.close_ts_ns);
         self.references = Some(bars.into());
         self
+    }
+
+    /// Whether the rules look at something known of a company, such as `dividend_yield`. Give it to them with
+    /// [`Self::with_figures`].
+    pub fn looks_at_figures(&self) -> Result<bool, EngineError> {
+        Ok(self.first_figure()?.is_some())
+    }
+
+    fn first_figure(&self) -> Result<Option<&'static str>, EngineError> {
+        let found = rules::first_figure(&self.rule_text())?;
+        Ok(found.or(rules::first_figure(&self.rank_text())?))
+    }
+
+    /// Give the rules what is known of the companies.
+    #[must_use]
+    pub fn with_figures(mut self, figures: Figures) -> Self {
+        self.figures = Some(figures.into());
+        self
+    }
+
+    /// Fail when the rules need figures and got none.
+    pub(crate) fn check_figures(&self) -> Result<(), EngineError> {
+        match self.first_figure()?.filter(|_| self.figures.is_none()) {
+            Some(name) => Err(EngineError::InvalidStrategySpec(format!(
+                "the rules look at {name}, which this command does not know; `stockwise screen check` and \
+                 `stockwise backtest` do"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// The bars for the rules. Fails when they need some and got none.
@@ -551,6 +585,7 @@ impl TomlStrategySpec {
             min_turnover: self.turnover_limits().unwrap_or_default(),
             base: self.bars,
             symbols: self.symbols.clone(),
+            figures: self.figures.clone(),
         }
     }
 
@@ -572,6 +607,7 @@ impl TomlStrategySpec {
                 .filter(|_| self.max_positions.is_some()),
             base: self.bars,
             symbols: self.symbols.clone(),
+            figures: self.figures.clone(),
             ..RuleText::default()
         }
     }
@@ -940,6 +976,7 @@ impl TomlStrategySpec {
             ));
         }
         self.check_fields()?;
+        self.check_figures()?;
         if self.kind == StrategyKind::Rebalance {
             let plan = self.rebalance_plan()?;
             let text = self.rule_text();
@@ -1169,6 +1206,7 @@ mod tests {
             // Not in a file: which shares are tested, and their bars.
             symbols: _,
             references: _,
+            figures: _,
             // Not in a file: a backtest sets it.
             may_sell_short: _,
             // Each of these has a pair below.

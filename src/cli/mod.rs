@@ -13,6 +13,7 @@ mod data_copy;
 pub mod deprecated;
 pub mod error;
 mod exchange_time;
+mod figures;
 mod folder;
 pub mod history;
 mod holdings;

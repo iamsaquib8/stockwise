@@ -114,7 +114,8 @@ fn later_prices_never_change_earlier_trades() {
             let mut spec = spec.unwrap();
             // Some choose the best ten of a longer list than this one.
             spec.top = spec.top.map(|top| top.min(4));
-            specs.push(spec);
+            // Nobody paid a dividend here, so a rule on dividends trades nothing.
+            specs.push(spec.with_figures(stockwise_engine::Figures::default()));
         }
     }
     assert!(specs.len() > 3, "no example strategies found");

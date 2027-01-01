@@ -15,7 +15,7 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use stockwise_engine::{KeptAs, ListKind, ScreenLog, Status, TomlStrategySpec};
-use stockwise_types::{Bar, InstrumentId, Price, StartingCash, Tick, private_fs};
+use stockwise_types::{Bar, Dividend, InstrumentId, Price, StartingCash, Tick, private_fs};
 use stockwise_vault::Vault;
 use stockwise_venues::{History, MarketFeed, VenueError};
 
@@ -23,7 +23,7 @@ const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const FIRST: &str = "2025-06-02";
 
 /// A price source in memory.
-struct Feed(Vec<Bar>);
+struct Feed(Vec<Bar>, Vec<Dividend>);
 
 #[async_trait]
 impl MarketFeed for Feed {
@@ -44,6 +44,10 @@ impl MarketFeed for Feed {
         unreachable!()
     }
 
+    fn has_dividends(&self, id: &InstrumentId) -> bool {
+        !id.symbol().starts_with('^')
+    }
+
     async fn fetch_history(
         &self,
         id: &InstrumentId,
@@ -55,10 +59,14 @@ impl MarketFeed for Feed {
             return Err(VenueError::NotFound("test".into()));
         }
         let asked = |b: &&Bar| b.instrument == *id && (from_ns..=to_ns).contains(&b.open_ts_ns);
+        let paid = self
+            .1
+            .iter()
+            .filter(|d| d.instrument == *id && (from_ns..=to_ns).contains(&d.ex_ns));
         Ok(History {
             bars: self.0.iter().filter(asked).cloned().collect(),
             unofficial: None,
-            dividends: Vec::new(),
+            dividends: paid.cloned().collect(),
             splits: Vec::new(),
             odd: Vec::new(),
             hours: None,
@@ -181,11 +189,16 @@ async fn screened(
     };
     check(spec, lists)?;
     let now_ns = at(now);
-    let feed = Feed(
-        bars.into_iter()
-            .filter(|b| b.close_ts_ns <= now_ns)
-            .collect(),
-    );
+    let paid = Dividend {
+        instrument: "FAST".parse().unwrap(),
+        ex_ns: at("2026-01-06T14:30:00Z"),
+        amount: dec!(40),
+    };
+    let bars = bars
+        .into_iter()
+        .filter(|b| b.close_ts_ns <= now_ns)
+        .collect();
+    let feed = Feed(bars, vec![paid]);
     Ok(screen(&feed, &vault, spec, lists, &about, &|| now_ns)
         .await?
         .0)
@@ -384,7 +397,40 @@ async fn a_symbol_without_prices_has_no_answer_and_its_line() {
         row("NOSUCH").why
     );
     assert_eq!(row("NOSUCH").close, None);
-    assert_eq!(row("SHORT").why, "too few prices for `sma(50)`");
+    assert_eq!(row("SHORT").why, "not known: `sma(50)`");
+}
+
+#[tokio::test]
+async fn dividends_are_loaded_for_a_rule_that_names_them() {
+    let folder = Folder::new("dividends");
+    let last = "2026-06-12";
+    let bars = us(last);
+    let rule = spec("hold_if = ['dividend_yield > 0.03']");
+    let lists = [list(&["FAST", "SLOW", "^GSPC"])];
+    let found = screened(&folder, bars, "2026-06-12T22:00:00Z", &rule, &lists, None)
+        .await
+        .unwrap();
+    let row = |symbol: &str| {
+        found[0]
+            .screen
+            .rows
+            .iter()
+            .find(|r| r.symbol.symbol() == symbol)
+            .unwrap()
+    };
+    // 40 on a close of 640.
+    assert_eq!(row("FAST").status, Status::Chosen, "{}", row("FAST").why);
+    assert!(
+        row("SLOW").why.contains("(dividend_yield 0)"),
+        "{}",
+        row("SLOW").why
+    );
+    assert_eq!(row("^GSPC").status, Status::DoesNotApply);
+    let text = output::human(&found, &rule, false);
+    assert!(
+        text.contains("1 of 3 symbols chosen, 1 passed, and it does not apply to 1."),
+        "{text}"
+    );
 }
 
 #[tokio::test]

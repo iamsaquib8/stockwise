@@ -9,7 +9,7 @@ use crate::cli::error::bail_invalid;
 use crate::cli::history::{DAY_NS, now_ns};
 use crate::cli::signals::prices::{Loaded, Prices, day_text, load_references, load_with_days};
 use crate::cli::symbol_file::{CHOSEN_ON, SymbolFile};
-use crate::cli::{OutputFormat, account, exchange_time, holdings, paper, symbols};
+use crate::cli::{OutputFormat, account, exchange_time, figures, holdings, paper, symbols};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgGroup, Args, Subcommand};
 use rust_decimal::Decimal;
@@ -25,7 +25,7 @@ use stockwise_engine::{
     TomlStrategySpec, judge, resolve_strategy_spec,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, Qty, StartingCash};
-use stockwise_vault::Vault;
+use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::{KeylessRouter, MarketFeed, route_venue};
 
 /// Symbols load one after another, so a longer list would take hours the first time.
@@ -34,6 +34,7 @@ const MAX_SYMBOLS: usize = 500;
 const LOOK_BACK_DAYS: i64 = 30;
 /// The turnover needs so many bars, whatever the rule looks at.
 const LEAST_BARS: usize = 21;
+const KIND: SegmentKind = SegmentKind::Bars1d;
 /// The name under which holdings are shown.
 const HOLDINGS: &str = "your holdings";
 
@@ -185,7 +186,8 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
         write_list(out, &screens)?;
     }
     let rows = screens.iter().flat_map(|one| &one.screen.rows);
-    if rows.clone().all(|row| row.status == Status::NoAnswer) {
+    let silent = [Status::NoAnswer, Status::DoesNotApply];
+    if rows.clone().all(|row| silent.contains(&row.status)) {
         bail!("no symbol has an answer");
     }
     Ok(())
@@ -328,6 +330,9 @@ async fn screen(
         spec = spec.with_references(looked_at.bars);
         warnings = looked_at.warnings;
     }
+    let loaded = shares.iter().filter_map(|(_, share)| share.as_ref().ok());
+    let loaded = loaded.map(|share| (&share.id, &share.bars[..], vault));
+    (spec, _) = figures::load(spec, KIND, loaded)?;
     let shares: BTreeMap<InstrumentId, Result<Loaded, String>> = shares.into_iter().collect();
     let made_at_ns = clock();
     let log = about.log.map(ScreenLog::open).transpose();
@@ -553,6 +558,13 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
             });
             failed.collect::<Vec<_>>().join("; ")
         }
+        Status::DoesNotApply => {
+            let what: Vec<String> = one
+                .against()
+                .map(|check| format!("`{}`", check.text))
+                .collect();
+            format!("does not apply to it: {}", what.join(", "))
+        }
         Status::NoAnswer | Status::NotKnown => {
             let mut missing = Vec::new();
             for check in one.against() {
@@ -566,7 +578,7 @@ fn why(spec: &TomlStrategySpec, one: &Judged, share: &Loaded) -> String {
                 missing.extend(unknown.into_iter().map(|name| format!("`{name}`")));
             }
             missing.dedup();
-            format!("too few prices for {}", missing.join(", "))
+            format!("not known: {}", missing.join(", "))
         }
     };
     let side = match locked(&share.bars) {

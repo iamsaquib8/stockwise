@@ -19,6 +19,7 @@ mod outside;
 
 use crate::calendar::BarSize;
 use crate::error::EngineError;
+use crate::figures::{self, Figures};
 use crate::fill::first_price_ts_ns;
 use crate::indicators::{
     AtrState, BollingerState, EmaState, MacdState, PriorExtremeState, RsiState, SmaState,
@@ -36,6 +37,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 use stockwise_bus::EventEnvelope;
 use stockwise_bus::hours::Hours;
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, OrderIntent, Qty};
@@ -81,7 +83,9 @@ const NAMES: &[(&str, &str)] = &[
 ];
 
 fn allowed_names() -> String {
-    let names: Vec<String> = NAMES.iter().map(|(n, args)| format!("{n}{args}")).collect();
+    let names = NAMES.iter().map(|(n, args)| format!("{n}{args}"));
+    let figures = figures::NAMES.iter().map(|(n, _)| (*n).to_string());
+    let names: Vec<String> = names.chain(figures).collect();
     names.join(", ")
 }
 
@@ -158,6 +162,8 @@ pub(crate) struct RuleText {
     pub(crate) base: Option<BarSize>,
     /// The traded symbols, as far as they are known.
     pub(crate) symbols: Vec<InstrumentId>,
+    /// What is known of their companies, once a command has loaded it.
+    pub(crate) figures: Option<Arc<Figures>>,
 }
 
 impl RuleText {
@@ -214,7 +220,9 @@ impl fmt::Display for Indicator {
 impl Indicator {
     /// Check the arguments of `name`.
     fn new(name: &str, args: &[f64]) -> Result<Self, String> {
-        let Some(&(name, usage)) = NAMES.iter().find(|(n, _)| *n == name) else {
+        let figure = figures::NAMES.iter().find(|(n, _)| *n == name);
+        let known = NAMES.iter().find(|(n, _)| *n == name).copied();
+        let Some((name, usage)) = known.or(figure.map(|(n, _)| (*n, ""))) else {
             return Err(format!("unknown name `{name}`; use {}", allowed_names()));
         };
         let (windows, width) = match (usage, args) {
@@ -258,6 +266,9 @@ impl Indicator {
     /// Bars of size `base` until the first value, in a rule on `symbols`.
     fn warmup(&self, base: BarSize, symbols: &[InstrumentId]) -> usize {
         let own = match (self.name, &self.windows[..]) {
+            (name, []) if figures::bars_for(name).is_some() => {
+                figures::bars_for(name).unwrap_or_default()
+            }
             ("rsi" | "highest" | "lowest" | "return", [n]) => n + 1,
             ("stoch_k", [n, k]) => n + k - 1,
             ("stoch_d", [n, k, d]) => n + k + d - 2,
@@ -278,6 +289,11 @@ impl Indicator {
             .saturating_add(1)
     }
 
+    /// Whether it is no price and no indicator, but something known of the company.
+    fn is_figure(&self) -> bool {
+        figures::bars_for(self.name).is_some()
+    }
+
     /// Whether it is an amount in the currency of the judged symbol, as 1, or not, as 0. One of another symbol is
     /// the same for all.
     fn money(&self) -> i32 {
@@ -289,7 +305,7 @@ impl Indicator {
             "stoch_k",
             "stoch_d",
         ];
-        i32::from(self.of.is_none() && !plain.contains(&self.name))
+        i32::from(self.of.is_none() && !plain.contains(&self.name) && !self.is_figure())
     }
 
     /// Whether both are lines of one indicator, such as `macd(12, 26, 9)` and its signal.
@@ -806,6 +822,16 @@ impl Parser {
         indicator.lag = self.bar_offset()?;
         indicator.on = self.larger_bars()?;
         indicator.of = self.other_symbol()?;
+        if indicator.is_figure()
+            && (indicator.lag > 0 || indicator.on.is_some() || indicator.of.is_some())
+        {
+            return Err(ParseError {
+                at: start,
+                message: format!(
+                    "`{name}` is what is known of the company that day, so it has no `[n]`, `on` or `of`"
+                ),
+            });
+        }
         self.no_bars_here(&indicator)?;
         if indicator.of.is_some() && *self.peek() == Token::Symbol("[") {
             let bracket_at = self.at();
@@ -970,6 +996,7 @@ fn invalid_text(place: &str, text: &str, e: &ParseError) -> EngineError {
 struct Rules {
     base: Option<BarSize>,
     symbols: Vec<InstrumentId>,
+    figures: Option<Arc<Figures>>,
     indicators: Vec<Indicator>,
     conditions: Vec<Condition>,
     /// Each condition as written.
@@ -989,6 +1016,7 @@ impl Rules {
         let mut rules = Self {
             base: text.base,
             symbols: text.symbols.clone(),
+            figures: text.figures.clone(),
             ..Self::default()
         };
         let basket =
@@ -1176,6 +1204,19 @@ pub(crate) fn in_one_currency(text: &RuleText) -> Result<Option<String>, EngineE
     Ok(found.map(|i| rules.texts[i].clone()))
 }
 
+/// The first figure of a company that the rules look at, such as `dividend_yield`.
+pub(crate) fn first_figure(text: &RuleText) -> Result<Option<&'static str>, EngineError> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let rules = Rules::parse(text)?;
+    Ok(rules
+        .indicators
+        .iter()
+        .find(|i| i.is_figure())
+        .map(|i| i.name))
+}
+
 /// The sizes of the larger bars that the rules look at.
 pub(crate) fn larger_sizes(text: &RuleText) -> Vec<BarSize> {
     if text.is_empty() {
@@ -1300,6 +1341,7 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
             min_turnover: text.min_turnover.clone(),
             base: text.base,
             symbols: text.symbols.clone(),
+            figures: text.figures.clone(),
         });
     }
     Ok(out)
@@ -1358,6 +1400,10 @@ impl RuleState {
         let values: Vec<Option<f64>> = own
             .map(|(i, (running, indicator))| match running {
                 _ if indicator.of.is_some() => outside.at(i, now),
+                _ if indicator.is_figure() => {
+                    let figures = rules.figures.as_ref();
+                    figures.and_then(|f| f.value(id, indicator.name, bar.end_ns, bar.close))
+                }
                 Own::Each(running) => running.update(indicator.name, bar),
                 Own::Larger(larger) => larger.own(id, bar, now),
             })
@@ -1405,6 +1451,11 @@ impl Watched {
         if found.iter().any(|(_, i)| i.of.is_some()) {
             return Err(EngineError::InvalidStrategySpec(format!(
                 "condition \"{text}\" looks at another symbol with `of`, which only strategy files can"
+            )));
+        }
+        if let Some((_, figure)) = found.iter().find(|(_, i)| i.is_figure()) {
+            return Err(EngineError::InvalidStrategySpec(format!(
+                "condition \"{text}\" looks at `{figure}`, which only strategy files can"
             )));
         }
         if found.iter().any(|(_, i)| i.on.is_some()) {
@@ -1544,13 +1595,26 @@ impl Screen {
             }
             once
         };
+        // Without figures, nothing says that one does not apply.
+        let applies = |used: &[usize]| {
+            used.iter().all(|i| {
+                let name = rules.indicators[*i].name;
+                let known = rules
+                    .figures
+                    .as_ref()
+                    .filter(|_| rules.indicators[*i].is_figure());
+                known.is_none_or(|figures| figures.applies(instrument, name))
+            })
+        };
         let mut checks: Vec<Check> = (rules.hold_if.iter())
             .map(|any| {
                 let judged = &state.judged[any.clone()];
                 let used = rules.conditions[any.clone()]
                     .iter()
                     .flat_map(|c| [c.left.used(), c.right.used()].concat());
+                let used: Vec<usize> = used.collect();
                 Check {
+                    applies: applies(&used),
                     text: rules.texts[any.clone()].join(" OR "),
                     holds: if judged.contains(&Some(true)) {
                         Some(true)
@@ -1559,7 +1623,7 @@ impl Screen {
                     } else {
                         Some(false)
                     },
-                    seen: seen(used.collect()),
+                    seen: seen(used),
                 }
             })
             .collect();
@@ -1567,6 +1631,7 @@ impl Screen {
             let least = least.map_or("?".to_string(), |least| least.to_string());
             checks.push(Check {
                 text: format!("turnover({TURNOVER_BARS}) >= {least}"),
+                applies: true,
                 holds,
                 seen: seen(vec![at]),
             });
@@ -1574,6 +1639,7 @@ impl Screen {
         if let Some(rank) = &rules.rank {
             checks.push(Check {
                 text: "rank_by".into(),
+                applies: applies(&rank.used()),
                 holds: state.rank.map(|_| true),
                 seen: seen(rank.used()),
             });
@@ -1589,6 +1655,8 @@ pub struct Check {
     pub text: String,
     /// `None` when too little is known to say.
     pub holds: Option<bool>,
+    /// Whether the symbol can have what the condition names. An index, for example, pays no dividends.
+    pub applies: bool,
     /// Each price and indicator in it, with its value.
     pub seen: Vec<(String, Option<f64>)>,
 }

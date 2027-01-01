@@ -860,6 +860,8 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 - **Days to sell** is the value of the position divided by 10% of the average turnover of 20 days, the part of the volume that
   [a backtest allows](methodology.md#large-orders). A share that takes many days is hard to leave when it falls.
 - **No answer** when prices are old, missing, or too few for an average. It is never counted as passed or as failed.
+- **Does not apply** when a symbol cannot have what the rule asks for, such as the [dividends](backtesting.md#rules-on-dividends) of an index. That is
+  not counted as failed either.
 - **A locked share.** When an Indian share ended the day [at its price limit](methodology.md#indian-shares-at-their-price-limit), the reason says so.
 - **Your holdings stay private.** `--holdings` is never saved, and `--out` is refused with it.
 
@@ -873,6 +875,7 @@ Ready files to copy and change are in `examples/strategies/`. They are examples 
 | `screen_low_swings.toml` | What moves least from day to day |
 | `screen_unusual_volume.toml` | What has far more volume today than usual |
 | `screen_etf_trend.toml` | The four strongest funds, for a short list |
+| `screen_dividends.toml` | What paid most in the last year for its price |
 
 ### Saved screens
 
@@ -909,7 +912,7 @@ add keys and values.
 | Key of a row | Meaning |
 |---|---|
 | `symbol`, `kind` | The symbol with its venue, and `listed` (a share or a fund), `index` or `coin` |
-| `status` | `chosen`, `stays` (chosen before and not below `keep`), `no_room` (passed, others are better), `out` or `no_answer` |
+| `status` | `chosen`, `stays` (chosen before and not below `keep`), `no_room` (passed, others are better), `out`, `no_answer` or `does_not_apply` (it cannot have what the rule asks for, such as the dividends of an index) |
 | `change` | `new` or `gone` against the last saved screen from an earlier day, or `null` |
 | `place`, `rank` | Its place among those that passed, and the value of `rank_by`. `null` without one |
 | `why` | The reason in words. The text can change between versions |
