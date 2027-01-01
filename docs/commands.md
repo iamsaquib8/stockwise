@@ -666,8 +666,12 @@ Name the shares in one of three ways, at most 100 in one check:
   finished. Coins need yesterday's price.
   An Indian share that did not trade on that day has no price for it, and so no answer.
 - **Futures get NO ANSWER, and so do indices that StockWise does not know**, because their currency is not known.
-- Baskets (`rebalance`) are refused: they compare shares with each other. So are rules that look at
-  [another symbol](backtesting.md#rules-that-look-at-another-symbol), for now.
+- Baskets (`rebalance`) are refused: they compare shares with each other.
+- Rules that look at [another symbol](backtesting.md#rules-that-look-at-another-symbol) (such as
+  `close of ^NSEI > sma(200) of ^NSEI`) are loaded and checked the same way as the shares: their bars must be finished
+  and up to date, or the shares get NO ANSWER. A bar of the other symbol counts only once it has ended, and if it came
+  from the [second source](data.md#a-second-source-for-daily-us-prices), the signal is not saved. Symbols used only in
+  `rank_by` with `max_positions` are not loaded, because `signal check` looks at each share alone.
 - When the market has opened since the signal, ENTER and EXIT say so: the price your rule would get is gone. On a
   known holiday (NSE and BSE 2026–2027, NYSE 2027, and days added under `[[holidays]]` in `stockwise.toml`), `signal check`
   names the holiday and does not say the market has opened; on listed weekend or holiday sessions such as Budget Sunday

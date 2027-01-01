@@ -30,7 +30,7 @@ pub(super) fn keep(
     let (from_massive, rows): (Vec<_>, Vec<_>) = rows
         .iter_mut()
         .filter(|row| row.tested().is_ok())
-        .partition(|row| row.instead.is_some());
+        .partition(|row| row.instead.is_some() || !row.ref_instead.is_empty());
     for row in from_massive {
         row.saved = Some(Err(NOT_KEPT));
     }

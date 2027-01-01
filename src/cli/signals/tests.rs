@@ -25,6 +25,7 @@ use stockwise_venues::history::warmup_lead_ns;
 use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 mod for_ai;
+mod references;
 mod saved;
 mod scored;
 mod told;
@@ -890,6 +891,7 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
             signal: Ok(signal),
             unofficial: false,
             instead: None,
+            ref_instead: Vec::new(),
             opened_since: None,
             holiday: None,
             saved: None,
@@ -1539,6 +1541,7 @@ async fn orders_that_the_volume_cut_are_told_everywhere() {
         id,
         unofficial: false,
         instead: None,
+        ref_instead: Vec::new(),
         opened_since: None,
         holiday: None,
         saved: None,
@@ -1966,18 +1969,17 @@ async fn a_signal_over_more_than_two_years_says_what_to_ask_for() {
     assert!(why.contains(&format!("`--from {oldest}`")), "{why}");
 }
 
-/// So a saved signal can have prices of Massive only through its own share, see `log::keep`.
+/// A rule that looks at another symbol is accepted before prices are loaded.
 #[test]
-fn rules_that_look_at_another_symbol_are_refused_before_any_price_is_loaded() {
+fn rules_that_look_at_another_symbol_are_accepted() {
     let file = std::env::temp_dir().join(format!("sw-signal-other-{}.toml", std::process::id()));
     let text =
         "name='a'\nkind='rules'\norder_qty='1'\nentry=['close of KO > 1']\nexit=['close < 1']\n";
     std::fs::write(&file, text).unwrap();
-    let refused = super::rule(file.to_str().unwrap()).unwrap_err();
+    let spec = super::rule(file.to_str().unwrap()).unwrap();
     std::fs::remove_file(&file).unwrap();
-    let why = format!("{refused:#}");
-    assert!(
-        why.contains("this command does not load its prices"),
-        "{why}"
+    assert_eq!(
+        spec.reference_symbols().unwrap(),
+        vec!["KO".parse().unwrap()]
     );
 }
