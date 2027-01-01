@@ -1052,7 +1052,8 @@ fn total(amount: Decimal, currency: Currency) -> String {
 }
 
 /// A price without its sign: `₹1,235.00`, `$0.1270`.
-fn price(amount: Decimal, currency: Currency) -> String {
+#[must_use]
+pub fn price(amount: Decimal, currency: Currency) -> String {
     write(amount, currency, cents(amount))
 }
 
