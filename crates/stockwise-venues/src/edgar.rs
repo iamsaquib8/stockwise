@@ -161,7 +161,8 @@ impl Edgar {
         let packed = response
             .headers()
             .get(header::CONTENT_ENCODING)
-            .is_some_and(|v| v == "gzip");
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
         match status {
             StatusCode::OK => {}
             StatusCode::NOT_FOUND => {
@@ -186,16 +187,29 @@ impl Edgar {
                 )));
             }
         }
-        let body = response
-            .bytes()
+        if response
+            .content_length()
+            .is_some_and(|len| len > MOST_BYTES)
+        {
+            return Err(VenueError::Http(format!(
+                "{VENUE}: the answer is too large"
+            )));
+        }
+        let mut body = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| map_reqwest_error(VENUE, e))?;
-        let read = if packed {
-            serde_json::from_reader(GzDecoder::new(&body[..]).take(MOST_BYTES))
-        } else {
-            serde_json::from_slice(&body)
-        };
-        read.map_err(|_| VenueError::Http(format!("{VENUE}: the answer cannot be read")))
+            .map_err(|e| map_reqwest_error(VENUE, e))?
+        {
+            if body.len().saturating_add(chunk.len()) as u64 > MOST_BYTES {
+                return Err(VenueError::Http(format!(
+                    "{VENUE}: the answer is too large"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        parse_body(&body, packed, MOST_BYTES)
     }
 
     /// Every symbol that the SEC knows today. Former ones are not in it.
@@ -236,6 +250,30 @@ impl Edgar {
             Err(error) => Err(error),
         }
     }
+}
+
+fn parse_body(body: &[u8], packed: bool, limit: u64) -> Result<Value, VenueError> {
+    let read = if packed {
+        let mut unpacked = Vec::new();
+        GzDecoder::new(body)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut unpacked)
+            .map_err(|_| VenueError::Http(format!("{VENUE}: the answer cannot be read")))?;
+        if unpacked.len() as u64 > limit {
+            return Err(VenueError::Http(format!(
+                "{VENUE}: the answer is too large"
+            )));
+        }
+        serde_json::from_slice(&unpacked)
+    } else {
+        if body.len() as u64 > limit {
+            return Err(VenueError::Http(format!(
+                "{VENUE}: the answer is too large"
+            )));
+        }
+        serde_json::from_slice(body)
+    };
+    read.map_err(|_| VenueError::Http(format!("{VENUE}: the answer cannot be read")))
 }
 
 fn companies(answer: &Value) -> Vec<Company> {
@@ -285,6 +323,8 @@ struct Fact {
     start: Option<NaiveDate>,
     end: NaiveDate,
     filed: NaiveDate,
+    /// It corrects an earlier filing.
+    amended: bool,
     /// The number of the filing.
     filing: String,
     value: Decimal,
@@ -310,6 +350,7 @@ fn facts(answer: &Value, family: &str, name: &str, unit: &str) -> Vec<Fact> {
                 start: day(fact, "start"),
                 end: day(fact, "end")?,
                 filed: day(fact, "filed")?,
+                amended: fact["form"].as_str().is_some_and(|f| f.ends_with("/A")),
                 filing: fact["accn"].as_str().unwrap_or_default().into(),
                 value: amount(&fact["val"])?,
             })
@@ -322,7 +363,7 @@ type Known = BTreeMap<(Option<NaiveDate>, NaiveDate), Decimal>;
 
 fn known(facts: &[Fact], on: NaiveDate) -> Known {
     let mut filed: Vec<&Fact> = facts.iter().filter(|fact| fact.filed <= on).collect();
-    filed.sort_by_key(|fact| fact.filed);
+    filed.sort_by_key(|fact| (fact.filed, fact.amended, fact.filing.as_str()));
     filed
         .into_iter()
         .map(|fact| ((fact.start, fact.end), fact.value))
@@ -411,7 +452,8 @@ fn reports(answer: &Value) -> Vec<Report> {
         "EntityCommonStockSharesOutstanding",
         "shares",
     );
-    let of_periods = || [&income, &equity].into_iter().flatten().flatten();
+    // Debt has no say in which period is the newest: one amount of a later day would leave all else of it unknown.
+    let of_periods = || [&revenue, &income, &equity].into_iter().flatten().flatten();
     // A correction can change one of them only.
     let all = [&revenue, &income, &equity, &debt, &short, &parts];
     let all = || all.into_iter().flatten().flatten().chain(&shares);
@@ -439,11 +481,15 @@ fn reports(answer: &Value) -> Vec<Report> {
         let (income, parts) = (at(&income), at(&parts));
         let long = first(&debt)
             .or_else(|| on_day(&parts[0], period_end)?.checked_add(on_day(&parts[1], period_end)?));
+        let short_total = at(&short)
+            .iter()
+            .filter_map(|k| on_day(k, period_end))
+            .try_fold(Decimal::ZERO, |sum, value| sum.checked_add(value));
         let count = shares
             .iter()
             .filter(|f| f.filed <= filed && days(f.end, filed) <= 200);
         // A later filing can correct the number of a day. Two numbers for one day in the same filing are two classes.
-        let of = |f: &Fact| (f.end, f.filed, f.filing.clone());
+        let of = |f: &Fact| (f.end, f.filed, f.amended, f.filing.clone());
         let newest = count.clone().map(of).max();
         let counts: BTreeSet<Decimal> = count
             .filter(|f| Some(of(f)) == newest)
@@ -464,7 +510,7 @@ fn reports(answer: &Value) -> Vec<Report> {
             earnings_growth: two_years(&income[0], period_end).and_then(growth),
             net_income: year_to(&income[0], period_end),
             equity: first(&equity),
-            debt: long.and_then(|long| long.checked_add(first(&short).unwrap_or_default())),
+            debt: long.and_then(|long| long.checked_add(short_total?)),
             shares: count.filter(|(_, count)| *count > Decimal::ZERO),
         });
     }
@@ -796,5 +842,117 @@ mod tests {
         let counts: Vec<_> = counts.collect();
         assert_eq!(counts, [Some(dec!(7)), Some(dec!(7)), Some(dec!(8))]);
         assert!(reports.iter().all(|r| r.period_end == day("2025-03-31")));
+    }
+
+    #[test]
+    fn a_debt_of_a_later_day_makes_no_newer_period() {
+        let equity = vec![fact("", "2025-03-31", "2025-04-30", 50.0)];
+        let debt = vec![
+            fact("", "2025-03-31", "2025-04-30", 30.0),
+            fact("", "2025-04-15", "2025-04-30", 35.0),
+        ];
+        let names = [("StockholdersEquity", equity), ("LongTermDebt", debt)];
+        let found = reports(&answer(&names, vec![]));
+        let newest = on(&found, "2025-04-30");
+        assert_eq!(newest.period_end, day("2025-03-31"));
+        assert_eq!(
+            (newest.equity, newest.debt),
+            (Some(dec!(50)), Some(dec!(30)))
+        );
+    }
+
+    #[test]
+    fn both_short_debt_tags_are_summed() {
+        let at = |value| vec![fact("", "2025-03-31", "2025-04-30", value)];
+        let all = [
+            ("StockholdersEquity", at(50.0)),
+            ("LongTermDebt", at(30.0)),
+            ("ShortTermBorrowings", at(7.0)),
+            ("CommercialPaper", at(4.0)),
+        ];
+        assert_eq!(
+            on(&reports(&answer(&all, vec![])), "2025-04-30").debt,
+            Some(dec!(41))
+        );
+    }
+
+    #[test]
+    fn filings_updating_only_debt_or_shares_are_kept() {
+        let equity = vec![fact("", "2025-03-31", "2025-04-30", 50.0)];
+        let debt = vec![
+            fact("", "2025-03-31", "2025-04-30", 30.0),
+            fact("", "2025-03-31", "2025-05-15", 20.0),
+        ];
+        let shares = vec![
+            fact("", "2025-04-20", "2025-04-30", 10.0),
+            fact("", "2025-04-20", "2025-06-01", 12.0),
+        ];
+        let found = reports(&answer(
+            &[("StockholdersEquity", equity), ("LongTermDebt", debt)],
+            shares,
+        ));
+        assert_eq!(on(&found, "2025-05-15").debt, Some(dec!(20)));
+        assert_eq!(
+            on(&found, "2025-06-01").shares,
+            Some((day("2025-04-20"), dec!(12)))
+        );
+        assert_eq!(on(&found, "2025-06-01").period_end, day("2025-03-31"));
+    }
+
+    #[test]
+    fn same_day_ties_prefer_amendment_then_higher_accn() {
+        let equity = vec![
+            json!({ "end": "2025-03-31", "filed": "2025-04-30", "val": 99.0, "form": "10-Q/A", "accn": "0001" }),
+            json!({ "end": "2025-03-31", "filed": "2025-04-30", "val": 10.0, "form": "10-Q", "accn": "0009" }),
+        ];
+        let found = reports(&answer(&[("StockholdersEquity", equity)], vec![]));
+        assert_eq!(on(&found, "2025-04-30").equity, Some(dec!(99)));
+
+        let by_accn = vec![
+            json!({ "end": "2025-03-31", "filed": "2025-04-30", "val": 42.0, "form": "10-Q", "accn": "0002" }),
+            json!({ "end": "2025-03-31", "filed": "2025-04-30", "val": 11.0, "form": "10-Q", "accn": "0001" }),
+        ];
+        let found = reports(&answer(&[("StockholdersEquity", by_accn)], vec![]));
+        assert_eq!(on(&found, "2025-04-30").equity, Some(dec!(42)));
+    }
+
+    #[test]
+    fn body_size_limit_rejects_oversized_raw_and_gzip_payloads() {
+        let raw = br#"{"a":123456789}"#;
+        assert!(parse_body(raw, false, 8).is_err());
+        assert_eq!(parse_body(raw, false, 64).unwrap()["a"], 123456789);
+        let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        packed.write_all(raw).unwrap();
+        let packed = packed.finish().unwrap();
+        assert!(parse_body(&packed, true, 8).is_err());
+        assert_eq!(parse_body(&packed, true, 64).unwrap()["a"], 123456789);
+    }
+
+    #[tokio::test]
+    async fn content_encoding_gzip_is_case_insensitive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = json!({
+                    "fields": ["cik", "name", "ticker", "exchange"],
+                    "data": [[7, "Case Inc.", "CASE", "NYSE"]]
+                });
+                let mut packed =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                packed.write_all(body.to_string().as_bytes()).unwrap();
+                let packed = packed.finish().unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: GZIP\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    packed.len()
+                );
+                let _ = socket.write_all(&[head.as_bytes(), &packed].concat()).await;
+            }
+        });
+        let edgar = Edgar::with_base_urls("Jo jo@example.com", &url, &url).unwrap();
+        let found = edgar.companies().await.unwrap();
+        assert_eq!(found[0].symbol, "CASE");
     }
 }
