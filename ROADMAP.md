@@ -14,7 +14,8 @@ A release ships when its "done when" list is true; dates are aims. Have an opini
 [Discussion](https://github.com/iamsaquib8/stockwise/discussions) or upvote an
 [issue](https://github.com/iamsaquib8/stockwise/issues).
 
-What is still open is in two milestones, [0.9](https://github.com/iamsaquib8/stockwise/milestone/2) and
+What is still open is in three milestones: [0.9](https://github.com/iamsaquib8/stockwise/milestone/2),
+[0.10](https://github.com/iamsaquib8/stockwise/milestone/4) and
 [1.0](https://github.com/iamsaquib8/stockwise/milestone/3). The packages are collected in one issue,
 [install anywhere](https://github.com/iamsaquib8/stockwise/issues/257).
 
@@ -140,6 +141,42 @@ Done when: a clean machine goes from install to a shared report in five minutes 
 README, a person can import a Groww file and see what the shares earned next to the Nifty 50, and can backtest and
 forward-test a rebalanced basket of US or Indian shares without writing code, with dividends in the backtest.
 
+## 0.10: discovery, guardrails, and daily desk
+
+[Milestone](https://github.com/iamsaquib8/stockwise/milestone/4). Core improvements for daily Indian and US
+dogfooding, plus an opt-in experimental personal package (`--features personal`) kept out of default public
+builds so the 1.0 trading engine stays focused.
+
+### Core — Must-Have
+
+| | You could now ... | Why we think so | Effort |
+|---|---|---|---|
+| 🚧 | **Screen small/mid-cap growth stocks, rank them, and let `run` follow a screen** ([#682](https://github.com/iamsaquib8/stockwise/issues/682)) | Static symbol lists miss new leaders; PRs #689–#695 are in flight | L |
+| 📋 | **Discover BSE-only (`.BO`) small/micro-caps** with numeric scrip-code lookup and T2T/circuit guards ([#698](https://github.com/iamsaquib8/stockwise/issues/698)) | Many Indian small-caps list only on BSE and Yahoo indexes them by scrip code | M |
+| 📋 | **Manage multiple watchlists in the TUI, CLI and MCP** with live TUI reload ([#699](https://github.com/iamsaquib8/stockwise/issues/699)) | Editing `config.toml` and restarting the desk breaks daily flow | M |
+| 📋 | **Stage bot decisions in a human-approval queue (`run --propose`)** with exact broker fee and risk-gate previews ([#700](https://github.com/iamsaquib8/stockwise/issues/700)) | Safe semi-auto stepping stone toward live trading (#515); MCP stays read/propose-only | M |
+| 📋 | **See portfolio risk & concentration alerts** (single-stock caps, sector exposure, rolling beta vs Nifty 50 / S&P 500) in TUI and `dashboard` ([#701](https://github.com/iamsaquib8/stockwise/issues/701)) | Weights alone don't warn when one stock or sector dominates portfolio risk | M |
+| 📋 | **Guard swing bots against earnings gaps** with `avoid_earnings_days` in rules and upcoming dates in TUI/`dashboard` ([#702](https://github.com/iamsaquib8/stockwise/issues/702)) | Prevents opening a position right before quarterly results | M |
+| 📋 | **Import password-protected Groww/Zerodha `.xlsx` and CAS files** directly in memory via stdin or OS Keychain ([#703](https://github.com/iamsaquib8/stockwise/issues/703)) | Eliminates saving unencrypted broker statements on disk | M |
+
+### Core — Stretch
+
+| | You could now ... | Why we think so | Effort |
+|---|---|---|---|
+| 📋 | **Run honest parameter grid searches (`backtest --grid --cpcv`)** that count every try in luck checks and penalize high-PBO combos ([#704](https://github.com/iamsaquib8/stockwise/issues/704)) | Replaces manual parameter tweaking without hiding overfitting | L |
+| 📋 | **Track passive income & yield-on-cost** (dividends, REIT/InvIT payouts, OpenAlgo stale-quote fallback) and credit dividends in paper accounts ([#705](https://github.com/iamsaquib8/stockwise/issues/705)) | Closes the last 0.9 paper-vs-backtest dividend parity gap alongside real-holdings income | M |
+
+### Experimental personal package (`--features personal`)
+
+Opt-in Cargo feature (off in default public releases, compiled and tested in CI via `--all-features`) for heavy
+personal portfolio workflows without expanding core 1.0 scope:
+
+| | Experiment | Scope | Effort |
+|---|---|---|---|
+| 💡 | **Tax-lot & STCL/LTCG harvester** ([#706](https://github.com/iamsaquib8/stockwise/issues/706)) | FIFO lots from Groww/Zerodha trades, pre-Mar 31 STCL candidates, ₹1.25L tax-free LTCG headroom (trade-lot math only, not tax filing) | M |
+| 💡 | **Official AMFI Direct Mutual Fund NAV feed** ([#707](https://github.com/iamsaquib8/stockwise/issues/707)) | Free, zero-key daily NAVs from AMFI `NAVAll.txt` so ELSS/index/arbitrage MFs appear in `dashboard` and `holdings` | S |
+| 💡 | **IPO analysis & post-listing anchor lock-in tracker** ([#708](https://github.com/iamsaquib8/stockwise/issues/708)) | Mainboard/SME IPO calendar, OFS vs Fresh Issue, valuation vs listed peers, and 30d/90d anchor lock-in alerts (factual only, no apply/avoid tips) | M |
+
 ## 1.0: stable, and launched
 
 [Milestone](https://github.com/iamsaquib8/stockwise/milestone/3). There is no date
@@ -171,8 +208,7 @@ These issues are closed, because nobody works on them now. A comment with your u
 
 - 💡 NSE option chain, read-only. One tool for it has 681 stars, but it breaks often ([#517](https://github.com/iamsaquib8/stockwise/issues/517))
 - 💡 Company fundamentals in rules and on the desk ([#518](https://github.com/iamsaquib8/stockwise/issues/518))
-- 💡 A search for good settings that counts every try in the luck checks, and building a strategy on the
-  desk ([#480](https://github.com/iamsaquib8/stockwise/issues/480))
+- 💡 Building a strategy interactively on the desk ([#480](https://github.com/iamsaquib8/stockwise/issues/480))
 - 💡 Charts inside AI apps ([#483](https://github.com/iamsaquib8/stockwise/issues/483)) and an agent loop that ends in paper trading, never live money
   ([#484](https://github.com/iamsaquib8/stockwise/issues/484))
 
@@ -190,7 +226,8 @@ These issues are closed, because nobody works on them now. A comment with your u
 
 ## Non-goals
 
-- Tax filing, equity compensation, mutual funds, bonds, IPO tracking and retirement planning
+- Tax filing, equity compensation, mutual funds, bonds, IPO tracking and retirement planning in the core product
+  (opt-in personal-portfolio utilities live behind `--features personal` and remain strictly educational math, never tax filing or advice)
 - Holding customers' money or broker credentials: keys stay in your own OS keyring
 - Trade tips, price targets or promised returns. Signals come from rules you choose and are
   educational (see [DISCLAIMER.md](DISCLAIMER.md))
