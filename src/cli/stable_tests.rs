@@ -41,7 +41,7 @@ const STABLE: &[(&str, &str)] = &[
     ("signal score", "--strategy="),
     (
         "run",
-        "--status --paper --symbols= --file= --resolution= --size= --once",
+        "--status --paper --symbols= --file= --resolution= --size= --once --wait=",
     ),
     ("pause", ""),
     ("resume", ""),
@@ -75,7 +75,7 @@ const STABLE: &[(&str, &str)] = &[
 ];
 
 /// Commands that are intentionally not stable (experimental).
-const EXCLUDED_COMMANDS: &[&str] = &["order confirm"];
+const EXCLUDED_COMMANDS: &[&str] = &["order confirm", "holdings rebalance"];
 
 /// Options on stable commands that are intentionally excluded (experimental, deprecated, or hidden).
 const EXCLUDED_OPTIONS: &[(&str, &str)] = &[

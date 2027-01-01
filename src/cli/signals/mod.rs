@@ -26,7 +26,7 @@ use list::Wanted;
 pub(super) use log::log_path;
 use log::{IS_OTHER_PERIOD, NOT_ASKED, keep, leave_out};
 pub(super) use output::{csv_line, wrapped};
-use prices::{Prices, load};
+use prices::{Prices, load_references, load_with_days};
 use std::path::PathBuf;
 use std::slice::from_ref;
 use stockwise_bus::holidays::{
@@ -123,6 +123,10 @@ pub(super) struct Row {
     pub unofficial: bool,
     /// Set when the prices are from another source than usual.
     pub instead: Option<Instead>,
+    /// Set when the prices of a symbol the rules look at are from another source than usual.
+    pub ref_instead: Vec<Instead>,
+    /// Whether the last close of such a symbol is not official yet.
+    pub ref_unofficial: bool,
     /// Whether the market has opened since the last finished day. `None` when its hours are not known.
     pub opened_since: Option<bool>,
     /// Today's known exchange holiday name, if closed and no regular price exists for today.
@@ -132,6 +136,11 @@ pub(super) struct Row {
 }
 
 impl Row {
+    /// Whether every close that the answer is from is the official one.
+    fn is_official(&self) -> bool {
+        !self.unofficial && !self.ref_unofficial
+    }
+
     /// The source of the prices, for machines.
     fn source(&self) -> &str {
         let other = self.instead.as_ref().map(|instead| instead.source.as_str());
@@ -403,7 +412,10 @@ fn rule(strategy: &str) -> Result<TomlStrategySpec> {
         );
     }
     let spec = spec.with_size("100%").with_context(failed)?;
-    spec.clone().build().with_context(failed)?;
+    spec.check_symbols()
+        .and_then(|()| spec.reference_symbols())
+        .and_then(|_| spec.clone().with_references(Vec::new()).build())
+        .with_context(failed)?;
     Ok(spec)
 }
 
@@ -422,12 +434,25 @@ pub(super) async fn check_with_holidays(
     clock: &(dyn Fn() -> i64 + Sync),
 ) -> Vec<Row> {
     let warmup = spec.warmup_bars();
-    let Prices { shares, indices } = load(feed, vault, ids, warmup, from_ns, now_ns).await;
+    let (Prices { shares, indices }, last_days) =
+        load_with_days(feed, vault, ids, warmup, from_ns, now_ns).await;
+    // `test_share` drops `max_positions` and its `rank_by`, so symbols used only there are not loaded.
+    let mut alone = spec.clone();
+    alone.leave_out_max_positions();
+    let references = load_references(
+        feed, vault, &alone, &shares, from_ns, now_ns, &last_days, extra,
+    );
+    let references = references.await;
+    let bars = references.as_ref().map_or(&[][..], |refs| &refs.bars);
+    let spec_with_refs = spec.clone().with_references(bars.to_vec());
     let loaded_ns = clock();
     let mut rows = Vec::with_capacity(shares.len());
     for (id, loaded) in shares {
         let (mut unofficial, mut opened, mut instead, mut holiday) = (false, None, None, None);
+        let (mut ref_instead, mut ref_unofficial) = (Vec::new(), false);
         let signal = loaded.and_then(|share| {
+            let refs = references.as_ref().map_err(Clone::clone)?;
+            let about = refs.about(&share, extra);
             let index = market_index(from_ref(&share.id))
                 .and_then(|symbol| indices.get(&(symbol, share.dividends.is_total_return())))
                 .cloned()
@@ -448,21 +473,29 @@ pub(super) async fn check_with_holidays(
             if !has_today_bar {
                 holiday = closed_holiday(&share.id, today, extra);
             }
-            test_share(
-                spec,
+            let mut signal = test_share(
+                &spec_with_refs,
                 &share.id,
                 share.bars,
                 prices::start_of_day(&share.id, from_ns),
                 share.dividends,
                 index,
                 charges,
-            )
+            )?;
+            signal
+                .assessment
+                .warnings
+                .extend(refs.warnings.iter().cloned().chain(about.warnings));
+            (ref_instead, ref_unofficial) = (refs.instead.clone(), about.unofficial);
+            Ok(signal)
         });
         rows.push(Row {
             id,
             signal,
             unofficial,
             instead,
+            ref_instead,
+            ref_unofficial,
             opened_since: opened,
             holiday,
             saved: None,

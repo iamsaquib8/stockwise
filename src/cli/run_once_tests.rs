@@ -145,6 +145,8 @@ fn count(said: &[String], text: &str) -> usize {
 
 #[path = "run_once_partly_tests.rs"]
 mod partly;
+#[path = "run_once_wait_tests.rs"]
+mod wait;
 
 /// The trades of a `run` that stayed on from just before the close of day 5.
 async fn stayed_on(tag: &str, on: &mut Session1, build: Build, from: i64, to: i64) -> Vec<Trade> {
@@ -1063,6 +1065,7 @@ async fn a_start_that_asks_across_the_open_places_nothing() {
 #[tokio::test(start_paused = true)]
 async fn the_first_download_is_tried_again_while_the_network_fails() {
     let clock = TestClock::at(0, None);
+    let usual = Wait::of(true, None).unwrap();
     let failing = |times: usize, why: fn() -> anyhow::Error| {
         let asked = std::cell::Cell::new(0);
         async move || {
@@ -1076,18 +1079,29 @@ async fn the_first_download_is_tried_again_while_the_network_fails() {
     };
     let offline = || anyhow::Error::from(VenueError::Timeout("slow".into())).context("no bars");
     let wrong = || anyhow::Error::from(VenueError::NotFound("no such share".into()));
-    let patiently = super::once::patiently(&clock, failing(3, offline)).await;
+    let patiently = super::once::patiently(&clock, usual, failing(3, offline)).await;
     assert_eq!(patiently.unwrap(), 4);
     let began = clock.now_ns();
     assert!(
-        super::once::patiently(&clock, failing(9, wrong))
+        super::once::patiently(&clock, usual, failing(9, wrong))
             .await
             .is_err()
     );
     assert_eq!(clock.now_ns(), began);
-    let never = super::once::patiently(&clock, failing(usize::MAX, offline)).await;
+    let never = super::once::patiently(&clock, usual, failing(usize::MAX, offline)).await;
     assert!(format!("{:#}", never.unwrap_err()).contains("slow"));
     assert!((HOUR_NS..2 * HOUR_NS).contains(&(clock.now_ns() - began)));
+    let began = clock.now_ns();
+    for (wait, want) in [
+        (0, "did not answer. "),
+        (600, "did not answer for 10 minutes. "),
+    ] {
+        let wait = Wait::given(Duration::from_secs(wait));
+        let never = super::once::patiently(&clock, wait, failing(usize::MAX, offline)).await;
+        let why = format!("{:#}", never.unwrap_err());
+        assert!(why.contains(want), "{why}");
+    }
+    assert!((600..660).contains(&((clock.now_ns() - began) / SECOND_NS)));
 }
 
 /// The kill switch refuses the order at once, and the start is interrupted. The day is over then, also

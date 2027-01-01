@@ -341,6 +341,105 @@ fn assert_same(cli: &Value, tool: &Value) {
     }
 }
 
+/// The days of `symbol`, with sessions in New York on weekdays or the whole of every day.
+fn save_days(vault: &Vault, symbol: &str, n: i64, coin: bool) {
+    const HALF_HOUR_NS: i64 = DAY_NS / 48;
+    let id: InstrumentId = symbol.parse().unwrap();
+    let price = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+    let (from, to) = if coin { (0, 48) } else { (29, 42) };
+    let bars: Vec<Bar> = (FIRST_DAY..FIRST_DAY + DAYS)
+        // 1970-01-01 was a Thursday.
+        .filter(|day| coin || (day + 3) % 7 < 5)
+        .map(|day| {
+            let length = 50 + 14 * n;
+            let close = 100 + 20 * n + (day % length - length / 2).abs();
+            Bar {
+                instrument: id.clone(),
+                open_ts_ns: day * DAY_NS + from * HALF_HOUR_NS,
+                close_ts_ns: day * DAY_NS + to * HALF_HOUR_NS - 1,
+                open: price(close - 1),
+                high: price(close + 2),
+                low: price(close - 2),
+                close: price(close),
+                volume: Decimal::from(200_000),
+            }
+        })
+        .collect();
+    let kind = SegmentKind::Bars1d;
+    let all = (FIRST_DAY * DAY_NS, (FIRST_DAY + DAYS) * DAY_NS);
+    vault.write_bars(&id, kind, &bars).unwrap();
+    vault.add_coverage(&id, kind, all.0, all.1).unwrap();
+    vault.replace_dividends(&id, kind, all, &[], all).unwrap();
+}
+
+/// The example with funds and a coin. Each part pays its own charges, for a reader, on the saved page and for an
+/// AI app.
+#[test]
+fn a_coin_beside_shares_gives_the_numbers_of_the_command() {
+    let home = Home::new("coin");
+    let vault = Vault::open(&home.vault()).unwrap();
+    for (n, symbol) in (0..).zip(["VTI", "VXUS", "BND"]) {
+        save_days(&vault, symbol, n, false);
+    }
+    save_days(&vault, "COINBASE:BTC-USD", 3, true);
+    let basket = example("funds_and_coin.toml");
+    let symbols = "VTI,VXUS,BND,COINBASE:BTC-USD";
+    let options = ["--walkforward", "--cpcv", "--monte-carlo", "50"];
+    let mut cli = home.cli(&basket, symbols, &options).unwrap();
+    let options =
+        json!({ "symbols": symbols, "walkforward": true, "cpcv": true, "monte_carlo": 50 });
+    let tool = Server::start(&home).backtest(&basket, options).unwrap();
+    let weekends = cli["result"]["coins_only"].as_array().unwrap().len();
+    assert!(weekends > 150, "{weekends}");
+    assert!(tool.get("coins_only").is_none());
+    // Too long for an AI app, like the account on each day.
+    let left_out = |part: &mut Value| part.as_object_mut().unwrap().remove("coins_only");
+    left_out(&mut cli["result"]);
+    for fold in cli["walk_forward"]["folds"].as_array_mut().unwrap() {
+        for part in ["in_sample", "out_of_sample"] {
+            left_out(&mut fold[part]);
+        }
+    }
+    assert_same(&cli, &tool);
+    let fees = tool["fees_by_model"].as_object().unwrap();
+    assert_eq!(fees.keys().collect::<Vec<_>>(), ["crypto-bps", "us-zero"]);
+    assert_eq!(fees["crypto-bps"], tool["total_fees"]);
+    assert_eq!(fees["us-zero"], "0");
+
+    let page = home.0.join("page.html");
+    let out = (home.command())
+        .args(["backtest", &basket, "--symbols", symbols])
+        .args(["--from", FROM, "--to", TO, "--report"])
+        .arg(&page)
+        .output();
+    let text = String::from_utf8(out.unwrap().stdout).unwrap();
+    let page = std::fs::read_to_string(page).unwrap();
+    for shown in [&text, &page] {
+        // One line of the terminal can end anywhere between two words.
+        let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in [
+            "only coins had a new price at",
+            "us-zero 0.00",
+            "0.05% (us-zero) or 0.10% (crypto-bps) and more",
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+    }
+    assert!(
+        page.contains("us-zero: no commission; crypto-bps: fee 0.1"),
+        "{page}"
+    );
+    let list = home.command().args(["--json", "tested"]).output().unwrap();
+    let list = String::from_utf8(list.stdout).unwrap();
+    assert!(list.contains("us-zero and crypto-bps"), "{list}");
+
+    // Their weeks end on different days.
+    let weeks = home
+        .cli(&basket, symbols, &["--resolution", "1w"])
+        .unwrap_err();
+    assert!(weeks.contains("daily or shorter bars"), "{weeks}");
+}
+
 #[test]
 fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
     let home = Home::new("symbols");
@@ -404,7 +503,7 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
     assert_eq!(tool["fill_model"]["price_limits"], false, "{tool}");
 
     for (strategy, symbols, why) in [
-        (&sma, "AAPL,INFY.NS", "cannot mix instruments"),
+        (&sma, "AAPL,INFY.NS", "cannot mix currencies"),
         (&basket, "AAPL,MSFT", "max_position_weight_pct"),
     ] {
         let cli = home.cli(strategy, symbols, &[]).unwrap_err();

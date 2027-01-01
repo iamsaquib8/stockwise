@@ -25,6 +25,8 @@ use stockwise_venues::history::warmup_lead_ns;
 use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 mod for_ai;
+mod looked_at;
+mod references;
 mod saved;
 mod scored;
 mod told;
@@ -890,6 +892,8 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
             signal: Ok(signal),
             unofficial: false,
             instead: None,
+            ref_instead: Vec::new(),
+            ref_unofficial: false,
             opened_since: None,
             holiday: None,
             saved: None,
@@ -1359,6 +1363,8 @@ async fn json_has_the_documented_keys() {
         "source",
         "source_note",
         "waits_days",
+        "no_buy_because",
+        "would_buy_otherwise",
     ];
     let (held, failed) = (&json["shares"][0], &json["shares"][1]);
     assert_eq!(keys(held), share_keys);
@@ -1399,7 +1405,7 @@ async fn json_has_the_documented_keys() {
             .starts_with("AUTO:INFY.NS,hold,,2026-03-03,2026-03-05,113,INR,true,false,true,true,"),
         "{csv}"
     );
-    let (before, after) = (",".repeat(8), ",".repeat(15));
+    let (before, after) = (",".repeat(8), ",".repeat(17));
     assert_eq!(
         lines[2],
         format!("AUTO:SBIN.NS,no_answer,no price for 5 Mar 2026{before}false{after}")
@@ -1539,6 +1545,8 @@ async fn orders_that_the_volume_cut_are_told_everywhere() {
         id,
         unofficial: false,
         instead: None,
+        ref_instead: Vec::new(),
+        ref_unofficial: false,
         opened_since: None,
         holiday: None,
         saved: None,
@@ -1966,18 +1974,17 @@ async fn a_signal_over_more_than_two_years_says_what_to_ask_for() {
     assert!(why.contains(&format!("`--from {oldest}`")), "{why}");
 }
 
-/// So a saved signal can have prices of Massive only through its own share, see `log::keep`.
+/// A rule that looks at another symbol is accepted before prices are loaded.
 #[test]
-fn rules_that_look_at_another_symbol_are_refused_before_any_price_is_loaded() {
+fn rules_that_look_at_another_symbol_are_accepted() {
     let file = std::env::temp_dir().join(format!("sw-signal-other-{}.toml", std::process::id()));
     let text =
         "name='a'\nkind='rules'\norder_qty='1'\nentry=['close of KO > 1']\nexit=['close < 1']\n";
     std::fs::write(&file, text).unwrap();
-    let refused = super::rule(file.to_str().unwrap()).unwrap_err();
+    let spec = super::rule(file.to_str().unwrap()).unwrap();
     std::fs::remove_file(&file).unwrap();
-    let why = format!("{refused:#}");
-    assert!(
-        why.contains("this command does not load its prices"),
-        "{why}"
+    assert_eq!(
+        spec.reference_symbols().unwrap(),
+        vec!["KO".parse().unwrap()]
     );
 }

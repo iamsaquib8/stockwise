@@ -8,7 +8,7 @@ use crate::reason::Reasons;
 use crate::short::Direction;
 use crate::sim::OpenOrder;
 use crate::strategies::event_high_low_close;
-use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
+use crate::strategy::{HeldOff, MissedRebalance, Strategy, StrategyContext, saved_state};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal_macros::dec;
@@ -72,6 +72,11 @@ pub(crate) fn parse_pct(field: &str, raw: &str) -> Result<Decimal, String> {
         ));
     }
     Ok(pct)
+}
+
+/// A percentage that the user gave for `name`, such as `"25%"`: more than 0 and at most 100.
+pub fn percentage(name: &'static str, raw: &str) -> Result<Decimal, EngineError> {
+    parse_pct(name, raw).map_err(|detail| EngineError::InvalidParameter { name, detail })
 }
 
 /// The smallest quantity a buy is rounded to: a whole share, or 0.00000001 of a coin.
@@ -457,6 +462,10 @@ impl Strategy for SizedStrategy {
 
     fn bars_to_wait(&self, instrument: &InstrumentId) -> Option<usize> {
         self.inner.bars_to_wait(instrument)
+    }
+
+    fn held_off(&self, instrument: &InstrumentId) -> Option<HeldOff> {
+        self.inner.held_off(instrument)
     }
 
     fn warnings(&self) -> Vec<String> {

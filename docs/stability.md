@@ -12,8 +12,8 @@ in any release, and the changelog will say so.
 | Part | Stable | May still change |
 |---|---|---|
 | Commands and flags | Names, arguments and what they do, for [these commands](#the-stable-commands) | New commands, flags and accepted names; help text; the screen layout of `tui` and of normal text output |
-| Exit codes | `0` success, `1` the command failed, `2` the arguments could not be parsed | Nothing |
-| `--json` errors | `{"error": {"code", "message"}}` as the last line on stderr. Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`, `rate_limited`, `venue`, `error` | The `message` text. New codes. A failure that is now `error` may get a more exact code. `--csv` errors stay plain text |
+| Exit codes | `0` success, `1` the command failed, `2` the arguments could not be parsed, `3` `run --once --wait` decided on some shares and had no price for others | Nothing |
+| `--json` errors | `{"error": {"code", "message"}}` as the last line on stderr. Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`, `rate_limited`, `venue`, `prices_missing`, `error` | The `message` text. New codes. A failure that is now `error` may get a more exact code. `--csv` errors stay plain text |
 | `--json` and `--csv` output | Existing JSON keys and CSV column names, on the commands that offer them, within one [output version](#version-numbers) | New keys and columns, and their order: ignore keys you do not know and find columns by name. Free-text fields |
 | `.swv` files and their index `catalog.db` (vault) | A newer StockWise reads files written since 1.0, converting them if needed | A new format gets a new [number](#version-numbers). Older versions need not read it |
 | `paper.db` and `accounts/<name>/paper.db` (paper ledgers) | A newer StockWise opens a ledger written since 1.0, converting it if needed | The tables inside. Use `order` commands, not SQL |
@@ -77,6 +77,7 @@ that are gone.
 
 - **Broker connectors.** They have not been checked against real accounts.
 - **`run --live` and `run --yes-live`.** `--live` is refused and `--yes-live` has no effect.
+- **`holdings rebalance`**, which is new: its options and its `--json` keys can still change.
 - **Practice orders.** `order confirm`, `[practice_orders]` and the three MCP tools for an Alpaca practice
   account.
 - **WASM strategies.** They do not load.

@@ -50,7 +50,7 @@ use tokio::sync::mpsc::Receiver;
 
 #[path = "run_once.rs"]
 mod once;
-pub(super) use once::{tell_failure, without_home};
+pub(super) use once::{Wait, parse_wait, tell_failure, without_home};
 
 const SECOND_NS: i64 = 1_000_000_000;
 const MINUTE_NS: i64 = 60 * SECOND_NS;
@@ -118,7 +118,7 @@ const VOLUMES_AT_ONCE: usize = 5;
 /// Longest the loop waits for one of those answers.
 const VOLUME_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `run` on the paper account, until Ctrl+C or, with `once`, until the finished day is decided on.
+/// `run` on the paper account, until Ctrl+C or, with the `wait` of `--once`, until the finished day is decided on.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn paper(
     cfg: &WorkspaceConfig,
@@ -127,17 +127,18 @@ pub(super) async fn paper(
     symbols: &[String],
     size: Option<&str>,
     resolution: &str,
-    once: bool,
+    wait: Option<Wait>,
     format: OutputFormat,
 ) -> Result<()> {
+    let once = wait.is_some();
     let ids = parse_ids(&default_backtest_symbols_or_fallback(symbols))?;
     let frame = history::time_frame(resolution)?;
     if once {
         once::ensure_possible(&ids, frame)?;
     }
     let feed = Arc::new(KeylessRouter::new()?);
-    if let Some(first) = ids.first().filter(|_| once) {
-        once::connected(&*feed, first, &WallClock::new()).await?;
+    if let (Some(first), Some(wait)) = (ids.first(), wait) {
+        once::connected(&*feed, first, &WallClock::new(), wait).await?;
     }
     let ids = InstrumentId::one_per_listing(ids);
     if let Some(note) = account::told_at_start() {
@@ -179,6 +180,11 @@ pub(super) async fn paper(
         .on_bars(frame.bar_size());
     spec.check_limits(&cfg.risk)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    let about_coins = spec.warning_for_run();
+    // Before the prices are loaded, which can take a while.
+    if let Some(warning) = about_coins {
+        eprintln!("warning: {warning}");
+    }
     let basket = spec.kind == StrategyKind::Rebalance;
     let picks = spec.max_positions.is_some();
     let looked_at = spec
@@ -226,8 +232,8 @@ pub(super) async fn paper(
     let (mut loaded_ns, mut decided, mut current) = (started_ns, BTreeMap::new(), false);
     let load =
         async || load_bars(&*feed, &ids, &looked_at, frame, &clock, true, &cfg.holidays).await;
-    let (mut history, mut references) = if once {
-        once::patiently(&clock, load).await?
+    let (mut history, mut references) = if let Some(wait) = wait {
+        once::patiently(&clock, wait, load).await?
     } else {
         load().await?
     };
@@ -288,6 +294,9 @@ pub(super) async fn paper(
     let status = status.inspect_err(|e| {
         eprintln!("warning: AI apps cannot see this run, its status file failed: {e}");
     });
+    if let (Ok(status), Some(warning)) = (&status, about_coins) {
+        status.warning(&format!("warning: {warning}"));
+    }
     let mut kept = run_log::Settings::of(
         started_ns,
         strategy_spec,
@@ -328,7 +337,7 @@ pub(super) async fn paper(
             once::Once::begin(days, &ids, named, &account, &history, &mut decided)
         });
         let settings = Settings {
-            once: start.transpose()?,
+            once: start.transpose()?.map(|start| start.waiting(wait)),
             pauses: Pauses::beside(&paper::db_path()),
             best_days: BestDays::beside(&paper::db_path()),
             days: days.clone(),
@@ -392,8 +401,8 @@ pub(super) async fn paper(
             };
             match loaded {
                 Ok(loaded) => break loaded,
-                Err(e) if once && clock.now_ns() - loaded_ns >= once::PATIENCE_NS => {
-                    return Err(e.context("the prices after a split did not come for an hour"));
+                Err(e) if wait.is_some_and(|w| clock.now_ns() - loaded_ns >= w.ns) => {
+                    return Err(e.context("the prices after a split did not come in time"));
                 }
                 Err(e) if !std::mem::replace(&mut told, true) => report(Report::Note(format!(
                     "warning: the prices of the new shares are not there yet, so the strategy waits: {e:#}"

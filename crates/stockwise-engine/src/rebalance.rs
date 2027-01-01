@@ -13,6 +13,7 @@
 use crate::calendar;
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
+use crate::periods::has_coins_and_shares;
 use crate::reason::{Reason, ReasonKind, Reasons};
 use crate::rules::{self, RuleText, Screen};
 use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
@@ -164,8 +165,42 @@ fn names<'a>(symbols: impl Iterator<Item = &'a InstrumentId>) -> String {
     names.join(", ")
 }
 
+/// The percentages of a `[weights]` table, which add up to at most 100.
+fn table_weights(
+    table: &BTreeMap<String, String>,
+) -> Result<BTreeMap<InstrumentId, Decimal>, EngineError> {
+    let mut weights = BTreeMap::new();
+    for (symbol, raw) in table {
+        let instrument: InstrumentId = symbol.parse()?;
+        let weight = parse_pct(&format!("the weight of {symbol}"), raw)
+            .map_err(EngineError::InvalidStrategySpec)?;
+        if weights.insert(instrument, weight).is_some() {
+            return invalid(format!("{symbol} has two weights"));
+        }
+    }
+    let sum: Decimal = weights.values().sum();
+    if sum > Decimal::ONE_HUNDRED {
+        return invalid(format!(
+            "the weights add up to {}%; use at most 100%, and the rest stays in cash",
+            sum.normalize()
+        ));
+    }
+    if weights.is_empty() {
+        return invalid("[weights] needs at least one symbol".into());
+    }
+    Ok(weights)
+}
+
 /// The parts of a strategy file that only `rebalance` uses.
 impl TomlStrategySpec {
+    /// The percentages of the `[weights]` table, or `None` for a file without one.
+    pub fn weight_table(&self) -> Result<Option<BTreeMap<InstrumentId, Decimal>>, EngineError> {
+        match &self.weights {
+            Some(Weights::Table(table)) => table_weights(table).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// The first field in the file that only `rebalance` understands.
     pub(crate) fn rebalance_field(&self) -> Option<&'static str> {
         let fields = [
@@ -251,24 +286,7 @@ impl TomlStrategySpec {
                         "top gives every chosen symbol the same weight; leave out [weights]".into(),
                     );
                 }
-                let mut weights = BTreeMap::new();
-                for (symbol, raw) in table {
-                    let instrument: InstrumentId = symbol.parse()?;
-                    let weight = pct(&format!("the weight of {symbol}"), raw)?;
-                    if weights.insert(instrument, weight).is_some() {
-                        return invalid(format!("{symbol} has two weights"));
-                    }
-                }
-                let sum: Decimal = weights.values().sum();
-                if sum > Decimal::ONE_HUNDRED {
-                    return invalid(format!(
-                        "the weights add up to {}%; use at most 100%, and the rest stays in cash",
-                        sum.normalize()
-                    ));
-                }
-                if weights.is_empty() {
-                    return invalid("[weights] needs at least one symbol".into());
-                }
+                let weights = table_weights(table)?;
                 let same = given.iter().eq(weights.keys());
                 if !given.is_empty() && !same {
                     return invalid(format!(
@@ -464,6 +482,12 @@ impl RebalanceStrategy {
             self.live = self.plan.weights.keys().cloned().collect();
         }
         self.awaited.clone_from(&self.live);
+    }
+
+    /// Whether the basket has shares, and this day has none of them.
+    fn only_coins_trade(&self) -> bool {
+        has_coins_and_shares(self.plan.weights.keys())
+            && self.live.iter().all(InstrumentId::is_crypto_pair)
     }
 
     /// Weight of every symbol until the next rebalance.
@@ -733,6 +757,10 @@ impl Strategy for RebalanceStrategy {
             self.closes.insert(instrument.clone(), close);
         }
         if self.awaited.remove(instrument) && self.awaited.is_empty() {
+            // Prices that begin on a weekend would let a coin make the first rebalance without the shares.
+            if self.memory.targets.is_empty() && self.only_coins_trade() {
+                return Vec::new();
+            }
             return self.finish_day(day, ctx);
         }
         Vec::new()

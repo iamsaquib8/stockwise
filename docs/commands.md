@@ -20,8 +20,8 @@ full reference.
 
 With `--json`, a failed command prints `{"error": {"code": "...", "message": "..."}}` as the last line on stderr.
 Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`,
-`rate_limited`, `venue`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
-failure.
+`rate_limited`, `venue`, `prices_missing`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
+failure. Only `run --once --wait` also has [`3`](paper.md#when-a-closing-price-is-missing).
 
 ## Symbols from a file
 
@@ -413,6 +413,7 @@ stockwise holdings trades orders.xlsx --broker groww
 stockwise holdings trades tradebook.csv --broker zerodha
 stockwise holdings trades trades.csv --broker csv
 stockwise holdings returns
+stockwise holdings rebalance --max-weight 20%
 ```
 
 `import` reads your real shares from the file your broker lets you download, so that you do not have to type
@@ -574,6 +575,61 @@ prints one row for each day. A day has `day`, `value`, `index_value`, `growth_pc
 rupee that was in from the first day became, in percent, so money that you put in or take out does not change it. A day on which
 a price is missing is left out.
 
+### What it takes to reach your weights
+
+```bash
+stockwise holdings rebalance --max-weight 20%
+stockwise holdings rebalance --target weights.toml
+stockwise holdings rebalance --target weights.toml --cash 50000
+```
+
+`holdings rebalance` calculates how many whole shares you would sell and buy to bring your imported shares to
+weights that you choose, what your broker would charge, and the weights after that. **It is a preview only.** It
+places, prepares and saves no order and changes no file. It says nothing about whether your weights are good ones.
+
+| Option | Meaning |
+|---|---|
+| `--max-weight <PERCENT>` | No share above this part of everything. Only what is above it is sold, and the money stays in cash |
+| `--target <FILE>` | The weights in this file, see below. Give this or `--max-weight` |
+| `--cash <AMOUNT>` | New money in rupees: reach the target by buying alone. Needs `--target` |
+| `--drift <POINTS>` | Leave a share alone that is at most this many points from its target, such as `5%`. Also leaves out trades whose charges are more than 1% of their value |
+
+The file has the `[weights]` table of a [basket strategy](backtesting.md#baskets), alone or with the rest of the
+strategy. A basket that chooses its shares with `hold_if`, `top` or `rank_by` is refused. Made-up example:
+
+```toml
+[weights]
+"ASIANPAINT.NS" = "40%"
+"TCS.BO" = "30%"
+```
+
+- **Shares that the file does not name stay as they are** and count in the whole. So weights below 100% leave room for
+  them. Money stays in cash only when no purchase needs it.
+- **The whole is every imported share with a price, and the new money.** Typed `[[lots]]` are not counted. A share without a
+  price is in no number, and neither is one that the import left out. Then the others seem larger than they are, so a warning
+  above the table says so. It also names a price from before the last session, and trades that are newer than your holdings
+  file.
+- **No trade without a certain number of shares.** When it is not known whether a share was split since your file, or you have
+  some that the import left out, none of it is sold or bought, and its line says why. While a left out share has no known symbol, nothing is traded
+  that could be that one: a share you do not have yet, or one at another broker whose file has no ISIN. `holdings import` with `--match` names it.
+- **Charges are those of `order --dry-run`** at the last price, with the same slippage: Groww's and Zerodha's own for
+  their files, and those of [`charges`](methodology.md#your-brokers-charges) in your settings for a CSV file. Each sale of a
+  share includes the flat depository charge, which a broker takes once a day for each share.
+- **The same share at two brokers** is one share with one weight. What is sold comes from the broker with more of it
+  first. A new share is bought at the broker with the most money in shares. A share on NSE and the same one on BSE stay two.
+- **Purchases spend what the sales bring**, or the new money. When it is not enough for all, each purchase shrinks by
+  the same factor, and the rest buys single shares where the most is missing.
+- **What whole shares cannot reach is named**, and what is left over stays in cash. A sale that costs more than it
+  brings is left out.
+- **How long they were held.** For each sale it says how many of the shares you bought more than a year ago, and how many
+  later, the oldest first. This comes from your [dated trades](#dated-trades) at that broker, with splits. What you bought and sold
+  on the same day does not count. When these are missing
+  or make another number of shares, it says that. It calculates no tax.
+- **Rupees only.** A symbol in another currency in `--target` is refused. An imported share whose price is not in
+  rupees is left out of every number with a warning and a note on its line.
+- **What leaves your computer:** the symbols, as for every price, and no quantity or amount. AI apps have no tool for
+  this.
+
 ## vault
 
 Local market data. See [Data and vault](data.md).
@@ -695,8 +751,18 @@ Name the shares in one of three ways, at most 100 in one check:
   finished. Coins need yesterday's price.
   An Indian share that did not trade on that day has no price for it, and so no answer.
 - **Futures get NO ANSWER, and so do indices that StockWise does not know**, because their currency is not known.
-- Baskets (`rebalance`) are refused: they compare shares with each other. So are rules that look at
-  [another symbol](backtesting.md#rules-that-look-at-another-symbol), for now.
+- Baskets (`rebalance`) are refused: they compare shares with each other.
+- **Rules that look at [another symbol](backtesting.md#rules-that-look-at-another-symbol),** such as
+  `close of ^NSEI > sma(200) of ^NSEI`, get the answer of a backtest on the same prices, with one difference. When
+  the other symbol has no price for a day on which its market traded, there is NO ANSWER, because that can be a gap
+  in the free prices. A backtest goes on with the price before it. When its market was closed, the
+  price before it counts here too, and the answer says so. Only [known holidays](#configuration) count as closed, so
+  after one that StockWise does not know there is no answer until the next session there is over.
+  - When your rule does not buy because of the other symbol, the answer names the condition, and says whether your rule
+    would buy without it.
+  - When the other symbol's last close is not official yet, `official_close` is `false` and a warning says so.
+  - When its prices came from the [second source](data.md#a-second-source-for-daily-us-prices), the signal is not saved.
+  - Symbols used only in `rank_by` with `max_positions` are not loaded, because each share is looked at alone.
 - When the market has opened since the signal, ENTER and EXIT say so: the price your rule would get is gone. On a
   known holiday (NSE and BSE 2026–2027, NYSE 2027, and days added under `[[holidays]]` in `stockwise.toml`), `signal check`
   names the holiday and does not say the market has opened; on listed weekend or holiday sessions such as Budget Sunday
@@ -715,7 +781,9 @@ where StockWise does not know the hours of the exchange, as in Tel Aviv. `counte
 `counted`: it is `false` for a short history, for too little trading and for `no_answer`. `warnings` lists what to know
 about the test, such as cut orders or why your rule never traded. `saved` is `new`, `earlier` when the log already
 had an answer for that day, or `null`, and then `not_saved` says why unless there was no answer. `saved_signal` is the
-answer that the log has. `waits_days` says how many more days a rule with `wait_after_exit` waits after a sale. `--csv` prints one row for each share, with the same
+answer that the log has. `waits_days` says how many more days a rule with `wait_after_exit` waits after a sale. `no_buy_because` lists the
+conditions on another symbol that keep the rule from buying, and `would_buy_otherwise` says whether nothing else does;
+both are `null` when there is none. `--csv` prints one row for each share, with the same
 names as columns. The exit code is 1 when no share has an answer.
 
 [How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.
@@ -853,7 +921,8 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 [Paper trading](paper.md#run). `--size` is the size of each buy, as for [`backtest`](#backtest).
 `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
-it [once a day](paper.md#once-a-day). `--status` trades nothing and shows whether each paper strategy is
+it [once a day](paper.md#once-a-day), and `--wait 0s` or `--wait 10m` changes how long it waits for a
+[closing price that is missing](paper.md#when-a-closing-price-is-missing). `--status` trades nothing and shows whether each paper strategy is
 [still running](paper.md#is-it-still-running). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` has no
 effect and is [deprecated](stability.md#how-changes-are-announced).

@@ -855,6 +855,38 @@ fn many_missed_days_are_shortened_in_the_text() {
 }
 
 #[tokio::test]
+async fn coins_and_shares_that_never_trade_are_named() {
+    for (resolution, warned) in [("1w", true), ("1d", false)] {
+        let home = Home::with_account(&format!("coins-{resolution}"));
+        let text = "name = \"mix\"\nkind = \"rebalance\"\nevery = \"month\"\n\
+                    [weights]\nAAPL = \"20%\"\n\"BTC-USD\" = \"5%\"\n";
+        let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+        let spec = spec.with_symbols(&parse_ids(&["AAPL".into(), "BTC-USD".into()]).unwrap());
+        let (started_ns, risk) = (at("2026-12-28T12:00:00Z"), WorkspaceConfig::default().risk);
+        let file = Some(text.to_string());
+        let settings = Settings::of(
+            started_ns,
+            "./mix.toml",
+            file,
+            None,
+            &spec,
+            resolution,
+            risk,
+        );
+        let dir = run_log::dir_beside(&home.account());
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = serde_json::to_string(&Line::Start(Box::new(settings))).unwrap();
+        std::fs::write(dir.join(format!("{started_ns}-1.jsonl")), line).unwrap();
+        let mut feed = Feed::at("2026-12-28T12:05:00Z");
+        feed.down = true;
+        let (json, text) = home.see(&feed).await;
+        let note = "`mix`: this basket will never trade";
+        assert_eq!(json["notes"].to_string().contains(note), warned, "{json:#}");
+        assert_eq!(text.contains("never trade"), warned, "{text}");
+    }
+}
+
+#[tokio::test]
 async fn a_paused_strategy_is_named_and_can_be_up_to_date() {
     let home = Home::with_account("paused");
     home.evenings("sma-cross", &["AAPL"], &WEEK);
