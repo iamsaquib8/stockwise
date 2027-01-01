@@ -1,4 +1,4 @@
-use super::{FileRow, Own, Share, csv, number, read};
+use super::{FileRow, Own, Share, add_to, csv, number, read};
 use chrono::NaiveDate;
 use rust_decimal_macros::dec;
 use std::path::PathBuf;
@@ -107,7 +107,8 @@ fn a_second_file_adds_days_and_replaces_the_same_one() {
     assert_eq!(seen(&own, "roe", "2026-09-01"), Some(0.3));
     assert_eq!(share(&own, "AAA.NS").industry.as_deref(), Some("Paper"));
     let funds = loaded("symbol,kind\nFUND.NS,ETF\n");
-    assert!(share(&funds, "FUND.NS").fund);
+    assert!(share(&funds, "FUND.NS").is_fund());
+    assert!(!share(&own, "FUND.NS").is_fund());
 }
 
 #[test]
@@ -134,6 +135,10 @@ fn a_file_with_a_mistake_is_not_loaded_at_all() {
         ),
         ("symbol,roe,kind\nAAPL,1,bond\n", "`company` or `fund`"),
         (
+            "symbol,market_cap\nAAPL,1,000,000\n",
+            "line 2: it has more cells than the first line",
+        ),
+        (
             "symbol,roe\nAAPL,1\nAAPL,2\n",
             "AAPL is there twice for 2026-12-31",
         ),
@@ -145,8 +150,10 @@ fn a_file_with_a_mistake_is_not_loaded_at_all() {
 
 #[test]
 fn numbers_are_read_as_people_write_them() {
-    assert_eq!(number("15%").unwrap(), Some(0.15));
-    assert_eq!(number("-2.5 %").unwrap(), Some(-0.025));
+    assert_eq!(number("15%").unwrap(), Some(dec!(0.15)));
+    assert_eq!(number("-2.5 %").unwrap(), Some(dec!(-0.025)));
+    let large = Some(dec!(9007199254740993));
+    assert_eq!(number("9007199254740993").unwrap(), large);
     assert_eq!(number("N/A").unwrap(), None);
     assert!(number("1,5").is_err());
 }
@@ -186,7 +193,7 @@ fn the_csv_has_a_line_also_for_a_fund() {
         lines,
         [
             "AUTO:AAA.NS,false,,2026-05-10,,mine.csv,,,0.2,,,,",
-            "AUTO:FUND.NS,true,,,,,,,,,,,",
+            "AUTO:FUND.NS,true,,2026-12-31,,mine.csv,,,,,,,",
         ]
     );
     let columns = out.lines().next().unwrap().split(',').count();
@@ -211,4 +218,37 @@ fn a_damaged_file_stops_only_rules_that_look_at_companies() {
     let refused = Own::needed_at(&path, [&spec("close > 1"), &spec("roe > 0.1")]);
     std::fs::remove_file(&path).unwrap();
     assert!(refused.unwrap_err().to_string().contains("is damaged"));
+}
+
+#[test]
+fn a_company_that_is_called_a_fund_later_keeps_its_past() {
+    let mut own = loaded("symbol,roe,published\nAAA.NS,0.2,2026-05-10\n");
+    let later = "symbol,kind,published\nAAA.NS,fund,2026-08-10\n";
+    own.add(
+        read(&rows(later), "new.csv", day("2026-12-31"))
+            .unwrap()
+            .lines,
+    );
+    assert_eq!(seen(&own, "roe", "2026-08-10"), Some(0.2));
+    assert_eq!(seen(&own, "roe", "2026-08-11"), None);
+}
+
+#[test]
+fn files_that_are_loaded_at_the_same_time_are_all_kept() {
+    let name = format!("stockwise-own-at-once-{}", std::process::id());
+    let dir: PathBuf = std::env::temp_dir().join(name);
+    let path = dir.join("figures.json");
+    std::thread::scope(|scope| {
+        for n in 0..12 {
+            let path = &path;
+            scope.spawn(move || {
+                let text = format!("symbol,roe,published\nQA{n}.NS,0.1,2026-05-10\n");
+                let found = read(&rows(&text), "mine.csv", day("2026-12-31")).unwrap();
+                add_to(path, false, found.lines).unwrap();
+            });
+        }
+    });
+    let own = Own::open(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(own.shares.len(), 12);
 }
