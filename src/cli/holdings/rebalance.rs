@@ -4,7 +4,7 @@
 
 use super::splits::{self, Shown};
 use super::trades::{self, Trade};
-use super::{Broker, SYMBOLS, folder, read_json};
+use super::{Broker, SYMBOLS, Snapshot, folder, read_json};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::portfolio::money;
@@ -32,9 +32,9 @@ const MOST_CHARGES_PCT: Decimal = Decimal::ONE;
 const NEAR_POINTS: Decimal = Decimal::from_parts(5, 0, 0, false, 1);
 /// The most that one share or the new money can be worth here: a million crore.
 const MOST_MONEY: Decimal = Decimal::from_parts(1_316_134_912, 2_328, 0, false, 0);
-/// How often the plan is made again with the charges of the one before, and once more for each share: each of them
-/// can come over the highest weight only when another one is sold.
-const ROUNDS: usize = 20;
+/// How often the plan is made again at most with the charges of the one before. It nearly always settles after a few
+/// times; only shares very close to the highest weight take more.
+const ROUNDS: usize = 200;
 
 pub(super) const NO_ORDER: &str =
     "Preview only. No order was placed, prepared or saved, and no file was changed.";
@@ -273,6 +273,9 @@ struct Plan {
     fees_by_broker: BTreeMap<&'static str, Decimal>,
     slippage: Decimal,
     cash_left: Decimal,
+    /// Another round would give the same trades.
+    #[serde(skip)]
+    settled: bool,
 }
 
 fn pct_of(part: Decimal, whole: Decimal) -> Option<Decimal> {
@@ -461,7 +464,8 @@ fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
     let mut cash_left = new_cash;
     // Purchases whose charges are too large. The others get the money.
     let mut too_dear: BTreeMap<InstrumentId, Order1> = BTreeMap::new();
-    for _ in 0..ROUNDS + shares.len() {
+    let mut settled = false;
+    for _ in 0..ROUNDS {
         let (mut trades, mut dropped): (Vec<Order1>, Vec<Order1>) = Default::default();
         let mut wanted = Vec::new();
         for share in shares.iter().filter(|share| !steady(share)) {
@@ -494,6 +498,7 @@ fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
         dropped.extend(too_dear.values().cloned());
         (made, left_out) = (trades, dropped);
         if same {
+            settled = true;
             break;
         }
         worth = total - spent;
@@ -572,6 +577,7 @@ fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
         fees_by_broker,
         slippage: sum("", |t| t.slippage).normalize(),
         cash_left: cash_left.normalize(),
+        settled,
         trades: made,
     })
 }
@@ -729,11 +735,27 @@ fn ages(mut lots: Vec<(NaiveDate, Decimal)>, quantity: Decimal, today: NaiveDate
     }
 }
 
+/// Shares that an import left out and whose symbol nobody knows.
+struct Nameless {
+    /// Where they are.
+    brokers: BTreeSet<&'static str>,
+    /// The shares of which an import has the ISIN, so that each is known to be another one.
+    others: BTreeSet<InstrumentId>,
+}
+
+impl Nameless {
+    /// Whether one of them can be `id`, of which the user has `parts`. One file names a share only once.
+    fn can_be(&self, id: &InstrumentId, parts: &[Part]) -> bool {
+        let here = |broker: &str| parts.iter().any(|part| part.broker.id() == broker);
+        !self.others.contains(id) && self.brokers.iter().any(|broker| !here(broker))
+    }
+}
+
 /// The shares of each import with the price of now, those that only `rule` names included.
 async fn shares<F: MarketFeed + 'static>(
     feed: &Arc<F>,
     imports: &[(Broker, Shown)],
-    (left_out, unnamed): (&BTreeSet<InstrumentId>, bool),
+    (left_out, nameless): (&BTreeSet<InstrumentId>, &Nameless),
     rule: &Rule,
     now_ns: i64,
     cfg: &WorkspaceConfig,
@@ -770,11 +792,13 @@ async fn shares<F: MarketFeed + 'static>(
     }
     if let Rule::Weights(weights) = rule {
         for id in weights.keys() {
-            if unnamed && !parts.contains_key(id) {
-                let why = "your import left out a share without a symbol, which could be this one";
-                unsure.entry(id.clone()).or_insert_with(|| why.into());
-            }
             parts.entry(id.clone()).or_default();
+        }
+    }
+    for (id, parts) in &parts {
+        if nameless.can_be(id, parts) {
+            let why = "your import left out a share without a symbol, which could be this one";
+            unsure.entry(id.clone()).or_insert_with(|| why.into());
         }
     }
     let ids: Vec<InstrumentId> = parts.keys().cloned().collect();
@@ -840,7 +864,13 @@ async fn preview<F: MarketFeed + 'static>(
     }
     let mut warnings = Vec::new();
     let snapshots = splits::saved(folder)?;
-    let known: BTreeMap<String, String> = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    let mut known: BTreeMap<String, String> = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    // A share that one broker's file left out can be in that of another one.
+    let held = snapshots.iter().flat_map(|s| &s.holdings);
+    let held = held.filter(|h| !h.isin.is_empty());
+    for share in held.clone() {
+        known.insert(share.isin.clone(), share.symbol.clone());
+    }
     let missing = snapshots.iter().flat_map(|s| &s.left_out);
     let left_out: BTreeSet<InstrumentId> = missing
         .clone()
@@ -873,12 +903,22 @@ async fn preview<F: MarketFeed + 'static>(
     let nameless: Vec<&str> = nameless.map(|left| left.isin.as_str()).collect();
     if let Some(isin) = nameless.first() {
         warnings.push(format!(
-            "no share is bought that you do not have yet, because {} of the left out ones have no known symbol. Import \
+            "{} of the left out shares have no known symbol, so nothing is traded that could be one of them. Import \
              the file again with `--match {isin}=SYMBOL` to name one",
             nameless.len()
         ));
     }
-    let left_out = (&left_out, !nameless.is_empty());
+    let unknown = |s: &&Snapshot| s.left_out.iter().any(|l| !known.contains_key(&l.isin));
+    let others = held.filter_map(|h| h.symbol.parse::<InstrumentId>().ok());
+    let unnamed = Nameless {
+        brokers: snapshots
+            .iter()
+            .filter(unknown)
+            .map(|s| s.broker.id())
+            .collect(),
+        others: others.map(|id| id.canonical()).collect(),
+    };
+    let left_out = (&left_out, &unnamed);
     let shares = shares(feed, &imports, left_out, &wish.rule, now_ns, cfg).await;
     let names = |some: &dyn Fn(&Share) -> bool| {
         let some = shares.iter().filter(|s| !s.parts.is_empty() && some(s));
@@ -901,6 +941,9 @@ async fn preview<F: MarketFeed + 'static>(
         list.for_instrument(id).at(now_ns)
     };
     let mut plan = plan(&wish, &shares, &costs)?;
+    if !plan.settled {
+        warnings.push("the plan did not settle with its own charges, so a weight can be slightly off its target".into());
+    }
     let today = trades::india(now_ns);
     for (broker, shown) in &imports {
         let sold: BTreeSet<InstrumentId> = (plan.trades.iter())

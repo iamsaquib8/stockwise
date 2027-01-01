@@ -581,8 +581,8 @@ strategy. A basket that chooses its shares with `hold_if`, `top` or `rank_by` is
   above the table says so. It also names a price from before the last session, and trades that are newer than your holdings
   file.
 - **No trade without a certain number of shares.** When it is not known whether a share was split since your file, or you have
-  some that the import left out, none of it is sold or bought, and its line says why. While a left out share has no known symbol, nothing new is bought,
-  because it could be that one. `holdings import` with `--match` names it.
+  some that the import left out, none of it is sold or bought, and its line says why. While a left out share has no known symbol, nothing is traded
+  that could be that one: a share you do not have yet, or one at another broker whose file has no ISIN. `holdings import` with `--match` names it.
 - **Charges are those of `order --dry-run`** at the last price, with the same slippage: Groww's and Zerodha's own for
   their files, and those of [`charges`](methodology.md#your-brokers-charges) in your settings for a CSV file. Each sale of a
   share includes the flat depository charge, which a broker takes once a day for each share.

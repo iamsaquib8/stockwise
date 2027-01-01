@@ -668,6 +668,66 @@ async fn nothing_new_is_bought_while_a_left_out_share_has_no_symbol() {
     );
 }
 
+/// What one broker left out can be held at another one.
+#[test]
+fn a_nameless_share_can_be_one_at_another_broker_without_an_isin() {
+    let nameless = Nameless {
+        brokers: BTreeSet::from(["groww"]),
+        others: BTreeSet::from([id("BETA.NS")]),
+    };
+    let at = |broker| {
+        let quantity = dec!(1);
+        [Part { broker, quantity }]
+    };
+    for (symbol, parts, want) in [
+        ("ALPHA.NS", &at(Broker::Csv)[..], true),
+        ("ALPHA.NS", &[], true),
+        // The same file has it in another row.
+        ("ALPHA.NS", &at(Broker::Groww), false),
+        // Its ISIN is known, and it is another one.
+        ("BETA.NS", &at(Broker::Csv), false),
+    ] {
+        assert_eq!(
+            nameless.can_be(&id(symbol), parts),
+            want,
+            "{symbol} {parts:?}"
+        );
+    }
+}
+
+/// The file of one broker has no price for a share, and that of another one has its symbol.
+#[tokio::test]
+async fn a_share_left_out_at_one_broker_is_found_at_another() {
+    let folder = Folder::new("rebalance-across");
+    save(&folder, Broker::Groww, &THREE);
+    save(&folder, Broker::Zerodha, &[("ALPHA.NS", dec!(10))]);
+    let path = snapshot_path(&folder.saved(), Broker::Groww);
+    let mut saved: Snapshot = super::super::read_json(&path).unwrap().unwrap();
+    let alpha = saved.holdings.remove(0);
+    for (n, held) in saved.holdings.iter_mut().enumerate() {
+        held.isin = format!("INE000A0002{n}");
+    }
+    saved.left_out.push(super::super::LeftOut {
+        isin: alpha.isin,
+        name: alpha.name,
+        quantity: alpha.quantity,
+        reason: "the file has no average buy price".into(),
+    });
+    write_json(&path, &saved).unwrap();
+    let seen = see(&folder, three(), &args(Some("5%"), None))
+        .await
+        .unwrap();
+    assert_eq!(line(&seen, "ALPHA.NS").change, dec!(0));
+    let note = line(&seen, "ALPHA.NS").note.as_deref().unwrap();
+    assert!(note.contains("your import left out"), "{note}");
+    assert!(line(&seen, "BETA.NS").change < dec!(0));
+    assert!(
+        !seen.warnings.iter().any(|w| w.contains("--match")),
+        "{:?}",
+        seen.warnings
+    );
+}
+
 fn one_share_each(prices: &[Decimal], held: bool) -> Vec<Share> {
     let part = Part {
         broker: Broker::Groww,
@@ -855,6 +915,7 @@ fn a_plan_never_spends_or_sells_more_than_there_is() {
         };
         let plan = plan(&wish, &shares, &costs).unwrap();
         adds_up(&plan);
+        assert!(plan.settled || matches!(wish.rule, Rule::Weights(_)));
         if let (Rule::Most(most), true) =
             (&wish.rule, wish.drift.is_none() && plan.left_out.is_empty())
         {
