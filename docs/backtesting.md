@@ -678,9 +678,10 @@ differences between `run` and a backtest did to your own strategy, use
   keeps the cash back that an earlier buy could need at most, so a later one can get less.
 - **A basket of coins and shares cannot use weekly bars**, in a backtest or in `run`. The week of a coin ends on Sunday
   and that of a share on Friday, so there is no day on which all of them have a close. A backtest refuses it. `run`
-  does not, and never trades.
+  does not and never trades, and warns of that when it starts.
 - **`max_positions` with coins and shares together works in `run` only.** In summer New York closes four hours before
-  the day of a coin is over, and `run` then chooses between the shares without it. A backtest would know both.
+  the day of a coin is over, and `run` then chooses between the shares without it. A backtest would know both, so
+  it refuses this, and `run` warns when it starts.
 - **When `run` of a basket of coins and shares starts between their closes**, such as on a Friday evening in New York, it
   can decide on that day. The backtest of [`compare`](paper.md#compare-run-with-its-backtest) has no price of the shares
   yet and refuses their first orders, and later quantities differ too. Start it after midnight UTC to compare both.
