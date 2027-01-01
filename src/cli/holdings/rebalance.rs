@@ -37,7 +37,7 @@ pub(super) const NO_ORDER: &str =
     "Preview only. No order was placed, prepared or saved, and no file was changed.";
 
 #[derive(Debug, Clone, Args)]
-#[command(group = ArgGroup::new("rule").required(true).args(["max_weight", "target"]))]
+#[command(group = ArgGroup::new("rule").args(["max_weight", "target"]))]
 pub struct RebalanceArgs {
     /// The most that one share may be of everything, such as `20%`. Only what is above it is sold.
     #[arg(long, value_name = "PERCENT")]

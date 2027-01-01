@@ -39,7 +39,7 @@ the exchanges' own files, which [are off in this version](data.md#indian-prices)
 option of this list is gone.
 
 - `tui`, `watch`, `dashboard`, `report`, `statusbar`, `backtest`, `tested`, `run`, `pause`, `resume`, `compare`, `mcp`, `connect`, `folder`, `folder copy`
-- `holdings import`, `holdings trades`, `holdings returns`, `holdings rebalance`
+- `holdings import`, `holdings trades`, `holdings returns`
 - `vault pull`, `vault record`, `vault import`, `vault ls`, `vault verify`, `vault check`, `vault export`
 - `signal check`, `signal list`, `signal score`
 - `order buy`, `order sell`, `order cancel`, `order status`, `order positions`, `order note`, `order trades`, `order currency`, `order rename`, `order account new`, `order check`
@@ -77,6 +77,7 @@ that are gone.
 
 - **Broker connectors.** They have not been checked against real accounts.
 - **`run --live` and `run --yes-live`.** `--live` is refused and `--yes-live` has no effect.
+- **`holdings rebalance`**, which is new: its options and its `--json` keys can still change.
 - **Practice orders.** `order confirm`, `[practice_orders]` and the three MCP tools for an Alpaca practice
   account.
 - **WASM strategies.** They do not load.

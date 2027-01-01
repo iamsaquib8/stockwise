@@ -341,19 +341,10 @@ fn a_rebalance_without_prices_changes_nothing_and_names_nobody() {
     assert!(ask(&["--max-weight", "20%", "--cash", "5000"]).contains("--target"));
     assert_eq!(files(&home.0), before);
     // One of the two has to be given, and not both.
-    for args in [
-        &["holdings", "rebalance"][..],
-        &[
-            "holdings",
-            "rebalance",
-            "--max-weight",
-            "5%",
-            "--target",
-            "x",
-        ],
-    ] {
-        assert_eq!(home.run(args).status.code(), Some(2));
-    }
+    assert!(ask(&[]).contains("`--max-weight` or `--target`"));
+    let both = ["--max-weight", "5%", "--target", "x"];
+    let both = home.run(&[&["holdings", "rebalance"][..], &both].concat());
+    assert_eq!(both.status.code(), Some(2));
     let csv = home.run(&["--csv", "holdings", "rebalance", "--max-weight", "20%"]);
     assert!(String::from_utf8_lossy(&csv.stderr).contains("--json"));
 }
