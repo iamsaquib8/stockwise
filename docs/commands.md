@@ -852,10 +852,10 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 | Option | Meaning |
 |---|---|
 | `--file <LIST>`, `--group <NAME>`, `--symbols` | What to choose from: [a text file](#symbols-from-a-file), a group of your settings, or symbols. The first two can be given several times. Each list is ranked and saved on its own. At most 500 symbols together |
-| `--holdings` | Instead of a list: which of your imported holdings meet the conditions. `top` and `rank_by` are not used |
-| `--amount <MONEY>` | The value of a position for "days to sell". Default: the starting cash of the paper account, divided by `top` |
+| `--holdings` | Instead of a list: which of your imported holdings meet the conditions. `top` and `rank_by` are not used, so the file needs `hold_if` or `min_turnover` |
+| `--amount <MONEY>` | The value of a position for "days to sell". Default: the starting cash of the paper account, divided by `top`. Without `top`, and with `--holdings`, it is divided by the number of chosen symbols |
 | `--all` | Every symbol with its reason. Without it a list of more than 25 shows the chosen ones and those that are gone. `--json` and `--csv` always have all |
-| `--out <LIST>` | Write the chosen symbols to a file for `--file`. It replaces only a file that it wrote itself |
+| `--out <LIST>` | Write the chosen symbols to a file for `--file`. Only for one list in one currency. It replaces only a file that it wrote itself |
 | `--no-log` | Do not save the screen. What was chosen before still counts for `keep` |
 
 - **You bring the list.** StockWise ships no lists of an index, because they need a licence and go out of date. Today's members are also those
@@ -867,7 +867,8 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
   day can differ from a basket that decides once a month.
 - **Days to sell** is the value of the position divided by 10% of the average turnover of 20 days, the part of the volume that
   [a backtest allows](methodology.md#large-orders). A share that takes many days is hard to leave when it falls.
-- **No answer** when prices are old, missing, or too few for an average. It is never counted as passed or as failed.
+- **No answer** when prices are old, missing, or too few for an average. It is never counted as passed or as failed. Old is a price from before the last
+  day on which the exchange traded, from 30 minutes after its close on. A screen without any price is not saved.
 - **Does not apply** when a symbol cannot have what the rule asks for, such as the [dividends](backtesting.md#rules-on-dividends) of an index. That is
   not counted as failed either.
 - **Another symbol in the rule**, such as `^GSPC`, has to have the price of the last day on which its own exchange traded. Otherwise nothing is screened. Where the

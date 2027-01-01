@@ -22,7 +22,6 @@ use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
 use crate::today::session_day;
 use crate::toml_strategy::TomlStrategySpec;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -344,7 +343,11 @@ impl TomlStrategySpec {
         if currencies.len() > 1 {
             return invalid("all symbols of a basket must trade in the same currency".into());
         }
-        if let Some(missing) = currencies.iter().find(|c| !limits.contains_key(c))
+        // An index has no turnover to compare.
+        let limited = (weights.keys())
+            .filter(|i| !i.symbol().starts_with('^'))
+            .filter_map(|i| i.quote_currency().ok());
+        if let Some(missing) = limited.into_iter().find(|c| !limits.contains_key(c))
             && !limits.is_empty()
         {
             return invalid(format!(
@@ -363,7 +366,7 @@ impl TomlStrategySpec {
     }
 
     /// `min_turnover` by currency. Empty without one.
-    pub(crate) fn turnover_limits(&self) -> Result<BTreeMap<Currency, f64>, EngineError> {
+    pub(crate) fn turnover_limits(&self) -> Result<BTreeMap<Currency, Decimal>, EngineError> {
         let mut limits = BTreeMap::new();
         for (name, raw) in self.min_turnover.iter().flatten() {
             let currency: Currency = match name.parse() {
@@ -371,15 +374,12 @@ impl TomlStrategySpec {
                 Err(_) => return invalid(format!("min_turnover: {name:?} is not a currency")),
             };
             let amount = Decimal::from_str(raw.trim()).ok();
-            let Some(amount) = amount
-                .filter(|a| *a > Decimal::ZERO)
-                .and_then(|a| a.to_f64())
-            else {
+            let Some(amount) = amount.filter(|a| *a > Decimal::ZERO) else {
                 return invalid(format!(
                     "min_turnover: {name} needs an amount above 0, such as \"5000000\", got {raw:?}"
                 ));
             };
-            if limits.insert(currency, amount).is_some() {
+            if limits.insert(currency, amount.normalize()).is_some() {
                 return invalid(format!("min_turnover has two amounts for {currency}"));
             }
         }
