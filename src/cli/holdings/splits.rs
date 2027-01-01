@@ -518,7 +518,15 @@ async fn by_broker_from(
     let (_, failure) = look(feed, &mut known, &shares, now_ns).await;
     let all = imports.into_iter().map(|import| {
         let broker = import.broker;
-        Ok((broker, shown(folder, &none, vec![import], &known, now_ns)?))
+        let mut shown = shown(folder, &none, vec![import], &known, now_ns)?;
+        // A split whose new shares have no price yet is still to come, also after an earlier one that counts.
+        for lot in &shown.cfg.lots {
+            let answer = known.0.get(&key(&lot.symbol));
+            if answer.is_some_and(|answer| answer.splits.iter().any(|s| !s.traded)) {
+                shown.split.push((lot.symbol.clone(), false));
+            }
+        }
+        Ok((broker, shown))
     });
     Ok((all.collect::<Result<_>>()?, failure))
 }

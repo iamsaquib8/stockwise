@@ -580,3 +580,27 @@ async fn an_answer_from_before_the_open_is_not_certain_afterwards() {
         assert_eq!(failure.is_none(), sure, "{answered}");
     }
 }
+
+/// One split counts already, and the new shares of a second one have no price yet.
+#[tokio::test]
+async fn a_split_to_come_is_not_certain_also_after_an_earlier_one() {
+    let folder = Folder::new("splits-second");
+    let day = Some("2026-12-01");
+    save(
+        &folder,
+        Broker::Groww,
+        day,
+        &[("A.NS", dec!(10), dec!(1500))],
+    );
+    let first = ("A.NS", "2026-12-10", dec!(2), dec!(1));
+    let second = ("A.NS", "2026-12-22", dec!(5), dec!(1));
+    for (events, sure) in [(vec![first], true), (vec![first, second], false)] {
+        let mut feed = Feed::with(&events);
+        feed.priced = "2026-12-21T09:59:00Z";
+        let found = by_broker_from(&feed, &folder.saved(), Known::default(), at(NOW)).await;
+        let (found, _) = found.unwrap();
+        let shown = &found[0].1;
+        assert_eq!(shown.cfg.lots[0].qty.as_decimal(), dec!(20));
+        assert_eq!(shown.split.iter().all(|(_, corrected)| *corrected), sure);
+    }
+}
