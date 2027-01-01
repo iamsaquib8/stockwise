@@ -186,6 +186,12 @@ pub(super) async fn paper(
         leaving = screen::left_the_list(account.ledger(), &orders, &days, spec.name.trim(), &ids);
         ids.extend(leaving.iter().cloned());
         held = screen::held(account.ledger(), &ids);
+        // A share that waits for its order is needed like one that is held, as `skippable` in `run_once.rs` has it.
+        for order in orders {
+            if ids.contains(&order.instrument) && !held.contains(&order.instrument) {
+                held.push(order.instrument);
+            }
+        }
     }
     let mut spec = spec
         .with_max_drawdown(cfg.max_drawdown_pct)
