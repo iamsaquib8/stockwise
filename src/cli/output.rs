@@ -217,6 +217,8 @@ mod tests {
         ("vault export", "json, csv (selects the file format)"),
         ("backtest", "json, csv"),
         ("tested", "json, csv"),
+        ("screen check", "json, csv"),
+        ("screen list", "json, csv"),
         ("signal check", "json, csv"),
         ("signal list", "json, csv"),
         ("signal score", "json, csv (one row per signal)"),

@@ -38,7 +38,7 @@ use std::fmt;
 use std::ops::Range;
 use stockwise_bus::EventEnvelope;
 use stockwise_bus::hours::Hours;
-use stockwise_types::{Bar, InstrumentId, MarketEvent, OrderIntent, Qty};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, OrderIntent, Qty};
 
 /// Longest condition, in characters.
 const MAX_CONDITION_CHARS: usize = 200;
@@ -50,6 +50,8 @@ const MAX_INDICATORS: usize = 32;
 const MAX_NESTING: usize = 8;
 /// Longest window, in bars.
 const MAX_WINDOW: usize = 1000;
+/// How many bars `min_turnover` looks at.
+pub(crate) const TURNOVER_BARS: usize = 20;
 /// Furthest earlier bar offset `[n]`.
 const MAX_LAG: usize = 1000;
 
@@ -67,6 +69,7 @@ const NAMES: &[(&str, &str)] = &[
     ("highest", "(n)"),
     ("lowest", "(n)"),
     ("avg_volume", "(n)"),
+    ("turnover", "(n)"),
     ("return", "(n)"),
     ("macd", "(fast, slow, signal)"),
     ("macd_signal", "(fast, slow, signal)"),
@@ -149,6 +152,8 @@ pub(crate) struct RuleText {
     pub(crate) hold_if: Vec<RuleCondition>,
     /// The value symbols are ranked by (`kind = "rebalance"`).
     pub(crate) rank_by: Option<String>,
+    /// The least turnover a symbol needs to be held, by the currency it trades in (`kind = "rebalance"`).
+    pub(crate) min_turnover: BTreeMap<Currency, Decimal>,
     /// The size of the bars that the rules are judged on, once that is known.
     pub(crate) base: Option<BarSize>,
     /// The traded symbols, as far as they are known.
@@ -159,7 +164,9 @@ impl RuleText {
     /// Whether nothing is written.
     pub(crate) fn is_empty(&self) -> bool {
         let lists = [&self.entry, &self.exit, &self.filter, &self.hold_if];
-        lists.iter().all(|list| list.is_empty()) && self.rank_by.is_none()
+        lists.iter().all(|list| list.is_empty())
+            && self.rank_by.is_none()
+            && self.min_turnover.is_empty()
     }
 }
 
@@ -271,6 +278,20 @@ impl Indicator {
             .saturating_add(1)
     }
 
+    /// Whether it is an amount in the currency of the judged symbol, as 1, or not, as 0. One of another symbol is
+    /// the same for all.
+    fn money(&self) -> i32 {
+        let plain = [
+            "volume",
+            "avg_volume",
+            "rsi",
+            "return",
+            "stoch_k",
+            "stoch_d",
+        ];
+        i32::from(self.of.is_none() && !plain.contains(&self.name))
+    }
+
     /// Whether both are lines of one indicator, such as `macd(12, 26, 9)` and its signal.
     fn belongs_with(&self, other: &Self) -> bool {
         let same_windows = match (self.name, other.name) {
@@ -359,7 +380,7 @@ enum RunningKind {
 impl Running {
     fn new(indicator: &Indicator) -> Self {
         let kind = match (indicator.name, &indicator.windows[..]) {
-            ("sma" | "avg_volume", [n]) => RunningKind::Sma(SmaState::new(*n)),
+            ("sma" | "avg_volume" | "turnover", [n]) => RunningKind::Sma(SmaState::new(*n)),
             ("ema", [n]) => RunningKind::Ema(EmaState::new(*n)),
             ("rsi", [n]) => RunningKind::Rsi(RsiState::new(*n)),
             ("atr", [n]) => RunningKind::Atr(AtrState::new(*n)),
@@ -398,6 +419,7 @@ impl Running {
             "high" | "highest" => Some(bar.high),
             "low" | "lowest" => Some(bar.low),
             "volume" | "avg_volume" => bar.volume,
+            "turnover" => bar.volume.map(|volume| volume * bar.close),
             _ => Some(bar.close),
         }?;
         match &mut self.kind {
@@ -502,6 +524,36 @@ impl Value {
             }
         };
         value.is_finite().then_some(value)
+    }
+
+    /// The indicators in it, in the order they are written.
+    fn used(&self) -> Vec<usize> {
+        match self {
+            Self::Number(_) => Vec::new(),
+            Self::Indicator(i) => vec![*i],
+            Self::Negative(v) => v.used(),
+            Self::Math(_, a, b) => [a.used(), b.used()].concat(),
+        }
+    }
+
+    /// How its unit goes with money: 1 for a price, 0 for a plain number or a ratio, 2 for a price times a
+    /// price. `None` for a zero, which fits everything. `Err` when it adds money to a plain number.
+    fn money(&self, indicators: &[Indicator]) -> Result<Option<i32>, ()> {
+        Ok(match self {
+            Self::Number(0.0) => None,
+            Self::Number(_) => Some(0),
+            Self::Indicator(i) => Some(indicators[*i].money()),
+            Self::Negative(v) => v.money(indicators)?,
+            Self::Math(op, a, b) => {
+                let (a, b) = (a.money(indicators)?, b.money(indicators)?);
+                match (*op, a, b) {
+                    ("+" | "-", Some(a), Some(b)) if a != b => return Err(()),
+                    ("+" | "-", a, b) => a.or(b),
+                    ("*", a, b) => a.zip(b).map(|(a, b)| a + b),
+                    (_, a, b) => a.zip(b).map(|(a, b)| a - b),
+                }
+            }
+        })
     }
 
     fn renumber(&mut self, to: &[usize]) {
@@ -937,6 +989,8 @@ struct Rules {
     filter: Vec<Range<usize>>,
     hold_if: Vec<Range<usize>>,
     rank: Option<Value>,
+    /// Where `turnover(20)` is in `indicators`, and the least it may be.
+    min_turnover: Option<(usize, BTreeMap<Currency, Decimal>)>,
 }
 
 impl Rules {
@@ -947,7 +1001,8 @@ impl Rules {
             symbols: text.symbols.clone(),
             ..Self::default()
         };
-        let basket = !text.hold_if.is_empty() || text.rank_by.is_some();
+        let basket =
+            !text.hold_if.is_empty() || text.rank_by.is_some() || !text.min_turnover.is_empty();
         for (list, items) in [("entry", &text.entry), ("exit", &text.exit)] {
             if items.is_empty() && !basket {
                 return invalid(format!(
@@ -991,6 +1046,12 @@ impl Rules {
                 parse_rank(text).map_err(|e| invalid_text("rank_by", text, &e))?;
             value.renumber(&rules.share(found.into_iter().map(|(_, i)| i)));
             rules.rank = Some(value);
+        }
+        if !text.min_turnover.is_empty() {
+            let turnover = Indicator::new("turnover", &[TURNOVER_BARS as f64])
+                .map_err(EngineError::InvalidStrategySpec)?;
+            let at = rules.share(std::iter::once(turnover))[0];
+            rules.min_turnover = Some((at, text.min_turnover.clone()));
         }
         for (what, have, max) in [
             ("conditions", rules.conditions.len(), MAX_CONDITIONS),
@@ -1087,6 +1148,24 @@ impl Rules {
         longest.unwrap_or(1) + usize::from(crosses)
     }
 
+    /// Whether the turnover of `id` is enough, where it stands in `values`, and the least it may be. `None` without
+    /// such a limit, and for an index, which nobody trades.
+    fn turnover(
+        &self,
+        id: &InstrumentId,
+        values: &[Option<f64>],
+    ) -> Option<(Option<bool>, usize, Option<Decimal>)> {
+        let (at, limits) = self.min_turnover.as_ref()?;
+        if id.symbol().starts_with('^') {
+            return None;
+        }
+        let least = id.quote_currency().ok().and_then(|c| limits.get(&c));
+        let holds = least
+            .zip(values[*at])
+            .and_then(|(least, value)| Some(value >= least.to_f64()?));
+        Some((holds, *at, least.copied()))
+    }
+
     /// See [`Strategy::held_off`]. `holds` says which conditions hold.
     fn held_off(&self, holds: &[bool]) -> Option<HeldOff> {
         let outside = |n: usize| {
@@ -1136,6 +1215,22 @@ impl Rules {
     fn windowed(&self) -> impl Iterator<Item = &Indicator> {
         self.indicators.iter().filter(|i| !i.windows.is_empty())
     }
+}
+
+/// The first condition that compares an amount of money with something that is none, such as `close > 100`.
+/// It means something else in each currency.
+pub(crate) fn in_one_currency(text: &RuleText) -> Result<Option<String>, EngineError> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let rules = Rules::parse(text)?;
+    let mixes = |c: &Condition| {
+        let sides = (c.left.money(&rules.indicators))
+            .and_then(|left| Ok((left, c.right.money(&rules.indicators)?)));
+        !matches!(sides, Ok((None, _) | (_, None))) && !matches!(sides, Ok((a, b)) if a == b)
+    };
+    let found = rules.conditions.iter().position(mixes);
+    Ok(found.map(|i| rules.texts[i].clone()))
 }
 
 /// The sizes of the larger bars that the rules look at.
@@ -1259,6 +1354,7 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
             filter: list(&text.filter),
             hold_if: list(&text.hold_if),
             rank_by: text.rank_by.as_deref().map(rewrite),
+            min_turnover: text.min_turnover.clone(),
             base: text.base,
             symbols: text.symbols.clone(),
         });
@@ -1281,6 +1377,10 @@ struct RuleState {
     gaps: Vec<Option<f64>>,
     /// The value to rank by at the last bar.
     rank: Option<f64>,
+    /// Each indicator at the last bar.
+    values: Vec<Option<f64>>,
+    /// Whether each condition held at the last bar. `None` when too little was known.
+    judged: Vec<Option<bool>>,
 }
 
 impl RuleState {
@@ -1296,6 +1396,8 @@ impl RuleState {
                 .collect(),
             gaps: vec![None; rules.conditions.len()],
             rank: None,
+            values: Vec::new(),
+            judged: Vec::new(),
         }
     }
 
@@ -1318,7 +1420,7 @@ impl RuleState {
             })
             .collect();
         self.rank = rules.rank.as_ref().and_then(|v| v.eval(&values));
-        rules
+        self.judged = rules
             .conditions
             .iter()
             .zip(&mut self.gaps)
@@ -1329,17 +1431,20 @@ impl RuleState {
                     .zip(c.right.eval(&values))
                     .map(|(l, r)| l - r);
                 let before = std::mem::replace(last_gap, gap);
-                let Some(gap) = gap else { return false };
-                match c.compare {
+                let gap = gap?;
+                Some(match c.compare {
                     Compare::Less => gap < 0.0,
                     Compare::LessEq => gap <= 0.0,
                     Compare::Greater => gap > 0.0,
                     Compare::GreaterEq => gap >= 0.0,
-                    Compare::CrossAbove => gap > 0.0 && before.is_some_and(|b| b <= 0.0),
-                    Compare::CrossBelow => gap < 0.0 && before.is_some_and(|b| b >= 0.0),
-                }
+                    Compare::CrossAbove => gap > 0.0 && before? <= 0.0,
+                    Compare::CrossBelow => gap < 0.0 && before? >= 0.0,
+                })
             })
-            .collect()
+            .collect();
+        self.values = values;
+        let held = self.judged.iter().map(|holds| holds.unwrap_or(false));
+        held.collect()
     }
 }
 
@@ -1457,13 +1562,16 @@ impl Screen {
         *passes = rules
             .hold_if
             .iter()
-            .all(|any| holds[any.clone()].contains(&true));
+            .all(|any| holds[any.clone()].contains(&true))
+            && rules
+                .turnover(event.instrument(), &state.values)
+                .is_none_or(|(holds, ..)| holds == Some(true));
         true
     }
 
     /// Whether there is a `hold_if` to pass.
     pub(crate) fn has_conditions(&self) -> bool {
-        !self.rules.hold_if.is_empty()
+        !self.rules.hold_if.is_empty() || self.rules.min_turnover.is_some()
     }
 
     /// Whether `hold_if` held at the last bar. Without conditions, every symbol passes.
@@ -1475,6 +1583,70 @@ impl Screen {
     pub(crate) fn rank(&self, instrument: &InstrumentId) -> Option<f64> {
         self.states.get(instrument)?.0.rank
     }
+
+    /// What each thing a symbol needs to be held said at its last bar: the conditions of `hold_if` in the order
+    /// of the file, then `min_turnover`, then `rank_by`, which only has to be known. `None` without any bar. An index can
+    /// have nothing to check, because it has no turnover.
+    pub(crate) fn checks(&self, instrument: &InstrumentId) -> Option<Vec<Check>> {
+        let (state, _) = self.states.get(instrument)?;
+        let rules = &self.rules;
+        let seen = |used: Vec<usize>| -> Vec<(String, Option<f64>)> {
+            let mut once = Vec::new();
+            for i in used {
+                let one = (rules.indicators[i].to_string(), state.values[i]);
+                if !once.contains(&one) {
+                    once.push(one);
+                }
+            }
+            once
+        };
+        let mut checks: Vec<Check> = (rules.hold_if.iter())
+            .map(|any| {
+                let judged = &state.judged[any.clone()];
+                let used = rules.conditions[any.clone()]
+                    .iter()
+                    .flat_map(|c| [c.left.used(), c.right.used()].concat());
+                Check {
+                    text: rules.texts[any.clone()].join(" OR "),
+                    holds: if judged.contains(&Some(true)) {
+                        Some(true)
+                    } else if judged.contains(&None) {
+                        None
+                    } else {
+                        Some(false)
+                    },
+                    seen: seen(used.collect()),
+                }
+            })
+            .collect();
+        if let Some((holds, at, least)) = rules.turnover(instrument, &state.values) {
+            let least = least.map_or("?".to_string(), |least| least.normalize().to_string());
+            checks.push(Check {
+                text: format!("turnover({TURNOVER_BARS}) >= {least}"),
+                holds,
+                seen: seen(vec![at]),
+            });
+        }
+        if let Some(rank) = &rules.rank {
+            checks.push(Check {
+                text: "rank_by".into(),
+                holds: state.rank.map(|_| true),
+                seen: seen(rank.used()),
+            });
+        }
+        Some(checks)
+    }
+}
+
+/// One thing that a symbol needs to be held, and what was known about it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    /// The condition as it is written, several with `OR` between them.
+    pub text: String,
+    /// `None` when too little is known to say.
+    pub holds: Option<bool>,
+    /// Each price and indicator in it, with its value.
+    pub seen: Vec<(String, Option<f64>)>,
 }
 
 /// Long-only strategy that buys when its entry and filter conditions hold, and sells the whole

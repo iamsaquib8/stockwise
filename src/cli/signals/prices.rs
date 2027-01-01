@@ -40,7 +40,7 @@ const CALENDAR_DAYS: usize = 15;
 const SAME_CLOSE_NS: i64 = 30 * 60 * 1_000_000_000;
 
 /// Current daily bars of one share.
-pub(super) struct Loaded {
+pub(in crate::cli) struct Loaded {
     /// The share, with what the price feed quotes it in.
     pub id: InstrumentId,
     /// Finished days, those that warm the rule up included.
@@ -68,7 +68,7 @@ pub(super) struct References {
 }
 
 /// What [`load`] found.
-pub(super) struct Prices {
+pub(in crate::cli) struct Prices {
     /// One per share, in the order given. `Err` is the reason for NO ANSWER.
     pub shares: Vec<(InstrumentId, Result<Loaded, String>)>,
     /// Bars of each market's index, or why there are none. Key: its [`market_index`] symbol, and
@@ -186,8 +186,7 @@ impl Reporter for ForSignal {
 
 /// Load the daily bars of `ids` that are finished at `now_ns`, updated first, for a test from `from_ns`
 /// on of a rule that needs `warmup` bars, and the index of each market.
-#[cfg(test)]
-pub(super) async fn load(
+pub(in crate::cli) async fn load(
     feed: &dyn MarketFeed,
     vault: &Vault,
     ids: &[InstrumentId],
@@ -686,6 +685,6 @@ fn last_day(bars: &[Bar]) -> Option<NaiveDate> {
     Some(local_date(&bar.instrument, bar.open_ts_ns))
 }
 
-pub(super) fn day_text(day: NaiveDate) -> String {
+pub(in crate::cli) fn day_text(day: NaiveDate) -> String {
     day.format("%-d %b %Y").to_string()
 }

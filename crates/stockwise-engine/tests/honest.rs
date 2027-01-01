@@ -111,7 +111,9 @@ fn later_prices_never_change_earlier_trades() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|e| e == "toml") {
             let spec = resolve_strategy_spec(path.to_str().unwrap(), Qty::new(Decimal::ONE));
-            let spec = spec.unwrap();
+            let mut spec = spec.unwrap();
+            // Some choose the best ten of a longer list than this one.
+            spec.top = spec.top.map(|top| top.min(4));
             // A table of weights names other symbols than those below.
             if !matches!(spec.weights, Some(Weights::Table(_))) {
                 specs.push(spec);

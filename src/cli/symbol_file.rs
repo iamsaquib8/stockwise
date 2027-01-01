@@ -3,8 +3,13 @@
 use crate::cli::error::bail_invalid;
 use crate::cli::symbols;
 use anyhow::{Context, Result};
+use chrono::NaiveDate;
 use std::path::Path;
 use stockwise_types::InstrumentId;
+
+/// The first line of a list that `screen check --out` wrote begins so. The day on which its symbols were chosen
+/// follows.
+pub const CHOSEN_ON: &str = "# stockwise screen of ";
 
 /// The symbols of a text file, each with its line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +18,8 @@ pub struct SymbolFile {
     name: String,
     /// Line, counted from 1, and symbol.
     entries: Vec<(usize, InstrumentId)>,
+    /// The day on which a screen chose the symbols.
+    chosen_on: Option<NaiveDate>,
 }
 
 impl SymbolFile {
@@ -25,7 +32,11 @@ impl SymbolFile {
         let mut entries: Vec<(usize, InstrumentId)> = Vec::new();
         let mut mistakes = Vec::new();
         // Some editors put a byte order mark at the start.
-        for (n, line) in (1..).zip(text.trim_start_matches('\u{feff}').lines()) {
+        let text = text.trim_start_matches('\u{feff}');
+        let chosen_on = text
+            .strip_prefix(CHOSEN_ON)
+            .and_then(|rest| rest.lines().next()?.trim().parse().ok());
+        for (n, line) in (1..).zip(text.lines()) {
             let symbols = line.split('#').next().unwrap_or_default();
             for typed in symbols.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 match symbols::parse(typed) {
@@ -44,7 +55,11 @@ impl SymbolFile {
         }
         match mistakes.len() {
             0 if entries.is_empty() => bail_invalid!("there are no symbols in `{name}`"),
-            0 => Ok(Self { name, entries }),
+            0 => Ok(Self {
+                name,
+                entries,
+                chosen_on,
+            }),
             1 => bail_invalid!("`{name}` has a mistake: {}", mistakes[0]),
             count => bail_invalid!("`{name}` has {count} mistakes: {}", mistakes.join("; ")),
         }
@@ -68,6 +83,16 @@ impl SymbolFile {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// What is wrong with a test on these symbols that begins on `first`, when a screen chose them later.
+    pub fn chosen_later(&self, first: NaiveDate) -> Option<String> {
+        let day = self.chosen_on.filter(|day| first < *day)?;
+        Some(format!(
+            "a screen chose the symbols of `{}` on {day} by their prices until then, and this test begins before. So \
+             it looks good because of how they were chosen. To test the rule itself, use its file on the whole list",
+            self.name
+        ))
     }
 
     /// Where the symbols are from, for a reader.
@@ -161,6 +186,15 @@ mod tests {
         ];
         assert_eq!(names(&file), expected);
         assert_eq!(file.label(), "5 from `list.txt`");
+    }
+
+    #[test]
+    fn the_day_of_a_screen_is_read_also_after_a_byte_order_mark() {
+        let text = "\u{feff}# stockwise screen of 2026-03-06\nAAPL\n";
+        let file = read("mark", text).unwrap();
+        assert_eq!(names(&file), ["AUTO:AAPL"]);
+        let later = file.chosen_later("2026-03-05".parse().unwrap());
+        assert!(later.unwrap().contains("on 2026-03-06"));
     }
 
     #[test]

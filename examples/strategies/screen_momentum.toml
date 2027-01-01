@@ -1,0 +1,13 @@
+# Screen: the 10 symbols that rose most in the last 126 bars (about six months), while they are above their
+# 200-day average. One that was chosen stays until it falls below place 20, which saves trades.
+#   stockwise screen check examples/strategies/screen_momentum.toml --file my-list.txt
+# The same file tests the rule:  stockwise backtest examples/strategies/screen_momentum.toml --file my-list.txt
+name = "screen_momentum"
+kind = "rebalance"
+every = "month"
+top = 10
+keep = 20
+rank_by = "return(126)"
+hold_if = ["close > sma(200)"]
+# Leave out what trades too little. Choose the amounts yourself; they are for one day.
+# min_turnover = { USD = "5000000", INR = "50000000" }

@@ -210,6 +210,17 @@ pub enum EngineError {
         supported: i64,
     },
 
+    /// The saved screens were written by a newer version.
+    #[error(
+        "the saved screens have format {found}, but this version reads up to {supported}; update stockwise"
+    )]
+    NewerScreens {
+        /// Format found in the file.
+        found: i64,
+        /// Newest format this version knows.
+        supported: i64,
+    },
+
     /// The notes of `alert check` were written by a newer version.
     #[error(
         "the notes about alerts have format {found}, but this version reads up to {supported}; update stockwise"

@@ -5,6 +5,7 @@ use crate::cli::account;
 use crate::cli::compare::{self, Comparison};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
+use crate::cli::exchange_time::local_date;
 use crate::cli::history;
 use crate::cli::last_test;
 use crate::cli::quotes::{self, QuoteRow, emit_quotes};
@@ -454,6 +455,16 @@ fn bars_of(id: &InstrumentId, events: &[MarketEvent]) -> Vec<Bar> {
     events.iter().filter_map(bar).collect()
 }
 
+/// The day on which the first bar of `events` begins. A weekly one ends days later.
+fn first_day(events: &[MarketEvent]) -> Option<chrono::NaiveDate> {
+    let begins = |event: &MarketEvent| match event {
+        MarketEvent::Bar(bar) => bar.open_ts_ns,
+        other => other.ts_ns(),
+    };
+    let first = events.iter().min_by_key(|event| begins(event))?;
+    Some(local_date(first.instrument(), begins(first)))
+}
+
 /// The strategies of `args`, ready for a test on `ids`. All are checked before anything is downloaded.
 fn load_strategies(
     args: &report::BacktestArgs,
@@ -695,6 +706,12 @@ async fn backtest(
         output.unofficial_closes.clone_from(&unofficial_closes);
         output.assessment.warnings.extend(not_adjusted.clone());
         output.assessment.warnings.extend(about);
+        let chosen_later = query
+            .file
+            .as_ref()
+            .zip(first_day(&events))
+            .and_then(|(file, first)| file.chosen_later(first));
+        output.assessment.warnings.extend(chosen_later);
         outputs.push(output);
     }
     let now = chrono::Utc::now().timestamp();
@@ -1262,5 +1279,27 @@ mod tests {
 
         let typed = desk_state(&cfg, &["TCS.NS".to_string()]).unwrap();
         assert_eq!(typed.groups[0].symbols[0].symbol(), "TCS.NS");
+    }
+
+    #[test]
+    fn a_test_on_weeks_begins_when_its_first_week_opens() {
+        let price = Price::try_new(dec!(10)).unwrap();
+        let at = |text: &str| -> i64 {
+            let time: chrono::DateTime<chrono::Utc> = text.parse().unwrap();
+            time.timestamp_nanos_opt().unwrap()
+        };
+        let week = stockwise_types::MarketEvent::Bar(stockwise_types::Bar {
+            instrument: "AAPL".parse().unwrap(),
+            open_ts_ns: at("2026-03-02T14:30:00Z"),
+            close_ts_ns: at("2026-03-06T21:00:00Z"),
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: dec!(1),
+        });
+        let first = super::first_day(&[week]).unwrap();
+        assert_eq!(first.to_string(), "2026-03-02");
+        assert_eq!(super::first_day(&[]), None);
     }
 }

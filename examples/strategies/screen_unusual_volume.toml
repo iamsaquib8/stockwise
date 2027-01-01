@@ -1,0 +1,9 @@
+# Screen: the 10 symbols with the most volume today for what is usual, at least twice as much.
+# This is for looking. A backtest sees only the first trading day of each month.
+#   stockwise screen check examples/strategies/screen_unusual_volume.toml --file my-list.txt
+name = "screen_unusual_volume"
+kind = "rebalance"
+every = "month"
+top = 10
+rank_by = "volume / avg_volume(20)[1]"
+hold_if = ["volume >= 2 * avg_volume(20)[1]"]

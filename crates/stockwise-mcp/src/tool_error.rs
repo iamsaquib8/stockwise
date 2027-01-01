@@ -145,6 +145,7 @@ fn engine_code(err: &EngineError) -> &'static str {
         | EngineError::NewerStrategyFile { .. }
         | EngineError::NewerPaperLedger { .. }
         | EngineError::NewerSignalLog { .. }
+        | EngineError::NewerScreens { .. }
         | EngineError::NewerAlertNotes { .. } => "invalid_input",
         EngineError::OrderNotFound(_) => "not_found",
         EngineError::Io { source, .. } | EngineError::PaperFolder { source, .. } => io_code(source),

@@ -116,6 +116,7 @@ fn saved_data_of_a_newer_version_is_refused_with_the_same_code() {
     );
     for (file, args) in [
         ("signals.db", &["--json", "signal", "list"][..]),
+        ("screens.db", &["--json", "screen", "list"]),
         ("alerts.db", &["--json", "alert", "check"]),
         ("paper.db", &["--json", "order", "positions"]),
         ("vault/catalog.db", &["--json", "vault", "ls"]),

@@ -406,6 +406,7 @@ mod unix {
             ("paper_account", "paper.db"),
             ("saved_prices", "vault"),
             ("signal_log", "signals.db"),
+            ("screens", "screens.db"),
             ("alert_notes", "alerts.db"),
             ("holdings", "holdings"),
             ("cache", "cache"),

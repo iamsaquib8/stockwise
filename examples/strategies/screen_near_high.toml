@@ -1,0 +1,9 @@
+# Screen: the 10 symbols closest to their highest price of the last 252 bars (about a year), at most 5% below it.
+#   stockwise screen check examples/strategies/screen_near_high.toml --file my-list.txt
+name = "screen_near_high"
+kind = "rebalance"
+every = "month"
+top = 10
+keep = 20
+rank_by = "close / highest(252)"
+hold_if = ["close >= 0.95 * highest(252)"]

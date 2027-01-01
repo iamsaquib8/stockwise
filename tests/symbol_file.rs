@@ -155,12 +155,13 @@ fn a_backtest_reads_the_list_and_every_report_names_it() {
 fn a_mistake_in_the_list_stops_every_command_before_it_starts() {
     let home = Home::new("mistake");
     home.list("AAPL\n\nMSFT\nAAPL\n");
-    let commands: [&[&str]; 5] = [
+    let commands: [&[&str]; 6] = [
         &["backtest", "sma-cross"],
         &["run", "sma-cross"],
         &["run", "sma-cross", "--once"],
         &["vault", "pull"],
         &["signal", "check", "sma-cross"],
+        &["screen", "check", "basket.toml"],
     ];
     for command in commands {
         let (code, why) = home.refusal(&[command, &["--file", "lists/us.txt"]].concat());
@@ -188,6 +189,7 @@ fn the_list_is_never_looked_for_in_the_folder_for_everything() {
         &["run", "sma-cross", "--once"],
         &["vault", "pull"],
         &["signal", "check", "sma-cross"],
+        &["screen", "check", "basket.toml"],
     ] {
         let (_, why) = home.refusal(&[&folder, command, &file].concat());
         assert!(why.contains("line 2: `AAPL` is there twice"), "{why}");

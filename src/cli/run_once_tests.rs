@@ -808,6 +808,38 @@ async fn a_basket_says_that_it_begins_again_after_an_interrupted_start() {
     );
 }
 
+/// What version 0.9.0 itself wrote for [`a_file_without_new_settings_is_known_by_the_text_that_0_9_0_wrote`].
+const OF_0_9_0: &[&str] = &[
+    "TomlStrategySpec { format_version: FormatVersion, name: \"b\", kind: Rebalance, order_qty: None, ",
+    "size: None, risk_per_trade: None, side: None, borrow_rate: None, entry: None, exit: None, ",
+    "filter: None, fast: None, slow: None, period: None, oversold: None, overbought: None, ",
+    "lookback: None, trailing_stop_pct: None, atr_stop_mult: None, atr_period: None, ",
+    "stop_loss_pct: None, take_profit_pct: None, exit_after_bars: None, max_drawdown_pct: None, ",
+    "wait_after_exit: None, max_positions: None, every: Some(Month), drift: None, weights: None, ",
+    "hold_if: Some([One(\"close > sma(200)\")]), top: Some(2), rank_by: Some(\"return(126)\"), ",
+    "min_trade: None, symbols: [InstrumentId { venue: \"AUTO\", symbol: \"AAPL\", known: None }, ",
+    "InstrumentId { venue: \"AUTO\", symbol: \"MSFT\", known: None }], references: None, bars: None, ",
+    "may_sell_short: false }",
+];
+
+/// An update must not make the baskets that run already start anew, which would trade at once.
+#[test]
+fn a_file_without_new_settings_is_known_by_the_text_that_0_9_0_wrote() {
+    let text = "name='b'\nkind='rebalance'\nevery='month'\ntop=2\nrank_by='return(126)'\nhold_if=['close > sma(200)']";
+    let label = |text: &str| {
+        let spec: TomlStrategySpec = toml::from_str(text).unwrap();
+        super::once::label(&spec, &[inst(AAPL), inst("MSFT")])
+    };
+    let old = OF_0_9_0.concat();
+    assert_eq!(label(text), old);
+    assert_ne!(label(&format!("{text}\nkeep=3")), old);
+    // The same words in a name are no setting.
+    let name = r#"a "b" keep: None, c"#;
+    let named = text.replace("name='b'", &format!("name='{name}'"));
+    let old = old.replace(r#"name: "b""#, &format!("name: {name:?}"));
+    assert_eq!(label(&named), old);
+}
+
 #[test]
 fn the_order_and_the_names_of_the_symbols_are_no_settings() {
     let spec: TomlStrategySpec = toml::from_str(WEEKLY).unwrap();

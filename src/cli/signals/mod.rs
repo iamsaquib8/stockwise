@@ -6,7 +6,7 @@ mod list;
 mod log;
 mod output;
 mod past;
-mod prices;
+pub(super) mod prices;
 mod scored;
 mod tell;
 
@@ -382,22 +382,27 @@ fn shares(
     file: Option<&SymbolFile>,
 ) -> Result<Vec<InstrumentId>> {
     if let Some(name) = group {
-        let Some(group) = cfg.groups.iter().find(|group| group.name == name) else {
-            let names: Vec<&str> = cfg.groups.iter().map(|group| group.name.as_str()).collect();
-            if names.is_empty() {
-                bail_invalid!("there is no group `{name}`: your settings have no `[[groups]]`");
-            }
-            bail_invalid!(
-                "there is no group `{name}` in your settings; there are: {}",
-                names.join(", ")
-            );
-        };
-        return Ok(group.watch.clone());
+        return self::group(cfg, name);
     }
     match file {
         Some(file) => Ok(file.ids()),
         None => symbols.iter().map(|raw| symbols::parse(raw)).collect(),
     }
+}
+
+/// The symbols of the group `name` in the settings.
+pub(super) fn group(cfg: &WorkspaceConfig, name: &str) -> Result<Vec<InstrumentId>> {
+    if let Some(group) = cfg.groups.iter().find(|group| group.name == name) {
+        return Ok(group.watch.clone());
+    }
+    let names: Vec<&str> = cfg.groups.iter().map(|group| group.name.as_str()).collect();
+    if names.is_empty() {
+        bail_invalid!("there is no group `{name}`: your settings have no `[[groups]]`");
+    }
+    bail_invalid!(
+        "there is no group `{name}` in your settings; there are: {}",
+        names.join(", ")
+    );
 }
 
 /// The rule, sized as it is tested. Built once here, so that a bad file is one error and not a reason
@@ -408,7 +413,7 @@ fn rule(strategy: &str) -> Result<TomlStrategySpec> {
     if spec.kind == StrategyKind::Rebalance {
         bail_invalid!(
             "a basket compares shares with each other, so it has no signal for one share; use \
-             `stockwise backtest`"
+             `stockwise screen check` to see what it would choose, or `stockwise backtest`"
         );
     }
     let spec = spec.with_size("100%").with_context(failed)?;

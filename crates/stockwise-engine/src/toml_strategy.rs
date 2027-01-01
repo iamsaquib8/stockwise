@@ -49,6 +49,10 @@ pub enum StrategyKind {
 }
 
 /// Strictly validated TOML declarative strategy specification (`deny_unknown_fields`).
+///
+/// **Adding a field?** `run --once` knows a basket again by the `Debug` text of this struct. A new field changes that
+/// text, and then every basket that runs already starts anew after an update and trades at once. So also add the name to
+/// `SINCE_0_9_0` in `src/cli/run_once.rs`, which leaves it out while it is `None`. Do not rename, remove or move a field.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TomlStrategySpec {
@@ -124,6 +128,11 @@ pub struct TomlStrategySpec {
     pub hold_if: Option<Vec<RuleCondition>>,
     /// Hold only this many symbols, the ones with the highest `rank_by` (for `rebalance`).
     pub top: Option<usize>,
+    /// Sell a symbol only once it falls below this place, and not as soon as it leaves the `top` (for `rebalance`).
+    pub keep: Option<usize>,
+    /// Hold a symbol only if its average turnover of 20 bars is at least this, by currency, such as
+    /// `{ INR = "50000000" }` (for `rebalance`).
+    pub min_turnover: Option<BTreeMap<String, String>>,
     /// Value to rank symbols by, such as `"return(126)"` (for `rebalance` and `max_positions`).
     pub rank_by: Option<String>,
     /// Leave out orders below this share of the account (for `rebalance`, default `"0.5%"`).
@@ -222,6 +231,8 @@ impl TomlStrategySpec {
             weights: None,
             hold_if: None,
             top: None,
+            keep: None,
+            min_turnover: None,
             rank_by: None,
             min_trade: None,
             symbols: Vec::new(),
@@ -406,7 +417,7 @@ impl TomlStrategySpec {
     }
 
     /// The bars for the rules. Fails when they need some and got none.
-    fn known_references(&self) -> Result<&[Bar], EngineError> {
+    pub(crate) fn known_references(&self) -> Result<&[Bar], EngineError> {
         if let Some(bars) = &self.references {
             return Ok(bars);
         }
@@ -533,7 +544,7 @@ impl TomlStrategySpec {
     }
 
     /// Fail on fields that the strategy kind would ignore, and on short strategies outside a backtest.
-    fn check_fields(&self) -> Result<(), EngineError> {
+    pub(crate) fn check_fields(&self) -> Result<(), EngineError> {
         let invalid = |message| Err(EngineError::InvalidStrategySpec(message));
         if self.short_terms()?.is_some() {
             if self.kind == StrategyKind::Rebalance {
@@ -602,6 +613,8 @@ impl TomlStrategySpec {
                 .rank_by
                 .clone()
                 .filter(|_| self.max_positions.is_none()),
+            // A wrong one is an error of `rebalance_plan`.
+            min_turnover: self.turnover_limits().unwrap_or_default(),
             base: self.bars,
             symbols: self.symbols.clone(),
         }
@@ -1251,6 +1264,8 @@ mod tests {
             weights: _,
             hold_if: _,
             top: _,
+            keep: _,
+            min_turnover: _,
             rank_by: _,
             min_trade: _,
             // The size of the bars, which each test in the list has beside its settings.
@@ -1370,6 +1385,16 @@ mod tests {
                 "top",
                 &format!("{basket}\ntop=2\nrank_by='return(126)'"),
                 &format!("{basket}\ntop=3\nrank_by='return(126)'"),
+            ),
+            (
+                "keep",
+                &format!("{basket}\ntop=2\nrank_by='return(126)'"),
+                &format!("{basket}\ntop=2\nrank_by='return(126)'\nkeep=4"),
+            ),
+            (
+                "min_turnover",
+                basket,
+                &format!("{basket}\nmin_turnover={{USD='5'}}"),
             ),
             (
                 "rank_by",
