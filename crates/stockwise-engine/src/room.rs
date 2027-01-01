@@ -5,7 +5,7 @@ use crate::reason::{Reason, Reasons};
 use crate::rules::Screen;
 use crate::short::Direction;
 use crate::sim::OpenOrder;
-use crate::strategy::{MissedRebalance, Strategy, StrategyContext};
+use crate::strategy::{HeldOff, MissedRebalance, Strategy, StrategyContext};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -226,6 +226,10 @@ impl Strategy for RoomStrategy {
 
     fn bars_to_wait(&self, instrument: &InstrumentId) -> Option<usize> {
         self.inner.bars_to_wait(instrument)
+    }
+
+    fn held_off(&self, instrument: &InstrumentId) -> Option<HeldOff> {
+        self.inner.held_off(instrument)
     }
 
     fn warnings(&self) -> Vec<String> {

@@ -90,6 +90,15 @@ pub(crate) fn saved_state<T: DeserializeOwned>(saved: &Value) -> Result<T, Engin
     })
 }
 
+/// Why a rule opens no position, as far as it is for a symbol that it only looks at, such as a market index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldOff {
+    /// Each condition and whether it holds, such as "`close of ^NSEI > sma(200) of ^NSEI` does not hold".
+    pub conditions: Vec<String>,
+    /// Whether the rule would open a position without them.
+    pub only: bool,
+}
+
 /// Deterministic trading strategy consuming sequenced market and execution events.
 ///
 /// The exact same implementation runs unchanged in `ReplayBackplane`, `PaperBackplane`,
@@ -169,6 +178,12 @@ pub trait Strategy: Send {
     /// How many more bars of `instrument` have to end until a signal to open a position in it counts, while
     /// the strategy waits after an exit. A wrapper has to pass it on.
     fn bars_to_wait(&self, _instrument: &InstrumentId) -> Option<usize> {
+        None
+    }
+
+    /// The conditions on symbols that are only looked at which kept the strategy from opening a position in
+    /// `instrument` on its last bar. A wrapper has to pass it on.
+    fn held_off(&self, _instrument: &InstrumentId) -> Option<HeldOff> {
         None
     }
 

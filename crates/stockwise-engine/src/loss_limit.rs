@@ -8,7 +8,7 @@ use crate::reason::Reasons;
 use crate::rebalance::BasketChoice;
 use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
 use crate::sim::OpenOrder;
-use crate::strategy::{MissedRebalance, Strategy, StrategyContext};
+use crate::strategy::{HeldOff, MissedRebalance, Strategy, StrategyContext};
 use crate::toml_strategy::TomlStrategySpec;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -219,6 +219,10 @@ impl Strategy for LossLimited {
 
     fn bars_to_wait(&self, instrument: &InstrumentId) -> Option<usize> {
         self.inner.bars_to_wait(instrument)
+    }
+
+    fn held_off(&self, instrument: &InstrumentId) -> Option<HeldOff> {
+        self.inner.held_off(instrument)
     }
 
     fn left_out(&self) -> Vec<String> {
