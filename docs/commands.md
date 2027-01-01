@@ -349,7 +349,9 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
   charges and no tax, and is no advice.
 - **The fall below the best day** counts only how prices and dividends moved. Money that you put in or took out is no gain and no fall.
 - **`h` hides your amounts,** numbers of shares and costs, so that you can show the screen to others. On the chart the line of
-  your average cost goes away, and your trades show only their day. Percents and prices stay. Your browser remembers this, and light or dark (`t`).
+  your average cost goes away, and your trades show only their day. Percents and prices stay. On Holdings the value
+  over time goes away too, as do the arrows beside your profits, and the list cannot be sorted by an amount. Your browser
+  remembers this, and light or dark (`t`).
 - **Keys:** `1` and `2` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
   `→` read a chart, `Esc` goes back, `?` lists them. Without JavaScript all views open and show their charts and tables.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each

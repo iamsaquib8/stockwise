@@ -94,11 +94,17 @@
       content.querySelector(".shares tfoot").hidden = sought.trim() !== "";
       content.querySelector(".none").hidden = found > 0;
     }
+    // An order by amounts tells which is the largest, also while they are hidden.
+    function keepOrderHidden() {
+      const table = content.querySelector("[data-by-amount]");
+      if (table && root.classList.contains("hide")) go(table.dataset.byAmount);
+    }
     function prepare() {
       for (const part of content.querySelectorAll(".filter, .slide")) part.hidden = false;
       const field = content.querySelector(".filter input");
       if (field) field.value = sought;
       sift();
+      keepOrderHidden();
     }
 
     // Shows another order, group, line, period or rule: only the content changes.
@@ -253,6 +259,7 @@
       const on = root.classList.toggle("hide");
       remember("hide", on ? "yes" : "no");
       hide.setAttribute("aria-pressed", on);
+      keepOrderHidden();
       said.textContent = on ? "Your amounts are hidden" : "Your amounts are shown";
     };
     const switchTheme = () => {

@@ -35,6 +35,11 @@ impl By {
         (Self::Index, "index", "Same money in the index"),
     ];
 
+    /// Whether the order tells which amount is larger, also while the amounts are hidden.
+    pub(super) fn is_amount(self) -> bool {
+        matches!(self, Self::Cost | Self::Gain | Self::Earned | Self::Index)
+    }
+
     fn key(self) -> &'static str {
         let each = Self::EACH.iter().find(|(by, ..)| *by == self);
         each.map_or("part", |(_, key, _)| key)

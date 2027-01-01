@@ -5,11 +5,17 @@ use crate::cli::dashboard::page::tests::{hidden_text, text};
 use chrono::{Days, NaiveDate};
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
-use stockwise_engine::returns::{Charge, DatedTrade, DayPrice, ShareHistory, measure_daily};
+use stockwise_engine::returns::{
+    Charge, DatedTrade, DayPrice, LeftOut, ShareHistory, measure_daily,
+};
 use stockwise_types::Side;
 
 /// 500 days on which TCS.NS went from 100 to 150 and back to 125, and the fund stood still.
 pub(crate) fn report() -> Report {
+    report_of(dec!(20), dec!(2000), dec!(7))
+}
+
+fn report_of(qty: Decimal, value: Decimal, charge: Decimal) -> Report {
     let first: NaiveDate = "2025-08-01".parse().unwrap();
     let history = |price: &dyn Fn(u64) -> Decimal| ShareHistory {
         prices: (0..500)
@@ -35,9 +41,9 @@ pub(crate) fn report() -> Report {
         instrument: id.clone(),
         day: first,
         side: Side::Buy,
-        qty: dec!(20),
-        value: dec!(2000),
-        charge: Charge::Known(dec!(7)),
+        qty,
+        value,
+        charge: Charge::Known(charge),
     }];
     let histories = BTreeMap::from([(id, share)]);
     let end = first + Days::new(499);
@@ -236,24 +242,128 @@ fn the_answer_is_that_of_holdings_returns() {
     // The fall is from 150 to 125, and not from what was put in.
     assert!(page.contains("Deepest: −16.7% on 13 Dec 2026."), "{page}");
     assert!(!page.contains("The index: "), "it never fell");
-    // The numbers beside the value chart go away with their own mark.
-    let axis = html.split("<tspan class=\"paid\">").collect::<Vec<_>>();
-    let without = axis.iter().enumerate().map(|(i, part)| match i {
-        0 => *part,
-        _ => part.split_once("</tspan>").unwrap().1,
-    });
-    let hidden = hidden_text(&without.collect::<String>());
+    let hidden = when_hidden(&html);
     assert!(
         !hidden.contains("₹493") && !hidden.contains("₹2,500"),
         "{hidden}"
     );
-    for level in html
-        .split("class=\"end\"")
-        .skip(1)
-        .filter(|l| l.contains('₹'))
-    {
-        assert!(level.contains("<tspan class=\"paid\">"), "{level}");
+}
+
+/// `html` as it is drawn while amounts are hidden.
+fn when_hidden(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(at) = rest.find("class=\"paid\"") {
+        let start = rest[..at].rfind('<').unwrap();
+        out += &rest[..start];
+        let tag = rest[start + 1..].split(' ').next().unwrap();
+        let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
+        let (mut end, mut depth) = (start, 0);
+        loop {
+            let next = rest[end..].find(&close).unwrap();
+            depth += rest[end..end + next].matches(&open).count();
+            end += next + close.len();
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        rest = &rest[end..];
     }
+    hidden_text(&(out + rest))
+}
+
+/// Two people with the same parts of the same shares see the same page, whatever they paid and own.
+#[test]
+fn nothing_that_stays_tells_what_was_paid_or_how_much_is_held() {
+    let page = |times: Decimal, gain: Decimal, by| {
+        let mut view = view();
+        view.total = view
+            .total
+            .map(|(currency, total)| (currency, total * times));
+        for share in &mut view.shares {
+            let own = share.held.as_mut().unwrap();
+            own.value = own.value.map(|value| value * times);
+            own.cost = own.cost.map(|cost| cost + gain);
+            own.gain = Some(gain);
+        }
+        let report = report_of(dec!(20) * times, dec!(2000) * times, dec!(7) * times);
+        let asked = Listed {
+            by,
+            ..Listed::default()
+        };
+        html(&view, asked, Earned::Later(Later::Known(Arc::new(report))))
+    };
+    for by in [By::Part, By::Name, By::Day, By::Price] {
+        let one = page(dec!(1), dec!(40), by);
+        assert!(one.contains("₹493") && one.contains("s0"));
+        let hidden = when_hidden(&one);
+        for (times, gain) in [
+            (dec!(3.7), dec!(-25)),
+            (dec!(0.3), dec!(0)),
+            (dec!(410), dec!(9)),
+        ] {
+            assert_eq!(
+                hidden,
+                when_hidden(&page(times, gain, by)),
+                "{times} {gain}"
+            );
+        }
+    }
+}
+
+/// The order of hidden amounts tells which is the largest. The script asks for the address that is given instead.
+#[test]
+fn hidden_amounts_give_no_order() {
+    for (by, key, _) in By::EACH {
+        let asked = Listed {
+            by,
+            down: false,
+            group: 1,
+            line: 30,
+        };
+        let html = html(&view(), asked, known());
+        let amount = ["cost", "gain", "earned", "index"].contains(&key);
+        let instead = "data-by-amount=\"holdings?sort=-part&amp;group=1&amp;line=30\"";
+        assert_eq!(html.contains(instead), amount, "{key}");
+        let hidden = when_hidden(&html);
+        for key in ["cost", "gain", "earned", "index"] {
+            let head = hidden.split("<thead>").nth(1).unwrap();
+            let head = head.split("</thead>").next().unwrap();
+            assert!(!head.contains(&format!("sort=-{key}&")), "{head}");
+        }
+    }
+}
+
+#[test]
+fn numbers_of_shares_in_a_reason_are_hidden() {
+    let mut report = report();
+    report.returns.left_out = vec![
+        LeftOut {
+            share: "M100.NS".into(),
+            why: "there are 37.5 in your holdings and 12 by your trades, so trades are missing"
+                .into(),
+        },
+        LeftOut {
+            share: "MADEUP.NS".into(),
+            why: "on 2026-03-04 the trades sell 1,250 more than they bought <before>".into(),
+        },
+    ];
+    let html = html(
+        &view(),
+        Listed::default(),
+        Earned::Later(Later::Known(Arc::new(report))),
+    );
+    assert!(text(&html).contains("there are 37.5 in your holdings and 12 by your trades"));
+    let hidden = when_hidden(&html);
+    assert!(
+        hidden.contains("M100.NS: there are • in your holdings and • by your trades"),
+        "{hidden}"
+    );
+    assert!(
+        hidden.contains("on 2026-03-04 the trades sell • more than they bought &lt;before&gt;"),
+        "{hidden}"
+    );
 }
 
 #[test]

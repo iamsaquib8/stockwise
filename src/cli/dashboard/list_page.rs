@@ -31,7 +31,7 @@ pub(super) fn holdings(view: &View, asked: Listed, earned: &Earned) -> String {
         out,
         "<div class=\"lead\"><h1>{}</h1><p>{}</p></div></div></div>",
         told(&title),
-        told(&detail)
+        detail
     );
     if count == 0 {
         out += "<section class=\"wrap piece\"><p>Import your broker's file, or add <code>[[lots]]</code> to stockwise.toml.</p>\
@@ -53,7 +53,7 @@ pub(super) fn holdings(view: &View, asked: Listed, earned: &Earned) -> String {
     out
 }
 
-/// The answer and what goes with it.
+/// The answer as text, and what goes with it as HTML.
 fn headline(count: usize, report: Option<&Report>) -> (String, String) {
     let held = match count {
         0 => "No holdings yet.".to_string(),
@@ -78,25 +78,48 @@ fn headline(count: usize, report: Option<&Report>) -> (String, String) {
             "more"
         }
     );
-    let sign = |amount: Decimal| if amount.is_sign_negative() { "−" } else { "" };
+    let profit = |amount: Decimal| {
+        let sign = if amount.is_sign_negative() { "−" } else { "" };
+        hidden(&format!("{sign}{}", inr(amount)))
+    };
     let verdict = show::verdict(returns.verdict.verdict);
     let detail = format!(
-        "Verdict: {verdict}. {} {}{} of profit after charges, against {}{}, up to {}.",
-        returns.verdict.why,
-        sign(returns.profit),
-        inr(returns.profit),
-        sign(index.profit),
-        inr(index.profit),
+        "Verdict: {verdict}. {} {} of profit after charges, against {}, up to {}.",
+        told(&returns.verdict.why),
+        profit(returns.profit),
+        profit(index.profit),
         long(returns.as_of)
     );
     (title, detail)
 }
 
+/// The arrow goes away with the amount: next to the price it tells whether the cost was higher.
 fn change(amount: Option<Decimal>, currency: Option<Currency>, missing: &str) -> String {
     amount.zip(currency).map_or_else(
         || missing.to_string(),
-        |(amount, currency)| signed(amount, &hidden(&money(amount.abs(), currency))),
+        |(amount, currency)| {
+            let text = signed(amount, &esc(&money(amount.abs(), currency)));
+            format!("<span class=\"m\"><i>{text}</i></span>")
+        },
     )
+}
+
+/// `raw` with every number hidden except days and percents, because a reason can name numbers of shares.
+fn without_numbers(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
+        let (before, from) = rest.split_at(at);
+        out += &esc(before);
+        let part_of_number = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | ':');
+        let end = from.find(|c| !part_of_number(c)).unwrap_or(from.len());
+        let number = from[..end].trim_end_matches(['.', ',', '-', ':']);
+        rest = &from[number.len()..];
+        let in_name = before.ends_with(|c: char| c.is_alphanumeric());
+        let stays = in_name || rest.starts_with('%') || number.parse::<NaiveDate>().is_ok();
+        out += &if stays { esc(number) } else { hidden(number) };
+    }
+    out + &esc(rest)
 }
 
 pub(super) fn day(share: &Share) -> String {
@@ -135,7 +158,21 @@ fn table(view: &View, asked: Listed, earned: &Earned, report: Option<&Report>) -
     out += "<label class=\"filter\" hidden>Find <input type=\"search\" placeholder=\"symbol\"></label></div>";
 
     let lines = lines(view, asked, report);
-    out += "<div class=\"scroll\"><table class=\"shares\"><thead><tr>";
+    // While amounts are hidden the script asks for this order instead, and the rows wait for it.
+    let instead = if asked.by.is_amount() {
+        let part = Listed {
+            by: By::Part,
+            down: true,
+            ..asked
+        };
+        format!(" data-by-amount=\"{}\"", esc(&part.address()))
+    } else {
+        String::new()
+    };
+    let _ = write!(
+        out,
+        "<div class=\"scroll\"><table class=\"shares\"{instead}><thead><tr>"
+    );
     for (by, _, head) in By::EACH {
         let here = by == asked.by;
         // A column begins with the largest, and names with A.
@@ -151,6 +188,11 @@ fn table(view: &View, asked: Listed, earned: &Earned, report: Option<&Report>) -
             false,
             &format!("{head}{mark}"),
         );
+        let way = if by.is_amount() {
+            format!("<span class=\"paid\">{way}</span><span class=\"unpaid\">{head}</span>")
+        } else {
+            way
+        };
         let _ = write!(out, "<th{order}>{way}</th>");
         if by == By::Part {
             out += "<th>Value</th>";
@@ -245,7 +287,12 @@ fn about(earned: &Earned, report: Option<&Report>) -> String {
             left.len()
         );
         for one in left {
-            let _ = write!(out, "<li>{}: {}</li>", esc(&one.share), told(&one.why));
+            let _ = write!(
+                out,
+                "<li>{}: {}</li>",
+                esc(&one.share),
+                without_numbers(&one.why)
+            );
         }
         out += "</ul></details>";
     }
@@ -363,7 +410,8 @@ fn curves(report: &Report) -> String {
         Step::Month => "<p class=\"small\">One point for each month, its last day.</p>",
     };
     format!(
-        "<section class=\"wrap piece two\"><div><h2>Your shares in India and the same money in the index</h2>{}{note}</div>\
+        "<section class=\"wrap piece two\"><div><h2>Your shares in India and the same money in the index</h2>\
+         <div class=\"paid\">{}{note}</div><p class=\"unpaid\">Hidden with your amounts, because its steps show when you put in how much.</p></div>\
          <div><h2>How far below the best day?</h2>{}{note}</div></section>",
         value_chart(days, step),
         fall_chart(days, step)
@@ -382,14 +430,9 @@ fn value_chart(days: &[DayValue], step: Step) -> String {
         return String::new();
     };
     let inr = |amount: Decimal| {
-        let text = hidden(&money(amount.abs(), Currency::INR));
-        if amount.is_sign_negative() {
-            format!("−{text}")
-        } else {
-            text
-        }
+        let sign = if amount.is_sign_negative() { "−" } else { "" };
+        hidden(&format!("{sign}{}", money(amount.abs(), Currency::INR)))
     };
-    // The numbers beside the lines are amounts too. Without them the lines only say how they compare.
     let level = |level: f64| {
         let amount = Decimal::from_f64_retain(level).unwrap_or_default().round();
         let sign = if amount.is_sign_negative() && !amount.is_zero() {
@@ -397,8 +440,7 @@ fn value_chart(days: &[DayValue], step: Step) -> String {
         } else {
             ""
         };
-        let text = money(amount.abs(), Currency::INR);
-        format!("<tspan class=\"paid\">{sign}{}</tspan>", esc(&text))
+        format!("{sign}{}", esc(&money(amount.abs(), Currency::INR)))
     };
     let on: Vec<NaiveDate> = days.iter().map(|d| d.day).collect();
     let mut out = frame(

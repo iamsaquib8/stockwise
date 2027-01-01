@@ -46,7 +46,8 @@ Each view begins with a sentence that answers its question.
   table below it has the same numbers, and the script reads the chart from that table.
 - **Hiding amounts** works on marked text. The browser remembers it and sets it before anything is drawn.
   A height beside an axis of prices is an amount too: the cost line goes away, trades stand on the line of closes, and the axis
-  never depends on what was paid.
+  never depends on what was paid. On Holdings the chart of the value goes away as a whole, because its steps show when how much
+  was put in. An order by amounts is replaced by the order by part, and a test compares the page of two people with the same parts.
 - **Numbers that no command had** get one first. The value on each day is in `holdings returns --daily`, and the page draws the same.
 - **Order, group and line of the list** are in its address as known words and numbers. What is typed into its search stays in the
   page, because it can be the name of a share.
