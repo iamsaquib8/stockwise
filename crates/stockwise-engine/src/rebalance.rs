@@ -415,6 +415,13 @@ impl TomlStrategySpec {
 
     /// The parts of the score, each with its weight as a part of 1. Empty when the file ranks by something else.
     pub(crate) fn score_parts(&self) -> Result<Vec<(String, f64)>, EngineError> {
+        let part =
+            |(part, weight): (String, Decimal)| (part, weight.to_f64().unwrap_or_default() / 100.0);
+        Ok(self.score_weights()?.into_iter().map(part).collect())
+    }
+
+    /// The same with the weights in percent, as the file has them.
+    fn score_weights(&self) -> Result<Vec<(String, Decimal)>, EngineError> {
         let asked = self.rank_by.as_deref().is_some_and(is_score);
         let parts = match (&self.score, asked) {
             (None, false) => return Ok(Vec::new()),
@@ -436,7 +443,7 @@ impl TomlStrategySpec {
             let weight = parse_pct(&format!("the weight of {part:?} in [score]"), raw)
                 .map_err(EngineError::InvalidStrategySpec)?;
             sum += weight;
-            read.push((part.clone(), weight.to_f64().unwrap_or_default() / 100.0));
+            read.push((part.clone(), weight.normalize()));
         }
         if sum != Decimal::ONE_HUNDRED {
             return invalid(format!(
@@ -501,12 +508,13 @@ impl TomlStrategySpec {
             let limits: Vec<String> = limits.iter().map(|(c, a)| format!("{c}:{a}")).collect();
             parts.push(format!("min_turnover={}", limits.join(",")));
         }
-        if let Ok(score) = self.score_parts()
+        if let Ok(score) = self.score_weights()
             && !score.is_empty()
         {
             let score = score.iter().map(|(part, weight)| {
                 let part: String = part.split_whitespace().collect();
-                format!("{part}:{}%", (weight * 1e4).round() / 1e2)
+                // Not rounded, because this text tells one rule from another.
+                format!("{part}:{weight}%")
             });
             parts.push(format!("score={}", score.collect::<Vec<_>>().join(",")));
         }

@@ -211,7 +211,7 @@ pub(super) async fn paper(
         built.with_context(|| format!("failed to load strategy `{strategy_spec}`"))
     };
     let knows_companies = !spec.figure_names()?.is_empty();
-    let own = figures::Own::open(&figures::own_path())?;
+    let own = figures::Own::needed_by([&spec])?;
     figures::check(&spec, &ids, cfg.sec_contact.as_deref(), &own)?;
     // The figures follow too, once the prices are there.
     let mut strategy = build(&spec.clone().with_figures(Default::default()))?;

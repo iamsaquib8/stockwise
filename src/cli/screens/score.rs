@@ -84,7 +84,7 @@ pub(super) async fn run(
         bail_invalid!("the file has no `rank_by`, so there is no ranking to score");
     }
     check(&spec, &found)?;
-    let own = Own::open(&figures::own_path())?;
+    let own = Own::needed_by([&spec])?;
     figures::check(&spec, &list.ids, cfg.sec_contact.as_deref(), &own)?;
     let now_ns = now_ns();
     let from_ns = date_range(args.from.as_deref(), None)?
@@ -149,7 +149,10 @@ pub(super) async fn score(
         .map(|row| row.symbol.clone());
     let all = InstrumentId::one_per_listing(today.iter().cloned().chain(rows).collect());
     let lead_ns = warmup_lead_ns(lead_bars(spec.warmup_bars()), KIND);
-    let (prices, mut warnings) = load(ground, &all, lead_ns).await;
+    // `--from` is about the past. The saved screens need the prices from the first one on.
+    let first = own.iter().map(|one| one.made_at_ns - DAY_NS).min();
+    let from_ns = first.map_or(ground.from_ns, |first| first.min(ground.from_ns));
+    let (prices, mut warnings) = load(ground, &all, from_ns - lead_ns).await;
     let currencies: BTreeSet<Currency> = prices
         .keys()
         .filter_map(|id| id.quote_currency().ok())
@@ -250,15 +253,16 @@ fn nearby(
     Ok(found)
 }
 
-/// The bars of `ids` from `lead_ns` before the first day on. Saved ones are good enough: a symbol that left the market has
+/// The bars of `ids` from `from_ns` on. Saved ones are good enough: a symbol that left the market has
 /// no others.
 async fn load(
     ground: &Ground<'_>,
     ids: &[InstrumentId],
-    lead_ns: i64,
+    from_ns: i64,
 ) -> (BTreeMap<InstrumentId, SharePrices>, Vec<String>) {
     let (mut past, mut prices) = (Past::default(), BTreeMap::new());
-    let range = (ground.from_ns - lead_ns, ground.sources.now_ns);
+    let range = (from_ns, ground.sources.now_ns);
+    let mut no_dividends: Vec<InstrumentId> = Vec::new();
     let several = ids.len() > 1 && std::io::stderr().is_terminal();
     for (n, id) in ids.iter().enumerate() {
         if several {
@@ -283,13 +287,15 @@ async fn load(
             .unit()
             .map_or_else(|| id.clone(), |unit| id.clone().with_unit(unit));
         let cost_model = ground.charges.for_instrument(&id);
-        let dividends = if is_crypto(&cost_model) {
-            Vec::new()
+        let pays = !is_crypto(&cost_model) && !id.symbol().starts_with('^');
+        let (dividends, complete) = if pays {
+            saved_dividends(ground.vault, &id, KIND, &bars).unwrap_or_default()
         } else {
-            saved_dividends(ground.vault, &id, KIND, &bars)
-                .map(|(paid, _)| paid)
-                .unwrap_or_default()
+            (Vec::new(), true)
         };
+        if !complete {
+            no_dividends.push(id.clone());
+        }
         let share = SharePrices {
             bars,
             dividends,
@@ -310,6 +316,16 @@ async fn load(
         warnings.push(format!(
             "the same for {} more symbols",
             past.not_updated.len() - 5
+        ));
+    }
+    if !no_dividends.is_empty() {
+        let named = names(no_dividends.iter().take(5).map(Name));
+        let more = match no_dividends.len() {
+            0..=5 => String::new(),
+            n => format!(" and {} more", n - 5),
+        };
+        warnings.push(format!(
+            "the dividends of {named}{more} are not known for all days, and those that are missing do not count"
         ));
     }
     (prices, warnings)

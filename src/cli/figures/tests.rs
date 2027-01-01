@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use stockwise_engine::TomlStrategySpec;
 use stockwise_types::{Bar, InstrumentId, Price, Split, SplitRatio, Tick, private_fs};
@@ -25,9 +25,10 @@ fn ns(text: &str) -> i64 {
     i64::from(day(text).to_epoch_days()) * DAY_NS
 }
 
-/// A price source that only knows one split of `MADE`: four for one on 2 June 2025.
+/// A price source that only knows one split of `MADE`: four for one on 2 June 2025. It counts how often it was asked, and
+/// while the other value is set it does not know the split yet.
 #[derive(Default)]
-struct Feed(AtomicUsize);
+struct Feed(AtomicUsize, AtomicBool);
 
 #[async_trait]
 impl MarketFeed for Feed {
@@ -60,11 +61,14 @@ impl MarketFeed for Feed {
             bars: Vec::new(),
             unofficial: None,
             dividends: Vec::new(),
-            splits: vec![Split {
-                instrument: id.clone(),
-                ex_ns: ns("2025-06-02"),
-                ratio: SplitRatio::try_new(dec!(4), dec!(1)),
-            }],
+            splits: (!self.1.load(Ordering::Relaxed))
+                .then(|| Split {
+                    instrument: id.clone(),
+                    ex_ns: ns("2025-06-02"),
+                    ratio: SplitRatio::try_new(dec!(4), dec!(1)),
+                })
+                .into_iter()
+                .collect(),
             odd: Vec::new(),
             hours: None,
         })
@@ -281,7 +285,8 @@ async fn the_sec_is_asked_for_the_long_answer_only_after_a_new_report() {
     // The same day, and then the day after.
     loaded(&folder, &sec, &feed, &["MADE"], "2025-08-01").await;
     assert_eq!(sec.asked(), [""; 0]);
-    assert_eq!(feed.0.load(Ordering::Relaxed), 1);
+    // The prices can know a new split at any time, so this is asked each time.
+    assert_eq!(feed.0.load(Ordering::Relaxed), 2);
     loaded(&folder, &sec, &feed, &["MADE"], "2025-08-02").await;
     assert_eq!(sec.asked(), [filer]);
     sec.newest.store(2, Ordering::Relaxed);
@@ -298,6 +303,19 @@ async fn the_sec_is_asked_for_the_long_answer_only_after_a_new_report() {
     );
     let kept: Option<Kept> = read(file(Some(&folder.0.join("cache")), "1.json"));
     assert_eq!(kept.unwrap().filer.newest.as_deref(), Some("2"));
+}
+
+#[tokio::test]
+async fn a_split_counts_at_once_also_with_kept_reports() {
+    let (folder, sec, feed) = (Folder::new("split"), Sec::start().await, Feed::default());
+    feed.1.store(true, Ordering::Relaxed);
+    let (spec, _) = loaded(&folder, &sec, &feed, &["MADE"], "2025-06-02").await;
+    assert_eq!(figure(&spec, "market_cap", "2025-06-02"), Some(300.0));
+    sec.asked();
+    feed.1.store(false, Ordering::Relaxed);
+    let (spec, _) = loaded(&folder, &sec, &feed, &["MADE"], "2025-06-02").await;
+    assert_eq!(sec.asked(), [""; 0]);
+    assert_eq!(figure(&spec, "market_cap", "2025-06-02"), Some(1200.0));
 }
 
 #[test]

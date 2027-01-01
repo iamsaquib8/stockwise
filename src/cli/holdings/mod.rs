@@ -170,12 +170,18 @@ fn snapshot_path(folder: &Path, broker: Broker) -> PathBuf {
 
 /// The lines of a CSV file, or of the only sheet of an `.xlsx`, for other files than those of a broker.
 pub(super) fn file_rows(path: &Path) -> Result<Vec<FileRow>> {
-    let mut tables = table::read(path)?;
-    tables.retain(|rows| !rows.is_empty());
-    match tables.len() {
-        0 | 1 => Ok(tables.pop().unwrap_or_default()),
-        _ => bail_invalid!("`{}` has more than one sheet with data", path.display()),
+    match only_table(table::read(path)?) {
+        Some(rows) => Ok(rows),
+        None => bail_invalid!("`{}` has more than one sheet with data", path.display()),
     }
+}
+
+/// The one table with any text, or an empty one. `None` when there are several. A sheet can have cells without text, such
+/// as coloured ones.
+fn only_table(mut tables: Vec<Vec<FileRow>>) -> Option<Vec<FileRow>> {
+    let has_text = |row: &FileRow| row.cells.iter().any(|cell| !cell.trim().is_empty());
+    tables.retain(|rows| rows.iter().any(has_text));
+    (tables.len() < 2).then(|| tables.pop().unwrap_or_default())
 }
 
 /// `None` when there is no such file.

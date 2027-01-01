@@ -9,6 +9,7 @@
 
 use crate::calendar::trading_day;
 use crate::error::EngineError;
+use crate::periods::has_coins_and_shares;
 use crate::rebalance::Every;
 use crate::replay::return_moments;
 use crate::rules::Screen;
@@ -20,6 +21,7 @@ use crate::validation::cpcv_pbo;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeMap, BTreeSet};
+use stockwise_bus::holidays::exchange_date;
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
 
 /// Fewer finished periods than this are too few to conclude anything.
@@ -113,21 +115,56 @@ pub struct RankRecord {
     pub verdict: RankVerdict,
 }
 
-/// The first trading day of each period of `every` from `from_ns` on.
+/// The day of each period of `every` from `from_ns` on on which a basket of these symbols chooses: the first one with a price
+/// of every symbol that traded in the days before. So a list with shares and coins waits for the shares.
 fn choice_days(
     every: Every,
     prices: &BTreeMap<InstrumentId, SharePrices>,
     from_ns: i64,
 ) -> Vec<i64> {
-    let days: BTreeSet<i64> = (prices.iter())
+    let of_share = |(id, share): (&InstrumentId, &SharePrices)| -> Vec<i64> {
+        let days = share.bars.iter().map(|bar| trading_day(id, bar.open_ts_ns));
+        days.collect()
+    };
+    let traded: Vec<Vec<i64>> = prices.iter().map(of_share).collect();
+    let days: BTreeSet<i64> = traded.iter().flatten().copied().collect();
+    let from = (prices.iter())
         .flat_map(|(id, share)| share.bars.iter().map(move |bar| (id, bar)))
         .filter(|(_, bar)| bar.open_ts_ns >= from_ns)
         .map(|(id, bar)| trading_day(id, bar.open_ts_ns))
-        .collect();
-    let mut last = None;
-    days.into_iter()
-        .filter(|day| last.replace(every.period(*day)) != Some(every.period(*day)))
-        .collect()
+        .min();
+    let mixed = has_coins_and_shares(prices.keys());
+    // How many days of each symbol are over.
+    let mut over = vec![0_usize; traded.len()];
+    let (mut chosen, mut last) = (Vec::new(), None);
+    for day in days {
+        let is_live = |n: usize| {
+            let before = over[n].checked_sub(1).map(|at| traded[n][at]);
+            before.is_some_and(|before| day - before <= LIVE_DAYS)
+        };
+        let live: Vec<bool> = (0..traded.len()).map(is_live).collect();
+        let nobody = !live.contains(&true);
+        let (mut complete, mut only_coins) = (true, true);
+        for (n, id) in prices.keys().enumerate() {
+            let trades = traded[n].get(over[n]) == Some(&day);
+            if nobody || live[n] {
+                complete &= trades;
+                only_coins &= id.is_crypto_pair();
+            }
+            while traded[n].get(over[n]) == Some(&day) {
+                over[n] += 1;
+            }
+        }
+        let too_early = from.is_none_or(|from| day < from);
+        if too_early || !complete || (mixed && only_coins && chosen.is_empty()) {
+            continue;
+        }
+        let period = every.period(day);
+        if last.replace(period) != Some(period) {
+            chosen.push(day);
+        }
+    }
+    chosen
 }
 
 /// The choices that `spec` would have made from `from_ns` on, one in each period. `prices` have earlier bars too, which get the
@@ -194,14 +231,24 @@ pub fn past_rankings(
     Ok(rankings.collect())
 }
 
-/// The choices in `saved` screens of one rule and list: the first one in each period of `every`.
+/// The day on which `screen` was made, at the exchange of its shares. Its prices can be from the day before.
+fn made_on(screen: &SavedScreen) -> i64 {
+    let ids = || screen.rows.iter().map(|row| &row.symbol);
+    let share = ids().find(|id| !id.is_crypto_pair());
+    share.or_else(|| ids().next()).map_or_else(
+        || i64::from(screen.day.to_epoch_days()),
+        |id| i64::from(exchange_date(id, screen.made_at_ns).to_epoch_days()),
+    )
+}
+
+/// The choices in `saved` screens of one rule and list: the first one made in each period of `every`.
 #[must_use]
 pub fn saved_rankings(saved: &[&SavedScreen], every: Every) -> Vec<Ranking> {
     let mut saved = saved.to_vec();
-    saved.sort_by_key(|screen| (screen.day, screen.made_at_ns));
+    saved.sort_by_key(|screen| screen.made_at_ns);
     let mut last = None;
     saved.retain(|screen| {
-        let period = every.period(i64::from(screen.day.to_epoch_days()));
+        let period = every.period(made_on(screen));
         last.replace(period) != Some(period)
     });
     let ranking = |screen: &&SavedScreen| Ranking {
@@ -310,7 +357,8 @@ impl Series {
 struct Run {
     groups: Vec<Series>,
     list: Series,
-    span_ns: Option<(i64, i64)>,
+    /// When each counted period began and ended.
+    spans: Vec<(i64, i64)>,
     too_small: usize,
     gone: BTreeSet<InstrumentId>,
     /// What each symbol added to the lead of the best group, in points.
@@ -335,7 +383,7 @@ impl Run {
         let mut run = Self {
             groups: (0..groups).map(|_| Series::default()).collect(),
             list: Series::default(),
-            span_ns: None,
+            spans: Vec::new(),
             too_small: 0,
             gone: BTreeSet::new(),
             added: BTreeMap::new(),
@@ -376,8 +424,7 @@ impl Run {
                     }
                 }
             }
-            let from = run.span_ns.map_or(now.decided_ns, |(from, _)| from);
-            run.span_ns = Some((from, next.decided_ns));
+            run.spans.push((now.decided_ns, next.decided_ns));
         }
         run
     }
@@ -421,12 +468,13 @@ pub fn rank_record(
     let lead = run.lead();
     let periods = lead.len();
     let mut leads = vec![lead];
-    // Series of another length cannot be put side by side.
+    // Only results of the same periods can be put side by side. A setting with too few symbols in one month has others.
     leads.extend(
         nearby
             .iter()
-            .map(|one| Run::of(one, prices, currency).lead())
-            .filter(|l| l.len() == periods),
+            .map(|one| Run::of(one, prices, currency))
+            .filter(|one| one.spans == run.spans)
+            .map(|one| one.lead()),
     );
     let tries = 1 + nearby.len() + others;
     let moments: Vec<_> = leads.iter().map(|lead| return_moments(lead)).collect();
@@ -435,8 +483,13 @@ pub fn rank_record(
         .map(|m| m.as_ref().map_or(0.0, |m| m.sharpe))
         .collect();
     let middle = ratios.iter().sum::<f64>() / ratios.len() as f64;
-    let spread =
-        ratios.iter().map(|r| (r - middle).powi(2)).sum::<f64>() / (ratios.len().max(2) - 1) as f64;
+    let spread = if let [_] = ratios[..] {
+        // Nothing shows how far apart the results of the other tries are. Those of settings without any skill differ by about
+        // this much, by luck alone.
+        1.0 / periods.saturating_sub(1).max(1) as f64
+    } else {
+        ratios.iter().map(|r| (r - middle).powi(2)).sum::<f64>() / (ratios.len() - 1) as f64
+    };
     let own = moments[0].as_ref();
     let confidence =
         own.and_then(|m| deflated_sharpe(m.sharpe, spread.sqrt(), tries, periods, m.skew, m.kurt));
@@ -450,7 +503,7 @@ pub fn rank_record(
     };
     RankRecord {
         periods,
-        span_ns: run.span_ns,
+        span_ns: (run.spans.first().zip(run.spans.last())).map(|(first, last)| (first.0, last.1)),
         too_small: run.too_small,
         groups: run
             .groups

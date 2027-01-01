@@ -89,7 +89,7 @@ Each answer is [saved when it is made](commands.md#saved-signals) and is never c
 
 `stockwise screen score` asks whether symbols with a high rank did better than the rest of the same list.
 
-- **Choices.** On the first trading day of each period, after the close, the rule judges every symbol with the prices and figures of that day. The record of the saved
+- **Choices.** On the first day of each period with a price of every symbol that still trades, after the close, the rule judges every symbol with the prices and figures of that day, as the basket does. The record of the saved
   screens takes the first one saved in each period, and its clock starts when it was made.
 - **Return of a symbol in a period:** from the first open after the choice to the first open after the next one, with the dividends whose ex-date is in
   between. When its prices end before, its last close counts, and it is named.
@@ -98,7 +98,8 @@ Each answer is [saved when it is made](commands.md#saved-signals) and is never c
 - **Charges.** Buying and selling a position of 100,000 with the charges and the fixed slippage of its market, as in `signal score`, for the part of a group that was not in it
   in the period before. Large orders in shares that trade little cost more than that.
 - **Verdict.** For each period, the best group after charges minus the whole list after charges. The score is the [deflated Sharpe ratio](#statistics) of these
-  differences. It counts your settings, the nearby ones that `--cpcv` would try with the same period, and each other rule whose screens you saved on the same list. "Ahead" needs 95 and 24 periods.
+  differences. It counts your settings, the nearby ones that `--cpcv` would try with the same period, and each other rule whose screens you saved on the same list. Saved screens have no nearby settings to
+  show how far apart results are, so there the spread is the one that luck alone gives: one over the root of the number of periods less one. "Ahead" needs 95 and 24 periods.
 - **On random prices** without a pattern, 40 made-up lists of 15 symbols with one setting each, 2 passed this test. So a pass is a reason to look closer and no proof.
 
 ## Money

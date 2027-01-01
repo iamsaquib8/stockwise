@@ -195,5 +195,13 @@ fn holdings_leave_no_trace_among_the_saved_screens() {
         said.contains("AAPL") && said.contains("holdings are never saved"),
         "{out:?}"
     );
+    // A score compares symbols, which holdings do not need.
+    let scored = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/strategies/screen_score.toml"
+    );
+    let out = folder.run(&["screen", "check", scored, "--holdings"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("holdings are never saved"), "{out:?}");
     assert!(!folder.0.join("data/screens.db").exists());
 }

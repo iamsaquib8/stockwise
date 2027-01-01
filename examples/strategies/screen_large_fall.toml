@@ -6,4 +6,4 @@ kind = "rebalance"
 every = "month"
 top = 10
 rank_by = "highest(252) / close"
-hold_if = ["close < 0.7 * highest(252)"]
+hold_if = ["close <= 0.7 * highest(252)"]
