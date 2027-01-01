@@ -254,8 +254,8 @@ hold_if = ["revenue_growth > 0.15", "roe > 0.15", "debt_to_equity < 1"]
 sec_contact = "Your Name you@example.com"
 ```
 
-- **A figure counts from the day after it was filed**, and with the value that it had then. A later correction counts from the day of the
-  correction. So a test never knows a figure early.
+- **A figure counts from the day after it was filed**, and with the value that it had then. A later correction counts from the day
+  after it was filed. So a test never knows a figure early.
 - **Missing stays missing.** A condition on it does not hold. That happens often: in a look at 5,536 companies, 79% had a revenue figure for 2025 under
   the usual names and about half a figure for debt. Banks often report no revenue. No figure for debt can mean no debt, but does not say so.
 - **No growth from a loss.** When the four quarters before were at zero or below, there is no growth figure. With negative equity there is no `roe` and no
@@ -365,7 +365,7 @@ min_trade = "0.5%"                # default
 | `hold_if` | A symbol that fails gets weight zero until the next rebalance. Needs `every` |
 | `min_turnover` | Hold a symbol only if its average turnover of the last 20 bars is at least this: `{ INR = "50000000", USD = "5000000" }`, an amount for each currency. An index has no turnover, so this does not count for it. Needs `every` |
 | `top`, `rank_by` | Hold only the best `top` symbols. Needs `every` |
-| `keep` | A symbol that is held is sold only once it falls below this place, and not as soon as it leaves the `top`. With `top = 10` and `keep = 20`, one on place 14 stays. This saves trades. At least `top` |
+| `keep` | A symbol that is held can stay down to this place, and is not sold as soon as it leaves the `top`. With `top = 10` and `keep = 20`, one on place 14 stays. It still has to meet the conditions, and no more than `top` are held. This saves trades. At least `top` |
 | `score` | What `rank_by = "score"` is [made of](#a-score-of-several-values) |
 | `min_trade` | Leave out orders below this share of the account |
 

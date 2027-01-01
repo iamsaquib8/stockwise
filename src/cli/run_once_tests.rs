@@ -808,6 +808,20 @@ async fn a_basket_says_that_it_begins_again_after_an_interrupted_start() {
     );
 }
 
+/// What version 0.9.0 itself wrote for [`a_file_without_new_settings_is_known_by_the_text_that_0_9_0_wrote`].
+const OF_0_9_0: &[&str] = &[
+    "TomlStrategySpec { format_version: FormatVersion, name: \"b\", kind: Rebalance, order_qty: None, ",
+    "size: None, risk_per_trade: None, side: None, borrow_rate: None, entry: None, exit: None, ",
+    "filter: None, fast: None, slow: None, period: None, oversold: None, overbought: None, ",
+    "lookback: None, trailing_stop_pct: None, atr_stop_mult: None, atr_period: None, ",
+    "stop_loss_pct: None, take_profit_pct: None, exit_after_bars: None, max_drawdown_pct: None, ",
+    "wait_after_exit: None, max_positions: None, every: Some(Month), drift: None, weights: None, ",
+    "hold_if: Some([One(\"close > sma(200)\")]), top: Some(2), rank_by: Some(\"return(126)\"), ",
+    "min_trade: None, symbols: [InstrumentId { venue: \"AUTO\", symbol: \"AAPL\", known: None }, ",
+    "InstrumentId { venue: \"AUTO\", symbol: \"MSFT\", known: None }], references: None, bars: None, ",
+    "may_sell_short: false }",
+];
+
 /// An update must not make the baskets that run already start anew, which would trade at once.
 #[test]
 fn a_file_without_new_settings_is_known_by_the_text_that_0_9_0_wrote() {
@@ -816,64 +830,14 @@ fn a_file_without_new_settings_is_known_by_the_text_that_0_9_0_wrote() {
         let spec: TomlStrategySpec = toml::from_str(text).unwrap();
         super::once::label(&spec, &[inst(AAPL), inst("MSFT")])
     };
-    let found = label(text);
-    // The settings that version 0.9.0 had, in its order.
-    let known = [
-        "format_version",
-        "name",
-        "kind",
-        "order_qty",
-        "size",
-        "risk_per_trade",
-        "side",
-        "borrow_rate",
-        "entry",
-        "exit",
-        "filter",
-        "fast",
-        "slow",
-        "period",
-        "oversold",
-        "overbought",
-        "lookback",
-        "trailing_stop_pct",
-        "atr_stop_mult",
-        "atr_period",
-        "stop_loss_pct",
-        "take_profit_pct",
-        "exit_after_bars",
-        "max_drawdown_pct",
-        "wait_after_exit",
-        "max_positions",
-        "every",
-        "drift",
-        "weights",
-        "hold_if",
-        "top",
-        "rank_by",
-        "min_trade",
-        "symbols",
-        "references",
-        "bars",
-        "may_sell_short",
-    ];
-    let mut rest = found.strip_prefix("TomlStrategySpec { ").unwrap();
-    for (n, name) in known.iter().enumerate() {
-        rest = rest
-            .strip_prefix(&format!("{name}: "))
-            .unwrap_or_else(|| panic!("{name}: {rest}"));
-        let next = known
-            .get(n + 1)
-            .map_or(" }".to_string(), |next| format!(", {next}: "));
-        let value = rest
-            .find(&next)
-            .unwrap_or_else(|| panic!("after {name} there is not {next}: {rest}"));
-        // A symbol has a part of its own that can be unknown.
-        let own = rest[..value].replace("known: None", "");
-        assert!(!own.contains(": None"), "{own}");
-        rest = rest[value..].trim_start_matches(", ");
-    }
-    assert_ne!(label(&format!("{text}\nkeep=3")), found);
+    let old = OF_0_9_0.concat();
+    assert_eq!(label(text), old);
+    assert_ne!(label(&format!("{text}\nkeep=3")), old);
+    // The same words in a name are no setting.
+    let name = r#"a "b" keep: None, c"#;
+    let named = text.replace("name='b'", &format!("name='{name}'"));
+    let old = old.replace(r#"name: "b""#, &format!("name: {name:?}"));
+    assert_eq!(label(&named), old);
 }
 
 #[test]

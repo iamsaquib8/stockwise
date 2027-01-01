@@ -306,17 +306,91 @@ fn saved_screens_count_once_in_a_period_and_from_when_they_were_made() {
             row("CCC", Status::NoAnswer, None, None),
         ],
     };
+    let at = |time: &str| -> i64 {
+        let time: chrono::DateTime<chrono::Utc> = time.parse().unwrap();
+        time.timestamp_nanos_opt().unwrap()
+    };
+    // The third is from the morning of 1 April in New York, with the prices of the day before, and the first from the evening
+    // of 2 March, when it is the 3rd in UTC.
+    let made = [
+        at("2026-03-03T02:00:00Z"),
+        at("2026-03-20T21:00:00Z"),
+        at("2026-04-01T12:00:00Z"),
+        at("2026-04-02T21:00:00Z"),
+    ];
     let saved = [
-        screen("2026-03-20", 3),
-        screen("2026-04-01", 4),
-        screen("2026-03-02", 2),
+        screen("2026-03-20", made[1]),
+        screen("2026-04-02", made[3]),
+        screen("2026-03-02", made[0]),
+        screen("2026-03-31", made[2]),
     ];
     let found = saved_rankings(&saved.iter().collect::<Vec<_>>(), Every::Month);
-    let made: Vec<i64> = found.iter().map(|one| one.decided_ns).collect();
-    assert_eq!(made, [2, 4]);
+    let decided: Vec<i64> = found.iter().map(|one| one.decided_ns).collect();
+    assert_eq!(decided, [made[0], made[2]]);
     // One that did not pass has no rank, and one without a price was not there.
     assert_eq!(
         found[0].symbols,
         [(id("AAA"), Some(2.0)), (id("BBB"), None)]
     );
+}
+
+#[test]
+fn a_list_with_a_coin_is_ranked_on_a_day_of_the_shares() {
+    let weekday = |day: i64| (day - FIRST) % 7 < 5;
+    let mut prices = market(15, 260, &CostModel::none(), |n, _| n as f64 * 0.01);
+    for share in prices.values_mut() {
+        share
+            .bars
+            .retain(|bar| weekday(bar.open_ts_ns.div_euclid(DAY_NS)));
+    }
+    // This one has no price on Monday, 1 July 2024.
+    let first_of_july = FIRST + 182;
+    let late = prices.get_mut(&id(&name(3))).unwrap();
+    late.bars
+        .retain(|bar| bar.open_ts_ns.div_euclid(DAY_NS) != first_of_july);
+    let coin = (FIRST..FIRST + 260).map(|day| bar("BTC-USD", day, 100.0));
+    prices.insert(id("BTC-USD"), share(coin.collect(), CostModel::none()));
+
+    let rule = spec("rank_by = 'return(5)'");
+    let found = past_rankings(&rule, &prices, (FIRST + 31) * DAY_NS).unwrap();
+    let days: Vec<i64> = found
+        .iter()
+        .map(|one| one.decided_ns.div_euclid(DAY_NS) - FIRST)
+        .collect();
+    // From February to September. June begins on a Saturday and September on a Sunday, so they wait for Monday.
+    assert_eq!(days, [31, 60, 91, 121, 154, 183, 213, 245]);
+}
+
+#[test]
+fn more_tries_count_also_without_nearby_settings() {
+    let mut luck = noise(7);
+    let prices = market(30, 1_000, &CostModel::none(), |n, _| {
+        n as f64 * 0.002 + luck() * 1.2
+    });
+    let rankings = past_rankings(&spec("rank_by = 'return(60)'"), &prices, FIRST * DAY_NS).unwrap();
+    let sure = |others| {
+        let record = rank_record(&rankings, &[], others, &prices, Currency::USD);
+        record.confidence.unwrap()
+    };
+    assert!(sure(1) < sure(0) && sure(20) < sure(1), "{}", sure(1));
+}
+
+#[test]
+fn only_results_of_the_same_months_are_compared() {
+    let prices = market(15, 1_000, &CostModel::none(), |n, day| {
+        (n as i64 * day % 7) as f64 * 0.1
+    });
+    let days: Vec<i64> = (0..32).map(|n| FIRST + 30 * n).collect();
+    // Too few symbols pass in one of the months.
+    let without = |month: usize| {
+        let mut all = fixed(15, &days);
+        all[month].symbols[0].1 = None;
+        all
+    };
+    let record = |nearby| rank_record(&without(5), &[nearby], 0, &prices, Currency::USD);
+    let (same, other) = (record(without(5)), record(without(9)));
+    assert_eq!((same.periods, same.too_small), (30, 1));
+    assert!(same.overfit.is_some());
+    assert_eq!(other.overfit, None);
+    assert_eq!(other.tries, 2);
 }

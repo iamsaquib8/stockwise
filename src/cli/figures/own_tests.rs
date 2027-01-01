@@ -1,4 +1,4 @@
-use super::{FileRow, Own, Share, number, read};
+use super::{FileRow, Own, Share, csv, number, read};
 use chrono::NaiveDate;
 use rust_decimal_macros::dec;
 use std::path::PathBuf;
@@ -175,4 +175,40 @@ fn what_is_saved_comes_back_and_a_newer_file_is_refused() {
             .contains("is damaged")
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_csv_has_a_line_also_for_a_fund() {
+    let own = loaded("symbol,published,roe,kind\nAAA.NS,2026-05-10,0.2,\nFUND.NS,,,etf");
+    let out = csv(&own);
+    let lines: Vec<&str> = out.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            "AUTO:AAA.NS,false,,2026-05-10,,mine.csv,,,0.2,,,,",
+            "AUTO:FUND.NS,true,,,,,,,,,,,",
+        ]
+    );
+    let columns = out.lines().next().unwrap().split(',').count();
+    assert!(lines.iter().all(|line| line.split(',').count() == columns));
+}
+
+#[test]
+fn a_damaged_file_stops_only_rules_that_look_at_companies() {
+    let name = format!("stockwise-own-damaged-{}.json", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, "no json").unwrap();
+    let spec = |rule: &str| {
+        let text = format!("name='x'\nkind='rebalance'\nevery='month'\nhold_if=['{rule}']");
+        stockwise_engine::TomlStrategySpec::from_toml(&text).unwrap()
+    };
+    for rule in ["close > sma(50)", "dividend_yield > 0.02"] {
+        assert_eq!(
+            Own::needed_at(&path, [&spec(rule)]).unwrap(),
+            Own::default()
+        );
+    }
+    let refused = Own::needed_at(&path, [&spec("close > 1"), &spec("roe > 0.1")]);
+    std::fs::remove_file(&path).unwrap();
+    assert!(refused.unwrap_err().to_string().contains("is damaged"));
 }
