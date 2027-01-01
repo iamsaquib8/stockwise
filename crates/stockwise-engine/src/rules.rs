@@ -84,7 +84,7 @@ const NAMES: &[(&str, &str)] = &[
 
 fn allowed_names() -> String {
     let names = NAMES.iter().map(|(n, args)| format!("{n}{args}"));
-    let figures = figures::NAMES.iter().map(|(n, _)| (*n).to_string());
+    let figures = figures::NAMES.iter().map(|n| (*n).to_string());
     let names: Vec<String> = names.chain(figures).collect();
     names.join(", ")
 }
@@ -157,7 +157,7 @@ pub(crate) struct RuleText {
     /// The value symbols are ranked by (`kind = "rebalance"`).
     pub(crate) rank_by: Option<String>,
     /// The least turnover a symbol needs to be held, by the currency it trades in (`kind = "rebalance"`).
-    pub(crate) min_turnover: BTreeMap<Currency, f64>,
+    pub(crate) min_turnover: BTreeMap<Currency, Decimal>,
     /// The size of the bars that the rules are judged on, once that is known.
     pub(crate) base: Option<BarSize>,
     /// The traded symbols, as far as they are known.
@@ -220,9 +220,9 @@ impl fmt::Display for Indicator {
 impl Indicator {
     /// Check the arguments of `name`.
     fn new(name: &str, args: &[f64]) -> Result<Self, String> {
-        let figure = figures::NAMES.iter().find(|(n, _)| *n == name);
+        let figure = figures::NAMES.iter().find(|n| **n == name).copied();
         let known = NAMES.iter().find(|(n, _)| *n == name).copied();
-        let Some((name, usage)) = known.or(figure.map(|(n, _)| (*n, ""))) else {
+        let Some((name, usage)) = known.or(figure.map(|n| (n, ""))) else {
             return Err(format!("unknown name `{name}`; use {}", allowed_names()));
         };
         let (windows, width) = match (usage, args) {
@@ -266,8 +266,8 @@ impl Indicator {
     /// Bars of size `base` until the first value, in a rule on `symbols`.
     fn warmup(&self, base: BarSize, symbols: &[InstrumentId]) -> usize {
         let own = match (self.name, &self.windows[..]) {
-            (name, []) if figures::bars_for(name).is_some() => {
-                figures::bars_for(name).unwrap_or_default()
+            (name, []) if figures::is_figure(name) => {
+                figures::bars_for(name, base, symbols).unwrap_or_default()
             }
             ("rsi" | "highest" | "lowest" | "return", [n]) => n + 1,
             ("stoch_k", [n, k]) => n + k - 1,
@@ -291,7 +291,7 @@ impl Indicator {
 
     /// Whether it is no price and no indicator, but something known of the company.
     fn is_figure(&self) -> bool {
-        figures::bars_for(self.name).is_some()
+        figures::is_figure(self.name)
     }
 
     /// Whether it is an amount in the currency of the judged symbol, as 1, or not, as 0. One of another symbol is
@@ -1021,7 +1021,7 @@ struct Rules {
     hold_if: Vec<Range<usize>>,
     rank: Option<Value>,
     /// Where `turnover(20)` is in `indicators`, and the least it may be.
-    min_turnover: Option<(usize, BTreeMap<Currency, f64>)>,
+    min_turnover: Option<(usize, BTreeMap<Currency, Decimal>)>,
 }
 
 impl Rules {
@@ -1186,13 +1186,15 @@ impl Rules {
         &self,
         id: &InstrumentId,
         values: &[Option<f64>],
-    ) -> Option<(Option<bool>, usize, Option<f64>)> {
+    ) -> Option<(Option<bool>, usize, Option<Decimal>)> {
         let (at, limits) = self.min_turnover.as_ref()?;
         if id.symbol().starts_with('^') {
             return None;
         }
         let least = id.quote_currency().ok().and_then(|c| limits.get(&c));
-        let holds = least.zip(values[*at]).map(|(least, value)| value >= *least);
+        let holds = least
+            .zip(values[*at])
+            .and_then(|(least, value)| Some(value >= least.to_f64()?));
         Some((holds, *at, least.copied()))
     }
 
@@ -1687,7 +1689,7 @@ impl Screen {
             })
             .collect();
         if let Some((holds, at, least)) = rules.turnover(instrument, &state.values) {
-            let least = least.map_or("?".to_string(), |least| least.to_string());
+            let least = least.map_or("?".to_string(), |least| least.normalize().to_string());
             checks.push(Check {
                 text: format!("turnover({TURNOVER_BARS}) >= {least}"),
                 applies: true,

@@ -406,7 +406,10 @@ impl TomlStrategySpec {
         if let Ok(limits) = self.turnover_limits()
             && !limits.is_empty()
         {
-            let limits: Vec<String> = limits.iter().map(|(c, a)| format!("{c}:{a}")).collect();
+            let limits: Vec<String> = limits
+                .iter()
+                .map(|(c, a)| format!("{c}:{}", a.normalize()))
+                .collect();
             parts.push(format!("min_turnover={}", limits.join(",")));
         }
         let text = self.rule_text();

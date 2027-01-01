@@ -173,11 +173,15 @@ impl SavedScreen {
 
     /// Which symbols it looked at, whatever their order.
     fn symbols_hash(&self) -> String {
-        let names: BTreeSet<String> = self.rows.iter().map(|r| r.symbol.to_string()).collect();
-        let names: Vec<String> = names.into_iter().collect();
-        let hash = Sha256::digest(names.join("\n").as_bytes());
-        hash.iter().map(|byte| format!("{byte:02x}")).collect()
+        symbols_hash(self.rows.iter().map(|r| &r.symbol))
     }
+}
+
+fn symbols_hash<'a>(symbols: impl IntoIterator<Item = &'a InstrumentId>) -> String {
+    let names: BTreeSet<String> = symbols.into_iter().map(ToString::to_string).collect();
+    let names: Vec<String> = names.into_iter().collect();
+    let hash = Sha256::digest(names.join("\n").as_bytes());
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What became of a screen.
@@ -228,7 +232,7 @@ impl ScreenLog {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         Ok((format(&conn)? != 0).then_some(Self { conn }))
     }
@@ -237,7 +241,10 @@ impl ScreenLog {
     pub fn add(&self, screen: &SavedScreen) -> Result<KeptAs, EngineError> {
         let rows = serde_json::to_string(&screen.rows).map_err(|e| unreadable(&e.to_string()))?;
         let (day, symbols) = (screen.day.to_string(), screen.symbols_hash());
-        let number = |n: Option<usize>| n.and_then(|n| i64::try_from(n).ok());
+        let number = |name, n: Option<usize>| -> Result<Option<i64>, EngineError> {
+            n.map(|n| i64::try_from(n).map_err(|_| unreadable(&format!("{name} {n} does not fit"))))
+                .transpose()
+        };
         let added = self.conn.execute(
             "INSERT INTO screens (made_at_ns, day, list, list_kind, symbols_hash, currency, strategy, settings,
                 settings_hash, version, amount, top, keep, rows)
@@ -255,8 +262,8 @@ impl ScreenLog {
                 screen.settings_hash,
                 screen.version,
                 screen.amount.map(|amount| amount.to_string()),
-                number(screen.top),
-                number(screen.keep),
+                number("top", screen.top)?,
+                number("keep", screen.keep)?,
                 rows,
             ],
         )?;
@@ -285,17 +292,22 @@ impl ScreenLog {
         })
     }
 
-    /// The newest screen of the same rule, list and currency as `screen` from a day before it.
-    pub fn before(&self, screen: &SavedScreen) -> Result<Option<SavedScreen>, EngineError> {
+    /// The newest screen of the same rule, list, `symbols` and currency as `screen` from a day before it.
+    pub fn before(
+        &self,
+        screen: &SavedScreen,
+        symbols: &[InstrumentId],
+    ) -> Result<Option<SavedScreen>, EngineError> {
         let found = self.conn.query_row(
             &format!(
                 "SELECT {COLUMNS} FROM screens WHERE settings_hash = ?1 AND list_kind = ?2 AND list = ?3
-                    AND currency = ?4 AND day < ?5 ORDER BY day DESC, id DESC LIMIT 1"
+                    AND symbols_hash = ?4 AND currency = ?5 AND day < ?6 ORDER BY day DESC, id DESC LIMIT 1"
             ),
             params![
                 screen.settings_hash,
                 screen.list_kind.key(),
                 screen.list,
+                symbols_hash(symbols),
                 screen.currency.code(),
                 screen.day.to_string()
             ],
@@ -319,9 +331,13 @@ fn read_screen(row: &Row<'_>) -> Result<SavedScreen, EngineError> {
         text.parse().map_err(|_| unreadable(text))
     }
     let text = |column| row.get::<_, String>(column);
-    let number = |column| -> Result<Option<usize>, EngineError> {
+    let number = |name, column| -> Result<Option<usize>, EngineError> {
         let found: Option<i64> = row.get(column)?;
-        Ok(found.and_then(|n| usize::try_from(n).ok()))
+        found
+            .map(|n| {
+                usize::try_from(n).map_err(|_| unreadable(&format!("{name} {n} is not valid")))
+            })
+            .transpose()
     };
     let kind = text(3)?;
     let amount: Option<String> = row.get(9)?;
@@ -338,8 +354,8 @@ fn read_screen(row: &Row<'_>) -> Result<SavedScreen, EngineError> {
         settings_hash: text(7)?,
         version: text(8)?,
         amount: amount.as_deref().map(parse).transpose()?,
-        top: number(10)?,
-        keep: number(11)?,
+        top: number("top", 10)?,
+        keep: number("keep", 11)?,
         rows: serde_json::from_str(&text(12)?).map_err(|e| unreadable(&e.to_string()))?,
     })
 }
@@ -471,10 +487,13 @@ mod tests {
             log.add(one).unwrap();
         }
         let mut now = screen("2026-03-06", rows(Status::Stays, Status::NoAnswer, held));
-        assert_eq!(log.before(&old).unwrap(), None);
+        let ids = |s: &SavedScreen| -> Vec<InstrumentId> {
+            s.rows.iter().map(|r| r.symbol.clone()).collect()
+        };
+        assert_eq!(log.before(&old, &ids(&old)).unwrap(), None);
         // Not the one of the same day.
-        assert_eq!(log.before(&last).unwrap(), Some(old));
-        let before = log.before(&now).unwrap().unwrap();
+        assert_eq!(log.before(&last, &ids(&last)).unwrap(), Some(old));
+        let before = log.before(&now, &ids(&now)).unwrap().unwrap();
         now.compare(&before);
         let changes: Vec<Option<Change>> = now.rows.iter().map(|row| row.change).collect();
         assert_eq!(changes, [None, Some(Change::Gone), Some(Change::New)]);
@@ -506,5 +525,57 @@ mod tests {
         saved["more"] = 5.into();
         let read: SavedRow = serde_json::from_value(saved).unwrap();
         assert_eq!(read.status, Status::NotKnown);
+    }
+
+    #[test]
+    fn open_existing_is_read_only_and_bad_numbers_are_refused() {
+        let folder = Folder::new("readonly-and-bounds");
+        let log = ScreenLog::open(&folder.file()).unwrap();
+        let valid = screen("2026-03-05", vec![row("AAA.NS", Status::Chosen)]);
+        log.add(&valid).unwrap();
+
+        let ro = ScreenLog::open_existing(&folder.file()).unwrap().unwrap();
+        let err = ro.add(&screen("2026-03-06", vec![])).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("readonly"), "{err}");
+
+        let mut too_big = screen("2026-03-07", vec![]);
+        too_big.top = Some(usize::MAX);
+        let err = log.add(&too_big).unwrap_err();
+        assert!(err.to_string().contains("does not fit"), "{err}");
+
+        log.conn
+            .execute(
+                "INSERT INTO screens (made_at_ns, day, list, list_kind, symbols_hash, currency, strategy, settings,
+                    settings_hash, version, amount, top, keep, rows)
+                 VALUES (1, '2026-03-08', 'my-list.txt', 'file', 'h', 'INR', 'growth', 's', 'abc', '0.9.0', NULL, -1,
+                    NULL, '[]')",
+                [],
+            )
+            .unwrap();
+        let err = ro.screens().unwrap_err();
+        assert!(err.to_string().contains("top -1 is not valid"), "{err}");
+    }
+
+    #[test]
+    fn before_only_matches_the_same_set_of_symbols() {
+        let folder = Folder::new("before-symbols");
+        let log = ScreenLog::open(&folder.file()).unwrap();
+        let same = screen("2026-03-02", vec![row("AAA.NS", Status::Chosen)]);
+        let other = screen("2026-03-05", vec![row("BBB.NS", Status::Chosen)]);
+        log.add(&same).unwrap();
+        log.add(&other).unwrap();
+
+        let now = screen("2026-03-06", vec![row("AAA.NS", Status::Chosen)]);
+        let only = |sym: &str| vec![sym.parse().unwrap()];
+        assert_eq!(
+            log.before(&now, &only("AAA.NS")).unwrap(),
+            Some(same.clone())
+        );
+        // Empty rows still find the right prior screen when symbols are passed explicitly.
+        let mut empty_now = now.clone();
+        empty_now.rows.clear();
+        assert_eq!(log.before(&empty_now, &only("AAA.NS")).unwrap(), Some(same));
+        let unseen = screen("2026-03-06", vec![row("CCC.NS", Status::Chosen)]);
+        assert_eq!(log.before(&unseen, &only("CCC.NS")).unwrap(), None);
     }
 }
