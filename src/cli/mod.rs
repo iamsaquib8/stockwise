@@ -533,7 +533,7 @@ pub enum Command {
         strategy: Option<String>,
         /// Trade nothing. Show whether each paper strategy is still alive, or only the one named.
         #[arg(long, conflicts_with_all = [
-            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "headless",
+            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "wait", "headless",
         ])]
         status: bool,
         /// Trade with paper money (the default).
@@ -561,6 +561,10 @@ pub enum Command {
         /// each close and the next open, for example with launchd, cron or systemd.
         #[arg(long, conflicts_with = "live")]
         once: bool,
+        /// With `--once`: how long to wait for a closing price that is late, or for a connection, such as `0s` or
+        /// `10m`. Default: `1h`. Exit code 3 then says that some shares were decided on and others had no price.
+        #[arg(long, value_name = "DURATION", requires = "once", value_parser = run::parse_wait)]
+        wait: Option<std::time::Duration>,
         /// Deprecated: has no effect and will be removed.
         #[arg(long)]
         headless: bool,
@@ -1301,6 +1305,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             size,
             live,
             once,
+            wait,
             ..
         }) => {
             let strategy = strategy.as_deref().unwrap_or_default();
@@ -1331,7 +1336,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     &list,
                     size.as_deref(),
                     resolution,
-                    *once,
+                    run::Wait::of(*once, *wait),
                     format,
                 )
                 .await;

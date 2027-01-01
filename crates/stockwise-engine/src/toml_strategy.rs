@@ -10,6 +10,7 @@ use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::figures::Figures;
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
 use crate::loss_limit::{LossLimit, LossLimited, parse_max_drawdown};
+use crate::periods::has_coins_and_shares;
 use crate::rebalance::{self, Every, RebalanceStrategy, Weights};
 use crate::replay::ReplayConfig;
 use crate::room::RoomStrategy;
@@ -324,10 +325,31 @@ impl TomlStrategySpec {
     }
 
     /// Fail when the strategy sells short and one of its symbols cannot be, and when its rules look at bars
-    /// that are not larger than those of [`Self::on_bars`].
+    /// that are not larger than those of [`Self::on_bars`]. Also when a backtest would trade coins and shares in
+    /// another way than `run`.
     pub fn check_symbols(&self) -> Result<(), EngineError> {
         rules::check_sizes(&self.rule_text())?;
         rules::check_sizes(&self.rank_text())?;
+        if has_coins_and_shares(&self.symbols) {
+            let refused = if self.max_positions.is_some() {
+                // `run` can choose between the shares hours before the day of a coin is over.
+                Some(
+                    "max_positions cannot choose between coins and shares, because their days end at different times",
+                )
+            } else if self.kind == StrategyKind::Rebalance && self.bars == Some(BarSize::WEEK) {
+                // Their weeks end on different days, and a basket waits for all of its symbols.
+                Some(
+                    "a basket of coins and shares needs daily or shorter bars, because their weeks end on different days",
+                )
+            } else {
+                None
+            };
+            if let Some(why) = refused {
+                return Err(EngineError::InvalidStrategySpec(format!(
+                    "{why}; test the coins and the shares separately, or change that setting"
+                )));
+            }
+        }
         if self.short_terms()?.is_none() {
             return Ok(());
         }

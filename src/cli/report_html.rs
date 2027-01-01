@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands, timing_sentence};
 use stockwise_engine::breakdown::Sale;
-use stockwise_engine::{FillTiming, ReasonKind, closed_results};
+use stockwise_engine::{CostModel, FillTiming, ReasonKind, closed_results};
 use stockwise_types::{Currency, InstrumentId, Side};
 use stockwise_venues::{TimeFrame, history::unofficial_text, venue_label};
 
@@ -463,9 +463,10 @@ fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
         return Ok(format!("<p>No trades: {}.</p>", esc(why)));
     }
     let mut out = format!(
-        "<p>{}. Fees: {}. {}</p>",
+        "<p>{}. Fees: {}{}. {}</p>",
         esc(&report::trades_text(output)),
         esc(&display_money(r.total_fees, currency)),
+        esc(&report::fees_by_model(r).map_or_else(String::new, |each| format!(" ({each})"))),
         if r.short.is_some() {
             "Results are on the purchase and include the fees of both sides, the cost of borrowing and the \
              dividends paid to the lender."
@@ -768,7 +769,12 @@ pub(super) fn source(output: &BacktestOutput, run: &Run) -> String {
 }
 
 fn costs_text(run: &Run) -> String {
-    let c = &run.config.cost_model;
+    let each = run.config.cost_model.each();
+    let each: Vec<String> = each.iter().map(|model| model_text(run, model)).collect();
+    each.join("; ")
+}
+
+fn model_text(run: &Run, c: &CostModel) -> String {
     let mut parts = Vec::new();
     match (c.brokerage.flat, c.brokerage.pct) {
         (Some(flat), Some(pct)) => {
@@ -893,7 +899,8 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
     let mut out = String::from(
         "<section><h2>Settings to repeat this</h2><div class=\"scroll\"><table class=\"wrap\">",
     );
-    for (name, value) in rows {
+    let calendar = report::calendar_text(&output.result).map(|text| ("Calendar", text));
+    for (name, value) in rows.into_iter().chain(calendar) {
         let _ = write!(
             out,
             "<tr><td class=\"l\">{name}</td><td class=\"l\">{}</td></tr>",

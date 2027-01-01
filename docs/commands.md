@@ -20,8 +20,8 @@ full reference.
 
 With `--json`, a failed command prints `{"error": {"code": "...", "message": "..."}}` as the last line on stderr.
 Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`,
-`rate_limited`, `venue`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
-failure.
+`rate_limited`, `venue`, `prices_missing`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
+failure. Only `run --once --wait` also has [`3`](paper.md#when-a-closing-price-is-missing).
 
 ## Symbols from a file
 
@@ -666,12 +666,8 @@ Name the shares in one of three ways, at most 100 in one check:
   finished. Coins need yesterday's price.
   An Indian share that did not trade on that day has no price for it, and so no answer.
 - **Futures get NO ANSWER, and so do indices that StockWise does not know**, because their currency is not known.
-- Baskets (`rebalance`) are refused: they compare shares with each other.
-- Rules that look at [another symbol](backtesting.md#rules-that-look-at-another-symbol) (such as
-  `close of ^NSEI > sma(200) of ^NSEI`) are loaded and checked the same way as the shares: their bars must be finished
-  and up to date, or the shares get NO ANSWER. A bar of the other symbol counts only once it has ended, and if it came
-  from the [second source](data.md#a-second-source-for-daily-us-prices), the signal is not saved. Symbols used only in
-  `rank_by` with `max_positions` are not loaded, because `signal check` looks at each share alone.
+- Baskets (`rebalance`) are refused: they compare shares with each other. So are rules that look at
+  [another symbol](backtesting.md#rules-that-look-at-another-symbol), for now.
 - When the market has opened since the signal, ENTER and EXIT say so: the price your rule would get is gone. On a
   known holiday (NSE and BSE 2026–2027, NYSE 2027, and days added under `[[holidays]]` in `stockwise.toml`), `signal check`
   names the holiday and does not say the market has opened; on listed weekend or holiday sessions such as Budget Sunday
@@ -932,7 +928,8 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 [Paper trading](paper.md#run). `--size` is the size of each buy, as for [`backtest`](#backtest).
 `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
-it [once a day](paper.md#once-a-day). `--status` trades nothing and shows whether each paper strategy is
+it [once a day](paper.md#once-a-day), and `--wait 0s` or `--wait 10m` changes how long it waits for a
+[closing price that is missing](paper.md#when-a-closing-price-is-missing). `--status` trades nothing and shows whether each paper strategy is
 [still running](paper.md#is-it-still-running). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` has no
 effect and is [deprecated](stability.md#how-changes-are-announced).

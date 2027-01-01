@@ -26,6 +26,31 @@ pub enum CliError {
         /// What to tell the user.
         message: String,
     },
+    /// `run --once` ended without a price that it needs, so it did not decide on every share.
+    #[error("{message}")]
+    PricesMissing {
+        /// What to tell the user.
+        message: String,
+        /// The shares without a price.
+        missing: Vec<String>,
+        /// The shares that were not decided on, also for want of the price of another one.
+        not_decided: Vec<String>,
+        /// The shares whose day is done.
+        decided: Vec<String>,
+        /// Whether this is to have the exit code [`PARTLY`].
+        partly: bool,
+    },
+}
+
+/// Exit code of a `run --once --wait` that decided on some shares and had no price for others.
+const PARTLY: u8 = 3;
+
+/// The exit code of a failed command.
+pub fn exit_code(err: &anyhow::Error) -> u8 {
+    match err.chain().find_map(|e| e.downcast_ref()) {
+        Some(CliError::PricesMissing { partly: true, .. }) => PARTLY,
+        _ => 1,
+    }
 }
 
 /// `bail!` with [`CliError::Rejected`].
@@ -52,6 +77,7 @@ pub(super) fn error_code(err: &anyhow::Error) -> &'static str {
                 Some(match e {
                     CliError::Rejected(_) => "rejected",
                     CliError::InvalidInput(_) | CliError::NotInFiles { .. } => "invalid_input",
+                    CliError::PricesMissing { .. } => "prices_missing",
                 })
             } else if let Some(e) = e.downcast_ref::<ConfigError>() {
                 Some(match e {
@@ -74,7 +100,24 @@ fn render(code: &str, message: &str) -> String {
 /// One-line JSON for a failed command, with the whole cause chain in `message`.
 #[must_use]
 pub fn json_error(err: &anyhow::Error) -> String {
-    render(error_code(err), &format!("{err:#}"))
+    let (code, message) = (error_code(err), format!("{err:#}"));
+    if let Some(CliError::PricesMissing {
+        missing,
+        not_decided,
+        decided,
+        ..
+    }) = err.chain().find_map(|e| e.downcast_ref())
+    {
+        let error = json!({
+            "code": code,
+            "message": message,
+            "missing": missing,
+            "not_decided": not_decided,
+            "decided": decided,
+        });
+        return json!({ "error": error }).to_string();
+    }
+    render(code, &message)
 }
 
 /// The same failure as an answer of the AI server.
@@ -132,6 +175,32 @@ mod tests {
             assert_eq!(code, want, "{message}");
             assert!(message.starts_with("outer: "));
         }
+    }
+
+    #[test]
+    fn a_start_without_all_prices_names_the_shares_and_has_its_own_exit_code() {
+        for (partly, want) in [(true, 3), (false, 1)] {
+            let err = CliError::PricesMissing {
+                message: "no price".into(),
+                missing: vec!["AUTO:MSFT".into()],
+                not_decided: vec!["AUTO:MSFT".into(), "AUTO:NVDA".into()],
+                decided: vec!["AUTO:AAPL".into()],
+                partly,
+            };
+            // As with `--file`, which adds the line of the share.
+            let err = anyhow::Error::from(err).context("line 3 of `list.txt`");
+            assert_eq!(exit_code(&err), want);
+            let v: serde_json::Value = serde_json::from_str(&json_error(&err)).unwrap();
+            let want = json!({
+                "code": "prices_missing",
+                "message": "line 3 of `list.txt`: no price",
+                "missing": ["AUTO:MSFT"],
+                "not_decided": ["AUTO:MSFT", "AUTO:NVDA"],
+                "decided": ["AUTO:AAPL"],
+            });
+            assert_eq!(v["error"], want);
+        }
+        assert_eq!(exit_code(&anyhow::anyhow!("other")), 1);
     }
 
     #[tokio::test]
