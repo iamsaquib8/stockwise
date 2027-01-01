@@ -604,7 +604,18 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          digest=""
+          for attempt in 1 2 3 4 5; do
+            if digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest) \
+              && [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              break
+            fi
+            digest=""
+            if [ "$attempt" -lt 5 ]; then
+              echo "::notice::imagetools inspect attempt $attempt failed (registry propagation); retrying in $((attempt * 5))s..."
+              sleep "$((attempt * 5))"
+            fi
+          done
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for $IMAGE:$VERSION"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 

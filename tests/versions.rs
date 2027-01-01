@@ -132,6 +132,38 @@ fn saved_data_of_a_newer_version_is_refused_with_the_same_code() {
         assert!(message.contains("update stockwise"), "{file}: {message}");
         assert_eq!(std::fs::read(&path).unwrap(), before, "{file}");
     }
+
+    std::fs::create_dir_all(data.join("holdings")).unwrap();
+    std::fs::create_dir_all(data.join("run-history")).unwrap();
+    write(
+        &data.join("run-history/1-1.jsonl"),
+        r#"{"start":{"started_ns":1,"strategy":"sma-cross","name":"sma-cross","file":null,"params":"","size":null,"symbols":["AAPL"],"resolution":"1d","risk":{"max_order_notional":"100000","max_position_weight_pct":"25","max_daily_loss":"5000","kill_switch_armed":false}}}"#,
+    );
+    for (file, body, args) in [
+        (
+            "holdings/groww.json",
+            r#"{"format":99,"broker":"groww","as_of":null,"holdings":[],"left_out":[]}"#,
+            &["--json", "order", "rename", "ZOMATO.NS", "ETERNAL.NS"][..],
+        ),
+        (
+            "holdings/groww-trades.json",
+            r#"{"format":99,"broker":"groww","trades":[]}"#,
+            &["--json", "holdings", "returns"],
+        ),
+        (
+            "paused.json",
+            r#"{"format":99,"strategies":{}}"#,
+            &["--json", "resume", "sma-cross"],
+        ),
+    ] {
+        let path = data.join(file);
+        write(&path, body);
+        let before = std::fs::read(&path).unwrap();
+        let (code, message) = error(&place.run(args));
+        assert_eq!(code, "invalid_input", "{file}: {message}");
+        assert!(message.contains("update"), "{file}: {message}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{file}");
+    }
 }
 
 #[test]

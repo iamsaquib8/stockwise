@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use stockwise_engine::benchmark::group_thousands;
 use stockwise_engine::{EngineError, LiveBackplane, LiveConfirmation, LiveOrderRouter};
@@ -535,18 +535,27 @@ fn new_code() -> Result<String> {
 
 struct Terminal;
 
+fn read_answer(
+    prompt: &str,
+    out: &mut impl Write,
+    input: &mut impl std::io::BufRead,
+) -> Result<String> {
+    write!(out, "{prompt}").context("the prompt could not be shown")?;
+    out.flush().context("the prompt could not be shown")?;
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .context("the code could not be read")?;
+    Ok(line)
+}
+
 impl Person for Terminal {
     fn tell(&mut self, text: &str) {
         println!("{text}");
     }
 
     fn answer(&mut self, prompt: &str) -> Result<String> {
-        print!("{prompt}");
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .context("the code could not be read")?;
-        Ok(line)
+        read_answer(prompt, &mut std::io::stdout(), &mut std::io::stdin().lock())
     }
 }
 

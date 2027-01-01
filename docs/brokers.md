@@ -131,9 +131,10 @@ To try it:
    ```
 
    If the settings file is new, or belongs to a project, first run `stockwise connect` with the name of your AI app
-   in that folder, so that the app finds the file. An older StockWise refuses a settings file with this section,
-   so restart every StockWise that still runs, such as `run`. To turn it off again, remove the line and restart
-   the app.
+   in that folder, so that the app finds the file. The tools are only offered over stdio in the usual paper account,
+   and not when the app is connected with `--read-only` or `--account`. An older StockWise refuses a settings file
+   with this section, so restart every StockWise that still runs, such as `run`. To turn it off again, remove the
+   line and restart the app.
 
 4. Ask your AI app to prepare an order for your Alpaca practice account, such as 1 share of AAPL with a limit
    price near the last one. It answers with an ID. Nothing has been sent.
