@@ -312,6 +312,11 @@ pub(super) async fn paper(
         for warning in about.warnings() {
             eprintln!("note: {warning}");
         }
+        if basket {
+            let own = screen::held(paper::open_account(cfg)?.ledger(), &ids);
+            let answers = about.ensure_answers(&own, ids.len());
+            answers.context("start `run --once` again before the market opens")?;
+        }
         spec = known;
         strategy = build(&spec)?;
     }

@@ -598,6 +598,8 @@ stockwise run my-growth.toml --file my-list.txt --account growth --once
 - **A late price stops nothing.** A symbol whose closing price is missing after the [wait](#when-a-closing-price-is-missing) has no answer that day, and the basket chooses
   between the others. Its day is over then, and the next start goes on with the newest one. A symbol without enough prices takes no part either. But when the missing one is held or ordered, nothing is decided, because nobody knows
   what the account is worth.
+- **The SEC does not answer.** When a rule looks at [company figures](backtesting.md#rules-on-company-figures) and the SEC gives none for a symbol that is held, or
+  for any, nothing is decided and the start fails, so that a connection that is down sells nothing. A company without figures is different: it meets no condition.
 - **What left your list is sold.** Change the list file whenever you want. What the strategy bought and the list no longer has is sold at the next start. The other
   shares stay as they are until the next period, and so does the money of the sale. A new symbol takes part in the next choice, and the output names it. Without
   `screen = true` a share that left stays in the account.

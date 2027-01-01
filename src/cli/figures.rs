@@ -3,7 +3,7 @@
 
 use crate::cli::error::bail_invalid;
 use crate::cli::history::{DAY_NS, clear_progress};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -51,11 +51,56 @@ pub(super) struct Loaded {
     pub no_dividends: Vec<InstrumentId>,
     /// Symbols of which no company figure is known, with the reason.
     pub no_figures: Vec<(InstrumentId, String)>,
+    /// Those of them for which the source did not answer, so that it can know them at the next try.
+    pub no_answer: Vec<InstrumentId>,
     /// What each company does, as far as a source says it.
     pub industries: BTreeMap<InstrumentId, String>,
 }
 
+/// Why nothing is known of a company.
+#[derive(Debug, Clone)]
+struct Unknown {
+    why: String,
+    /// Whether the source did not answer.
+    again: bool,
+}
+
+impl From<&VenueError> for Unknown {
+    fn from(error: &VenueError) -> Self {
+        Self {
+            why: plain(error),
+            again: true,
+        }
+    }
+}
+
+impl From<&str> for Unknown {
+    fn from(why: &str) -> Self {
+        Self {
+            why: why.into(),
+            again: false,
+        }
+    }
+}
+
 impl Loaded {
+    /// Fail when a basket of `count` symbols that holds `held` cannot be decided on, because a source did not answer. What is
+    /// not known meets no condition, so everything would be sold for a connection that is down for an hour.
+    pub(super) fn ensure_answers(&self, held: &[InstrumentId], count: usize) -> Result<()> {
+        let all = count > 0 && self.no_answer.len() == count;
+        let Some(id) = (self.no_answer.iter()).find(|id| all || held.contains(id)) else {
+            return Ok(());
+        };
+        let why = self.no_figures.iter().find(|(of, _)| of == id);
+        let why = why.map_or("there was no answer", |(_, why)| why.as_str());
+        let of = if all {
+            "all symbols".to_string()
+        } else {
+            format!("{id}, which is held")
+        };
+        bail!("no company figures of {of}: {why}. Nothing was decided")
+    }
+
     /// For a test over many days, where no row names the reason.
     pub(super) fn warnings(&self) -> Vec<String> {
         let paid = self.no_dividends.iter().map(|id| {
@@ -170,7 +215,7 @@ async fn add_companies(
     sources: &Sources<'_>,
     done: &mut Loaded,
 ) {
-    let mut list: Option<Result<BTreeMap<String, u64>, String>> = None;
+    let mut list: Option<Result<BTreeMap<String, u64>, Unknown>> = None;
     let counted = ids.len() > 1 && std::io::stderr().is_terminal();
     for (n, id) in ids.iter().enumerate() {
         if counted {
@@ -188,7 +233,7 @@ async fn add_companies(
             continue;
         }
         let found = if !is_us_company(id) {
-            Err("there is no free source for it; load a file with `stockwise screen figures import`".to_string())
+            Err("there is no free source for it; load a file with `stockwise screen figures import`".into())
         } else if let Some(edgar) = sources.edgar {
             if list.is_none() {
                 list = Some(companies(edgar, sources).await);
@@ -209,8 +254,11 @@ async fn add_companies(
                     done.industries.insert(id.canonical(), industry);
                 }
             }
-            Err(why) => {
+            Err(Unknown { why, again }) => {
                 known.set_unknown(why.clone());
+                if again {
+                    done.no_answer.push((*id).clone());
+                }
                 done.no_figures.push(((*id).clone(), why));
             }
         }
@@ -279,7 +327,7 @@ fn plain(error: &VenueError) -> String {
 }
 
 /// The number of each symbol at the SEC.
-async fn companies(edgar: &Edgar, sources: &Sources<'_>) -> Result<BTreeMap<String, u64>, String> {
+async fn companies(edgar: &Edgar, sources: &Sources<'_>) -> Result<BTreeMap<String, u64>, Unknown> {
     let path = file(sources.cache.as_deref(), "companies.json");
     let kept: Option<KeptList> = read(path.clone()).filter(|kept: &KeptList| kept.format == FORMAT);
     let fresh = |kept: &KeptList| (0..7 * DAY_NS).contains(&(sources.now_ns - kept.asked_ns));
@@ -296,7 +344,9 @@ async fn companies(edgar: &Edgar, sources: &Sources<'_>) -> Result<BTreeMap<Stri
                 kept.companies
             }
             // A number at the SEC never changes, so an old list is good for all but new symbols.
-            Err(error) => old.map(|old| old.companies).ok_or_else(|| plain(&error))?,
+            Err(error) => old
+                .map(|old| old.companies)
+                .ok_or_else(|| Unknown::from(&error))?,
         },
     };
     Ok(companies
@@ -311,7 +361,7 @@ async fn company(
     id: &InstrumentId,
     sized: bool,
     sources: &Sources<'_>,
-) -> Result<Kept, String> {
+) -> Result<Kept, Unknown> {
     let symbol = id.symbol().to_ascii_uppercase().replace('.', "-");
     let cik = *list
         .get(&symbol)
@@ -323,11 +373,11 @@ async fn company(
         Some(old) if fresh(&old) => old,
         old => {
             // A short answer says whether the long one has changed.
-            let mut filer = edgar.filer(cik).await.map_err(|e| plain(&e))?;
+            let mut filer = edgar.filer(cik).await.map_err(|e| Unknown::from(&e))?;
             let reports = match old {
                 Some(old) if old.filer.newest == filer.newest => old.reports,
                 _ if filer.fund => Vec::new(),
-                _ => edgar.reports(cik).await.map_err(|e| plain(&e))?,
+                _ => edgar.reports(cik).await.map_err(|e| Unknown::from(&e))?,
             };
             // A filing can be in the list some time before its figures are in the long answer. Without its number the next
             // question does not take it for known, and asks for the long answer again.

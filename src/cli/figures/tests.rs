@@ -398,3 +398,32 @@ fn nobody_is_asked_without_a_contact() {
         "{refused}"
     );
 }
+
+#[tokio::test]
+async fn a_basket_is_not_sold_because_the_sec_does_not_answer() {
+    let (folder, sec, feed) = (Folder::new("down"), Sec::start().await, Feed::default());
+    let id = |text: &str| -> InstrumentId { text.parse().unwrap() };
+    let (made, class_b) = (id("MADE"), id("CLS.B"));
+    // One that the SEC has no figures of will not have any tomorrow either, so nobody waits for it.
+    let names = ["MADE", "CLS.B"];
+    let (_, about) = loaded(&folder, &sec, &feed, &names, "2025-08-01").await;
+    assert_eq!(about.no_figures.len(), 1);
+    about
+        .ensure_answers(&[made.clone(), class_b.clone()], 2)
+        .unwrap();
+
+    sec.newest.store(0, Ordering::Relaxed);
+    let (_, about) = loaded(&folder, &sec, &feed, &["MADE", "INFY.NS"], "2025-08-03").await;
+    assert_eq!(about.no_answer, std::slice::from_ref(&made));
+    // Others are chosen without one that is not held, as with a late price.
+    about.ensure_answers(&[id("INFY.NS")], 2).unwrap();
+    let said = about.ensure_answers(&[made], 2).unwrap_err().to_string();
+    assert!(
+        said.contains("MADE, which is held: the SEC refused to answer")
+            && said.contains("Nothing was decided"),
+        "{said}"
+    );
+    // With no answer at all there is nothing to choose from.
+    let (_, about) = loaded(&folder, &sec, &feed, &["MADE"], "2025-08-03").await;
+    assert!(about.ensure_answers(&[], 1).is_err());
+}

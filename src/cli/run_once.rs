@@ -387,7 +387,7 @@ impl Once {
         let decided = |id: &InstrumentId| {
             let share = self.saved.shares.get(&key(id))?;
             let day = local_date(id, share.decided_ns);
-            Some((day, share.clone())).filter(|_| kept.opens.contains_key(&key(id)))
+            (kept.opens.contains_key(&key(id))).then(|| (day, share.clone()))
         };
         let Some((day, last)) = ids.iter().filter_map(decided).max_by_key(|(day, _)| *day) else {
             return;
