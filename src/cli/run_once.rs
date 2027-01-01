@@ -103,7 +103,7 @@ pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[Instrument
 }
 
 /// Settings of a strategy file that came after version 0.9.0.
-const SINCE_0_9_0: &[&str] = &["keep", "min_turnover", "figures"];
+const SINCE_0_9_0: &[&str] = &["keep", "min_turnover", "figures", "score"];
 
 /// The date of a daily bar at its exchange. Sydney opens on the evening before in UTC.
 fn day_of(id: &InstrumentId, open_ns: i64) -> String {
