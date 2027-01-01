@@ -41,6 +41,7 @@
     let failures = 0;
     let busy = false;
     let again = false;
+    let forced = false;
     let postponed = 0;
 
     const headline = () => content.querySelector("h1")?.innerText ?? "";
@@ -64,7 +65,12 @@
     const reading = () => {
       const chosen = getSelection();
       const selects = !chosen.isCollapsed && content.contains(chosen.anchorNode);
-      return selects || content.querySelector(".tip") !== null;
+      const active = document.activeElement;
+      const busyInput =
+        Boolean(active) &&
+        content.contains(active) &&
+        Boolean(active.matches?.(".filter input, .slide input"));
+      return selects || busyInput || content.querySelector(".tip") !== null;
     };
 
     function replace(html) {
@@ -111,6 +117,7 @@
     function go(address) {
       history.replaceState(null, "", address);
       from = `content/${address}`;
+      forced = true;
       unread();
       refresh();
     }
@@ -132,13 +139,16 @@
         const html = await answer.text();
         if (asked !== from) {
           // Another period was chosen meanwhile.
-        } else if (reading() && postponed < KEEP_SELECTION_FOR) {
+        } else if (!forced && reading() && postponed < KEEP_SELECTION_FOR) {
           // It would be lost, so it gets half a minute; old numbers must not stay longer.
           postponed += 1;
         } else if (html !== shown) {
+          forced = false;
           postponed = 0;
           shown = html;
           replace(html);
+        } else {
+          forced = false;
         }
         failures = 0;
       } catch {

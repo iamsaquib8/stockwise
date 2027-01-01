@@ -993,3 +993,100 @@ async fn the_list_says_why_the_trades_folder_is_not_found() {
     let html = list_page::holdings(&view, list::Listed::default(), &app.earned().await);
     assert!(html.contains("cannot find your settings folder"), "{html}");
 }
+
+#[tokio::test]
+async fn a_slow_failure_still_waits_for_the_retry_cooldown() {
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
+    let dir = folder("slow-retry");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let app = Arc::new(App {
+        trades: Ok(with_trades(&dir)),
+        earn: Arc::new(move |_, _, _| {
+            let attempt = counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                // Simulate a request that takes longer than PAST_RETRY_SECS before failing.
+                if attempt == 0 {
+                    CLOCK.store(NOW + 200, Ordering::SeqCst);
+                    anyhow::bail!("timed out");
+                }
+                Ok(list::tests::report())
+            })
+        }),
+        now: || CLOCK.load(Ordering::SeqCst),
+        ..app(settings(&dir), Arc::default())
+    });
+    app.earned().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(CLOCK.load(Ordering::SeqCst), NOW + 200);
+
+    // Immediately after the slow failure, and 30s later, it must NOT retry yet.
+    app.earned().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "retried with zero cooldown"
+    );
+
+    CLOCK.store(NOW + 200 + PAST_RETRY_SECS - 1, Ordering::SeqCst);
+    app.earned().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "retried before cooldown");
+
+    // Once PAST_RETRY_SECS have elapsed since completion, it retries.
+    CLOCK.store(NOW + 200 + PAST_RETRY_SECS + 1, Ordering::SeqCst);
+    app.earned().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_slow_past_refresh_failure_still_waits_for_the_retry_cooldown() {
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let app = Arc::new(App {
+        past: Arc::new(move |id, now| {
+            let attempt = counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 1 {
+                    CLOCK.store(now + 200, Ordering::SeqCst);
+                    anyhow::bail!("timed out");
+                }
+                Ok(share::tests::past(&id, now))
+            })
+        }),
+        now: || CLOCK.load(Ordering::SeqCst),
+        ..app(settings(&folder("slow-past-retry")), Arc::default())
+    });
+    let view = app.current().await;
+    let wanted = Asked {
+        number: 1,
+        ..Asked::default()
+    };
+    let _ = app.story(wanted, &view).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+    let refresh_start = NOW + PAST_SECS + 1;
+    CLOCK.store(refresh_start, Ordering::SeqCst);
+    let _ = app.story(wanted, &view).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+    // Must wait PAST_RETRY_SECS from completion time (refresh_start + 200), not start time.
+    let _ = app.story(wanted, &view).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "retried with zero cooldown"
+    );
+
+    CLOCK.store(refresh_start + 200 + PAST_RETRY_SECS + 1, Ordering::SeqCst);
+    let _ = app.story(wanted, &view).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}

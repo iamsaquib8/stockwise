@@ -110,14 +110,24 @@ fn without_numbers(raw: &str) -> String {
     let mut rest = raw;
     while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
         let (before, from) = rest.split_at(at);
+        let sign = before
+            .strip_suffix('-')
+            .or_else(|| before.strip_suffix('−'))
+            .filter(|head| !head.ends_with(|c: char| c.is_alphanumeric()))
+            .map(|head| &before[head.len()..]);
+        let before = match sign {
+            Some(sign) => &before[..before.len() - sign.len()],
+            None => before,
+        };
+        let in_name = before.ends_with(|c: char| c.is_alphanumeric());
         out += &esc(before);
         let part_of_number = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | ':');
         let end = from.find(|c| !part_of_number(c)).unwrap_or(from.len());
         let number = from[..end].trim_end_matches(['.', ',', '-', ':']);
         rest = &from[number.len()..];
-        let in_name = before.ends_with(|c: char| c.is_alphanumeric());
         let stays = in_name || rest.starts_with('%') || number.parse::<NaiveDate>().is_ok();
-        out += &if stays { esc(number) } else { hidden(number) };
+        let full = sign.map_or_else(|| number.to_string(), |s| format!("{s}{number}"));
+        out += &if stays { esc(&full) } else { hidden(&full) };
     }
     out + &esc(rest)
 }

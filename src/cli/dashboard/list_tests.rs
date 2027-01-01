@@ -193,6 +193,14 @@ fn what_is_over_the_line_goes_to_the_others_in_proportion() {
     );
     assert_eq!(kept_to(&[50.0, 50.0], 50.0), [50.0, 50.0]);
     assert!(kept_to(&[], 25.0).is_empty());
+    assert!(
+        kept_to(&[100.0, 0.0, 0.0], 40.0).is_empty(),
+        "zero-weight shares cannot absorb excess proportionally"
+    );
+    assert!(
+        kept_to(&[60.0, 40.0, 0.0], 40.0).is_empty(),
+        "remaining zero-weight share cannot produce NaN"
+    );
 }
 
 #[test]
@@ -348,6 +356,10 @@ fn numbers_of_shares_in_a_reason_are_hidden() {
             share: "MADEUP.NS".into(),
             why: "on 2026-03-04 the trades sell 1,250 more than they bought <before>".into(),
         },
+        LeftOut {
+            share: "SHORT.NS".into(),
+            why: "short by -12 and −3 shares".into(),
+        },
     ];
     let html = html(
         &view(),
@@ -362,6 +374,10 @@ fn numbers_of_shares_in_a_reason_are_hidden() {
     );
     assert!(
         hidden.contains("on 2026-03-04 the trades sell • more than they bought &lt;before&gt;"),
+        "{hidden}"
+    );
+    assert!(
+        hidden.contains("SHORT.NS: short by • and • shares"),
         "{hidden}"
     );
 }

@@ -268,6 +268,9 @@ fn kept_to(parts: &[f64], line: f64) -> Vec<f64> {
             break;
         }
         let free: f64 = out.iter().filter(|p| **p < line).sum();
+        if free <= 0.0 {
+            return Vec::new();
+        }
         for part in &mut out {
             *part = if *part >= line {
                 line

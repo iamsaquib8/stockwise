@@ -242,12 +242,13 @@ impl App {
 
     async fn ask_past(&self, id: InstrumentId, now: i64, turn: u64) {
         let answer = (self.past)(id.clone(), now).await;
+        let settled_at = (self.now)();
         let mut pasts = self.pasts.lock().await;
         pasts
             .entries
             .entry(id)
             .or_default()
-            .settle(answer, now, turn);
+            .settle(answer, settled_at, turn);
     }
 
     /// What the imported trades earned, from what is known. It is worked out behind the page, like older prices.
@@ -273,7 +274,8 @@ impl App {
             tokio::spawn(async move {
                 let charges = app.last.lock().await.cfg.charges;
                 let answer = (app.earn)(folder, charges, now).await;
-                app.earned.lock().await.settle(answer, now, turn);
+                let settled_at = (app.now)();
+                app.earned.lock().await.settle(answer, settled_at, turn);
             });
         }
         told
@@ -443,7 +445,7 @@ impl<T> Answer<T> {
         self.latest_turn = turn;
     }
 
-    /// Keeps the answer to request `turn`, which was made at `now`.
+    /// Keeps the answer to request `turn`, stamped with completion time `now`.
     fn settle(&mut self, answer: Result<T>, now: i64, turn: u64) {
         // A newer response already landed; do not overwrite it.
         if turn < self.answered_turn {
