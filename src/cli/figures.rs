@@ -6,7 +6,6 @@ use crate::cli::history::{DAY_NS, clear_progress};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -213,7 +212,7 @@ struct Kept {
     /// Splits since the first number of shares: the day, and how many new ones there are for one. `None` when they
     /// were not asked for, or one of them is not clear. Never kept, because the prices know a split from its first day on.
     #[serde(skip)]
-    splits: Option<Vec<(NaiveDate, f64)>>,
+    splits: Option<Vec<(NaiveDate, Decimal)>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -341,7 +340,7 @@ async fn splits(
     sources: &Sources<'_>,
     id: &InstrumentId,
     first: NaiveDate,
-) -> Option<Vec<(NaiveDate, f64)>> {
+) -> Option<Vec<(NaiveDate, Decimal)>> {
     let from_ns = i64::from(first.to_epoch_days()) * DAY_NS;
     let history = sources
         .feed
@@ -355,7 +354,7 @@ async fn splits(
             Decimal::from(ratio.old_shares()),
         );
         let day = DateTime::from_timestamp_nanos(split.ex_ns).date_naive();
-        Some((day, new.to_f64()? / old.to_f64()?))
+        Some((day, new.checked_div(old)?))
     };
     history.splits.iter().map(one).collect()
 }
@@ -368,16 +367,17 @@ fn add(known: &mut ShareFigures, company: &Kept) {
             period_end: Some(report.period_end),
             published: report.filed,
         });
-        let equity = report.equity.filter(|equity| *equity > 0.0);
-        let by_equity = |amount: Option<f64>| Some(amount? / equity?);
+        let equity = report.equity.filter(|equity| *equity > Decimal::ZERO);
+        let by_equity = |amount: Option<Decimal>| amount?.checked_div(equity?);
         // In the shares of today, as the saved prices are.
-        let shares = report
-            .shares
-            .zip(company.splits.as_ref())
-            .map(|((day, count), splits)| {
-                let later = splits.iter().filter(|(split, _)| *split > day);
-                later.fold(count, |count, (_, ratio)| count * ratio)
-            });
+        let shares =
+            report
+                .shares
+                .zip(company.splits.as_ref())
+                .and_then(|((day, count), splits)| {
+                    let mut later = splits.iter().filter(|(split, _)| *split > day);
+                    later.try_fold(count, |count, (_, ratio)| count.checked_mul(*ratio))
+                });
         for (item, value) in [
             (Item::RevenueGrowth, report.revenue_growth),
             (Item::EarningsGrowth, report.earnings_growth),
