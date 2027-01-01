@@ -5,6 +5,7 @@
 //! has no figures after [`OLDEST_NS`].
 
 use chrono::NaiveDate;
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -86,7 +87,8 @@ pub struct Origin {
 impl Origin {
     /// The first moment at which a rule may use it: the day after, because it can be published after the close.
     fn counts_from_ns(&self) -> i64 {
-        (i64::from(self.published.to_epoch_days()) + 1) * 86_400 * 1_000_000_000
+        // A day of long ago is before every moment that can be counted, and so too old.
+        (i64::from(self.published.to_epoch_days()) + 1).saturating_mul(86_400 * 1_000_000_000)
     }
 }
 
@@ -114,7 +116,7 @@ pub struct Figures(BTreeMap<InstrumentId, ShareFigures>);
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ShareFigures {
     /// Its dividends, the oldest first, and since when they are all known. `None` when they are not.
-    dividends: Option<(i64, Vec<(i64, f64)>)>,
+    dividends: Option<(i64, Vec<(i64, Decimal)>)>,
     /// Whether it can pay dividends. An index and a coin cannot.
     pays: bool,
     /// What is known of the company, the oldest first. `None` for a fund, which has no figures of its own.
@@ -127,10 +129,8 @@ impl ShareFigures {
     /// A share or a fund whose `dividends` are complete from `since_ns` on.
     #[must_use]
     pub fn with_dividends(since_ns: i64, dividends: &[Dividend]) -> Self {
-        let paid = dividends
-            .iter()
-            .filter_map(|d| Some((d.ex_ns, d.amount.to_f64()?)));
-        let mut paid: Vec<(i64, f64)> = paid.collect();
+        let paid = dividends.iter().map(|d| (d.ex_ns, d.amount));
+        let mut paid: Vec<(i64, Decimal)> = paid.collect();
         paid.sort_by_key(|(ex_ns, _)| *ex_ns);
         Self {
             dividends: Some((since_ns, paid)),
@@ -181,7 +181,7 @@ impl ShareFigures {
         let known = self.company.as_ref()?.get(&item)?;
         let counting = known.partition_point(|one| one.origin.counts_from_ns() <= end_ns);
         let one = known[..counting].last()?;
-        let is_recent = end_ns - one.origin.counts_from_ns() <= OLDEST_NS;
+        let is_recent = end_ns.saturating_sub(one.origin.counts_from_ns()) <= OLDEST_NS;
         Some((one.value.filter(|_| is_recent)?, &one.origin))
     }
 
@@ -215,7 +215,10 @@ impl ShareFigures {
         let year = paid
             .iter()
             .filter(|(ex_ns, _)| (from_ns + 1..=end_ns).contains(ex_ns));
-        Some(year.map(|(_, amount)| amount).sum::<f64>() / close)
+        let sum = year.fold(Decimal::ZERO, |sum, (_, amount)| {
+            sum.saturating_add(*amount)
+        });
+        Some(sum.to_f64()? / close)
     }
 }
 
@@ -266,6 +269,32 @@ impl Figures {
         match name {
             "dividend_yield" => share.dividend_yield(end_ns, close),
             _ => share.figure(name, end_ns, close).map(|(value, _)| value),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_figure_of_long_ago_is_too_old_and_not_a_figure_of_today() {
+        let value = |published: &str| {
+            let origin = Arc::new(Origin {
+                source: "made up".into(),
+                period_end: None,
+                published: published.parse().unwrap(),
+            });
+            let mut known = ShareFigures::without_dividends();
+            known.add(Item::Roe, Some(0.2), &origin);
+            let now: NaiveDate = "2026-03-06".parse().unwrap();
+            let now_ns = i64::from(now.to_epoch_days()) * 86_400 * 1_000_000_000;
+            known.figure("roe", now_ns, 1.0).map(|(value, _)| value)
+        };
+        assert_eq!(value("2026-02-01"), Some(0.2));
+        // These days do not fit into a time in nanoseconds.
+        for day in ["1500-01-01", "0001-01-01"] {
+            assert_eq!(value(day), None, "{day}");
         }
     }
 }

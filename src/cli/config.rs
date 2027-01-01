@@ -169,7 +169,7 @@ pub enum ConfigError {
 
     /// A `sec_contact` that cannot be sent.
     #[error("sec_contact {0}")]
-    InvalidContact(String),
+    InvalidContact(#[from] stockwise_venues::edgar::ContactError),
 
     /// Invalid refresh interval (`refresh_ms = 0`).
     #[error("refresh_ms must be strictly positive, got {0}")]
@@ -462,8 +462,7 @@ impl WorkspaceConfig {
 
         let sec_contact = (raw.sec_contact.as_deref())
             .map(stockwise_venues::edgar::check_contact)
-            .transpose()
-            .map_err(ConfigError::InvalidContact)?
+            .transpose()?
             .map(String::from);
 
         let charges = match raw.charges {
