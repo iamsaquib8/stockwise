@@ -4,9 +4,10 @@
 use crate::calendar::bars_per_year;
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
+use crate::periods::{has_coins_and_shares, period_starts, sets_calendar};
 use crate::replay::{
     ReplayConfig, ReplayResult, ReturnMoments, TRADING_DAYS_PER_YEAR, return_moments,
-    run_replay_after, same_period,
+    run_replay_after,
 };
 use crate::stats::deflated_sharpe;
 use crate::strategy::Strategy;
@@ -118,7 +119,7 @@ pub fn lead_bars(warmup: usize) -> usize {
 /// Divide `events`, sorted by time, into those that only warm a strategy up and those that are tested.
 ///
 /// The test starts at the first price from `from_ns` on. Without it, the first [`lead_bars`] of the
-/// symbol that has them soonest warm the strategy up, or just `warmup` when that would take half of the
+/// symbol that has them soonest (of the shares, when coins are tested with them) warm the strategy up, or just `warmup` when that would take half of the
 /// history, or none when hardly anything would be left or `warmup` is 0. At most [`lead_bars`] days are
 /// used either way, so naming the first tested day repeats a test, except one without a `warmup`.
 #[must_use]
@@ -138,7 +139,12 @@ pub fn split_warmup(
             warmup
         };
         let mut seen: BTreeMap<&InstrumentId, usize> = BTreeMap::new();
+        // A coin has more bars than a share, and would begin the test before the share is ready.
+        let both = has_coins_and_shares(events.iter().map(MarketEvent::instrument));
         let first_ready = events.iter().position(|event| {
+            if !sets_calendar(event, both) {
+                return false;
+            }
             let bars = seen.entry(event.instrument()).or_default();
             *bars += 1;
             *bars > first
@@ -167,20 +173,8 @@ pub fn split_warmup(
     (events, tested)
 }
 
-/// Where each new period begins. The bars of one day share one.
-fn period_starts(events: &[MarketEvent]) -> Vec<usize> {
-    let mut starts = Vec::new();
-    let mut end_ns = None;
-    for (i, event) in events.iter().enumerate() {
-        if end_ns.is_none_or(|end_ns| !same_period(event, end_ns)) {
-            starts.push(i);
-        }
-        end_ns = end_ns.max(Some(event.ts_ns()));
-    }
-    starts
-}
-
-/// How many periods `events` have: days for daily bars, whatever the number of symbols.
+/// How many periods `events` have: days for daily bars, whatever the number of symbols. With coins and shares
+/// together, the days on which shares traded.
 #[must_use]
 pub fn period_count(events: &[MarketEvent]) -> usize {
     period_starts(events).len()

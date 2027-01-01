@@ -320,6 +320,45 @@ async fn symbols_with_other_charges_share_the_cash_of_their_currency() {
     assert_eq!(charges("backtest").round_dp(2), dec!(0.40), "{out:#}");
 }
 
+/// The coin moves on weekends too, on which the basket decides nothing. Both make the same orders at the same
+/// charges.
+#[tokio::test(start_paused = true)]
+async fn a_basket_of_a_coin_and_a_share_trades_as_its_backtest() {
+    let text = "name = \"mix\"\nkind = \"rebalance\"\nevery = \"week\"\ndrift = \"0.3%\"\nmin_trade = \"0.01%\"\n\
+                [weights]\nAAPL = \"15%\"\n\"BTC-USD\" = \"15%\"\n";
+    let days = us_days(25);
+    let first = days[0].open_ts_ns.div_euclid(DAY_NS) * DAY_NS;
+    let mut bars = walk("BTC-USD", 3, (0..35).map(|d| first + d * DAY_NS), DAY_NS);
+    bars.extend(days.iter().cloned());
+    for bar in &mut bars {
+        bar.volume = dec!(1_000_000_000);
+    }
+    let db = Db::new("compare-coin-basket");
+    let mut session = Session1::daily(&bars);
+    session.basket = true;
+    // On a Monday morning, when the days of both are over. Between two closes a backtest lacks the price of one.
+    let from_ns = first + 7 * DAY_NS + HOUR_NS;
+    let past = start(&db, &session, text, from_ns, after(&days, 24)).await;
+    let weekend = |ts_ns: i64| (ts_ns.div_euclid(DAY_NS) + 3) % 7 >= 5;
+    for fill in db.fills() {
+        // What was decided on Friday fills when the coin's Saturday begins.
+        let saturday = weekend(fill.ts_ns) && !weekend(fill.ts_ns - DAY_NS);
+        assert!(!weekend(fill.ts_ns) || saturday, "{fill:?}");
+        let whole = fill.fill_qty.as_decimal().fract().is_zero();
+        assert_eq!(whole, fill.instrument == inst(AAPL), "{fill:?}");
+    }
+    let out = compared(&db, vec![past], &bars);
+    let market = &out["markets"][0];
+    assert!(market["in_both"].as_u64().unwrap() > 8, "{out:#}");
+    assert_eq!(market["different_quantity"], 0, "{out:#}");
+    assert!(list(market, "only_run").is_empty(), "{out:#}");
+    assert!(list(market, "only_backtest").is_empty(), "{out:#}");
+    assert_eq!(
+        market["run"]["charges"], market["backtest"]["charges"],
+        "{out:#}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_basket_that_rebalances_after_a_restart_says_why() {
     let text = "name = \"basket\"\nkind = \"rebalance\"\nevery = \"quarter\"\nmin_trade = \"0.01%\"\n\

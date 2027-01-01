@@ -6,6 +6,7 @@ use crate::costs::CostModel;
 use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
+use crate::periods::value_starts;
 use crate::replay::{ReplayConfig, ReplayResult, period_returns, push_value, return_moments};
 use crate::short::{FORCED_ID, MAINTENANCE_PCT, ShortSummary};
 use crate::sim::{NO_CASH, NO_SECURITY, OpenOrder};
@@ -141,11 +142,14 @@ pub fn covers_window(index: &[Bar], events: &[MarketEvent]) -> bool {
     same_window(index.to_vec(), events).is_ok()
 }
 
-/// Whether `cost_model` is the one for coins, which pay no dividends.
+/// Whether `cost_model` is for coins alone, which pay no dividends.
 #[must_use]
 pub fn is_crypto(cost_model: &CostModel) -> bool {
-    cost_model.name == "crypto-bps"
+    cost_model.name == "crypto-bps" && cost_model.others.is_empty()
 }
+
+/// The smallest part of a coin that is bought. Shares are bought whole, as every exchange allows.
+const COIN_STEP: Decimal = dec!(0.00000001);
 
 fn pct_change(from: Decimal, to: Decimal) -> f64 {
     to.checked_sub(from)
@@ -170,7 +174,7 @@ pub fn drawdowns(start: Decimal, curve: &[(i64, Decimal)]) -> Vec<(i64, f64)> {
 
 /// Split `cash` equally over the instruments in `events`, buy each at its first price with the
 /// costs of `cost_model`, and hold. What does not buy a whole `step` stays in cash, and so do the
-/// `dividends`.
+/// `dividends`. Without a `step`, coins are bought in fractions and shares whole.
 fn hold(
     symbol: String,
     events: &[MarketEvent],
@@ -178,7 +182,7 @@ fn hold(
     cash: Decimal,
     currency: Currency,
     cost_model: &CostModel,
-    step: Decimal,
+    step: Option<Decimal>,
 ) -> Result<Benchmark, EngineError> {
     let overflow = || EngineError::Overflow("buy and hold");
     let instruments: BTreeSet<&InstrumentId> = events.iter().map(MarketEvent::instrument).collect();
@@ -191,7 +195,10 @@ fn hold(
     let mut book = DividendBook::new(dividends);
     let mut held: BTreeMap<&InstrumentId, (Qty, Price)> = BTreeMap::new();
     let mut equity_curve = Vec::with_capacity(events.len());
-    for event in events {
+    let starts = value_starts(&events.iter().collect::<Vec<_>>());
+    let mut new = false;
+    for (event, starts) in events.iter().zip(starts) {
+        new |= starts;
         let id = event.instrument();
         let (first, last) = match event {
             MarketEvent::Bar(bar) => (bar.open, bar.close),
@@ -210,7 +217,9 @@ fn hold(
             dividends_received = dividends::add(dividends_received, cash)?;
             entry.1 = last;
         } else {
-            let cost_model = cost_model.at(first_price_ts_ns(event));
+            let cost_model = cost_model.of(id).at(first_price_ts_ns(event));
+            let coins = is_crypto(&cost_model);
+            let step = step.unwrap_or(if coins { COIN_STEP } else { Decimal::ONE });
             let price = cost_model
                 .try_fill_price(Side::Buy, first)
                 .ok_or_else(overflow)?;
@@ -228,7 +237,9 @@ fn hold(
         let value = held.values().try_fold(left, |sum, (qty, price)| {
             sum.checked_add(qty.as_decimal().checked_mul(price.as_decimal())?)
         });
-        push_value(&mut equity_curve, event, value.ok_or_else(overflow)?);
+        let value = value.ok_or_else(overflow)?;
+        push_value(&mut equity_curve, new, event.ts_ns(), value);
+        new = false;
     }
     let final_equity = equity_curve.last().map_or(cash, |p| p.1);
     Ok(Benchmark {
@@ -589,12 +600,6 @@ pub fn assess(
     let cash = result.initial_cash.amount;
     let currency = result.initial_cash.currency;
     let symbols: BTreeSet<String> = events.iter().map(|e| e.instrument().to_string()).collect();
-    // Coins trade in fractions. Shares are bought whole, as every exchange allows.
-    let step = if is_crypto(cost_model) {
-        dec!(0.00000001)
-    } else {
-        Decimal::ONE
-    };
     let is_list = symbols.len() > 1;
     let mut buy_and_hold = hold(
         Vec::from_iter(symbols).join(","),
@@ -603,7 +608,7 @@ pub fn assess(
         cash,
         currency,
         cost_model,
-        step,
+        None,
     )?;
     buy_and_hold.includes_dividends = cfg.dividends.is_total_return() && !is_crypto(cost_model);
     let index = index
@@ -617,7 +622,7 @@ pub fn assess(
                 cash,
                 currency,
                 &CostModel::none(),
-                dec!(0.00000001),
+                Some(COIN_STEP),
             )
             .map(|b| Benchmark {
                 includes_dividends: b.symbol.ends_with(TOTAL_RETURN_SP500),
@@ -633,7 +638,7 @@ pub fn assess(
         .then(|| {
             timing_confidence(
                 &result.period_returns(),
-                &period_returns(cash, &buy_and_hold.equity_curve),
+                &period_returns(cash, &buy_and_hold.equity_curve, &result.coins_only),
             )
         })
         .flatten();
@@ -649,7 +654,10 @@ pub fn assess(
     });
     let no_trades_reason = no_trades_reason(result, &refused, events, warmup, ready, &warnings);
     // After the reason, which can be the first warning of the strategy.
-    warnings.extend(cost_model.assumption().map(String::from));
+    let assumed: BTreeSet<&str> = (cost_model.each().into_iter())
+        .filter_map(CostModel::assumption)
+        .collect();
+    warnings.extend(assumed.into_iter().map(String::from));
     warnings.extend(
         result
             .short
@@ -865,7 +873,7 @@ mod tests {
             dec!(10000),
             Currency::USD,
             &cost,
-            dec!(1),
+            Some(dec!(1)),
         )
         .unwrap();
         // 95.05 cash + 99 x 110
@@ -890,7 +898,7 @@ mod tests {
             dec!(10000),
             Currency::INR,
             &cost,
-            dec!(1),
+            Some(dec!(1)),
         )
         .unwrap();
         // Ten shares need the whole 10000, so fees leave nine. On 9000: brokerage 9, STT 9,
@@ -916,7 +924,7 @@ mod tests {
             dec!(1000),
             Currency::USD,
             &none,
-            dec!(1),
+            Some(dec!(1)),
         )
         .unwrap();
         let curve: Vec<Decimal> = b.equity_curve.iter().map(|p| p.1).collect();

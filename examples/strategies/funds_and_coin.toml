@@ -1,0 +1,15 @@
+# Three US funds and a small part in Bitcoin, brought back to their weights every month. Each order pays the
+# charges of its own market: none for the funds, 0.1% for the coin. Coins also trade on weekends, but the basket
+# decides only on days on which all of its symbols trade.
+# US: stockwise backtest examples/strategies/funds_and_coin.toml --symbols VTI,VXUS,BND,COINBASE:BTC-USD
+# These weights only show the format. They are no suggestion.
+name = "funds_and_coin"
+kind = "rebalance"
+every = "month"
+
+# The default risk limits allow at most 25% in one symbol. What is not named here stays in cash.
+[weights]
+VTI = "25%"
+VXUS = "25%"
+BND = "25%"
+"COINBASE:BTC-USD" = "5%"
