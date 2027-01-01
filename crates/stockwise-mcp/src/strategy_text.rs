@@ -147,7 +147,11 @@ fn read(text: &str, size: Option<&str>) -> Result<Source, ToolError> {
 
 /// All that is known of a strategy without symbols and prices, with the `size` of a test in place of its own.
 pub(crate) fn check(spec: &TomlStrategySpec, size: Option<&str>) -> Result<(), EngineError> {
-    let mut spec = spec.clone().with_references(Vec::new()).for_backtest();
+    // A rule on dividends is valid too, although the tools here cannot test it.
+    let mut spec = (spec.clone())
+        .with_references(Vec::new())
+        .with_figures(stockwise_engine::Figures::default())
+        .for_backtest();
     // The size of the bars comes with the test. On the smallest ones a rule can look at all others.
     spec.bars = BarSize::parse("1m");
     // A size that does not fit is refused with the test, as for a file.
