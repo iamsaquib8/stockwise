@@ -79,6 +79,7 @@ that are gone.
 
 - **Broker connectors.** They have not been checked against real accounts.
 - **`run --live` and `run --yes-live`.** `--live` is refused and `--yes-live` has no effect.
+- **`holdings rebalance`**, which is new: its options and its `--json` keys can still change.
 - **`screen check` and `screen list`**, which are new.
 - **Practice orders.** `order confirm`, `[practice_orders]` and the three MCP tools for an Alpaca practice
   account.
