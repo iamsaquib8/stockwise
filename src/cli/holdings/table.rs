@@ -3,6 +3,7 @@
 //! The file comes from outside: its size is limited, also of what is inside an `.xlsx`, and nothing
 //! in it is run or followed. Formulas, links and macros are never looked at.
 
+use super::{PasswordArgs, decrypt};
 use crate::cli::error::bail_invalid;
 use anyhow::{Context, Result};
 use std::io::Read;
@@ -32,13 +33,37 @@ impl Row {
 
 /// The tables of the file at `path`: every sheet of an `.xlsx`, or the one table of a CSV file.
 pub(super) fn read(path: &Path) -> Result<Vec<Vec<Row>>> {
-    let shown = path.display();
+    read_with_password(path, &PasswordArgs::default())
+}
+
+/// The tables of the file at `path`, decrypting password-protected `.xlsx` files in memory.
+pub(super) fn read_with_password(path: &Path, password: &PasswordArgs) -> Result<Vec<Vec<Row>>> {
+    let shown = path.display().to_string();
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes))
         .with_context(|| format!("cannot read `{shown}`"))?;
     if bytes.len() > MAX_FILE {
         bail_invalid!("`{shown}` is larger than {} MB", MAX_FILE / 1024 / 1024);
+    }
+    if decrypt::is_encrypted_ooxml(&bytes) {
+        let secret = decrypt::resolve_password_default(
+            password.password_stdin,
+            password.password_keyring.as_deref(),
+            &shown,
+        );
+        let secret = match secret {
+            Ok(secret) => secret,
+            Err(why) => bail_invalid!("cannot open `{shown}`: {why}"),
+        };
+        let decrypted = match decrypt::decrypt_ooxml(&bytes, &secret) {
+            Ok(decrypted) => decrypted,
+            Err(why) => bail_invalid!("cannot open `{shown}`: {why}"),
+        };
+        return match parse(&decrypted) {
+            Ok(tables) => Ok(tables),
+            Err(why) => bail_invalid!("cannot use `{shown}`: {why}"),
+        };
     }
     match parse(&bytes) {
         Ok(tables) => Ok(tables),
