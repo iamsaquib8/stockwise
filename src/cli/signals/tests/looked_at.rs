@@ -319,13 +319,24 @@ async fn an_index_abroad_that_lacks_its_last_day_is_no_answer() {
 /// Both orders of the same conditions find the share in London that is a day behind.
 #[tokio::test]
 async fn the_order_of_the_looked_at_symbols_changes_nothing() {
-    let bars = [
-        moving("AAPL", "2026-03-05", &[], &|_| 100.0),
-        moving("^GSPC", "2026-03-05", &[], &|_| 100.0),
-        moving("VOD.L", "2026-03-04", &[], &|_| 160.0),
-        moving("HSBC.L", "2026-03-05", &[], &|_| 160.0),
-    ];
-    let feed = Feed::new("2026-03-05T22:00:00Z", &bars);
+    let london = |symbol: &str, last: &str| {
+        let mut bars = moving(symbol, last, &[], &|_| 160.0);
+        for bar in &mut bars {
+            let pence = QuoteUnit::from_feed("GBp").unwrap();
+            bar.instrument = bar.instrument.clone().with_unit(pence);
+        }
+        bars
+    };
+    let feed_with = |vodafone: &str| {
+        let bars = [
+            moving("AAPL", "2026-03-05", &[], &|_| 100.0),
+            moving("^GSPC", "2026-03-05", &[], &|_| 100.0),
+            london("VOD.L", vodafone),
+            london("HSBC.L", "2026-03-05"),
+        ];
+        Feed::new("2026-03-05T22:00:00Z", &bars)
+    };
+    let (late, whole) = (feed_with("2026-03-04"), feed_with("2026-03-05"));
     for (n, (first, second)) in [("VOD.L", "HSBC.L"), ("HSBC.L", "VOD.L")]
         .into_iter()
         .enumerate()
@@ -334,12 +345,15 @@ async fn the_order_of_the_looked_at_symbols_changes_nothing() {
         let text = ABOVE.replace("filter=['close of ^NSEI > 150']", &two);
         let usual = ExtraDays::default();
         let tag = format!("order-{n}");
-        let (row, saved) = checked_and_kept(&tag, &feed, &text, "AAPL", &usual).await;
+        let (row, saved) = checked_and_kept(&tag, &late, &text, "AAPL", &usual).await;
         assert_eq!(
             row.tested().unwrap_err(),
             "prices for VOD.L, which the rules look at: no price for 5 Mar 2026"
         );
         assert!(saved.is_empty());
+        let tag = format!("order-whole-{n}");
+        let (row, _) = checked_and_kept(&tag, &whole, &text, "AAPL", &usual).await;
+        assert_eq!(row.tested().unwrap().answer, Answer::Hold);
     }
 }
 
@@ -435,11 +449,18 @@ async fn an_app_gets_the_same_answer_and_it_is_saved() {
 
     // `signal list` and `signal score` find it by the file.
     let wanted = super::super::wanted(&[], file.to_str(), true, None).unwrap();
-    let saved = stockwise_engine::SignalLog::open_existing(&log)
-        .unwrap()
-        .unwrap();
+    let saved = SignalLog::open_existing(&log).unwrap().unwrap();
     let saved = saved.entries().unwrap();
     assert!(saved.len() == 1 && wanted.fits(&saved[0]));
+    let usual = PriceList::Usual;
+    let scores = scores(&feed, &vault.1, &saved, &wanted, usual, feed.now_ns).await;
+    assert_eq!(scores.rules.len(), 1);
+    let score = crate::cli::signals::scored::human(&scores, &saved, &wanted);
+    let score = score.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        score.contains("above") && score.contains("checked on 1 day for 1 share"),
+        "{score}"
+    );
 }
 
 /// The share is from Yahoo and the index from Massive, whose prices may not be kept in any form.
