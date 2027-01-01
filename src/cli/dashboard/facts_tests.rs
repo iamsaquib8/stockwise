@@ -81,12 +81,17 @@ fn an_ordinary_evening() {
         "Down ₹5,096 today. NVDA took off ₹5,683; everything else added ₹587."
     );
     assert_eq!(
-        facts_of(&v),
+        &facts_of(&v)[..3],
         [
             "AAPL is 61% of your holdings.",
             "TCS.NS is 35% below what you paid.",
             "NVDA is down 4.33%.",
         ]
+    );
+    assert!(
+        v.attention.iter().any(|i| i.id.starts_with("risk:")),
+        "risk cap breaches should surface in attention: {:?}",
+        v.attention
     );
     assert_eq!(v.attention[2].compare, "The S&P 500 is down 0.57%.");
     assert_eq!(v.attention[1].age, "6h old");

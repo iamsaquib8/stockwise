@@ -34,6 +34,7 @@ pub mod rebalance;
 pub mod replay;
 pub mod returns;
 pub mod risk_gate;
+pub mod risk_radar;
 mod room;
 pub mod rules;
 pub mod screen;

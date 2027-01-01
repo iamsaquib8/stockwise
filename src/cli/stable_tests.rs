@@ -78,6 +78,7 @@ const STABLE: &[(&str, &str)] = &[
 const EXCLUDED_COMMANDS: &[&str] = &[
     "order confirm",
     "holdings rebalance",
+    "holdings risk",
     "screen check",
     "screen list",
     "screen score",

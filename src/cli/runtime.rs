@@ -1088,6 +1088,26 @@ pub(super) fn desk_state(
     let mut state = stockwise_tui::DeskState::new(groups, cfg.currency, cfg.refresh_ms);
     state.charges = cfg.charges;
     state.risk_limits = Some(cfg.risk);
+    let risk_values: Vec<_> = declared
+        .iter()
+        .filter_map(|pos| {
+            let qty = pos.net_qty();
+            let cost = pos.checked_avg_unit_cost().ok().flatten()?;
+            let val = qty.checked_mul(cost)?;
+            let curr = pos.instrument.quote_currency().unwrap_or(pos.currency);
+            (val > rust_decimal::Decimal::ZERO).then(|| (pos.instrument.clone(), curr, val))
+        })
+        .collect();
+    if !risk_values.is_empty() {
+        let vault_root = stockwise_vault::Vault::default_dir();
+        let holdings_dir = super::holdings::folder().ok();
+        state.risk_report = Some(super::holdings::risk::report_from_values(
+            &risk_values,
+            cfg,
+            &vault_root,
+            holdings_dir.as_deref(),
+        ));
+    }
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
     state.holidays = cfg.holidays.clone();

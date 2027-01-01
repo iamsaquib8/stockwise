@@ -416,7 +416,15 @@ stockwise holdings trades tradebook.csv --broker zerodha
 stockwise holdings trades trades.csv --broker csv
 stockwise holdings returns
 stockwise holdings rebalance --max-weight 20%
+stockwise holdings risk --max-single 20 --max-sector 35
 ```
+
+`risk` checks concentration cap breaches, sector exposure, and rolling beta/correlation against
+`^NSEI` (INR) and `^GSPC` (USD) using daily bars saved in the local vault. Thresholds can be set
+in `stockwise.toml` under `[portfolio_risk]` (`max_single_holding_pct`, `max_sector_pct`,
+`top5_concentration_pct`, `rolling_window_days`) and manual sector mappings under `[sectors]`
+or `sectors.csv` in your settings folder (or `--sectors-file`). Unmapped symbols are shown as
+`Unclassified`, and currencies are never mixed silently. Supports `--json` and `--csv`.
 
 `import` reads your real shares from the file your broker lets you download, so that you do not have to type
 them. It knows the files of Groww and Zerodha, and a [CSV format of its own](#any-broker-csv) for any other

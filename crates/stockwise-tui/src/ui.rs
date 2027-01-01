@@ -214,6 +214,24 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             ],
         ));
     }
+    if let Some(report) = &state.risk_report
+        && !report.all_breaches.is_empty()
+    {
+        let label = match report.all_breaches.len() {
+            1 => "1 risk cap breach".to_string(),
+            n => format!("{n} risk cap breaches"),
+        };
+        first.push((
+            6,
+            vec![
+                Span::styled(" │ ", Style::default().fg(BORDER_MUTED)),
+                Span::styled(
+                    label,
+                    Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                ),
+            ],
+        ));
+    }
     let inner = area.width.saturating_sub(2);
     let mut lines = vec![fit::line(first, inner)];
     lines.extend(total_lines(state, inner));
@@ -1163,11 +1181,24 @@ fn depth_bar_len(qty: Decimal, max_qty: Decimal, bar_width: usize) -> usize {
 }
 
 fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+    let risk_radar_height = state
+        .risk_report
+        .as_ref()
+        .filter(|r| !r.by_currency.is_empty())
+        .map_or(0, |r| {
+            let lines: usize = r
+                .by_currency
+                .iter()
+                .map(|c| 1 + c.breaches.len().min(3) + c.sectors.len().min(4))
+                .sum();
+            (lines as u16).saturating_add(2).min(10)
+        });
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(6),
             Constraint::Length(u16::from(state.risk_limits.is_some())),
+            Constraint::Length(risk_radar_height),
             Constraint::Percentage(35),
             Constraint::Min(0),
         ])
@@ -1213,6 +1244,12 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 
     if let Some(limits) = &state.risk_limits {
         frame.render_widget(limits_line(limits, vertical[1].width), vertical[1]);
+    }
+
+    if risk_radar_height > 0
+        && let Some(report) = &state.risk_report
+    {
+        draw_risk_radar_panel(frame, vertical[2], report);
     }
 
     let risk_lines = if let Some(by) = state.halted_by() {
@@ -1311,7 +1348,7 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         col("REALIZED", 10, 1, false),
         col("U.PNL", 10, 4, false),
     ];
-    let avail = vertical[2].width.saturating_sub(2);
+    let avail = vertical[3].width.saturating_sub(2);
     let (header, rows, widths) = fit_table(&pos_columns, pos_cells, avail);
     let pos_table = Table::new(rows, widths)
         .header(header.style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
@@ -1321,11 +1358,11 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
                 .border_style(Style::default().fg(BORDER_MUTED))
                 .title(" Open Paper Positions "),
         );
-    frame.render_widget(pos_table, vertical[2]);
+    frame.render_widget(pos_table, vertical[3]);
     if state.paper_positions.is_empty() {
         draw_empty_note(
             frame,
-            vertical[2],
+            vertical[3],
             "No open paper positions. Press o to place a paper order.",
         );
     }
@@ -1370,7 +1407,7 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         col("QTY", 7, 5, false),
         col("FEE", 11, 2, false),
     ];
-    let avail = vertical[3].width.saturating_sub(2);
+    let avail = vertical[4].width.saturating_sub(2);
     let (header, rows, widths) = fit_table(&fill_columns, fill_cells, avail);
     let fills_table = Table::new(rows, widths)
         .header(header.style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
@@ -1380,10 +1417,73 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
                 .border_style(Style::default().fg(BORDER_MUTED))
                 .title(" Recent Paper Fills "),
         );
-    frame.render_widget(fills_table, vertical[3]);
+    frame.render_widget(fills_table, vertical[4]);
     if state.recent_fills.is_empty() {
-        draw_empty_note(frame, vertical[3], "No paper fills yet.");
+        draw_empty_note(frame, vertical[4], "No paper fills yet.");
     }
+}
+
+fn draw_risk_radar_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    report: &stockwise_engine::risk_radar::RiskReport,
+) {
+    let mut lines = Vec::new();
+    let inner_w = usize::from(area.width.saturating_sub(2));
+    for section in &report.by_currency {
+        let bench = section.benchmark.as_deref().unwrap_or("none");
+        let beta = section
+            .portfolio_beta
+            .map_or_else(|| "n/a".into(), |b| format!("{b:.2}"));
+        let corr = section
+            .portfolio_correlation
+            .map_or_else(|| "n/a".into(), |c| format!("{c:.2}"));
+        let header = format!(
+            " {} ({} held) │ Top5 {:.1}% │ {} β={} r={}",
+            section.currency, section.holding_count, section.top5_pct, bench, beta, corr
+        );
+        lines.push(Line::from(Span::styled(
+            truncate(&header, inner_w),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )));
+        for b in section.breaches.iter().take(3) {
+            lines.push(Line::from(Span::styled(
+                truncate(&format!(" [!] {}", b.message), inner_w),
+                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            )));
+        }
+        for s in section.sectors.iter().take(4) {
+            let filled = ((s.weight_pct.to_f64().unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) * 10.0)
+                .round() as usize;
+            let bar = format!(
+                "{}{}",
+                "█".repeat(filled),
+                "░".repeat(10usize.saturating_sub(filled))
+            );
+            let flag = if s.breached { " [!]" } else { "" };
+            let text = format!("  {:<16} {} {:>5.1}%{}", s.sector, bar, s.weight_pct, flag);
+            lines.push(Line::from(Span::styled(
+                truncate(&text, inner_w),
+                Style::default().fg(if s.breached { WARN } else { TEXT_MUTED }),
+            )));
+        }
+    }
+    let has_breach = !report.all_breaches.is_empty();
+    let title = if has_breach {
+        format!(
+            " Portfolio Risk Radar ({} alerts) ",
+            report.all_breaches.len()
+        )
+    } else {
+        " Portfolio Risk Radar ".to_string()
+    };
+    let panel = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(if has_breach { WARN } else { BORDER_MUTED }))
+            .title(title),
+    );
+    frame.render_widget(panel, area);
 }
 
 /// The three limits of the risk gate on one line.

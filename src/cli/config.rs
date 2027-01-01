@@ -324,6 +324,10 @@ pub struct WorkspaceConfig {
     pub sec_contact: Option<String>,
     /// User-added exchange holidays and special sessions declared via `[[holidays]]`.
     pub holidays: ExtraDays,
+    /// Portfolio concentration & rolling beta thresholds declared via `[portfolio_risk]`.
+    pub portfolio_risk: stockwise_engine::risk_radar::RiskThresholds,
+    /// Manual symbol-to-sector overrides declared via `[sectors]` (uppercase keys).
+    pub sectors: BTreeMap<String, String>,
 }
 
 /// `[ai_apps]`: what an AI app may read beside the paper account.
@@ -391,6 +395,8 @@ impl Default for WorkspaceConfig {
             sec_contact: None,
             max_drawdown_pct: None,
             holidays: ExtraDays::default(),
+            portfolio_risk: stockwise_engine::risk_radar::RiskThresholds::default(),
+            sectors: BTreeMap::new(),
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -574,6 +580,8 @@ impl WorkspaceConfig {
         risk.validate()?;
         let starting_cash = cash_from(raw.paper.unwrap_or_default().cash, "paper.cash")?;
         let holidays = parse_holidays(raw.holidays)?;
+        let portfolio_risk = parse_portfolio_risk(raw.portfolio_risk)?;
+        let sectors = parse_sectors(raw.sectors);
 
         let mut accounts = BTreeMap::new();
         for (name, own) in raw.accounts {
@@ -620,6 +628,8 @@ impl WorkspaceConfig {
             sec_contact,
             max_drawdown_pct,
             holidays,
+            portfolio_risk,
+            sectors,
         })
     }
 
@@ -884,6 +894,81 @@ struct RawWorkspaceConfig {
     sec_contact: Option<String>,
     #[serde(default)]
     holidays: Vec<RawHoliday>,
+    portfolio_risk: Option<RawPortfolioRisk>,
+    #[serde(default)]
+    sectors: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPortfolioRisk {
+    max_single_holding_pct: Option<ExactDecimalInput>,
+    max_sector_pct: Option<ExactDecimalInput>,
+    top5_concentration_pct: Option<ExactDecimalInput>,
+    rolling_window_days: Option<usize>,
+}
+
+fn parse_portfolio_risk(
+    raw: Option<RawPortfolioRisk>,
+) -> Result<stockwise_engine::risk_radar::RiskThresholds, ConfigError> {
+    let mut cfg = stockwise_engine::risk_radar::RiskThresholds::default();
+    let Some(raw) = raw else {
+        return Ok(cfg);
+    };
+    let check_pct = |val: Option<ExactDecimalInput>,
+                     field: &str,
+                     default: Decimal|
+     -> Result<Decimal, ConfigError> {
+        let Some(input) = val else {
+            return Ok(default);
+        };
+        let pct = parse_exact_decimal(field, &input)?;
+        if pct <= Decimal::ZERO || pct > Decimal::ONE_HUNDRED {
+            return Err(ConfigError::InvalidDecimal {
+                field: field.to_string(),
+                raw: format!("{pct} (must be above 0 and at most 100)"),
+            });
+        }
+        Ok(pct)
+    };
+    cfg.max_single_holding_pct = check_pct(
+        raw.max_single_holding_pct,
+        "portfolio_risk.max_single_holding_pct",
+        cfg.max_single_holding_pct,
+    )?;
+    cfg.max_sector_pct = check_pct(
+        raw.max_sector_pct,
+        "portfolio_risk.max_sector_pct",
+        cfg.max_sector_pct,
+    )?;
+    cfg.top5_concentration_pct = check_pct(
+        raw.top5_concentration_pct,
+        "portfolio_risk.top5_concentration_pct",
+        cfg.top5_concentration_pct,
+    )?;
+    if let Some(days) = raw.rolling_window_days {
+        if days < stockwise_engine::risk_radar::MIN_OVERLAP_RETURNS {
+            return Err(ConfigError::InvalidDecimal {
+                field: "portfolio_risk.rolling_window_days".to_string(),
+                raw: format!(
+                    "{days} (must be at least {})",
+                    stockwise_engine::risk_radar::MIN_OVERLAP_RETURNS
+                ),
+            });
+        }
+        cfg.rolling_window_days = days;
+    }
+    Ok(cfg)
+}
+
+fn parse_sectors(raw: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    raw.into_iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim().to_ascii_uppercase();
+            let val = v.trim().to_string();
+            (!key.is_empty() && !val.is_empty()).then_some((key, val))
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]

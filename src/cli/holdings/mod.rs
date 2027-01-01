@@ -7,6 +7,7 @@ mod groww;
 pub(super) mod isin;
 mod own;
 mod rebalance;
+pub(super) mod risk;
 mod splits;
 mod table;
 pub(super) mod trades;
@@ -133,6 +134,12 @@ pub enum HoldingsCommand {
     /// gives no advice.
     #[command(after_help = "Example: stockwise holdings rebalance --max-weight 20%")]
     Rebalance(rebalance::RebalanceArgs),
+    /// Check concentration cap breaches, sector exposure, and rolling beta/correlation against benchmark indices.
+    ///
+    /// Uses local vault daily bars and sector overrides (`[sectors]` in config.toml or `sectors.csv`); never mixes
+    /// currencies silently. Educational output, not financial advice.
+    #[command(after_help = "Example: stockwise holdings risk --max-single 20 --max-sector 35")]
+    Risk(risk::RiskArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -710,6 +717,7 @@ pub(super) async fn run(
             return super::returns::run(&folder()?, from, to, *daily, charges, format).await;
         }
         HoldingsCommand::Rebalance(args) => return rebalance::run(args, cfg, format).await,
+        HoldingsCommand::Risk(args) => return risk::run(args, cfg, format),
     };
     let folder = folder()?;
     let found = look(&YahooFeed::new()?, &folder, cfg, broker, file, matches).await?;

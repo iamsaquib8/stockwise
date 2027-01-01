@@ -126,3 +126,19 @@ was off, or when its settings changed. This comes on top of the four rules above
   Your broker pays it out in cash, usually some weeks later.
 
 StockWise sends the symbols of your shares to Yahoo to get prices, and nothing else about them.
+
+## Portfolio risk and concentration radar
+
+`stockwise holdings risk` (also surfaced in `stockwise dashboard` and `stockwise tui`) checks your
+holdings offline using local vault daily bars and sector overrides:
+
+- **Concentration caps.** Configurable in `config.toml` / `stockwise.toml` under `[portfolio_risk]`
+  (`max_single_holding_pct = 20`, `max_sector_pct = 35`, `top5_concentration_pct = 65`,
+  `rolling_window_days = 60`). Breaches appear in the CLI report, dashboard "What needs my
+  attention?", and the TUI desk.
+- **Sector exposure.** Holdings are mapped from `[sectors]` in `config.toml`, `sectors.csv` (or
+  `--sectors-file`), and `holdings/sector_cache.json`. Any symbol without metadata is explicitly
+  listed as `Unclassified`.
+- **Per-currency isolation and benchmark beta.** INR holdings are compared against `^NSEI` and USD
+  holdings against `^GSPC` separately. Values and weights use exact decimals; rolling beta,
+  correlation, and risk contribution (`weight × beta`) use `f64` over aligned daily returns.

@@ -128,6 +128,7 @@ fn a_calm_day_says_that_nothing_is_needed() {
 #[test]
 fn three_lines_show_and_the_rest_are_one_step_away() {
     let mut view = ordinary();
+    view.attention.truncate(3);
     let again = view.attention.clone();
     view.attention.extend(again);
     let html = content(&view);

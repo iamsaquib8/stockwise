@@ -89,6 +89,9 @@ pub(super) struct View {
     /// What all holdings are worth, when a current rate lets them be added.
     #[serde(skip)]
     pub total: Option<(Currency, Decimal)>,
+    /// Portfolio concentration, sector exposure, and benchmark beta/correlation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<stockwise_engine::risk_radar::RiskReport>,
 }
 
 /// One share as the pages show it. The numbers are those of `watch --portfolio`.
@@ -318,6 +321,58 @@ pub(super) fn view(from: &Sources<'_>) -> View {
             .unwrap_or_default(),
         fact,
     });
+    let held_values: Vec<(InstrumentId, Currency, Decimal)> = shares
+        .iter()
+        .filter_map(|s| {
+            let value = s.held.as_ref()?.value?;
+            let curr = s.currency?;
+            (value > Decimal::ZERO).then(|| (s.id.clone(), curr, value))
+        })
+        .collect();
+    let risk = (!held_values.is_empty()).then(|| {
+        let vault_root = stockwise_vault::Vault::default_dir();
+        let holdings_dir = crate::cli::holdings::folder().ok();
+        let report = crate::cli::holdings::risk::report_from_values(
+            &held_values,
+            cfg,
+            &vault_root,
+            holdings_dir.as_deref(),
+        );
+        if !from.loading {
+            for breach in &report.all_breaches {
+            let id = format!(
+                "risk:{}:{}:{}",
+                breach.currency,
+                match breach.kind {
+                    stockwise_engine::risk_radar::BreachKind::SingleHolding => "single",
+                    stockwise_engine::risk_radar::BreachKind::Sector => "sector",
+                    stockwise_engine::risk_radar::BreachKind::Top5 => "top5",
+                },
+                breach.subject
+            );
+            let detail = match breach.kind {
+                stockwise_engine::risk_radar::BreachKind::SingleHolding => {
+                    "Configure `[portfolio_risk] max_single_holding_pct` in stockwise.toml or run `stockwise holdings risk`.".to_string()
+                }
+                stockwise_engine::risk_radar::BreachKind::Sector => {
+                    "Configure `[portfolio_risk] max_sector_pct` or override sectors in `[sectors]` / `sectors.csv`.".to_string()
+                }
+                stockwise_engine::risk_radar::BreachKind::Top5 => {
+                    "Configure `[portfolio_risk] top5_concentration_pct` in stockwise.toml or run `stockwise holdings risk`.".to_string()
+                }
+            };
+                attention.push(Insight {
+                    id,
+                    kind: insights::Kind::Limit,
+                    fact: breach.message.clone(),
+                    compare: format!("{} / {} cap", breach.actual_pct, breach.limit_pct),
+                    age: "now".into(),
+                    detail,
+                });
+            }
+        }
+        report
+    });
     View {
         account: None,
         other_accounts: Vec::new(),
@@ -334,6 +389,7 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         source_notes: source_notes(rows).into_iter().map(String::from).collect(),
         groups: groups(&shares, cfg),
         total: report.total.map(|sum| (sum.currency, sum.value)),
+        risk,
         shares,
     }
 }
