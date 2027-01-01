@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use stockwise_engine::PriceList;
 use stockwise_engine::returns::{
-    DatedTrade, LeftOut, Returns, ShareHistory, measure, measure_period, plain_name,
-    sold_out_before,
+    Daily, DatedTrade, LeftOut, Returns, ShareHistory, measure, measure_daily, measure_period,
+    plain_name, sold_out_before,
 };
 use stockwise_types::InstrumentId;
 use stockwise_venues::{MarketFeed, VenueError, YahooFeed};
@@ -35,6 +35,8 @@ pub(super) const FUND_NAME: &str = "Nippon India ETF Nifty 50 BeES";
 /// The result and what it was made from.
 pub(super) struct Report {
     pub(super) returns: Returns,
+    /// The value on each day, when it was asked for.
+    pub(super) daily: Option<Daily>,
     /// Counted CSV trades whose missing charges were estimated from [`Self::settings_list`].
     pub(super) csv_estimated: usize,
     /// The price list named in settings, when it was used for CSV trades.
@@ -158,11 +160,12 @@ pub(super) async fn report(
     now_ns: i64,
     settings_charges: Option<PriceList>,
 ) -> Result<Report> {
-    report_period(feed, folder, None, to, now_ns, settings_charges).await
+    measured(feed, folder, (None, to), now_ns, settings_charges, false).await
 }
 
 /// Measure the trades saved in `folder` from `from` (when given) up to the end of `to`, or of the last day with a
 /// price.
+#[cfg(test)]
 pub(super) async fn report_period(
     feed: &dyn MarketFeed,
     folder: &Path,
@@ -170,6 +173,28 @@ pub(super) async fn report_period(
     to: Option<NaiveDate>,
     now_ns: i64,
     settings_charges: Option<PriceList>,
+) -> Result<Report> {
+    measured(feed, folder, (from, to), now_ns, settings_charges, false).await
+}
+
+/// [`report`] with the value on each day.
+pub(super) async fn report_daily(
+    feed: &dyn MarketFeed,
+    folder: &Path,
+    now_ns: i64,
+    settings_charges: Option<PriceList>,
+) -> Result<Report> {
+    measured(feed, folder, (None, None), now_ns, settings_charges, true).await
+}
+
+/// Measure the trades saved in `folder` in a period, and on each of its days when `daily` asks for it.
+async fn measured(
+    feed: &dyn MarketFeed,
+    folder: &Path,
+    (from, to): (Option<NaiveDate>, Option<NaiveDate>),
+    now_ns: i64,
+    settings_charges: Option<PriceList>,
+    daily: bool,
 ) -> Result<Report> {
     let settings_charges = settings_charges.and_then(named_price_list);
     let imported = holdings::saved_trades(folder)?;
@@ -286,7 +311,20 @@ pub(super) async fn report_period(
             if later == 1 { "is" } else { "are" },
         ));
     }
+    let mut days = None;
     let returns = match from {
+        _ if daily => {
+            let (returns, each) = measure_daily(
+                &saved.trades,
+                &histories,
+                fund.as_ref(),
+                left_out,
+                from,
+                as_of,
+            )?;
+            days = Some(each);
+            returns
+        }
         Some(from) => measure_period(
             &saved.trades,
             &histories,
@@ -305,6 +343,7 @@ pub(super) async fn report_period(
         .count();
     Ok(Report {
         returns,
+        daily: days,
         csv_estimated,
         settings_list: settings_charges.filter(|_| csv_estimated > 0),
         price_notes,
@@ -379,11 +418,18 @@ pub(super) async fn run(
     folder: &Path,
     from: Option<&str>,
     to: Option<&str>,
+    daily: bool,
     settings_charges: Option<PriceList>,
     format: OutputFormat,
 ) -> Result<()> {
-    if format == OutputFormat::Csv {
-        bail_invalid!("`holdings returns` has no CSV output; use `--json`");
+    match (format, daily) {
+        (OutputFormat::Csv, false) => bail_invalid!(
+            "`holdings returns` has CSV only for `--daily`, the value on each day; use `--json`"
+        ),
+        (OutputFormat::Human, true) => {
+            bail_invalid!("`--daily` is a long list for programs: add `--json` or `--csv`")
+        }
+        _ => {}
     }
     let from = match from.map(str::parse::<NaiveDate>) {
         None => None,
@@ -397,11 +443,11 @@ pub(super) async fn run(
     };
     let feed = YahooFeed::new().context("failed to initialize the price feed")?;
     let now_ns = history::now_ns();
-    let report = report_period(&feed, folder, from, to, now_ns, settings_charges).await?;
-    if format == OutputFormat::Json {
-        println!("{}", serde_json::to_string_pretty(&show::json(&report))?);
-    } else {
-        print!("{}", show::text(&report));
+    let report = measured(&feed, folder, (from, to), now_ns, settings_charges, daily).await?;
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&show::json(&report))?),
+        OutputFormat::Csv => print!("{}", show::csv(&report)),
+        OutputFormat::Human => print!("{}", show::text(&report)),
     }
     Ok(())
 }

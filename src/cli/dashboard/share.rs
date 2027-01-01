@@ -4,6 +4,7 @@
 //! because looking at a page must not change a file.
 
 use super::facts::Share;
+use super::list::Later;
 use crate::cli::signals::Rules;
 use chrono::{Datelike, Days, Months, NaiveDate};
 use rust_decimal::Decimal;
@@ -132,15 +133,7 @@ impl Asked {
 }
 
 /// What is known of the past of a share.
-#[derive(Debug, Clone, Default)]
-pub(super) enum Past {
-    /// The price source has not answered yet.
-    #[default]
-    Asking,
-    Known(Box<History>),
-    /// Why it did not answer.
-    Failed(String),
-}
+pub(super) type Past = Later<History>;
 
 /// What the page is made from, besides the [`Share`] itself.
 pub(super) struct Sources {
@@ -261,14 +254,11 @@ pub(super) fn story(
         .past_error
         .filter(|_| matches!(from.past, Past::Known(_)));
     let (bars, past) = match from.past {
-        Past::Known(mut past) => {
-            let mut bars = std::mem::take(&mut past.bars);
-            if bars.is_empty() {
-                (saved, None)
-            } else {
-                bars.extend(past.unofficial.take());
-                (bars, Some(*past))
-            }
+        Past::Known(past) if past.bars.is_empty() => (saved, None),
+        Past::Known(past) => {
+            let mut bars = past.bars.clone();
+            bars.extend(past.unofficial.clone());
+            (bars, Some(past))
         }
         Past::Asking => (saved, None),
         Past::Failed(why) => {
@@ -501,33 +491,39 @@ fn chart(
     let marks = marks
         .into_iter()
         .filter(|m| (first.day..=last.day).contains(&m.day));
-    let step = match all.len() {
-        ..=400 => Step::Day,
-        401..=1_400 => Step::Week,
-        _ => Step::Month,
-    };
+    let step = step_for(all.len());
     Some(Chart {
         marks: marks.collect(),
-        points: thin(&all, step),
+        points: thin(&all, step, |p| p.day),
         step,
         open_day,
         change_pct,
     })
 }
 
+/// So that a chart has at most some hundred points.
+pub(super) const fn step_for(days: usize) -> Step {
+    match days {
+        ..=400 => Step::Day,
+        401..=1_400 => Step::Week,
+        _ => Step::Month,
+    }
+}
+
 /// The last point of each week or month, and the first of all.
-fn thin(all: &[Point], step: Step) -> Vec<Point> {
-    let of = |day: NaiveDate| match step {
-        Step::Day => day,
-        Step::Week => day - Days::new(day.weekday().num_days_from_monday().into()),
-        Step::Month => day.with_day(1).unwrap_or(day),
+pub(super) fn thin<T: Copy>(all: &[T], step: Step, day: impl Fn(&T) -> NaiveDate) -> Vec<T> {
+    let of = |point: &T| {
+        let day = day(point);
+        match step {
+            Step::Day => day,
+            Step::Week => day - Days::new(day.weekday().num_days_from_monday().into()),
+            Step::Month => day.with_day(1).unwrap_or(day),
+        }
     };
-    let ends = all.iter().enumerate().filter(|(i, point)| {
-        *i == 0
-            || all
-                .get(i + 1)
-                .is_none_or(|next| of(next.day) != of(point.day))
-    });
+    let ends = all
+        .iter()
+        .enumerate()
+        .filter(|(i, point)| *i == 0 || all.get(i + 1).is_none_or(|next| of(next) != of(point)));
     ends.map(|(_, point)| *point).collect()
 }
 

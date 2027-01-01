@@ -83,6 +83,12 @@ pub(super) struct View {
     /// The shares with a page of their own: the holdings, then what only the paper account has.
     #[serde(skip)]
     pub shares: Vec<Share>,
+    /// Parts of the holdings: by market when there are several, then the `[[groups]]` that have one of them.
+    #[serde(skip)]
+    pub groups: Vec<(String, Vec<InstrumentId>)>,
+    /// What all holdings are worth, when a current rate lets them be added.
+    #[serde(skip)]
+    pub total: Option<(Currency, Decimal)>,
 }
 
 /// One share as the pages show it. The numbers are those of `watch --portfolio`.
@@ -326,8 +332,38 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         test,
         broker: from.held.cloned(),
         source_notes: source_notes(rows).into_iter().map(String::from).collect(),
+        groups: groups(&shares, cfg),
+        total: report.total.map(|sum| (sum.currency, sum.value)),
         shares,
     }
+}
+
+fn groups(shares: &[Share], cfg: &WorkspaceConfig) -> Vec<(String, Vec<InstrumentId>)> {
+    let market = |share: &Share| match share.currency {
+        _ if share.id.is_crypto_pair() => "Coins",
+        Some(Currency::INR) => "India",
+        Some(Currency::USD) => "United States",
+        _ => "Other markets",
+    };
+    let held: Vec<&Share> = shares.iter().filter(|s| s.held.is_some()).collect();
+    let mut markets: Vec<(String, Vec<InstrumentId>)> = Vec::new();
+    for share in &held {
+        let name = market(share);
+        match markets.iter_mut().find(|(known, _)| known == name) {
+            Some((_, ids)) => ids.push(share.id.clone()),
+            None => markets.push((name.into(), vec![share.id.clone()])),
+        }
+    }
+    if markets.len() < 2 {
+        markets.clear();
+    }
+    let own = cfg.groups.iter().filter_map(|group| {
+        let ids = held.iter().filter(|s| group.watch.contains(&s.id));
+        let ids: Vec<InstrumentId> = ids.map(|s| s.id.clone()).collect();
+        (!ids.is_empty()).then(|| (group.name.clone(), ids))
+    });
+    markets.extend(own);
+    markets
 }
 
 /// The price of `id` and how it moved.

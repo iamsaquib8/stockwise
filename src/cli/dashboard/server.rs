@@ -3,8 +3,9 @@
 //! The holdings files are private to their owner, so the page is too: the address carries a key,
 //! other websites are refused, and nothing here can change anything.
 
+use super::list::Listed;
 use super::share::Asked;
-use super::{App, page, share_page};
+use super::{App, list_page, page, share_page};
 use crate::cli::error::bail_invalid;
 use anyhow::{Context, Result};
 use axum::Router;
@@ -134,29 +135,40 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
         |kind: &'static str, body: String| ([(header::CONTENT_TYPE, kind)], body).into_response();
     let html = |body: String| typed("text/html; charset=utf-8", body);
     let nothing = || StatusCode::NOT_FOUND.into_response();
-    // Only a page of a share is asked something. It is read into numbers and known words here.
-    let asked = match (rest, request.uri.query()) {
-        ("/share" | "/content/share", Some(query)) => match Asked::parse(query) {
-            Some(asked) => asked,
-            None => return nothing(),
-        },
-        ("/share" | "/content/share", None) | (_, Some(_)) => return nothing(),
-        (_, None) => Asked::default(),
+    // Only these pages are asked something. It is read into numbers and known words here.
+    let query = request.uri.query();
+    let (mut asked, mut listed) = (Asked::default(), Listed::default());
+    let understood = match rest {
+        "/share" | "/content/share" => query
+            .and_then(Asked::parse)
+            .map(|read| asked = read)
+            .is_some(),
+        "/holdings" | "/content/holdings" => {
+            query.is_none_or(|query| Listed::parse(query).map(|read| listed = read).is_some())
+        }
+        _ => query.is_none(),
     };
+    if !understood {
+        return nothing();
+    }
     match rest {
         "/" => html(page::page(&Arc::clone(app).at_once().await)),
         "/content" => html(page::content(&app.current().await)),
-        "/holdings" => {
-            let view = Arc::clone(app).at_once().await;
-            let list = share_page::holdings(&view);
-            html(page::shell(
-                page::Place::Holdings,
-                "content/holdings",
-                &view,
-                &list,
-            ))
+        "/holdings" | "/content/holdings" => {
+            let whole = rest == "/holdings";
+            let view = if whole {
+                Arc::clone(app).at_once().await
+            } else {
+                app.current().await
+            };
+            let list = list_page::holdings(&view, listed, &app.earned().await);
+            if whole {
+                let from = format!("content/{}", listed.address());
+                html(page::shell(page::Place::Holdings, &from, &view, &list))
+            } else {
+                html(list)
+            }
         }
-        "/content/holdings" => html(share_page::holdings(&app.current().await)),
         "/share" | "/content/share" => {
             let whole = rest == "/share";
             let view = if whole {

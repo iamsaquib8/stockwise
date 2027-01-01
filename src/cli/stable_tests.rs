@@ -15,7 +15,7 @@ const STABLE: &[(&str, &str)] = &[
     ("statusbar", "--format= --pct-only --portfolio --paper"),
     ("holdings import", "--broker= --match= --yes"),
     ("holdings trades", "--broker= --yes"),
-    ("holdings returns", "--from= --to="),
+    ("holdings returns", "--from= --to= --daily"),
     ("vault pull", "--file= --resolution= --from= --to="),
     ("vault record", "--duration-secs="),
     (

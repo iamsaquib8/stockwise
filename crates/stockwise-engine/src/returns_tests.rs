@@ -1470,3 +1470,164 @@ fn a_month_that_begins_with_nothing_needs_no_older_price_of_the_fund() {
     assert_eq!(r.months.len(), 1, "{:?}", r.notes);
     assert!(r.months[0].abs() < 1e-12, "{:?}", r.months);
 }
+
+fn daily(
+    trades: &[DatedTrade],
+    shares: &[(&str, ShareHistory)],
+    fund: Option<&ShareHistory>,
+    as_of: &str,
+) -> (Returns, Vec<DayValue>) {
+    let (returns, daily) = daily_from(trades, shares, fund, None, as_of);
+    (returns, daily.days)
+}
+
+fn daily_from(
+    trades: &[DatedTrade],
+    shares: &[(&str, ShareHistory)],
+    fund: Option<&ShareHistory>,
+    from: Option<&str>,
+    as_of: &str,
+) -> (Returns, Daily) {
+    let shares: BTreeMap<_, _> = shares.iter().map(|(s, h)| (id(s), h.clone())).collect();
+    let plain = match from {
+        Some(from) => measure_period(trades, &shares, fund, Vec::new(), day(from), day(as_of)),
+        None => measure(trades, &shares, fund, Vec::new(), day(as_of)),
+    }
+    .unwrap();
+    let from = from.map(day);
+    let (returns, daily) =
+        measure_daily(trades, &shares, fund, Vec::new(), from, day(as_of)).unwrap();
+    assert_eq!(returns, plain, "the days change no other number");
+    (returns, daily)
+}
+
+#[test]
+fn the_last_day_has_the_numbers_of_the_report() {
+    let mut share = line(("2025-01-01", dec!(99)), ("2026-01-01", dec!(120)));
+    share.dividends = vec![(day("2025-06-02"), dec!(3))];
+    share.splits = vec![ShareSplit {
+        day: day("2025-05-01"),
+        ratio: Some((2, 1)),
+    }];
+    let mut fund = line(("2025-01-01", dec!(50)), ("2026-01-01", dec!(55)));
+    fund.dividends = vec![(day("2025-07-01"), dec!(1))];
+    let trades = [
+        buy("TCS.NS", "2025-01-01", dec!(5), dec!(198)),
+        buy("TCS.NS", "2025-08-01", dec!(7), dec!(111)),
+        sell("TCS.NS", "2025-10-01", dec!(4), dec!(114)),
+    ];
+    let (r, days) = daily(&trades, &[("TCS.NS", share)], Some(&fund), "2026-01-01");
+    assert_eq!(days.len(), 366);
+    assert_eq!(days[0].day, day("2025-01-01"));
+    let last = days.last().unwrap();
+    assert_eq!((last.day, last.value), (day("2026-01-01"), r.value));
+    assert_eq!(last.index, r.index.map(|i| i.value));
+}
+
+/// Money put in is no gain, and money taken out is no fall.
+#[test]
+fn the_growth_of_a_day_counts_no_money_that_moved() {
+    // The price stands still, rises by half, and stands still again.
+    let mut share = flat(dec!(100));
+    for (on, price) in &mut share.prices {
+        if *on >= day("2025-03-01") {
+            (price.low, price.high, price.close) = (dec!(150), dec!(150), dec!(150));
+        }
+    }
+    let trades = [
+        buy("TCS.NS", "2025-01-01", dec!(10), dec!(100)),
+        buy("TCS.NS", "2025-02-01", dec!(90), dec!(100)),
+        sell("TCS.NS", "2025-04-01", dec!(80), dec!(150)),
+        sell("TCS.NS", "2025-05-01", dec!(20), dec!(150)),
+        buy("TCS.NS", "2025-07-01", dec!(2), dec!(150)),
+    ];
+    let fund = flat(dec!(10));
+    let (_, days) = daily(&trades, &[("TCS.NS", share)], Some(&fund), "2025-08-01");
+    let on = |text| days.iter().find(|d| d.day == day(text)).unwrap();
+    for (text, value, growth) in [
+        ("2025-01-01", dec!(1000), 1.0),
+        ("2025-02-01", dec!(10000), 1.0),
+        ("2025-03-01", dec!(15000), 1.5),
+        ("2025-04-01", dec!(3000), 1.5),
+        ("2025-06-01", dec!(0), 1.5),
+        ("2025-08-01", dec!(300), 1.5),
+    ] {
+        assert_eq!(on(text).value, value, "{text}");
+        assert!(
+            (on(text).growth - growth).abs() < 1e-9,
+            "{text}: {:?}",
+            on(text)
+        );
+        assert!(
+            (on(text).index_growth.unwrap() - 1.0).abs() < 1e-9,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_day_without_a_price_is_left_out_and_not_counted_as_zero() {
+    let mut share = flat(dec!(100));
+    // No price for three weeks, longer than an old one counts.
+    let gap = |d: &NaiveDate| (day("2025-03-01")..day("2025-03-22")).contains(d);
+    share.prices.retain(|d, _| !gap(d));
+    let trades = [buy("TCS.NS", "2025-01-01", dec!(1), dec!(100))];
+    let (_, days) = daily(
+        &trades,
+        &[("TCS.NS", share)],
+        Some(&flat(dec!(10))),
+        "2025-04-01",
+    );
+    assert!(
+        days.iter()
+            .all(|d| d.value == dec!(100) && (d.growth - 1.0).abs() < 1e-9)
+    );
+    assert!(days.iter().any(|d| d.day == day("2025-03-05")));
+    assert!(!days.iter().any(|d| d.day == day("2025-03-20")));
+    // Without a fund there is no other line, and without trades there is nothing.
+    let share = flat(dec!(100));
+    let (_, days) = daily(&trades, &[("TCS.NS", share)], None, "2025-04-01");
+    assert!(
+        days.iter()
+            .all(|d| d.index.is_none() && d.index_growth.is_none())
+    );
+    assert!(daily(&[], &[], None, "2025-04-01").1.is_empty());
+}
+
+#[test]
+fn the_money_of_each_share_in_the_fund_adds_up_to_that_of_all() {
+    let one = line(("2025-01-01", dec!(99)), ("2026-01-01", dec!(120)));
+    let mut two = line(("2025-01-01", dec!(20)), ("2026-01-01", dec!(10)));
+    two.dividends = vec![(day("2025-06-02"), dec!(1))];
+    let fund = line(("2025-01-01", dec!(50)), ("2026-01-01", dec!(60)));
+    let trades = [
+        buy("TCS.NS", "2025-01-01", dec!(10), dec!(99)),
+        buy("INFY.NS", "2025-03-01", dec!(50), dec!(18.4)),
+        sell("INFY.NS", "2025-11-01", dec!(20), dec!(11.7)),
+    ];
+    let shares = [("TCS.NS", one), ("INFY.NS", two)];
+    for from in [None, Some("2025-05-01")] {
+        let (r, daily) = daily_from(&trades, &shares, Some(&fund), from, "2026-01-01");
+        assert_eq!(daily.in_index.len(), 2);
+        let sum: Decimal = daily.in_index.values().sum();
+        assert!(
+            (sum - r.index.unwrap().profit).abs() < dec!(0.0001),
+            "{from:?}"
+        );
+        // 990 rupees at 50 a unit are 1,188 at 60.
+        if from.is_none() {
+            assert_eq!(daily.in_index[&id("TCS.NS")].round_dp(4), dec!(198));
+        }
+        assert_eq!(daily.days.last().unwrap().value, r.value);
+    }
+    let (_, daily) = daily_from(
+        &trades,
+        &shares,
+        Some(&fund),
+        Some("2025-05-01"),
+        "2026-01-01",
+    );
+    // What was held counts at the close of the day before, and grows from there.
+    assert_eq!(daily.days[0].day, day("2025-04-30"));
+    assert!((daily.days[0].growth - 1.0).abs() < 1e-9);
+}

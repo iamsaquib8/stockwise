@@ -316,7 +316,10 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
 
 - **Today:** how your holdings (typed `[[lots]]` and [imported](#holdings) ones) did, which of them did it, and what needs
   attention.
-- **Holdings:** each share with its part, value, latest day and average cost, as in `watch --portfolio`.
+- **Holdings:** each share with its part, value, latest day and average cost, as in `watch --portfolio`, and its profit after
+  charges next to the same money in the index, as in [`holdings returns`](#what-your-shares-earned). Sort it by a column, show one
+  market or one of your `[[groups]]`, or search it. Below are the weights with a line that you move, your shares and the same
+  money in the index on each day, and how far both were below their best day.
 - **A share:** open it from Today, from Holdings or with `/`. Its closing price over 1 month to 10 years, with your own buys
   and sales, your average cost, the 200-day average, dividends, splits, and the ENTER and EXIT that one of your rules
   [gave](#saved-signals). Below it are your trades, the last answer of each rule, and your notes on paper orders.
@@ -339,8 +342,16 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
 - **Older prices of a share** are the saved ones at first. When you open a share, StockWise also asks the price source for
   10 years of its daily prices, dividends and splits, at most once an hour. They stay in memory and are not saved. Without
   them your trades are in the list and not on the chart, because it is not known whether the share was split since.
+- **What your shares earned** needs your [dated trades](#dated-trades). When you open Holdings, StockWise asks the price source for
+  the prices of all shares you traded, at most once an hour, and works it out behind the page. Nothing of it is saved. Shares
+  outside India are not measured.
+- **The line for the largest share** is only arithmetic. It is forgotten when you leave the page, changes no setting, counts no
+  charges and no tax, and is no advice.
+- **The fall below the best day** counts only how prices and dividends moved. Money that you put in or took out is no gain and no fall.
 - **`h` hides your amounts,** numbers of shares and costs, so that you can show the screen to others. On the chart the line of
-  your average cost goes away, and your trades show only their day. Percents and prices stay. Your browser remembers this, and light or dark (`t`).
+  your average cost goes away, and your trades show only their day. Percents and prices stay. On Holdings the value
+  over time goes away too, as do the arrows beside your profits, and the list cannot be sorted by an amount. Your browser
+  remembers this, and light or dark (`t`).
 - **Keys:** `1` and `2` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
   `→` read a chart, `Esc` goes back, `?` lists them. Without JavaScript all views open and show their charts and tables.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
@@ -559,6 +570,12 @@ counts is in [What your shares earned](returns.md).
 |---|---|
 | `--from <DATE>` | First day to count (`YYYY-MM-DD`). Shares held then start at the previous close |
 | `--to <DATE>` | Last day to count. Default: the last day with a closing price |
+| `--daily` | The value on each day too. Needs `--json` or `--csv` |
+
+With `--daily`, `--json` also has `days`, and `index_profit` for each share: what the same money earned in the index fund. `--csv`
+prints one row for each day. A day has `day`, `value`, `index_value`, `growth_pct` and `index_growth_pct`. Growth is what one
+rupee that was in from the first day became, in percent, so money that you put in or take out does not change it. A day on which
+a price is missing is left out.
 
 ### What it takes to reach your weights
 

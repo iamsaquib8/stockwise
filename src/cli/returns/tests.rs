@@ -1205,3 +1205,39 @@ async fn csv_trades_work_next_to_groww_and_zerodha_with_each_brokers_charges() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn daily_adds_the_days_and_changes_no_other_number() {
+    let trades = [line("TCS.NS", "2025-01-01", "buy", "10", "1000")];
+    let folder = folder("daily", &trades);
+    let now = ns(day("2026-01-02"));
+    let plain = report(&Feed::default(), &folder, None, now, None)
+        .await
+        .unwrap();
+    let daily = report_daily(&Feed::default(), &folder, now, None)
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(show::text(&daily), show::text(&plain));
+    let (mut with, without) = (show::json(&daily), show::json(&plain));
+    let days = with.as_object_mut().unwrap().remove("days").unwrap();
+    for share in with["shares"].as_array_mut().unwrap() {
+        let index = share.as_object_mut().unwrap().remove("index_profit");
+        assert_eq!(index, Some(without["index"]["profit"].clone()));
+    }
+    assert_eq!(with, without);
+
+    let last = days.as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (&last["value"], &last["index_value"]),
+        (&without["value"], &without["index"]["value"])
+    );
+    assert_eq!(
+        (&last["growth_pct"], &last["index_growth_pct"]),
+        (&json!("50.00"), &json!("20.00"))
+    );
+    let csv = show::csv(&daily);
+    assert!(csv.starts_with("day,value,index_value,growth_pct,index_growth_pct\n2025-01-01,1000.00,1000.00,0.00,0.00\n"), "{csv}");
+    assert_eq!(csv.lines().count(), 1 + days.as_array().unwrap().len());
+    assert_eq!(show::csv(&plain).lines().count(), 1);
+}
