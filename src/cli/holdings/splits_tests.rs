@@ -550,3 +550,33 @@ async fn csv_holdings_without_a_date_name_recent_splits_without_guessing() {
     .await;
     assert_eq!((lots, said), (vec![own], vec![]));
 }
+
+/// A new split shows with the open. So an answer from before it says nothing when the source is down later.
+#[tokio::test]
+async fn an_answer_from_before_the_open_is_not_certain_afterwards() {
+    let folder = Folder::new("splits-by-broker");
+    let day = Some("2026-12-15");
+    save(
+        &folder,
+        Broker::Groww,
+        day,
+        &[("A.NS", dec!(10), dec!(1500))],
+    );
+    for (answered, sure) in [
+        ("2026-12-22T03:00:00Z", false),
+        ("2026-12-22T04:00:00Z", true),
+    ] {
+        let answer = Answer {
+            from: date("2026-12-01"),
+            at_ns: at(answered),
+            splits: Vec::new(),
+        };
+        let known = Known(BTreeMap::from([(key(&id("A.NS")), answer)]));
+        let mut feed = Feed::with(&[]);
+        feed.down = true;
+        let found = by_broker_from(&feed, &folder.saved(), known, at(NOW)).await;
+        let (found, failure) = found.unwrap();
+        assert_eq!(found[0].1.unknown.is_empty(), sure, "{answered}");
+        assert_eq!(failure.is_none(), sure, "{answered}");
+    }
+}

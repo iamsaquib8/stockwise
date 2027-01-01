@@ -634,6 +634,107 @@ async fn nothing_is_traded_when_the_number_of_shares_is_not_certain() {
     }
 }
 
+/// A share without a known symbol can be the one that the target names.
+#[tokio::test]
+async fn nothing_new_is_bought_while_a_left_out_share_has_no_symbol() {
+    let folder = Folder::new("rebalance-nameless");
+    save(&folder, Broker::Groww, &THREE);
+    let path = snapshot_path(&folder.saved(), Broker::Groww);
+    let mut saved: Snapshot = super::super::read_json(&path).unwrap().unwrap();
+    saved.left_out.push(super::super::LeftOut {
+        isin: "INE000A00013".into(),
+        name: "OTHER MADE UP LIMITED".into(),
+        quantity: dec!(5),
+        reason: "the file has no average buy price".into(),
+    });
+    write_json(&path, &saved).unwrap();
+    let file = folder.0.join("target.toml");
+    let text = "[weights]\n\"DELTA.NS\" = \"10%\"\n\"GAMMA.NS\" = \"40%\"\n";
+    std::fs::write(&file, text).unwrap();
+    let mut args = args(None, Some(file));
+    args.cash = Some(dec!(50000));
+    let mut feed = three();
+    feed.prices.push(("DELTA.NS", dec!(1500), NOW));
+    let seen = see(&folder, feed, &args).await.unwrap();
+    assert_eq!(line(&seen, "DELTA.NS").change, dec!(0));
+    let note = line(&seen, "DELTA.NS").note.as_deref().unwrap();
+    assert!(note.contains("could be this one"), "{note}");
+    assert!(line(&seen, "GAMMA.NS").change > dec!(0));
+    let hint = "--match INE000A00013=SYMBOL";
+    assert!(
+        seen.warnings.iter().any(|w| w.contains(hint)),
+        "{:?}",
+        seen.warnings
+    );
+}
+
+fn one_share_each(prices: &[Decimal], held: bool) -> Vec<Share> {
+    let part = Part {
+        broker: Broker::Groww,
+        quantity: dec!(1),
+    };
+    let share = |(n, price): (usize, &Decimal)| Share {
+        id: id(&format!("S{n}.NS")),
+        price: Ok(Price::try_new(*price).unwrap()),
+        made: None,
+        is_old: false,
+        unsure: None,
+        parts: if held { vec![part.clone()] } else { vec![] },
+    };
+    prices.iter().enumerate().map(share).collect()
+}
+
+fn groww(_: Broker, id: &InstrumentId) -> CostModel {
+    PriceList::Groww.for_instrument(id)
+}
+
+/// Ten shares just above and below a tenth. Each sale makes the whole smaller and brings the next one above it.
+#[test]
+fn a_highest_weight_holds_however_many_sales_it_takes() {
+    let first = [10200, 10040, 10015, 9999, 9994, 9990, 9987, 9984, 9981];
+    let mut prices: Vec<Decimal> = first.into_iter().map(Decimal::from).collect();
+    prices.push(dec!(100000) - prices.iter().sum::<Decimal>());
+    let wish = Wish {
+        rule: Rule::Most(dec!(10)),
+        cash: None,
+        drift: None,
+    };
+    let plan = plan(&wish, &one_share_each(&prices, true), &groww).unwrap();
+    adds_up(&plan);
+    for line in &plan.shares {
+        assert!(line.weight_after_pct.unwrap() <= dec!(10), "{line:?}");
+    }
+}
+
+/// The money for a purchase that is left out goes to the others.
+#[test]
+fn a_purchase_that_is_too_dear_leaves_its_money_to_the_others() {
+    let mut shares = one_share_each(&[dec!(1000)], true);
+    for (name, price) in [("A.NS", dec!(10)), ("B.NS", dec!(10))] {
+        shares.push(Share {
+            id: id(name),
+            price: Ok(Price::try_new(price).unwrap()),
+            ..one_share_each(&[price], false).remove(0)
+        });
+    }
+    let wish = Wish {
+        rule: Rule::Weights(BTreeMap::from([
+            (id("A.NS"), dec!(66)),
+            (id("B.NS"), dec!(16)),
+        ])),
+        cash: Some(dec!(2000)),
+        drift: Some(dec!(0.1)),
+    };
+    let plan = plan(&wish, &shares, &groww).unwrap();
+    adds_up(&plan);
+    assert_eq!(plan.trades.len(), 1, "{plan:#?}");
+    assert_eq!(plan.left_out.len(), 1);
+    // All that its target asks for, or all that the money pays.
+    let bought = &plan.shares[1];
+    let reached = bought.weight_after_pct.unwrap() > dec!(65.5);
+    assert!(reached || plan.cash_left < dec!(11), "{plan:#?}");
+}
+
 #[tokio::test]
 async fn what_it_cannot_do_is_refused_with_the_reason() {
     let folder = Folder::new("rebalance-refused");

@@ -566,7 +566,7 @@ places, prepares and saves no order and changes no file. It says nothing about w
 | `--drift <POINTS>` | Leave a share alone that is at most this many points from its target, such as `5%`. Also leaves out trades whose charges are more than 1% of their value |
 
 The file has the `[weights]` table of a [basket strategy](backtesting.md#baskets), alone or with the rest of the
-strategy. Made-up example:
+strategy. A basket that chooses its shares with `hold_if`, `top` or `rank_by` is refused. Made-up example:
 
 ```toml
 [weights]
@@ -574,14 +574,15 @@ strategy. Made-up example:
 "TCS.BO" = "30%"
 ```
 
-- **Shares that the file does not name stay as they are.** They count in the whole, and so do the weights that are
-  missing from 100%, which stay in cash.
+- **Shares that the file does not name stay as they are** and count in the whole. So weights below 100% leave room for
+  them. Money stays in cash only when no purchase needs it.
 - **The whole is every imported share with a price, and the new money.** Typed `[[lots]]` are not counted. A share without a
   price is in no number, and neither is one that the import left out. Then the others seem larger than they are, so a warning
   above the table says so. It also names a price from before the last session, and trades that are newer than your holdings
   file.
 - **No trade without a certain number of shares.** When it is not known whether a share was split since your file, or you have
-  some that the import left out, none of it is sold or bought, and its line says why.
+  some that the import left out, none of it is sold or bought, and its line says why. While a left out share has no known symbol, nothing new is bought,
+  because it could be that one. `holdings import` with `--match` names it.
 - **Charges are those of `order --dry-run`** at the last price, with the same slippage: Groww's and Zerodha's own for
   their files, and those of [`charges`](methodology.md#your-brokers-charges) in your settings for a CSV file. Each sale of a
   share includes the flat depository charge, which a broker takes once a day for each share.

@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use stockwise_bus::holidays::{exchange_date, last_trading_day_before};
 use stockwise_engine::returns::plain_name;
-use stockwise_engine::{Charges, CostModel, StrategyKind, TomlStrategySpec, sizing::parse_pct};
+use stockwise_engine::{
+    Charges, CostModel, EngineError, StrategyKind, TomlStrategySpec, sizing::percentage,
+};
 use stockwise_types::{Currency, InstrumentId, Price, Qty, Side, Split, SplitRatio};
 use stockwise_venues::history::now_ns;
 use stockwise_venues::{KeylessRouter, MarketFeed, Quoted};
@@ -30,8 +32,9 @@ const MOST_CHARGES_PCT: Decimal = Decimal::ONE;
 const NEAR_POINTS: Decimal = Decimal::from_parts(5, 0, 0, false, 1);
 /// The most that one share or the new money can be worth here: a million crore.
 const MOST_MONEY: Decimal = Decimal::from_parts(1_316_134_912, 2_328, 0, false, 0);
-/// How often the plan is made again with the charges of the one before.
-const ROUNDS: usize = 8;
+/// How often the plan is made again with the charges of the one before, and once more for each share: each of them
+/// can come over the highest weight only when another one is sold.
+const ROUNDS: usize = 20;
 
 pub(super) const NO_ORDER: &str =
     "Preview only. No order was placed, prepared or saved, and no file was changed.";
@@ -81,9 +84,10 @@ impl Rule {
 
 impl RebalanceArgs {
     fn wish(&self) -> Result<Wish> {
-        let pct = |name: &str, raw: &str| -> Result<Decimal> {
-            match parse_pct(name, raw) {
+        let pct = |name: &'static str, raw: &str| -> Result<Decimal> {
+            match percentage(name, raw) {
                 Ok(pct) => Ok(pct),
+                Err(EngineError::InvalidParameter { detail, .. }) => bail_invalid!("{detail}"),
                 Err(why) => bail_invalid!("{why}"),
             }
         };
@@ -455,7 +459,9 @@ fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
     let mut worth = total;
     let (mut made, mut left_out) = (Vec::new(), Vec::new());
     let mut cash_left = new_cash;
-    for _ in 0..ROUNDS {
+    // Purchases whose charges are too large. The others get the money.
+    let mut too_dear: BTreeMap<InstrumentId, Order1> = BTreeMap::new();
+    for _ in 0..ROUNDS + shares.len() {
         let (mut trades, mut dropped): (Vec<Order1>, Vec<Order1>) = Default::default();
         let mut wanted = Vec::new();
         for share in shares.iter().filter(|share| !steady(share)) {
@@ -471,7 +477,8 @@ fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
                 dropped.extend(drop);
             }
             let more = (exact - held).floor();
-            if more > Decimal::ZERO && matches!(wish.rule, Rule::Weights(_)) {
+            let buys = matches!(wish.rule, Rule::Weights(_)) && !too_dear.contains_key(&share.id);
+            if more > Decimal::ZERO && buys {
                 let broker = share.parts.first().map_or(main, |part| part.broker);
                 wanted.push((share, *price, broker, more));
             }
@@ -481,9 +488,10 @@ fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
         let (drop, keep): (Vec<_>, Vec<_>) = bought.into_iter().partition(dear);
         cash_left = cash - keep.iter().map(|t| t.cash).sum::<Decimal>();
         trades.extend(keep);
-        dropped.extend(drop);
         let spent: Decimal = trades.iter().map(|t| t.fees + t.slippage).sum();
-        let same = trades == made;
+        let same = trades == made && drop.is_empty();
+        too_dear.extend(drop.into_iter().map(|t| (t.id.clone(), t)));
+        dropped.extend(too_dear.values().cloned());
         (made, left_out) = (trades, dropped);
         if same {
             break;
@@ -725,7 +733,7 @@ fn ages(mut lots: Vec<(NaiveDate, Decimal)>, quantity: Decimal, today: NaiveDate
 async fn shares<F: MarketFeed + 'static>(
     feed: &Arc<F>,
     imports: &[(Broker, Shown)],
-    left_out: &BTreeSet<InstrumentId>,
+    (left_out, unnamed): (&BTreeSet<InstrumentId>, bool),
     rule: &Rule,
     now_ns: i64,
     cfg: &WorkspaceConfig,
@@ -762,6 +770,10 @@ async fn shares<F: MarketFeed + 'static>(
     }
     if let Rule::Weights(weights) = rule {
         for id in weights.keys() {
+            if unnamed && !parts.contains_key(id) {
+                let why = "your import left out a share without a symbol, which could be this one";
+                unsure.entry(id.clone()).or_insert_with(|| why.into());
+            }
             parts.entry(id.clone()).or_default();
         }
     }
@@ -839,7 +851,7 @@ async fn preview<F: MarketFeed + 'static>(
         warnings.push(format!(
             "{} share(s) that your import left out are in no number here. If one of them is in your target, what you \
              have of it is not counted",
-            missing.count()
+            missing.clone().count()
         ));
     }
     for snapshot in &snapshots {
@@ -857,7 +869,17 @@ async fn preview<F: MarketFeed + 'static>(
             ));
         }
     }
-    let shares = shares(feed, &imports, &left_out, &wish.rule, now_ns, cfg).await;
+    let nameless = missing.filter(|left| !known.contains_key(&left.isin));
+    let nameless: Vec<&str> = nameless.map(|left| left.isin.as_str()).collect();
+    if let Some(isin) = nameless.first() {
+        warnings.push(format!(
+            "no share is bought that you do not have yet, because {} of the left out ones have no known symbol. Import \
+             the file again with `--match {isin}=SYMBOL` to name one",
+            nameless.len()
+        ));
+    }
+    let left_out = (&left_out, !nameless.is_empty());
+    let shares = shares(feed, &imports, left_out, &wish.rule, now_ns, cfg).await;
     let names = |some: &dyn Fn(&Share) -> bool| {
         let some = shares.iter().filter(|s| !s.parts.is_empty() && some(s));
         some.map(|s| s.id.symbol()).collect::<Vec<_>>().join(", ")
