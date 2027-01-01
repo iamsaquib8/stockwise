@@ -99,7 +99,7 @@ Each answer is [saved when it is made](commands.md#saved-signals) and is never c
   in the period before. Large orders in shares that trade little cost more than that.
 - **Verdict.** For each period, the best group after charges minus the whole list after charges. The score is the [deflated Sharpe ratio](#statistics) of these
   differences. It counts your settings, the nearby ones that `--cpcv` would try with the same period, and each other rule whose screens you saved on the same list. "Ahead" needs 95 and 24 periods.
-- **On random prices** without a pattern, 40 made-up lists of 15 symbols, at most 5 passed this test in our check. So a pass is a reason to look closer and no proof.
+- **On random prices** without a pattern, 40 made-up lists of 15 symbols with one setting each, 2 passed this test. So a pass is a reason to look closer and no proof.
 
 ## Money
 
