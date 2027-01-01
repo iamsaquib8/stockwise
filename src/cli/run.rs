@@ -130,6 +130,7 @@ pub(super) async fn paper(
     size: Option<&str>,
     resolution: &str,
     wait: Option<Wait>,
+    propose: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let once = wait.is_some();
@@ -443,6 +444,8 @@ pub(super) async fn paper(
             screen: spec.is_screen().then(|| {
                 screen::Screened::new(&spec, list, &listed, &cfg.starting_cash, paper::vault_dir())
             }),
+            propose_queue: propose
+                .then(|| stockwise_engine::proposal_queue::path_beside(&paper::db_path())),
             holidays: cfg.holidays.clone(),
         };
         let ended = run(
@@ -773,6 +776,9 @@ struct Settings {
     holidays: ExtraDays,
     /// Set for a basket with `screen = true`.
     screen: Option<screen::Screened>,
+    /// When set (`--propose`), stage buy/sell decisions into this approval queue instead of
+    /// submitting paper orders directly.
+    propose_queue: Option<std::path::PathBuf>,
 }
 
 /// Regular trading hours of one instrument, taken from the session the venue names, else from its
@@ -1079,6 +1085,8 @@ struct RunBroker {
     /// Shown to a basket while it may not trade: without money it decides nothing, so a rebalance
     /// stays due until its orders can be sent. The same while it is paused.
     no_money: PortfolioLedger,
+    /// When set (`--propose`), stage orders in this approval queue instead of submitting them.
+    propose_queue: Option<std::path::PathBuf>,
 }
 
 /// The instrument of each waiting order.
@@ -1180,6 +1188,7 @@ impl RunBroker {
             limited_by: LimitedBy::Day,
             unsized_orders: BTreeSet::new(),
             no_money: PortfolioLedger::default(),
+            propose_queue: None,
         }
     }
 
@@ -1587,6 +1596,11 @@ impl RunBroker {
             .ok_or_else(|| EngineError::MissingReferencePrice(instrument.clone()))?;
         // By the day of the decision, as in a backtest. The order may count from the next day on.
         let costs = self.costs(instrument).at(decided_ns);
+        if let Some(queue_path) = &self.propose_queue {
+            return self.stage_proposal(
+                queue_path, &intent, instrument, reference, currency, &costs, &marks, decided_ns,
+            );
+        }
         self.paper.set_allow_short(false);
         let answer = self.paper.submit_for_next_price(
             &intent,
@@ -1599,6 +1613,102 @@ impl RunBroker {
         );
         self.paper.set_allow_short(true);
         Ok(answer?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_proposal(
+        &self,
+        queue_path: &std::path::Path,
+        intent: &OrderIntent,
+        instrument: &InstrumentId,
+        reference: Price,
+        currency: Currency,
+        costs: &CostModel,
+        marks: &BTreeMap<InstrumentId, Price>,
+        decided_ns: i64,
+    ) -> Result<ExecutionEvent> {
+        let OrderIntent::Submit {
+            client_order_id,
+            side,
+            qty,
+            order_type,
+            ..
+        } = intent
+        else {
+            bail!("only submit intents can be staged in the approval queue");
+        };
+        let is_market = matches!(order_type, stockwise_types::OrderType::Market);
+        let estimate = costs
+            .estimate_order(*side, reference, *qty, currency, is_market)
+            .ok_or_else(|| EngineError::MissingReferencePrice(instrument.clone()))?;
+        let mut gate = stockwise_engine::RiskGate::new(self.risk.gate());
+        let risk_verdict = match gate.check_order(
+            intent,
+            Some(reference),
+            Decimal::ONE,
+            currency,
+            self.paper.ledger(),
+            marks,
+            decided_ns,
+        ) {
+            Ok(()) => stockwise_engine::RiskVerdict::Allowed,
+            Err(reason) => stockwise_engine::RiskVerdict::Rejected {
+                reason: reason.to_string(),
+            },
+        };
+        let mut queue = stockwise_engine::ProposalQueue::open(queue_path)?;
+        let rationale = format!("{} signal on finished bar", self.name);
+        let outcome = queue.stage(stockwise_engine::NewProposal {
+            strategy: self.name.clone(),
+            instrument: instrument.clone(),
+            side: *side,
+            qty: qty.as_decimal(),
+            reference_price: reference.as_decimal(),
+            currency,
+            order_type: *order_type,
+            cost_model: estimate.model,
+            charges: estimate.charges,
+            fees: estimate.fees,
+            exit_fees: estimate.exit_fees,
+            breakeven_price: estimate.breakeven_price,
+            risk_verdict,
+            rationale,
+            created_ns: decided_ns,
+            expires_ns: decided_ns.saturating_add(stockwise_engine::DEFAULT_TTL_NS),
+        })?;
+        let (proposal, duplicate) = match outcome {
+            stockwise_engine::StageOutcome::Staged(p) => (p, false),
+            stockwise_engine::StageOutcome::Duplicate(p) => (p, true),
+        };
+        let status_note = if duplicate {
+            format!(
+                "duplicate pending proposal {} ({} {} {} @ {} {}, risk: {})",
+                proposal.id,
+                proposal.side_str(),
+                proposal.qty,
+                proposal.instrument,
+                proposal.reference_price,
+                proposal.currency.code(),
+                proposal.risk_verdict.summary(),
+            )
+        } else {
+            format!(
+                "staged for approval as {} ({} {} {} @ {} {}, est. fees {} {}, risk: {})",
+                proposal.id,
+                proposal.side_str(),
+                proposal.qty,
+                proposal.instrument,
+                proposal.reference_price,
+                proposal.currency.code(),
+                proposal.fees,
+                proposal.currency.code(),
+                proposal.risk_verdict.summary(),
+            )
+        };
+        Ok(ExecutionEvent::Rejected {
+            client_order_id: client_order_id.clone(),
+            reason: status_note,
+        })
     }
 }
 
@@ -1896,6 +2006,7 @@ async fn run(
     broker.charges = settings.charges;
     broker.limited_by = settings.frame.limited_by();
     broker.holidays = settings.holidays.clone();
+    broker.propose_queue = settings.propose_queue.clone();
     let mut runner = Runner {
         settings,
         strategy,

@@ -83,13 +83,16 @@ const EXCLUDED_COMMANDS: &[&str] = &[
     "screen score",
     "screen figures import",
     "screen figures list",
+    "order queue list",
+    "order queue approve",
+    "order queue reject",
 ];
 
 /// Options on stable commands that are intentionally excluded (experimental, deprecated, or hidden).
 const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     ("vault pull", "--source= --market="),
     ("backtest", "--source="),
-    ("run", "--live --yes-live --headless"),
+    ("run", "--live --yes-live --headless --propose"),
 ];
 
 /// The options of every command.

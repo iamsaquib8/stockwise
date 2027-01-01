@@ -67,7 +67,7 @@ operations for educational and research purposes only. Not financial advice, not
 recommendation, and not a SEBI-registered investment advisory or research analyst service. \
 No price targets or forecasts.";
 
-/// Canonical names of all 20 MCP tools exposed by [`StockWiseMcpServer`].
+/// Canonical names of all 21 MCP tools exposed by [`StockWiseMcpServer`].
 pub const TOOL_NAMES: &[&str] = &[
     "get_quote",
     "get_bars",
@@ -86,6 +86,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "get_saved_signals",
     "get_paper_positions",
     "get_paper_fills",
+    "list_proposed_orders",
     "preview_order",
     "place_paper_order",
     "cancel_paper_order",
@@ -153,10 +154,11 @@ pub struct StockWiseMcpServer {
 }
 
 /// The tools that work on the paper account.
-const PAPER_TOOLS: [&str; 6] = [
+const PAPER_TOOLS: [&str; 7] = [
     "compare_paper_run",
     "get_paper_positions",
     "get_paper_fills",
+    "list_proposed_orders",
     "preview_order",
     "place_paper_order",
     "cancel_paper_order",
@@ -476,6 +478,9 @@ impl StockWiseMcpServer {
                 .await
                 .map_err(DispatchError::Tool),
             "get_paper_fills" => tool_get_paper_fills(&self.ctx, args).map_err(DispatchError::Tool),
+            "list_proposed_orders" => {
+                tool_list_proposed_orders(&self.ctx, args).map_err(DispatchError::Tool)
+            }
             "preview_order" => tool_preview_order(&self.ctx, args)
                 .await
                 .map_err(DispatchError::Tool),
@@ -1004,6 +1009,21 @@ pub fn all_tools() -> Vec<Tool> {
                 json!({
                     "order_id": { "type": "string", "description": "Optional exact client_order_id filter." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum fills to return. Default: 50." }
+                }),
+                &[],
+            ),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "list_proposed_orders",
+            "Only reads: lists order proposals staged by `stockwise run --propose` with their estimated broker charges, break-even price, and risk-gate verdict. AI apps cannot approve, reject, or confirm proposals; human confirmation is terminal-only.",
+            schema_obj(
+                json!({
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "approved", "rejected", "expired"],
+                        "description": "Optional status filter."
+                    }
                 }),
                 &[],
             ),
@@ -2494,6 +2514,36 @@ fn with_notes<T: serde::Serialize>(
     Ok(rows)
 }
 
+fn tool_list_proposed_orders(
+    ctx: &McpContext,
+    args: &Map<String, Value>,
+) -> Result<Value, ToolError> {
+    let status = match optional_str(args, "status") {
+        Some(raw) => Some(
+            raw.parse::<stockwise_engine::ProposalStatus>()
+                .map_err(ToolError::invalid)?,
+        ),
+        None => None,
+    };
+    let path = stockwise_engine::proposal_queue::path_beside(&ctx.paper_db_path);
+    let now_ns = stockwise_bus::WallClock::new().now_ns();
+    let proposals = match stockwise_engine::ProposalQueue::open_read_only(&path)
+        .map_err(|e| ToolError::new("internal", format!("failed to read approval queue: {e}")))?
+    {
+        Some(queue) => queue.list_read_only(status, now_ns).map_err(|e| {
+            ToolError::new("internal", format!("failed to query approval queue: {e}"))
+        })?,
+        None => Vec::new(),
+    };
+    Ok(json!({
+        "paper_only": true,
+        "read_only": true,
+        "approval_required_in_terminal": true,
+        "proposals": proposals,
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
 fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
     let order_id = optional_str(args, "order_id");
     let limit = optional_usize(args, "limit", 50, 1, 500)?;
@@ -3134,7 +3184,7 @@ mod tests {
 
     #[test]
     fn exposes_exact_twenty_tools_with_valid_schemas() {
-        assert_eq!(TOOL_NAMES.len(), 20);
+        assert_eq!(TOOL_NAMES.len(), 21);
         let tools = all_tools();
         assert_eq!(tools.len(), 20);
 

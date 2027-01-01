@@ -760,6 +760,7 @@ impl Session1 {
             once,
             charges: self.charges,
             basket: self.basket,
+            propose_queue: None,
             screen: self.screen.as_ref().map(|(spec, listed)| {
                 let cash = stockwise_types::StartingCash::default();
                 let vault = db.0.join("no-vault");

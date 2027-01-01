@@ -787,6 +787,7 @@ pub async fn run_desk(
     let mut paper = PaperBackplane::open(&paper_db_path)?;
     paper.set_starting_cash(starting_cash);
     sync_paper_state(&mut state, &mut paper)?;
+    sync_proposals(&mut state, &paper_db_path);
     for cash in paper.cash_balances()? {
         if let Some(note) = paper.starting_cash_note(cash.currency)? {
             state.status_line = note;
@@ -901,8 +902,15 @@ pub async fn run_desk(
                 Some(DeskCommand::RefreshNow) => {
                     feeds.restart();
                     detail.shown = None;
+                    sync_proposals(&mut state, &paper_db_path);
                 }
                 Some(DeskCommand::LookUp(id)) => look_up.ask(id),
+                Some(DeskCommand::ApproveProposal(id)) => {
+                    approve_proposal(&mut state, &mut paper, &mut risk, &paper_db_path, &id);
+                }
+                Some(DeskCommand::RejectProposal(id)) => {
+                    reject_proposal(&mut state, &paper_db_path, &id);
+                }
                 Some(DeskCommand::KillSwitchToggled(true)) => {
                     let message = "kill switch turned on at the desk: paper orders are refused";
                     notice::send(Notice::new(Kind::KillSwitch, "desk", message));
@@ -957,6 +965,143 @@ fn sync_paper_state(state: &mut DeskState, paper: &mut PaperBackplane) -> Result
     state.waiting_orders = waiting;
     state.sync_positions();
     Ok(())
+}
+
+fn sync_proposals(state: &mut DeskState, paper_db_path: &std::path::Path) {
+    let path = stockwise_engine::proposal_queue::path_beside(paper_db_path);
+    let now_ns = WallClock::new().now_ns();
+    if let Ok(Some(queue)) = stockwise_engine::ProposalQueue::open_read_only(&path)
+        && let Ok(items) = queue.list_read_only(None, now_ns)
+    {
+        state.proposals = items;
+        if state.selected_proposal >= state.proposals.len() {
+            state.selected_proposal = state.proposals.len().saturating_sub(1);
+        }
+    }
+}
+
+fn approve_proposal(
+    state: &mut DeskState,
+    paper: &mut PaperBackplane,
+    risk: &mut LiveRisk,
+    paper_db_path: &std::path::Path,
+    id: &str,
+) {
+    let path = stockwise_engine::proposal_queue::path_beside(paper_db_path);
+    let now_ns = WallClock::new().now_ns();
+    let mut queue = match stockwise_engine::ProposalQueue::open(&path) {
+        Ok(q) => q,
+        Err(e) => {
+            state.status_line = format!("Could not open approval queue: {e}");
+            return;
+        }
+    };
+    let proposal = match queue.get_read_only(id, now_ns) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            state.status_line = format!("Proposal {id} not found");
+            return;
+        }
+        Err(e) => {
+            state.status_line = format!("Could not read proposal {id}: {e}");
+            return;
+        }
+    };
+    if proposal.status != stockwise_engine::ProposalStatus::Pending {
+        state.status_line = format!("{id} is already {}", proposal.status);
+        sync_proposals(state, paper_db_path);
+        return;
+    }
+    if !proposal.risk_verdict.is_allowed() {
+        state.status_line = format!(
+            "{id} cannot be approved: risk gate {}",
+            proposal.risk_verdict.summary()
+        );
+        return;
+    }
+    let Ok(ref_price) = Price::try_new(proposal.reference_price) else {
+        state.status_line = format!("{id} has invalid reference price");
+        return;
+    };
+    let intent = OrderIntent::Submit {
+        client_order_id: format!("queue-{id}-{now_ns}"),
+        instrument: proposal.instrument.clone(),
+        side: proposal.side,
+        qty: Qty::new(proposal.qty),
+        order_type: proposal.order_type,
+        tif: TimeInForce::Day,
+    };
+    let mut marks = BTreeMap::new();
+    marks.insert(proposal.instrument.clone(), ref_price);
+    if let Err(e) = paper.begin_currency(proposal.currency) {
+        state.status_line = format!("Paper account error: {e}");
+        return;
+    }
+    risk.refresh();
+    let limits = risk.gate();
+    let costs = state
+        .charges
+        .for_instrument(&proposal.instrument)
+        .at(now_ns);
+    let event = match paper.submit_for_next_price(
+        &intent,
+        ref_price,
+        proposal.currency,
+        &costs,
+        &limits,
+        &marks,
+        now_ns,
+    ) {
+        Ok(ev) => ev,
+        Err(e) => {
+            state.status_line = format!("Could not submit {id}: {e}");
+            return;
+        }
+    };
+    let exec_id = match &event {
+        ExecutionEvent::Accepted {
+            client_order_id, ..
+        } => Some(client_order_id.clone()),
+        ExecutionEvent::Filled(fill) => Some(fill.client_order_id.clone()),
+        ExecutionEvent::Rejected { reason, .. } => {
+            state.status_line = format!("Paper account rejected {id}: {reason}");
+            return;
+        }
+        ExecutionEvent::Cancelled { .. } => {
+            state.status_line = format!("Proposal {id} was cancelled");
+            return;
+        }
+    };
+    match queue.approve(id, now_ns, exec_id.clone()) {
+        Ok(_) => {
+            state.status_line = format!(
+                "Approved {id} -> paper order {}",
+                exec_id.as_deref().unwrap_or("-")
+            );
+            let _ = sync_paper_state(state, paper);
+        }
+        Err(e) => {
+            state.status_line = format!("Could not mark {id} approved: {e}");
+        }
+    }
+    sync_proposals(state, paper_db_path);
+}
+
+fn reject_proposal(state: &mut DeskState, paper_db_path: &std::path::Path, id: &str) {
+    let path = stockwise_engine::proposal_queue::path_beside(paper_db_path);
+    let now_ns = WallClock::new().now_ns();
+    let mut queue = match stockwise_engine::ProposalQueue::open(&path) {
+        Ok(q) => q,
+        Err(e) => {
+            state.status_line = format!("Could not open approval queue: {e}");
+            return;
+        }
+    };
+    match queue.reject(id, now_ns, Some("rejected in TUI".into())) {
+        Ok(_) => state.status_line = format!("Rejected {id}"),
+        Err(e) => state.status_line = format!("Could not reject {id}: {e}"),
+    }
+    sync_proposals(state, paper_db_path);
 }
 
 /// [`submit_order`] within the limits as they are now.

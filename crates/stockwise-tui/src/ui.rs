@@ -57,6 +57,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         DeskTab::Chart => draw_chart_tab(frame, chunks[1], state),
         DeskTab::OrderBook => draw_orderbook_tab(frame, chunks[1], state),
         DeskTab::Execution => draw_execution_tab(frame, chunks[1], state),
+        DeskTab::Queue => draw_queue_tab(frame, chunks[1], state),
     }
 
     match &state.search {
@@ -68,6 +69,9 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
     if let Some(ticket) = &state.order_ticket {
         let size = state.size_line();
         draw_order_ticket_modal(frame, area, ticket, size, state.halted_by().is_some());
+    }
+    if let Some(prompt) = &state.proposal_prompt {
+        draw_proposal_prompt_modal(frame, area, prompt);
     }
 }
 
@@ -1643,6 +1647,164 @@ pub(crate) fn fmt_utc_hms(ts_ns: i64) -> String {
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     format!("{h:02}:{m:02}:{s:02}Z")
+}
+
+fn draw_queue_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(6)])
+        .split(area);
+
+    let header = Row::new([
+        "ID", "Status", "Strategy", "Side", "Qty", "Symbol", "Price", "Fees", "Risk",
+    ])
+    .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+
+    let rows: Vec<Row<'_>> = state
+        .proposals
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let status_color = match p.status {
+                stockwise_engine::ProposalStatus::Pending => WARN,
+                stockwise_engine::ProposalStatus::Approved => UP,
+                stockwise_engine::ProposalStatus::Rejected => DOWN,
+                stockwise_engine::ProposalStatus::Expired => TEXT_MUTED,
+            };
+            let risk_color = if p.risk_verdict.is_allowed() {
+                UP
+            } else {
+                DOWN
+            };
+            let row = Row::new([
+                Cell::from(p.id.clone()),
+                Cell::from(p.status.as_str()).style(Style::default().fg(status_color)),
+                Cell::from(p.strategy.clone()),
+                Cell::from(p.side_str()),
+                Cell::from(p.qty.to_string()),
+                Cell::from(p.instrument.to_string()),
+                Cell::from(format!("{} {}", p.reference_price, p.currency.code())),
+                Cell::from(format!("{} {}", p.fees, p.currency.code())),
+                Cell::from(p.risk_verdict.summary()).style(Style::default().fg(risk_color)),
+            ]);
+            if idx == state.selected_proposal {
+                row.style(Style::default().bg(ROW_SELECTED_BG))
+            } else {
+                row
+            }
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(14),
+        Constraint::Length(5),
+        Constraint::Length(8),
+        Constraint::Length(14),
+        Constraint::Length(14),
+        Constraint::Length(12),
+        Constraint::Min(12),
+    ];
+
+    let title = format!(
+        " Approval Queue ({} total) — [a] Approve  [x] Reject  [j/k] Select ",
+        state.proposals.len()
+    );
+    let table = Table::new(rows, widths).header(header).block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(BORDER_MUTED)),
+    );
+    frame.render_widget(table, chunks[0]);
+
+    let detail_text = match state.proposals.get(state.selected_proposal) {
+        Some(p) => {
+            let breakeven = p
+                .breakeven_price
+                .map_or_else(|| "n/a".into(), |d| format!("{d} {}", p.currency.code()));
+            let reason = p.decision_reason.as_deref().unwrap_or("-");
+            vec![
+                Line::from(format!(
+                    "{} ({}) | {} {} {} @ {} {} | breakeven: {} | rationale: {}",
+                    p.id,
+                    p.status.as_str(),
+                    p.side_str(),
+                    p.qty,
+                    p.instrument,
+                    p.reference_price,
+                    p.currency.code(),
+                    breakeven,
+                    p.rationale,
+                )),
+                Line::from(format!(
+                    "Charges [{}]: total={} {}  exit={}  brokerage={}  stt={}  exchange={}  sebi={}  gst={}  stamp={}  dp={}",
+                    p.cost_model,
+                    p.fees,
+                    p.currency.code(),
+                    p.exit_fees,
+                    p.charges.brokerage,
+                    p.charges.stt,
+                    p.charges.exchange,
+                    p.charges.sebi,
+                    p.charges.gst,
+                    p.charges.stamp,
+                    p.charges.dp,
+                )),
+                Line::from(format!(
+                    "Risk gate: {} | Decision note: {}",
+                    p.risk_verdict.summary(),
+                    reason,
+                )),
+            ]
+        }
+        None => vec![Line::from(
+            "No staged proposals yet. Run `stockwise run <strategy> --propose` to stage orders for review.",
+        )],
+    };
+    let detail = Paragraph::new(detail_text).wrap(Wrap { trim: true }).block(
+        Block::default()
+            .title(" Selected Proposal Fee & Risk Preview ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(BORDER_MUTED)),
+    );
+    frame.render_widget(detail, chunks[1]);
+}
+
+fn draw_proposal_prompt_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    prompt: &crate::app::ProposalPrompt,
+) {
+    let width = area.width.clamp(24, 72);
+    let height = 7.min(area.height);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let modal = Rect::new(x, y, width, height);
+    frame.render_widget(Clear, modal);
+    let (title, color) = match prompt.action {
+        crate::app::ProposalAction::Approve => (" Confirm Proposal Approval (Paper) ", UP),
+        crate::app::ProposalAction::Reject => (" Confirm Proposal Rejection ", DOWN),
+    };
+    let text = vec![
+        Line::from(prompt.summary.as_str()),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Press [y] / [Enter] to confirm, or [n] / [Esc] to cancel.",
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        )),
+    ];
+    let paragraph = Paragraph::new(text)
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true })
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(color)),
+        );
+    frame.render_widget(paragraph, modal);
 }
 
 #[cfg(test)]
