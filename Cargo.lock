@@ -2913,6 +2913,7 @@ dependencies = [
  "stockwise-bus",
  "stockwise-engine",
  "stockwise-mcp",
+ "stockwise-personal",
  "stockwise-tui",
  "stockwise-types",
  "stockwise-vault",
@@ -2974,6 +2975,20 @@ dependencies = [
  "stockwise-vault",
  "stockwise-venues",
  "tokio",
+ "toml",
+]
+
+[[package]]
+name = "stockwise-personal"
+version = "0.9.0"
+dependencies = [
+ "chrono",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "stockwise-types",
+ "thiserror",
  "toml",
 ]
 

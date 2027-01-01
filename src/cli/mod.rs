@@ -17,6 +17,8 @@ mod figures;
 mod folder;
 pub mod history;
 mod holdings;
+#[cfg(feature = "personal")]
+mod ipo;
 mod kite_order;
 mod last_test;
 mod listed;
@@ -377,6 +379,12 @@ pub enum Command {
         /// With `--portfolio`: the paper account instead of your holdings.
         #[arg(long, requires = "portfolio")]
         paper: bool,
+    },
+    /// Experimental IPO analysis & post-listing anchor lock-in tracker (`--features personal`).
+    #[cfg(feature = "personal")]
+    Ipo {
+        #[command(subcommand)]
+        action: ipo::IpoCommand,
     },
     /// Open a private page in your browser: what changed today, why, and what needs attention.
     ///
@@ -1212,6 +1220,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             statusbar::run_statusbar(&cfg, &effective_symbols, *bar, *pct_only, format).await
         }
         Some(Command::Holdings { action }) => holdings::run(action, &cfg, format).await,
+        #[cfg(feature = "personal")]
+        Some(Command::Ipo { action }) => ipo::run(action, format),
         Some(Command::Vault { action }) => runtime::run_vault(action, format).await,
         Some(Command::Backtest {
             strategy,

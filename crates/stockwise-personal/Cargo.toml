@@ -1,0 +1,21 @@
+[package]
+name = "stockwise-personal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in experimental personal-portfolio utilities for StockWise (off in default releases)."
+
+[dependencies]
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+stockwise-types = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+rust_decimal_macros = { workspace = true }

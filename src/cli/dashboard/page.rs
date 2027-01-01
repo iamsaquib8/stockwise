@@ -140,8 +140,60 @@ pub(super) fn content(view: &View) -> String {
     if let Some(tested) = &view.test {
         out += &strategy(tested);
     }
+    #[cfg(feature = "personal")]
+    {
+        out += &ipo_radar();
+    }
     out += &next(view.state, &view.next);
     out
+}
+
+#[cfg(feature = "personal")]
+fn ipo_radar() -> String {
+    let entries = crate::cli::ipo::post_listing_radar_entries();
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut rows = String::new();
+    for entry in entries.iter().take(10) {
+        let label = entry.symbol.as_deref().unwrap_or(&entry.id);
+        let open = entry
+            .listing_open_price
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let current = entry
+            .current_price
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let lockin = entry
+            .lockin
+            .as_ref()
+            .map(|l| {
+                format!(
+                    "30d: {} / 90d: {} ({})",
+                    l.day30_expiry,
+                    l.day90_expiry,
+                    l.alert.label()
+                )
+            })
+            .unwrap_or_else(|| "no anchor lock-in".to_string());
+        let _ = write!(
+            rows,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(label),
+            esc(&entry.listing_date.to_string()),
+            esc(&entry.issue_price.to_string()),
+            esc(&open),
+            esc(&current),
+            esc(&lockin),
+        );
+    }
+    format!(
+        "<section class=\"band\"><div class=\"wrap\"><h2>Recent IPOs &amp; Anchor Lock-In Radar</h2>\
+         <p class=\"quiet\">Factual tracking only — not investment advice or apply/avoid recommendations.</p>\
+         <table><thead><tr><th>Symbol</th><th>Listed</th><th>Issue</th><th>Open</th><th>Current</th><th>Anchor Lock-In</th></tr></thead>\
+         <tbody>{rows}</tbody></table></div></section>"
+    )
 }
 
 fn market_text(market: &Market) -> String {
