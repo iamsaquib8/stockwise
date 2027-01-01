@@ -820,17 +820,24 @@ pub(super) fn calendar_text(result: &ReplayResult) -> Option<String> {
 
 /// The slippage model and what it does.
 pub(super) fn slippage_text(output: &BacktestOutput, run: &Run) -> String {
-    let models = run.config.cost_model.each();
     let of = |model: &CostModel| {
         let least = model.slippage_bps / rust_decimal::Decimal::ONE_HUNDRED;
         format!("{least}%")
     };
-    let least = match models[..] {
-        [model] => of(model),
-        _ => {
-            let each = models.iter().map(|m| format!("{} ({})", of(m), m.name));
-            each.collect::<Vec<_>>().join(" or ")
+    let models = run.config.cost_model.each();
+    let first = of(models[0]);
+    let least = if models.iter().all(|model| of(model) == first) {
+        first
+    } else {
+        // NSE and BSE can have two models of one name, which differ in the charge of the exchange alone.
+        let mut each: Vec<String> = Vec::new();
+        for model in models {
+            let text = format!("{} ({})", of(model), model.name);
+            if !each.contains(&text) {
+                each.push(text);
+            }
         }
+        each.join(" or ")
     };
     match output.result.fill_model {
         FillModel::Fixed => format!("fixed: {least} for any size; every order fills whole"),

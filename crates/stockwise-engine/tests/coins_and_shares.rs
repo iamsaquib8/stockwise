@@ -224,6 +224,26 @@ fn a_basket_decides_only_on_days_on_which_the_shares_trade() {
     }
 }
 
+/// Saved prices can begin on any day. The coin alone must not use up the first rebalance of the year.
+#[test]
+fn prices_that_begin_on_a_weekend_do_not_leave_the_shares_out() {
+    for skipped in 0..7 {
+        let from_ns = (JAN_31 + skipped) * DAY_NS;
+        let mut events = prices(40);
+        events.retain(|e| matches!(e, MarketEvent::Bar(b) if b.open_ts_ns >= from_ns));
+        let result = run(&basket("every = 'year'"), &events);
+        let bought: Vec<&str> = result.fills.iter().map(|f| f.instrument.symbol()).collect();
+        assert_eq!(bought, ["BTC-USD", SHARE], "{skipped}");
+        for fill in &result.fills {
+            let decided = day_of(fill.ts_ns - 1);
+            assert!(
+                !is_weekend(decided) || fill.instrument == id(SHARE),
+                "{skipped} {fill:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_weekend_counts_for_the_drawdown_and_is_no_return_of_its_own() {
     let spec = basket("every = 'year'");
