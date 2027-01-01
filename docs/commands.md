@@ -858,6 +858,8 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 - **No answer** when prices are old, missing, or too few for an average. It is never counted as passed or as failed.
 - **Does not apply** when a symbol cannot have what the rule asks for, such as the [dividends](backtesting.md#rules-on-dividends) of an index. That is
   not counted as failed either.
+- **Another symbol in the rule**, such as `^GSPC`, has to have the price of the last day on which its own exchange traded. Otherwise nothing is screened. Where the
+  holidays of its exchange are not known here, you get a warning instead, and its last price is used.
 - **A locked share.** When an Indian share ended the day [at its price limit](methodology.md#indian-shares-at-their-price-limit), the reason says so.
 - **Your holdings stay private.** `--holdings` is never saved, and `--out` is refused with it.
 
