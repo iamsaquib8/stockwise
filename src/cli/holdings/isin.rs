@@ -23,6 +23,16 @@ pub(in crate::cli) fn parse_match(typed: &str) -> Result<(String, String), Strin
         return Err(format!("`{isin}` is not an ISIN"));
     }
     let id: InstrumentId = symbol.parse().map_err(|e| format!("{e}"))?;
+    #[cfg(feature = "personal")]
+    if id.is_amfi_fund() {
+        let code = id.symbol();
+        if !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok((isin, format!("AMFI:{code}")));
+        }
+        return Err(format!(
+            "`{symbol}` is not a valid AMFI scheme code; use AMFI:<digits>, such as AMFI:120503"
+        ));
+    }
     let symbol = id.canonical().symbol().to_string();
     if !(symbol.ends_with(".NS") || symbol.ends_with(".BO")) {
         return Err(format!(
@@ -157,23 +167,37 @@ pub(super) async fn resolve(
     let mut answered = Vec::new();
     let mut symbols = Symbols::new();
     let mut failed = None;
+    #[cfg(feature = "personal")]
+    let amfi = stockwise_venues::AmfiFeed::new().ok();
     for share in shares {
         let isin = share.isin;
         let symbol = match known.get(isin) {
             Some(symbol) => Ok(symbol.clone()),
-            None => match ask(feed, isin).await {
-                Ok(listings) => {
-                    let symbol = pick(share, &listings);
-                    answered.extend(symbol.clone().ok().map(|symbol| (isin, symbol)));
-                    symbol
+            None => {
+                #[cfg(feature = "personal")]
+                if isin.starts_with("INF")
+                    && let Some(amfi) = amfi.as_ref()
+                    && let Ok(Some(scheme)) = amfi.resolve_isin(isin).await
+                {
+                    let sym = scheme.symbol();
+                    answered.push((isin, sym.clone()));
+                    symbols.insert(isin.to_string(), Ok(sym));
+                    continue;
                 }
-                Err(err) => {
-                    failed = Some(anyhow::Error::from(err).context(format!(
-                        "could not ask Yahoo for the symbol of {isin}, so nothing was imported; try again"
-                    )));
-                    break;
+                match ask(feed, isin).await {
+                    Ok(listings) => {
+                        let symbol = pick(share, &listings);
+                        answered.extend(symbol.clone().ok().map(|symbol| (isin, symbol)));
+                        symbol
+                    }
+                    Err(err) => {
+                        failed = Some(anyhow::Error::from(err).context(format!(
+                            "could not ask Yahoo for the symbol of {isin}, so nothing was imported; try again"
+                        )));
+                        break;
+                    }
                 }
-            },
+            }
         };
         symbols.insert(isin.to_string(), symbol);
     }
@@ -295,5 +319,17 @@ mod tests {
         ] {
             assert!(parse_match(typed).is_err(), "{typed}");
         }
+    }
+
+    #[cfg(feature = "personal")]
+    #[test]
+    fn a_typed_match_accepts_amfi_scheme_codes_when_personal() {
+        let ok = |typed: &str| parse_match(typed).unwrap();
+        assert_eq!(
+            ok("INF846K01EW2=amfi:120503"),
+            ("INF846K01EW2".to_string(), "AMFI:120503".to_string())
+        );
+        assert!(parse_match("INF846K01EW2=AMFI:abc").is_err());
+        assert!(parse_match("INF846K01EW2=AMFI:").is_err());
     }
 }

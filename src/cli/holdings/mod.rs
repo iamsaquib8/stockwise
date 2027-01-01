@@ -473,9 +473,11 @@ async fn look(
         bail_invalid!("`--match {isin}=...`: this ISIN is not in the file");
     }
     fn qualified(h: &groww::Held) -> Option<&str> {
-        h.symbol
-            .as_deref()
-            .filter(|s| s.ends_with(".NS") || s.ends_with(".BO"))
+        h.symbol.as_deref().filter(|s| {
+            s.ends_with(".NS")
+                || s.ends_with(".BO")
+                || (cfg!(feature = "personal") && s.to_ascii_uppercase().starts_with("AMFI:"))
+        })
     }
     let chosen = |isin: &str| matches.iter().any(|(given, _)| given == isin);
     // The symbol that is known for an ISIN goes before that of the file: the share can have a new one since.

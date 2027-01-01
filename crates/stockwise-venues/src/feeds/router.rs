@@ -3,6 +3,8 @@
 use crate::backup::Backup;
 use crate::broker_quotes::{BrokerQuotes, Quoted};
 use crate::brokers::openalgo;
+#[cfg(feature = "personal")]
+use crate::feeds::amfi::{self, AmfiFeed};
 use crate::feeds::listing::{self, Listing};
 use crate::feeds::{BinanceFeed, CoinbaseFeed, SearchMatch, YahooFeed, massive};
 use crate::traits::{History, MarketFeed, OddBar, VenueError};
@@ -24,6 +26,8 @@ pub fn route_venue(instrument: &InstrumentId) -> &'static str {
     match instrument.venue() {
         "BINANCE" => return "binance",
         "COINBASE" => return "coinbase",
+        #[cfg(feature = "personal")]
+        amfi::AMFI_VENUE => return amfi::AMFI_ID,
         venue if exchange_suffix(venue).is_some() => return "yahoo",
         _ => {}
     }
@@ -44,6 +48,8 @@ pub fn venue_label(venue: &str) -> &str {
         "binance" => "Binance",
         "coinbase" => "Coinbase",
         "yahoo" => "Yahoo Finance",
+        #[cfg(feature = "personal")]
+        amfi::AMFI_ID => "AMFI",
         massive::ID => "Massive",
         openalgo::ID => openalgo::NAME,
         other => other,
@@ -63,6 +69,10 @@ const COIN_VENUES: &[&str] = &["AUTO", "YAHOO", "BINANCE", "COINBASE"];
 /// quote a different market.
 pub fn ensure_supported(instrument: &InstrumentId) -> Result<(), VenueError> {
     let venue = instrument.venue();
+    #[cfg(feature = "personal")]
+    if venue == amfi::AMFI_VENUE {
+        return Ok(());
+    }
     if PLAIN_VENUES.contains(&venue) || exchange_suffix(venue).is_some() {
         return Ok(());
     }
@@ -86,6 +96,12 @@ pub fn ensure_bookable(
     qty: Qty,
     positions: &[Position],
 ) -> Result<(), VenueError> {
+    #[cfg(feature = "personal")]
+    if instrument.is_amfi_fund() {
+        return Err(VenueError::Unsupported(format!(
+            "`{instrument}` is an AMFI mutual fund (daily NAV only) and cannot be traded via `order` or `run`"
+        )));
+    }
     ensure_supported(instrument)?;
     let held = positions
         .iter()
@@ -128,6 +144,8 @@ pub struct KeylessRouter {
     binance: BinanceFeed,
     coinbase: CoinbaseFeed,
     yahoo: YahooFeed,
+    #[cfg(feature = "personal")]
+    amfi: Option<AmfiFeed>,
     backup: Option<Arc<Backup>>,
     broker: Option<Arc<BrokerQuotes>>,
 }
@@ -139,9 +157,26 @@ impl KeylessRouter {
             binance: BinanceFeed::new()?,
             coinbase: CoinbaseFeed::new()?,
             yahoo: YahooFeed::new()?,
+            #[cfg(feature = "personal")]
+            amfi: Some(AmfiFeed::new()?),
             backup: None,
             broker: None,
         })
+    }
+
+    /// Attach an explicit [`AmfiFeed`] (useful for offline tests).
+    #[cfg(feature = "personal")]
+    #[must_use]
+    pub fn with_amfi(mut self, amfi: AmfiFeed) -> Self {
+        self.amfi = Some(amfi);
+        self
+    }
+
+    /// Return the configured [`AmfiFeed`], if present.
+    #[cfg(feature = "personal")]
+    #[must_use]
+    pub const fn amfi(&self) -> Option<&AmfiFeed> {
+        self.amfi.as_ref()
     }
 
     /// Let `backup` give a series of daily prices when Yahoo fails. Only for commands that read: they
@@ -170,6 +205,8 @@ impl KeylessRouter {
             binance,
             coinbase,
             yahoo,
+            #[cfg(feature = "personal")]
+            amfi: None,
             backup: None,
             broker: None,
         }
@@ -182,8 +219,21 @@ impl KeylessRouter {
     }
 
     /// Search Yahoo Finance for listed instruments matching `query`.
+    ///
+    /// When built with `--features personal`, also searches AMFI Direct Growth/IDCW schemes
+    /// best-effort so offline AMFI failures never block equity search.
     pub async fn search_symbols(&self, query: &str) -> Result<Vec<SearchMatch>, VenueError> {
-        self.yahoo.search_matches(query).await
+        let results = self.yahoo.search_matches(query).await;
+        #[cfg(feature = "personal")]
+        if let Some(amfi) = &self.amfi
+            && let Ok(mf_hits) = amfi.search_matches(query).await
+            && !mf_hits.is_empty()
+        {
+            let mut combined = results.unwrap_or_default();
+            combined.extend(mf_hits);
+            return Ok(combined);
+        }
+        results
     }
 
     fn select(&self, instrument: &InstrumentId) -> Result<&dyn MarketFeed, VenueError> {
@@ -191,6 +241,10 @@ impl KeylessRouter {
         Ok(match route_venue(instrument) {
             "binance" => &self.binance,
             "coinbase" => &self.coinbase,
+            #[cfg(feature = "personal")]
+            amfi::AMFI_ID => self.amfi.as_ref().ok_or_else(|| {
+                VenueError::Unsupported(format!("AMFI feed is not configured for `{instrument}`"))
+            })?,
             _ => &self.yahoo,
         })
     }

@@ -493,6 +493,14 @@ pub(super) async fn order_at(
     if let Err(why) = clean_note(terms.note.unwrap_or_default()) {
         bail_invalid!("{why}");
     }
+    #[cfg(feature = "personal")]
+    if let Ok(parsed) = symbol_raw.parse::<InstrumentId>()
+        && parsed.is_amfi_fund()
+    {
+        bail_invalid!(
+            "`{parsed}` is an AMFI mutual fund (daily NAV only) and cannot be traded via `order`"
+        );
+    }
     symbols::refuse_for_order(symbol_raw)?;
     // Nobody is asked: an order takes only what was typed.
     symbols::settle(&[symbol_raw.to_string()], None).await?;

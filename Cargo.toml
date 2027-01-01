@@ -143,6 +143,11 @@ default = ["tui", "server", "mcp"]
 tui = []
 server = []
 mcp = ["server"]
+personal = [
+    "stockwise-types/personal",
+    "stockwise-venues/personal",
+    "stockwise-mcp/personal",
+]
 wasm-plugins = ["stockwise-engine/wasm-plugins"]
 
 [profile.test]

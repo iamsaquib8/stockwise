@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 description = "MarketFeed and ExecutionVenue traits, OS keyring secret storage, and multi-venue connectors for StockWise."
 
+[features]
+default = []
+personal = ["stockwise-types/personal"]
+
 [dependencies]
 stockwise-types = { workspace = true }
 stockwise-bus = { workspace = true }

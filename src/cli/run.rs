@@ -134,6 +134,12 @@ pub(super) async fn paper(
 ) -> Result<()> {
     let once = wait.is_some();
     let ids = parse_ids(&default_backtest_symbols_or_fallback(symbols))?;
+    #[cfg(feature = "personal")]
+    if let Some(fund) = ids.iter().find(|id| id.is_amfi_fund()) {
+        bail_invalid!(
+            "`{fund}` is an AMFI mutual fund (daily NAV only) and cannot be traded via `run`"
+        );
+    }
     let frame = history::time_frame(resolution)?;
     if once {
         once::ensure_possible(&ids, frame)?;

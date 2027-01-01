@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 description = "Exact Decimal financial primitives, instrument specifications, market events, orders, and positions for StockWise."
 
+[features]
+default = []
+personal = []
+
 [dependencies]
 chrono = { workspace = true }
 dirs = { workspace = true }

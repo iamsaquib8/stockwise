@@ -475,8 +475,23 @@ fn percents_note(report: &Report) -> Option<String> {
     Some(out)
 }
 
-/// Marks a price that could not be refreshed, with its age.
+/// Marks a price that could not be refreshed, with its age, or an AMFI NAV with its date and age.
 fn stale_text(h: &Holding) -> String {
+    #[cfg(feature = "personal")]
+    if h.venue == stockwise_venues::AMFI_ID {
+        let date = h
+            .price_ts_ns
+            .and_then(|ns| chrono::Utc.timestamp_opt(ns / NS_PER_SEC, 0).single())
+            .map(|dt| dt.format("%Y-%m-%d").to_string());
+        let age = h.age_secs.map(|a| fmt_age(a * NS_PER_SEC));
+        return match (date, age, h.stale) {
+            (Some(d), Some(a), true) => format!("  (NAV {d}, stale, {a} old)"),
+            (Some(d), Some(a), false) => format!("  (NAV {d}, {a} old)"),
+            (Some(d), None, _) => format!("  (NAV {d})"),
+            _ if h.stale => "  (stale)".into(),
+            _ => String::new(),
+        };
+    }
     match h.age_secs {
         Some(age) if h.stale => format!("  (stale, {} old)", fmt_age(age * NS_PER_SEC)),
         _ if h.stale => "  (stale)".into(),
@@ -813,3 +828,51 @@ pub(super) async fn run_watch(
 #[cfg(test)]
 #[path = "portfolio_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(all(test, feature = "personal"))]
+mod amfi_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use stockwise_types::Price;
+
+    #[test]
+    fn amfi_holding_shows_daily_nav_day_change_and_date() {
+        let id: InstrumentId = "AMFI:120503".parse().unwrap();
+        let mut pos = Position::new(id.clone(), Currency::INR, Decimal::ONE);
+        pos.lots.push(Lot {
+            qty: stockwise_types::Qty::new(dec!(100)),
+            unit_cost: Price::try_new(dec!(90)).unwrap(),
+            fee: Decimal::ZERO,
+            opened_ts_ns: 0,
+        });
+        let nav_ts = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 31, 17, 30, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let now = nav_ts + 3600 * 5;
+        let row = Row {
+            id: id.to_string(),
+            symbol: "120503".into(),
+            venue: stockwise_venues::AMFI_ID.into(),
+            last: Some(dec!(105.50)),
+            prev: Some(dec!(104.00)),
+            ts_ns: Some(nav_ts * NS_PER_SEC),
+            fetched_at: now,
+            stale: false,
+            ..Row::default()
+        };
+        let rep = report(&[pos], &[row], Currency::INR, now);
+        assert_eq!(rep.holdings.len(), 1);
+        let h = &rep.holdings[0];
+        assert_eq!(h.value, Some(dec!(10550.00)));
+        assert_eq!(h.day, Some(dec!(150.00)));
+        assert_eq!(h.gain, Some(dec!(1550.00)));
+        assert_eq!(h.currency, Some(Currency::INR));
+
+        let rendered = table(&rep, Currency::INR, &[], &chrono::Utc);
+        assert!(rendered.contains("NAV 2026-12-31"), "{rendered}");
+        assert!(rendered.contains("10550.00"), "{rendered}");
+        assert!(rendered.contains("+150.00"), "{rendered}");
+    }
+}
