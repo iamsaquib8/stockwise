@@ -20,7 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use stockwise_bus::holidays::{ExtraDays, closed_holiday, exchange_date, is_trading_day};
+use stockwise_bus::holidays::{
+    ExtraDays, closed_holiday, exchange_date, is_trading_day, session_window_ns,
+};
 use stockwise_bus::hours::{close_final_ns, session_ns};
 use stockwise_engine::price_limit::LimitDay;
 use stockwise_engine::screen::{
@@ -390,8 +392,11 @@ fn day_without_price(
     /// Free prices can be so late. A day that has just ended is not asked for.
     const SETTLED_NS: i64 = 30 * 60 * 1_000_000_000;
     let is_over = |day: NaiveDate| {
-        let session = session_ns(id, i64::from(day.to_epoch_days()))?;
-        Some(close_final_ns(id, session.start, session.end) + SETTLED_NS <= now_ns)
+        let special = session_window_ns(id, day, holidays);
+        let session = special.or_else(|| session_ns(id, i64::from(day.to_epoch_days())))?;
+        // In India the official close takes as long by itself.
+        let last = close_final_ns(id, session.start, session.end).max(session.end + SETTLED_NS);
+        Some(last <= now_ns)
     };
     let today = exchange_date(id, now_ns);
     let days = today.iter_days().rev().take(14);
@@ -578,6 +583,11 @@ async fn screen(
                 // It would take the place of the real screen of that day, because the first one stays.
                 Some(_) if about.save && one.rows.iter().all(|row| row.close.is_none()) => {
                     Err("there are no prices")
+                }
+                Some(_)
+                    if about.save && one.rows.iter().all(|row| row.status == Status::NoAnswer) =>
+                {
+                    Err("no symbol has an answer")
                 }
                 Some(log) if about.save => log.add(&one).map_err(|e| {
                     warnings.push(format!("this screen was not saved: {e}"));
