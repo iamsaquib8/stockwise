@@ -92,7 +92,8 @@ Each answer is [saved when it is made](commands.md#saved-signals) and is never c
 - **Choices.** On the first day of each period with a price of every symbol that still trades, after the close, the rule judges every symbol with the prices and figures of that day, as the basket does. The record of the saved
   screens takes the first one saved in each period, and its clock starts when it was made.
 - **Return of a symbol in a period:** from the first open after the choice to the first open after the next one, with the dividends whose ex-date is in
-  between. When its prices end before, its last close counts, and it is named.
+  between. A period counts once every symbol could be sold after it. When the prices of one end before, its last close
+  counts, and it is named; that is so after a week without a price.
 - **Groups.** Three of the same size, or five when at least 50 symbols usually pass. A period in which fewer than 15 (or 25 for five groups) passed is left out and counted.
 - **The whole list** is every symbol of the list that had a price, in equal parts, also those that did not pass.
 - **Charges.** Buying and selling a position of 100,000 with the charges and the fixed slippage of its market, as in `signal score`, for the part of a group that was not in it

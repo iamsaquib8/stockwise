@@ -394,3 +394,86 @@ fn only_results_of_the_same_months_are_compared() {
     assert_eq!(other.overfit, None);
     assert_eq!(other.tries, 2);
 }
+
+/// Prices of 15 symbols on `days` days. On the last one the best symbol opens at twice its price and closes at four times.
+fn jump_at_the_end(days: i64) -> Prices {
+    let mut prices = market(15, days, &CostModel::none(), |_, _| 0.0);
+    let best = prices.get_mut(&id(&name(14))).unwrap();
+    let last = best.bars.last_mut().unwrap();
+    let price = |value| Price::try_new(value).unwrap();
+    (last.open, last.low) = (price(dec!(200)), price(dec!(200)));
+    (last.high, last.close) = (price(dec!(400)), price(dec!(400)));
+    prices
+}
+
+#[test]
+fn a_period_is_over_only_when_its_symbols_could_be_sold() {
+    let choices = fixed(15, &[FIRST, FIRST + 30, FIRST + 59]);
+    let record = |prices: &Prices| rank_record(&choices, &[], 0, prices, Currency::USD);
+    // The last choice was made at the close of the newest day. Nobody could sell after it.
+    let today = record(&jump_at_the_end(60));
+    assert_eq!((today.periods, today.too_small), (1, 0), "{today:?}");
+    assert!(today.gone.is_empty(), "{:?}", today.gone);
+    // A day later the period counts, with the open of that day: 100% for one of five, half of it in each of two periods.
+    let tomorrow = record(&jump_at_the_end(61));
+    assert_eq!(tomorrow.periods, 2);
+    assert!(tomorrow.gone.is_empty());
+    assert!(
+        (tomorrow.groups[0].average_pct - 10.0).abs() < 1e-9,
+        "{tomorrow:?}"
+    );
+}
+
+#[test]
+fn the_choice_of_the_newest_day_begins_a_period_and_ends_none() {
+    let rule = "rank_by = 'close'";
+    // Until Friday, 1 March 2024, and a day longer.
+    for (days, periods) in [(61, 1), (62, 2)] {
+        let prices = market(15, days, &CostModel::none(), |n, _| n as f64 * 0.01);
+        let record = judged(rule, &prices);
+        assert_eq!(record.periods, periods, "{days} days");
+        assert!(record.gone.is_empty(), "{days} days: {:?}", record.gone);
+    }
+}
+
+#[test]
+fn a_symbol_is_gone_only_after_some_days_without_it() {
+    let choices = fixed(15, &[FIRST, FIRST + 30, FIRST + 59]);
+    let best = id(&name(14));
+    let without = |days: i64| {
+        let mut prices = market(15, days, &CostModel::none(), |_, _| 0.0);
+        prices.get_mut(&best).unwrap().bars.truncate(58);
+        rank_record(&choices, &[], 0, &prices, Currency::USD)
+    };
+    // It can still come back, so the period waits for it.
+    let soon = without(61);
+    assert_eq!((soon.periods, soon.gone.len()), (1, 0));
+    let later = without(70);
+    assert_eq!(later.periods, 2);
+    assert_eq!(later.gone.iter().collect::<Vec<_>>(), [&best]);
+}
+
+#[test]
+fn a_coin_that_trades_on_saturday_does_not_end_the_period_of_the_shares() {
+    let weekday = |day: i64| (day - FIRST) % 7 < 5;
+    // The last choice is on Friday, 1 March 2024. The coin has prices until `last`, counted from the first day.
+    let record = |last: i64| {
+        let mut prices = market(15, last + 1, &CostModel::none(), |n, _| n as f64 * 0.01);
+        for share in prices.values_mut() {
+            share
+                .bars
+                .retain(|bar| weekday(bar.open_ts_ns.div_euclid(DAY_NS)));
+        }
+        let coin = (FIRST..=FIRST + last).map(|day| bar("BTC-USD", day, 100.0));
+        prices.insert(id("BTC-USD"), share(coin.collect(), CostModel::none()));
+        judged("rank_by = 'close'", &prices)
+    };
+    for day in [60, 61, 62] {
+        let found = record(day);
+        assert_eq!(found.periods, 1, "day {day}");
+        assert!(found.gone.is_empty(), "day {day}: {:?}", found.gone);
+    }
+    // Monday.
+    let found = record(63);
+    assert_eq!((found.periods, found.gone.len()), (2, 0));
+}
