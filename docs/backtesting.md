@@ -275,7 +275,7 @@ min_trade = "0.5%"                # default
 | `hold_if` | A symbol that fails gets weight zero until the next rebalance. Needs `every` |
 | `min_turnover` | Hold a symbol only if its average turnover of the last 20 bars is at least this: `{ INR = "50000000", USD = "5000000" }`, an amount for each currency. An index has no turnover, so this does not count for it. Needs `every` |
 | `top`, `rank_by` | Hold only the best `top` symbols. Needs `every` |
-| `keep` | A symbol that is held is sold only once it falls below this place, and not as soon as it leaves the `top`. With `top = 10` and `keep = 20`, one on place 14 stays. This saves trades. At least `top` |
+| `keep` | A symbol that is held can stay down to this place, and is not sold as soon as it leaves the `top`. With `top = 10` and `keep = 20`, one on place 14 stays. It still has to meet the conditions, and no more than `top` are held. This saves trades. At least `top` |
 | `min_trade` | Leave out orders below this share of the account |
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.

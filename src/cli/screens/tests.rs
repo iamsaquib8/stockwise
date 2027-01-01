@@ -189,6 +189,17 @@ async fn screened(
     lists: &[List],
     log: Option<&Path>,
 ) -> anyhow::Result<Vec<Screened>> {
+    screened_and_saved(folder, bars, now, spec, lists, (log, true)).await
+}
+
+async fn screened_and_saved(
+    folder: &Folder,
+    bars: Vec<Bar>,
+    now: &str,
+    spec: &TomlStrategySpec,
+    lists: &[List],
+    (log, save): (Option<&Path>, bool),
+) -> anyhow::Result<Vec<Screened>> {
     let vault = Vault::open(&folder.0.join("vault")).unwrap();
     let cash = StartingCash::default();
     let about = About {
@@ -196,6 +207,7 @@ async fn screened(
         amount: None,
         cash: &cash,
         log,
+        save,
     };
     check(spec, lists)?;
     let now_ns = at(now);
@@ -309,6 +321,45 @@ async fn a_list_is_judged_saved_and_compared_with_the_day_before() {
 }
 
 #[tokio::test]
+async fn without_saving_the_choice_is_the_same_and_no_file_is_made() {
+    let folder = Folder::new("no-log");
+    let (log, lists) = (folder.log(), [list(&US)]);
+    let rule = spec("top = 1\nkeep = 2\nrank_by = 'return(20)'");
+    let friday = "2026-03-06T22:00:00Z";
+    let unsaved = Some(&*log);
+    let first = screened_and_saved(
+        &folder,
+        us("2026-03-06"),
+        friday,
+        &rule,
+        &lists,
+        (unsaved, false),
+    );
+    let first = first.await.unwrap();
+    assert_eq!(first[0].saved, Err("because of `--no-log`"));
+    assert!(!log.exists());
+
+    let held = screened(&folder, us("2026-03-06"), friday, &rule, &lists, Some(&log));
+    let held = held.await.unwrap();
+    let best = held[0].screen.rows[0].symbol.symbol().to_string();
+    // On Monday another one is the best, and the old one is on the second place.
+    let mut bars = us("2026-03-09");
+    let slow = bars.iter_mut().rfind(|b| b.instrument.symbol() == "SLOW");
+    let slow = slow.unwrap();
+    let high = Price::try_new(dec!(900)).unwrap();
+    (slow.open, slow.high, slow.low, slow.close) = (high, high, high, high);
+    let monday = "2026-03-09T22:00:00Z";
+    let second = screened_and_saved(&folder, bars, monday, &rule, &lists, (unsaved, false)).await;
+    let second = second.unwrap();
+    let rows = results(&second[0]);
+    assert_eq!(rows[0], ("SLOW", Status::NoRoom, Some(1)));
+    assert_eq!(rows[1], (best.as_str(), Status::Stays, Some(2)));
+    assert_eq!(second[0].since.unwrap().to_string(), "2026-03-06");
+    let saved = ScreenLog::open_existing(&log).unwrap().unwrap();
+    assert_eq!(saved.screens().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn each_currency_has_places_of_its_own() {
     let folder = Folder::new("currencies");
     let last = "2026-03-06";
@@ -335,7 +386,6 @@ async fn each_currency_has_places_of_its_own() {
             ("USD", vec![chosen("FAST", 1), chosen("SLOW", 2)]),
         ]
     );
-    assert_eq!(found[0].saved, Err("because of `--no-log`"));
 
     let said = screened(
         &folder,
@@ -781,6 +831,19 @@ async fn the_chosen_symbols_are_written_with_their_day() {
             .to_string()
             .contains("left alone")
     );
+
+    // Also when it came while the prices were loading.
+    assert!(
+        write_list(&own, &found)
+            .unwrap_err()
+            .to_string()
+            .contains("left alone")
+    );
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "AAPL\n");
+    let longer = format!("{}\n# more\n", std::fs::read_to_string(&path).unwrap());
+    std::fs::write(&path, longer).unwrap();
+    write_list(&path, &found).unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("# more"));
 
     let file = SymbolFile::read(&path).unwrap();
     let ids: Vec<String> = file.ids().iter().map(ToString::to_string).collect();

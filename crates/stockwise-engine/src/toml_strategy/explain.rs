@@ -133,7 +133,7 @@ impl TomlStrategySpec {
             ));
             if let Some(keep) = self.keep {
                 held.push_str(&format!(
-                    " One that it holds is sold only below place {keep}."
+                    " One that it holds can stay down to place {keep}, while it meets the conditions and no more than {top} are held."
                 ));
             }
         }
