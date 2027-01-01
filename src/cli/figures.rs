@@ -16,7 +16,7 @@ use stockwise_types::{Bar, InstrumentId, Split, private_fs};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::edgar::{Company, Edgar, Filer, Report};
 use stockwise_venues::history::{missing, saved_dividends};
-use stockwise_venues::{MarketFeed, VenueError};
+use stockwise_venues::{MarketFeed, VenueError, route_venue, venue_label};
 
 mod own;
 
@@ -51,6 +51,33 @@ pub(super) struct Loaded {
     pub no_dividends: Vec<InstrumentId>,
     /// Symbols of which no company figure is known, with the reason.
     pub no_figures: Vec<(InstrumentId, String)>,
+    /// Companies whose number of shares today is not known, so that neither their worth nor a yield is.
+    pub no_size: Vec<(InstrumentId, NoSplits)>,
+}
+
+/// Why the splits since a number of shares are not known.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum NoSplits {
+    /// The price source did not answer, in words. It can at the next try.
+    NoAnswer(String),
+    /// The price source does not have the symbol.
+    NotThere,
+    /// There was one on that day whose ratio is not clear.
+    Unclear(NaiveDate),
+}
+
+impl std::fmt::Display for NoSplits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the number of shares today is not known, because ")?;
+        match self {
+            Self::NoAnswer(why) => write!(
+                f,
+                "nobody said whether it was split: {why}. Try again later"
+            ),
+            Self::NotThere => f.write_str("the price source does not know its splits"),
+            Self::Unclear(day) => write!(f, "the ratio of its split on {day} is not clear"),
+        }
+    }
 }
 
 impl Loaded {
@@ -64,7 +91,10 @@ impl Loaded {
         let known = (self.no_figures.iter()).map(|(id, why)| {
             format!("no company figures of {id}, so the rules leave it out: {why}")
         });
-        paid.chain(known).collect()
+        let size = self.no_size.iter().map(|(id, why)| {
+            format!("the market value of {id} and its yields are not known, so the rules leave it out: {why}")
+        });
+        paid.chain(known).chain(size).collect()
     }
 }
 
@@ -155,7 +185,7 @@ pub(super) async fn load<'a>(
         // The price times the number of shares needs the splits since that number.
         let sized = ["market_cap", "earnings_yield", "book_yield"];
         let sized = names.iter().any(|name| sized.contains(name));
-        done.no_figures = add_companies(&mut figures, &ids, sized, sources).await;
+        add_companies(&mut figures, &ids, sized, sources, &mut done).await;
     }
     Ok((spec.with_figures(figures), done))
 }
@@ -166,8 +196,8 @@ async fn add_companies(
     ids: &[&InstrumentId],
     sized: bool,
     sources: &Sources<'_>,
-) -> Vec<(InstrumentId, String)> {
-    let mut unknown = Vec::new();
+    done: &mut Loaded,
+) {
     let mut list: Option<Result<BTreeMap<String, u64>, String>> = None;
     let counted = ids.len() > 1 && std::io::stderr().is_terminal();
     for (n, id) in ids.iter().enumerate() {
@@ -198,18 +228,26 @@ async fn add_companies(
         };
         match found {
             Ok(company) if company.filer.fund => known.set_fund(),
-            Ok(company) => add(known, &company),
+            Ok(company) => {
+                add(known, &company);
+                if let Some(Err(why)) = company.splits {
+                    known.set_unknown(why.to_string());
+                    done.no_size.push(((*id).clone(), why));
+                }
+            }
             Err(why) => {
                 known.set_unknown(why.clone());
-                unknown.push(((*id).clone(), why));
+                done.no_figures.push(((*id).clone(), why));
             }
         }
     }
     if counted {
         clear_progress();
     }
-    unknown
 }
+
+/// The days of splits, and how many new shares there were for an old one.
+type Splits = Vec<(NaiveDate, Decimal)>;
 
 /// What is kept of one company.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,10 +257,10 @@ struct Kept {
     asked_ns: i64,
     filer: Filer,
     reports: Vec<Report>,
-    /// Splits since the first number of shares: the day, and how many new ones there are for one. `None` when they
-    /// were not asked for, or one of them is not clear. Never kept, because the prices know a split from its first day on.
+    /// Splits since the first number of shares. `None` when they were not asked for. Never kept, because the prices know a
+    /// split from its first day on.
     #[serde(skip)]
-    splits: Option<Vec<(NaiveDate, Decimal)>>,
+    splits: Option<Result<Splits, NoSplits>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -340,7 +378,7 @@ async fn company(
         .map(|(day, _)| day)
         .min();
     if let (true, None, Some(first)) = (sized, &kept.splits, first) {
-        kept.splits = splits(sources, id, first).await;
+        kept.splits = Some(splits(sources, id, first).await);
     }
     write(path, &kept);
     if !kept.filer.fund && kept.reports.is_empty() {
@@ -349,26 +387,30 @@ async fn company(
     Ok(kept)
 }
 
-/// The splits of `id` since `first`. `None` when they cannot be had, or one has no clear ratio.
+/// The splits of `id` since `first`.
 async fn splits(
     sources: &Sources<'_>,
     id: &InstrumentId,
     first: NaiveDate,
-) -> Option<Vec<(NaiveDate, Decimal)>> {
+) -> Result<Splits, NoSplits> {
     let from_ns = i64::from(first.to_epoch_days()) * DAY_NS;
     let history = sources
         .feed
-        .fetch_history(id, "1d", from_ns, sources.now_ns)
-        .await
-        .ok()?;
+        .fetch_history(id, "1d", from_ns, sources.now_ns);
+    let history = history.await.map_err(|error| match error {
+        VenueError::NotFound(_) => NoSplits::NotThere,
+        error => NoSplits::NoAnswer(stockwise_venues::sources::plain(
+            venue_label(route_venue(id)),
+            &error,
+        )),
+    })?;
     let one = |split: &Split| {
-        let ratio = split.ratio?;
-        let (new, old) = (
-            Decimal::from(ratio.new_shares()),
-            Decimal::from(ratio.old_shares()),
-        );
         let day = DateTime::from_timestamp_nanos(split.ex_ns).date_naive();
-        Some((day, new.checked_div(old)?))
+        let times = split.ratio.and_then(|ratio| {
+            let (new, old) = (ratio.new_shares(), ratio.old_shares());
+            Decimal::from(new).checked_div(Decimal::from(old))
+        });
+        Ok((day, times.ok_or(NoSplits::Unclear(day))?))
     };
     history.splits.iter().map(one).collect()
 }
@@ -384,14 +426,18 @@ fn add(known: &mut ShareFigures, company: &Kept) {
         let equity = report.equity.filter(|equity| *equity > Decimal::ZERO);
         let by_equity = |amount: Option<Decimal>| amount?.checked_div(equity?);
         // In the shares of today, as the saved prices are.
-        let shares =
-            report
-                .shares
-                .zip(company.splits.as_ref())
-                .and_then(|((day, count), splits)| {
-                    let mut later = splits.iter().filter(|(split, _)| *split > day);
-                    later.try_fold(count, |count, (_, ratio)| count.checked_mul(*ratio))
-                });
+        let shares = report
+            .shares
+            .zip(
+                company
+                    .splits
+                    .as_ref()
+                    .and_then(|splits| splits.as_ref().ok()),
+            )
+            .and_then(|((day, count), splits)| {
+                let mut later = splits.iter().filter(|(split, _)| *split > day);
+                later.try_fold(count, |count, (_, ratio)| count.checked_mul(*ratio))
+            });
         for (item, value) in [
             (Item::RevenueGrowth, report.revenue_growth),
             (Item::EarningsGrowth, report.earnings_growth),
