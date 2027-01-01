@@ -78,6 +78,10 @@ fn headline(one: &Screened) -> String {
     if silent > 0 {
         text.push_str(&format!(", {silent} without an answer"));
     }
+    match count(|row| row.status == Status::DoesNotApply) {
+        0 => {}
+        n => text.push_str(&format!(", and it does not apply to {n}")),
+    }
     text.push('.');
     if let Some(day) = one.since {
         let (new, gone) = (
@@ -101,6 +105,7 @@ fn status(row: &SavedRow, holding: bool) -> &'static str {
         _ if row.change == Some(Change::Gone) => "GONE",
         Status::NoRoom => "NO ROOM",
         Status::Out => "OUT",
+        Status::DoesNotApply => "NOT FOR IT",
         Status::NoAnswer | Status::NotKnown => "NO ANSWER",
     }
 }
@@ -198,7 +203,9 @@ fn table(one: &Screened, spec: &TomlStrategySpec, all: bool) -> String {
                 "Not shown: {} out, {} without room, {} without an answer. `--all` shows them with the reason.",
                 count(|s| *s == Status::Out),
                 count(|s| *s == Status::NoRoom),
-                count(|s| matches!(s, Status::NoAnswer | Status::NotKnown))
+                count(|s| {
+                    matches!(s, Status::NoAnswer | Status::NotKnown | Status::DoesNotApply)
+                })
             ),
         ));
     }

@@ -572,6 +572,51 @@ has them as lists. In `missing` there can also be an index that the rules look a
 
 `notify` tells you about exit codes `1` and `3` alike.
 
+#### A screen on paper
+
+A [basket](backtesting.md#baskets) chooses again in each new week, month or quarter. With `screen = true` in its file, `run --once` is ready for a long list
+that changes:
+
+```toml
+name = "my_growth"
+kind = "rebalance"
+every = "month"
+top = 10
+keep = 20
+rank_by = "return(126)"
+hold_if = ["close > sma(200)"]
+screen = true
+```
+
+```bash
+stockwise run my-growth.toml --file my-list.txt --account growth --once
+```
+
+- **Each choice is told and saved.** The output names what comes in and what goes out, each with its reason, such as
+  ``out: CCC.NS: `close > sma(200)` does not hold (close 88.1, sma(200) 91.4)``. The choice is saved as a [screen](commands.md#saved-screens) with every
+  symbol of the list, so [`screen score`](commands.md#did-a-high-rank-do-better) counts it, and `screen list` shows it.
+- **A late price stops nothing.** A symbol whose closing price is missing after the [wait](#when-a-closing-price-is-missing) has no answer that day, and the basket chooses
+  between the others. Its day is over then, and the next start goes on with the newest one. A symbol without enough prices takes no part either. But when the missing one is held or ordered, nothing is decided, because nobody knows
+  what the account is worth.
+- **A source does not answer.** When a rule looks at [company figures](backtesting.md#rules-on-company-figures), and the SEC or, for splits, the price source does not
+  answer for a symbol that is held, or for any, nothing is decided and the start fails. So a connection that is down sells nothing. What stays unknown is different, such
+  as a company without figures or a day without known [dividends](backtesting.md#rules-on-dividends): it meets no condition, so it is sold at the next choice, and the
+  reason says `not known`.
+- **What left your list is sold.** Change the list file whenever you want. What the strategy bought and the list no longer has is sold at the next start. The other
+  shares stay as they are until the next period, and so does the money of the sale. A new symbol takes part in the next choice, and the output names it. Without
+  `screen = true` a share that left stays in the account.
+- **Other settings begin anew.** After a change of the strategy file itself the basket chooses at the next start, and the output says so.
+- **One list for each name.** Give the file for a second list another `name`. Otherwise each list sells what the other one bought.
+- **The same limits.** `[risk]` counts as for every other strategy, and so do `max_drawdown_pct`, a pause and the kill switch. An order that a limit refuses is not
+  sent, although the saved screen has the symbol as chosen.
+- **Give it an account of its own** with [`--account`](#an-account-for-each-strategy). Otherwise it takes the shares that another strategy or you hold of the same
+  symbol as its own, like every basket.
+
+It needs `--once`, as do rules on [dividends](backtesting.md#rules-on-dividends) and [company figures](backtesting.md#rules-on-company-figures): a `run` that stays on would
+not hear of a new figure. `screen = true` changes no backtest. A backtest knows the price that was late on paper, so the two can choose differently on such a day, and
+[`compare`](#compare-run-with-its-backtest) shows it. `compare` does not work for rules on dividends and company figures yet. Paper money only: nothing here sends an order to
+a broker.
+
 #### Is it still running?
 
 ```bash

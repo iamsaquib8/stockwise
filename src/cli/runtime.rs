@@ -6,6 +6,7 @@ use crate::cli::compare::{self, Comparison};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::exchange_time::local_date;
+use crate::cli::figures;
 use crate::cli::history;
 use crate::cli::last_test;
 use crate::cli::quotes::{self, QuoteRow, emit_quotes};
@@ -492,6 +493,8 @@ fn load_strategies(
             .and_then(|()| spec.check_limits(&cfg.risk))
             .and_then(|()| spec.reference_symbols())
             .with_context(|| format!("failed to load strategy `{name}`"))?;
+        let own = figures::Own::needed_by([&spec])?;
+        figures::check(&spec, ids, cfg.sec_contact.as_deref(), &own)?;
         if specs.iter().any(|s| s.name.trim() == spec.name.trim()) {
             bail_invalid!(
                 "two of the strategies are called `{}`; give each file its own `name`",
@@ -645,6 +648,15 @@ async fn backtest(
             dividends.add(id, known, complete);
         }
     }
+    let own_figures = figures::Own::needed_by(&specs)?;
+    let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
+    let sources = figures::Sources {
+        feed: &router,
+        edgar: edgar.as_ref(),
+        own: &own_figures,
+        cache: figures::cache(),
+        now_ns: history::now_ns(),
+    };
     let (mut about_references, mut kept) = (Vec::new(), Vec::new());
     for (spec, name) in specs.iter_mut().zip(args.strategies()) {
         let loaded = references::load(spec.clone(), &router, &vault, frame, &events)
@@ -658,7 +670,25 @@ async fn backtest(
                 unofficial_closes.push(bar);
             }
         }
-        about_references.push(loaded.warnings);
+        let mut warnings = loaded.warnings;
+        let names = spec.figure_names()?;
+        if names.contains(&"dividend_yield")
+            && let Some(why) = query.no_dividends()
+        {
+            bail_invalid!("`{name}` looks at dividends, and they are not known here: {why}");
+        }
+        if !names.is_empty() {
+            let all = [&earlier[..], &events[..]].concat();
+            let bars: Vec<Vec<Bar>> = ids.iter().map(|id| bars_of(id, &all)).collect();
+            let shares = ids
+                .iter()
+                .zip(&bars)
+                .map(|(id, bars)| (id, &bars[..], vault_of(id)));
+            let (known, about) = figures::load(spec.clone(), kind, shares, &sources).await?;
+            *spec = known;
+            warnings.extend(about.warnings());
+        }
+        about_references.push(warnings);
     }
     let ready = period_count(&earlier);
     let replay_cfg = ReplayConfig {

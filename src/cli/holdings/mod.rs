@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use stockwise_engine::PriceList;
 use stockwise_types::{InstrumentId, Price, Qty, private_fs};
 use stockwise_venues::YahooFeed;
+pub(super) use table::Row as FileRow;
 
 /// The symbol of each ISIN that was matched.
 const SYMBOLS: &str = "symbols.json";
@@ -122,6 +123,9 @@ pub enum HoldingsCommand {
         /// Last day to count (`YYYY-MM-DD`). Default: the last day with a closing price.
         #[arg(long)]
         to: Option<String>,
+        /// The value on each day too, with `--json` or `--csv`.
+        #[arg(long)]
+        daily: bool,
     },
     /// Show which whole shares would bring your imported shares to weights that you choose, and the charges.
     ///
@@ -172,6 +176,22 @@ pub(super) fn folder() -> Result<PathBuf> {
 
 fn snapshot_path(folder: &Path, broker: Broker) -> PathBuf {
     folder.join(format!("{}.json", broker.id()))
+}
+
+/// The lines of a CSV file, or of the only sheet of an `.xlsx`, for other files than those of a broker.
+pub(super) fn file_rows(path: &Path) -> Result<Vec<FileRow>> {
+    match only_table(table::read(path)?) {
+        Some(rows) => Ok(rows),
+        None => bail_invalid!("`{}` has more than one sheet with data", path.display()),
+    }
+}
+
+/// The one table with any text, or an empty one. `None` when there are several. A sheet can have cells without text, such
+/// as coloured ones.
+fn only_table(mut tables: Vec<Vec<FileRow>>) -> Option<Vec<FileRow>> {
+    let has_text = |row: &FileRow| row.cells.iter().any(|cell| !cell.trim().is_empty());
+    tables.retain(|rows| rows.iter().any(has_text));
+    (tables.len() < 2).then(|| tables.pop().unwrap_or_default())
 }
 
 /// `None` when there is no such file.
@@ -684,10 +704,10 @@ pub(super) async fn run(
         HoldingsCommand::Trades { file, broker, yes } => {
             return trades::run(file, *broker, *yes, format).await;
         }
-        HoldingsCommand::Returns { from, to } => {
+        HoldingsCommand::Returns { from, to, daily } => {
             let charges = super::returns::named_price_list(cfg.charges);
             let (from, to) = (from.as_deref(), to.as_deref());
-            return super::returns::run(&folder()?, from, to, charges, format).await;
+            return super::returns::run(&folder()?, from, to, *daily, charges, format).await;
         }
         HoldingsCommand::Rebalance(args) => return rebalance::run(args, cfg, format).await,
     };

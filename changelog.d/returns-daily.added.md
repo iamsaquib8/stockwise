@@ -1,0 +1,1 @@
+- `holdings returns --daily` adds the value of your shares and of the same money in the index on each day, as JSON or CSV.

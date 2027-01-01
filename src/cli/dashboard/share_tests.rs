@@ -33,7 +33,7 @@ pub(crate) fn past(id: &InstrumentId, now: i64) -> History {
 }
 
 fn known(history: History) -> Past {
-    Past::Known(Box::new(history))
+    Past::Known(std::sync::Arc::new(history))
 }
 
 fn day(text: &str) -> NaiveDate {

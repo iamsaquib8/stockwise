@@ -16,12 +16,14 @@ use crate::fill::first_price_ts_ns;
 use crate::periods::has_coins_and_shares;
 use crate::reason::{Reason, ReasonKind, Reasons};
 use crate::rules::{self, RuleText, Screen};
+use crate::screen::{self, Judged};
 use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
 use crate::strategies::{market_submit, next_order_id};
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
 use crate::today::session_day;
-use crate::toml_strategy::TomlStrategySpec;
+use crate::toml_strategy::{TomlStrategySpec, is_score};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,6 +40,28 @@ const DEFAULT_MIN_TRADE_PCT: Decimal = dec!(0.5);
 /// A symbol without a bar for more than this many days is not waited for and gets no order, except in
 /// place of a sell that still waits.
 const LIVE_DAYS: i64 = 7;
+
+/// What a basket with `screen = true` chose at a rebalance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BasketChoice {
+    /// The day, counted from 1970-01-01.
+    pub day: i64,
+    /// Every symbol of the list.
+    pub rows: Vec<Chosen>,
+    /// What is sold because it is no longer in the list.
+    pub leaving: Vec<InstrumentId>,
+}
+
+/// One symbol of a [`BasketChoice`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chosen {
+    pub instrument: InstrumentId,
+    /// Whether the account held it before.
+    pub held: bool,
+    /// Its close on that day. `None` when it was left out for want of one.
+    pub close: Option<Price>,
+    pub judged: Judged,
+}
 
 /// How often a basket is rebalanced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -56,7 +80,9 @@ pub enum Every {
 impl Every {
     const ALL: [Self; 4] = [Self::Week, Self::Month, Self::Quarter, Self::Year];
 
-    pub(crate) const fn label(self) -> &'static str {
+    /// The word for one period.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Week => "week",
             Self::Month => "month",
@@ -66,7 +92,7 @@ impl Every {
     }
 
     /// Number of the period that `day`, counted from 1970-01-01, falls in.
-    fn period(self, day: i64) -> i64 {
+    pub(crate) fn period(self, day: i64) -> i64 {
         let (year, month) = year_month(day);
         match self {
             // 1970-01-05 was a Monday.
@@ -140,6 +166,12 @@ pub(crate) struct Plan {
     top: Option<usize>,
     /// See [`TomlStrategySpec::keep`].
     keep: Option<usize>,
+    /// See [`TomlStrategySpec::score_parts`].
+    score: Vec<(String, f64)>,
+    /// Symbols that are sold whatever the rules say.
+    leaving: BTreeSet<InstrumentId>,
+    /// Whether each choice is kept for [`Strategy::take_choice`].
+    recorded: bool,
 }
 
 impl Plan {
@@ -213,6 +245,8 @@ impl TomlStrategySpec {
             ("hold_if", self.hold_if.is_some()),
             ("top", self.top.is_some()),
             ("keep", self.keep.is_some()),
+            ("score", self.score.is_some()),
+            ("screen", self.screen.is_some()),
             ("min_turnover", self.min_turnover.is_some()),
             // `max_positions` ranks its symbols too.
             (
@@ -251,7 +285,7 @@ impl TomlStrategySpec {
         match unused.iter().find(|(_, set)| *set) {
             Some((name, _)) => invalid(format!(
                 "`{name}` can't be used with kind = \"rebalance\"; it uses weights, every, drift, \
-                 hold_if, min_turnover, top, keep, rank_by and min_trade"
+                 hold_if, min_turnover, top, keep, rank_by, score and min_trade"
             )),
             None => Ok(()),
         }
@@ -286,7 +320,14 @@ impl TomlStrategySpec {
             _ => {}
         }
 
-        let given: BTreeSet<InstrumentId> = self.symbols.iter().cloned().collect();
+        if self.is_screen() && (!screened || self.every.is_none()) {
+            return invalid(
+                "screen = true needs every, and something to choose by: hold_if, min_turnover, or top and rank_by"
+                    .into(),
+            );
+        }
+        let mut given: BTreeSet<InstrumentId> = self.symbols.iter().cloned().collect();
+        given.retain(|symbol| !self.leaving.contains(symbol));
         let weights = match &self.weights {
             Some(Weights::Table(table)) => {
                 if self.top.is_some() {
@@ -335,6 +376,7 @@ impl TomlStrategySpec {
                     .into(),
             );
         }
+        let score = self.score_parts()?;
         match (self.keep, self.top) {
             (None, _) => {}
             (Some(_), None) => {
@@ -351,6 +393,13 @@ impl TomlStrategySpec {
             }
             _ => {}
         }
+        let mut weights = weights;
+        // They are followed until they are sold.
+        weights.extend(
+            self.leaving
+                .iter()
+                .map(|symbol| (symbol.clone(), Decimal::ZERO)),
+        );
         let limits = self.turnover_limits()?;
         let currencies: BTreeSet<Currency> = weights
             .keys()
@@ -379,7 +428,58 @@ impl TomlStrategySpec {
             weights,
             top: self.top,
             keep: self.keep,
+            score,
+            leaving: self.leaving.iter().cloned().collect(),
+            recorded: self.is_screen(),
         })
+    }
+
+    /// The parts of the score, each with its weight as a part of 1. Empty when the file ranks by something else.
+    pub(crate) fn score_parts(&self) -> Result<Vec<(String, f64)>, EngineError> {
+        let part =
+            |(part, weight): (String, Decimal)| (part, weight.to_f64().unwrap_or_default() / 100.0);
+        Ok(self.score_weights()?.into_iter().map(part).collect())
+    }
+
+    /// The same with the weights in percent, as the file has them.
+    fn score_weights(&self) -> Result<Vec<(String, Decimal)>, EngineError> {
+        let asked = self.rank_by.as_deref().is_some_and(is_score);
+        let parts = match (&self.score, asked) {
+            (None, false) => return Ok(Vec::new()),
+            (Some(parts), true) if !parts.is_empty() => parts,
+            (_, true) => {
+                return invalid(
+                    "rank_by = \"score\" needs a table at the end of the file with its parts, such as\n[score]\n\
+                     \"return(126)\" = \"60%\"\n\"-atr(20) / close\" = \"40%\""
+                        .into(),
+                );
+            }
+            (Some(_), false) => {
+                return invalid("[score] is used only with rank_by = \"score\"".into());
+            }
+        };
+        let mut read = Vec::with_capacity(parts.len());
+        let mut sum = Decimal::ZERO;
+        for (part, raw) in parts {
+            let weight = parse_pct(&format!("the weight of {part:?} in [score]"), raw)
+                .map_err(EngineError::InvalidStrategySpec)?;
+            sum += weight;
+            read.push((part.clone(), weight.normalize()));
+        }
+        if sum != Decimal::ONE_HUNDRED {
+            return invalid(format!(
+                "the parts of [score] add up to {}%; they have to be 100% together",
+                sum.normalize()
+            ));
+        }
+        Ok(read)
+    }
+
+    /// The rank of each symbol from its `parts`, which [`Screen::parts`] gives; `None` for one that takes no part. A
+    /// score puts every part on one scale first: the place of the symbol among all others, from 0 to 100. So one extreme
+    /// value cannot decide, and percentages can be added to prices.
+    pub(crate) fn ranks(&self, parts: &[Option<Vec<f64>>]) -> Vec<Option<f64>> {
+        ranks(&self.score_parts().unwrap_or_default(), parts)
     }
 
     /// `min_turnover` by currency. Empty without one.
@@ -429,6 +529,16 @@ impl TomlStrategySpec {
                 .collect();
             parts.push(format!("min_turnover={}", limits.join(",")));
         }
+        if let Ok(score) = self.score_weights()
+            && !score.is_empty()
+        {
+            let score = score.iter().map(|(part, weight)| {
+                let part: String = part.split_whitespace().collect();
+                // Not rounded, because this text tells one rule from another.
+                format!("{part}:{weight}%")
+            });
+            parts.push(format!("score={}", score.collect::<Vec<_>>().join(",")));
+        }
         let text = self.rule_text();
         if !text.is_empty() {
             parts.push(rules::label(&text).unwrap_or_else(|e| e.to_string()));
@@ -456,9 +566,59 @@ pub(crate) fn neighbours(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
     for text in rules::neighbours(&spec.rule_text()).unwrap_or_default() {
         out.push(TomlStrategySpec {
             hold_if: spec.hold_if.as_ref().map(|_| text.hold_if),
-            rank_by: text.rank_by,
+            rank_by: text.rank_by.or_else(|| spec.rank_by.clone()),
+            score: spec.score.as_ref().map(|original| {
+                text.score
+                    .iter()
+                    .zip(original.values())
+                    .map(|((part, _), weight)| (part.clone(), weight.clone()))
+                    .collect()
+            }),
             ..spec.clone()
         });
+    }
+    out.extend(other_weights(spec));
+    out
+}
+
+/// The score with each part in turn counting half as much and half as much again, and the others making up for it.
+fn other_weights(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
+    let parts = spec.score_parts().unwrap_or_default();
+    if parts.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for changed in 0..parts.len() {
+        for factor in [0.5, 1.5] {
+            let weight = parts[changed].1 * factor;
+            if weight >= 1.0 {
+                continue;
+            }
+            let others = (1.0 - weight) / (1.0 - parts[changed].1);
+            let mut left = Decimal::ONE_HUNDRED;
+            let mut score = BTreeMap::new();
+            let mut valid = true;
+            for (n, (part, old)) in parts.iter().enumerate() {
+                let new = if n == changed { weight } else { old * others };
+                let new = Decimal::from_f64(new * 100.0)
+                    .unwrap_or_default()
+                    .round_dp(2);
+                // The last one takes what rounding left, so that they are 100% together.
+                let new = if n + 1 == parts.len() { left } else { new };
+                if new <= Decimal::ZERO || new >= Decimal::ONE_HUNDRED {
+                    valid = false;
+                    break;
+                }
+                left -= new;
+                score.insert(part.clone(), format!("{}%", new.normalize()));
+            }
+            if valid {
+                out.push(TomlStrategySpec {
+                    score: Some(score),
+                    ..spec.clone()
+                });
+            }
+        }
     }
     out
 }
@@ -519,6 +679,10 @@ pub struct RebalanceStrategy {
     made_up: Option<i64>,
     warnings: BTreeMap<InstrumentId, String>,
     reasons: Reasons,
+    /// What the newest rebalance chose.
+    choice: Option<BasketChoice>,
+    /// The days from the first one on are decided without these symbols.
+    without: (i64, BTreeSet<InstrumentId>),
 }
 
 impl RebalanceStrategy {
@@ -541,6 +705,8 @@ impl RebalanceStrategy {
             made_up: None,
             warnings: BTreeMap::new(),
             reasons: Reasons::new(),
+            choice: None,
+            without: (i64::MAX, BTreeSet::new()),
         })
     }
 
@@ -554,6 +720,9 @@ impl RebalanceStrategy {
             .collect();
         if self.live.is_empty() {
             self.live = self.plan.weights.keys().cloned().collect();
+        }
+        if day >= self.without.0 {
+            self.live.retain(|symbol| !self.without.1.contains(symbol));
         }
         self.awaited.clone_from(&self.live);
     }
@@ -577,12 +746,15 @@ impl RebalanceStrategy {
             }
         }
         if let Some(top) = self.plan.top {
-            let mut ranked: Vec<(f64, &InstrumentId)> = self
+            let passed: Vec<&InstrumentId> = self
                 .live
                 .iter()
-                .filter(|i| self.screen.passes(i))
-                .filter_map(|i| Some((self.screen.rank(i)?, i)))
+                .filter(|i| !self.plan.leaving.contains(*i) && self.screen.passes(i))
                 .collect();
+            let parts: Vec<_> = passed.iter().map(|i| self.screen.parts(i)).collect();
+            let ranks = ranks(&self.plan.score, &parts).into_iter().zip(passed);
+            let mut ranked: Vec<(f64, &InstrumentId)> =
+                ranks.filter_map(|(rank, i)| Some((rank?, i))).collect();
             by_rank(&mut ranked);
             let held = ranked.iter().map(|(_, i)| {
                 let position = ctx.ledger.position(i);
@@ -594,6 +766,42 @@ impl RebalanceStrategy {
             }
         }
         targets
+    }
+
+    /// The choice that was just made, with every symbol and its reason.
+    fn record(&self, ctx: &StrategyContext<'_>) -> BasketChoice {
+        let held = |id: &&InstrumentId| {
+            let position = ctx.ledger.position(id);
+            position.is_some_and(|p| p.net_qty() > Decimal::ZERO)
+        };
+        let (leaving, listed): (Vec<_>, Vec<_>) =
+            (self.plan.weights.keys()).partition(|id| self.plan.leaving.contains(*id));
+        // One without a price of this day is not judged on an older one.
+        let seen = listed.iter().map(|id| {
+            if self.live.contains(*id) {
+                (self.screen.checks(id), self.screen.parts(id))
+            } else {
+                (None, None)
+            }
+        });
+        let owned = listed.iter().copied().filter(held).cloned().collect();
+        let ground = (&self.plan.score[..], self.plan.top, self.plan.keep);
+        let judged = screen::conclude(ground, &listed, seen.collect(), &owned);
+        let rows = listed.iter().zip(judged).map(|(id, judged)| Chosen {
+            instrument: (*id).clone(),
+            held: owned.contains(*id),
+            close: self
+                .closes
+                .get(*id)
+                .copied()
+                .filter(|_| self.live.contains(*id)),
+            judged,
+        });
+        BasketChoice {
+            day: self.day.unwrap_or_default(),
+            rows: rows.collect(),
+            leaving: leaving.into_iter().filter(held).cloned().collect(),
+        }
     }
 
     /// Decide what to do at the end of `day`.
@@ -620,17 +828,26 @@ impl RebalanceStrategy {
             }
         };
 
-        let mut out = Vec::new();
+        let mut out;
         let mut unsold = BTreeSet::new();
         if self.memory.targets.is_empty() || period != self.memory.period {
             self.memory.targets = self.choose(ctx);
+            if self.plan.recorded {
+                self.choice = Some(self.record(ctx));
+            }
             self.memory.period = period;
             self.made_up = self.memory.due.take();
             (out, unsold) = self.cancel_outdated();
-        } else if self.memory.owes_buys {
-            return self.buys(ctx, currency, equity, false);
-        } else if !self.drifted(ctx, equity) {
-            return self.buys(ctx, currency, equity, !self.memory.late_cash);
+        } else {
+            out = self.sell_leaving(ctx);
+            if self.memory.owes_buys {
+                out.extend(self.buys(ctx, currency, equity, false));
+                return out;
+            }
+            if !self.drifted(ctx, equity) {
+                out.extend(self.buys(ctx, currency, equity, !self.memory.late_cash));
+                return out;
+            }
         }
 
         let sells = self.sells(ctx, equity, &unsold);
@@ -641,6 +858,18 @@ impl RebalanceStrategy {
         self.memory.owes_buys = true;
         out.extend(sells);
         out
+    }
+
+    /// Sell what is no longer in the user's list, without a new choice between the others. The cash stays until then.
+    fn sell_leaving(&mut self, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
+        let leaving = self.live.intersection(&self.plan.leaving);
+        let held = self.open_to_orders(ctx, leaving).into_iter();
+        let held: Vec<_> = held
+            .filter(|(_, _, held, _)| *held > Decimal::ZERO)
+            .collect();
+        held.into_iter()
+            .map(|(id, _, held, _)| self.order(id, Side::Sell, held, Decimal::ZERO))
+            .collect()
     }
 
     /// Cancel the sells and what is left of partly filled buys, whose quantities are from before this
@@ -739,7 +968,10 @@ impl RebalanceStrategy {
     ) -> Vec<OrderIntent> {
         (self.memory.owes_buys, self.memory.late_cash) = (false, false);
         for (instrument, order) in &mut self.memory.pending {
-            order.late = order.cost.is_zero() && self.live.contains(instrument);
+            order.late = order.cost.is_zero()
+                && self.live.contains(instrument)
+                // What this one brings waits for the next choice.
+                && !self.plan.leaving.contains(instrument);
         }
         let mut wanted = Vec::new();
         for (instrument, close, held, target) in self.tradable(ctx) {
@@ -795,6 +1027,49 @@ impl RebalanceStrategy {
         self.reasons.push((id.clone(), reason));
         market_submit(id, instrument, side, Qty::new(qty))
     }
+}
+
+/// See [`TomlStrategySpec::ranks`].
+pub(crate) fn ranks(score: &[(String, f64)], parts: &[Option<Vec<f64>>]) -> Vec<Option<f64>> {
+    if score.is_empty() {
+        return parts
+            .iter()
+            .map(|one| one.as_ref()?.first().copied())
+            .collect();
+    }
+    let sum = |places: &Vec<f64>| {
+        places
+            .iter()
+            .zip(score)
+            .map(|(place, (_, w))| place * w)
+            .sum()
+    };
+    places(parts)
+        .iter()
+        .map(|one| one.as_ref().map(sum))
+        .collect()
+}
+
+/// The place of each symbol in each part, from 0 for the lowest to 100 for the highest value. Equal values share the
+/// middle of their places. A symbol on its own is in the middle.
+pub(crate) fn places(parts: &[Option<Vec<f64>>]) -> Vec<Option<Vec<f64>>> {
+    let known: Vec<&Vec<f64>> = parts.iter().flatten().collect();
+    let place = |part: usize, value: f64| {
+        let of_part = || known.iter().filter_map(|one| one.get(part));
+        let below = of_part().filter(|other| **other < value).count() as f64;
+        let equal = of_part().filter(|other| **other == value).count() as f64 - 1.0;
+        match known.len() {
+            0 | 1 => 50.0,
+            n => (below + equal / 2.0) / (n - 1) as f64 * 100.0,
+        }
+    };
+    let all = |one: &Vec<f64>| {
+        one.iter()
+            .enumerate()
+            .map(|(n, value)| place(n, *value))
+            .collect()
+    };
+    parts.iter().map(|one| one.as_ref().map(all)).collect()
 }
 
 /// Put the highest rank first, and equal ones in the order of their names.
@@ -901,12 +1176,32 @@ impl Strategy for RebalanceStrategy {
         self.screen.on_reference(bar);
     }
 
+    fn take_choice(&mut self) -> Option<BasketChoice> {
+        self.choice.take()
+    }
+
+    fn leave_out(&mut self, symbols: &[InstrumentId], newest: &Bar) {
+        let day = trading_day(&MarketEvent::Bar(newest.clone()));
+        self.without = (day, symbols.iter().cloned().collect());
+    }
+
     fn save(&self) -> Option<Value> {
         serde_json::to_value(&self.memory).ok()
     }
 
     fn restore(&mut self, saved: &Value) -> Result<(), EngineError> {
         self.memory = saved_state(saved)?;
+        if self.plan.recorded && !self.memory.targets.is_empty() {
+            // The list can have changed since. What left it is sold, and what is new has no target until the next choice.
+            let (memory, plan) = (&mut self.memory, &self.plan);
+            memory.targets.retain(|id, _| plan.weights.contains_key(id));
+            memory.pending.retain(|id, _| plan.weights.contains_key(id));
+            memory.refused.retain(|id| plan.weights.contains_key(id));
+            let leaving = plan.leaving.iter();
+            memory
+                .targets
+                .extend(leaving.map(|id| (id.clone(), Decimal::ZERO)));
+        }
         Ok(())
     }
 
@@ -958,5 +1253,68 @@ mod tests {
         assert_eq!(periods(Every::Quarter), [-1, 0, 0, 0, 1, 3]);
         assert_eq!(periods(Every::Year), [-1, 0, 0, 0, 0, 0]);
         assert_eq!(periods(Every::Week), [-1, 0, 8, 8, 13, 52]);
+    }
+
+    #[test]
+    fn neighbours_keep_exact_score_weights_and_skip_degenerate_rounding() {
+        let toml = r#"
+name = "s"
+kind = "rebalance"
+every = "month"
+top = 2
+rank_by = "score"
+[score]
+"return(20)" = "33.333%"
+"return(60)" = "33.333%"
+"return(120)" = "33.334%"
+"#;
+        let spec = TomlStrategySpec::from_toml(toml).unwrap();
+        let found = neighbours(&spec);
+        // Any neighbour created by scaling rule windows preserves the original 3-decimal weights summing to 100%.
+        let window_scaled: Vec<_> = found
+            .iter()
+            .filter(|s| {
+                s.score.as_ref().is_some_and(|m| {
+                    m.keys()
+                        .any(|k| k != "return(20)" && k != "return(60)" && k != "return(120)")
+                })
+            })
+            .collect();
+        assert!(!window_scaled.is_empty());
+        for s in window_scaled {
+            let mut weights: Vec<&str> = s
+                .score
+                .as_ref()
+                .unwrap()
+                .values()
+                .map(String::as_str)
+                .collect();
+            weights.sort_unstable();
+            assert_eq!(weights, ["33.333%", "33.333%", "33.334%"]);
+            assert!(s.score_weights().is_ok());
+        }
+
+        // Degenerate rounding (99.9975% -> 100%, leaving 0% for the other part) is skipped.
+        let extreme = TomlStrategySpec::from_toml(
+            r#"
+name = "e"
+kind = "rebalance"
+every = "month"
+top = 2
+rank_by = "score"
+[score]
+"return(20)" = "99.995%"
+"return(60)" = "0.005%"
+"#,
+        )
+        .unwrap();
+        for s in other_weights(&extreme) {
+            let weights = s.score_weights().unwrap();
+            assert!(
+                weights
+                    .iter()
+                    .all(|(_, w)| *w > Decimal::ZERO && *w < Decimal::ONE_HUNDRED)
+            );
+        }
     }
 }

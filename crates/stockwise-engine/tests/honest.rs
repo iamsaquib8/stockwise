@@ -116,7 +116,8 @@ fn later_prices_never_change_earlier_trades() {
             spec.top = spec.top.map(|top| top.min(4));
             // A table of weights names other symbols than those below.
             if !matches!(spec.weights, Some(Weights::Table(_))) {
-                specs.push(spec);
+                // Nobody paid a dividend here, so a rule on dividends trades nothing.
+                specs.push(spec.with_figures(stockwise_engine::Figures::default()));
             }
         }
     }

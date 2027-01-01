@@ -13,7 +13,7 @@ use stockwise_engine::insights::{Curve, TestFact};
 use stockwise_engine::{Answer, CostModel, LogEntry, PaperBackplane, SignalLog};
 use stockwise_types::{
     Bar, Currency, Dividend, Money, OrderIntent, OrderType, Price, Qty, RiskLimits, Side, Split,
-    SplitRatio, TimeInForce,
+    SplitRatio, Tick, TimeInForce,
 };
 
 const DAY: i64 = 86_400;
@@ -122,6 +122,50 @@ fn history(id: &InstrumentId, now: i64) -> History {
     }
 }
 
+/// The daily prices of the made-up shares and of an index fund.
+struct MadeUp(i64);
+
+#[async_trait::async_trait]
+impl MarketFeed for MadeUp {
+    fn id(&self) -> &str {
+        "made up"
+    }
+
+    async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        Err(VenueError::NotFound(id.to_string()))
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        Ok(Vec::new())
+    }
+
+    async fn fetch_history(
+        &self,
+        id: &InstrumentId,
+        _: &str,
+        _: i64,
+        _: i64,
+    ) -> Result<History, VenueError> {
+        if symbol(id) != returns::FUND {
+            return Ok(history(id, self.0));
+        }
+        // The fund moves like one of the shares, and a little less.
+        let mut fund = history(&SHARES[2].0.parse().unwrap(), self.0);
+        fund.dividends.clear();
+        for bar in &mut fund.bars {
+            let close = bar.close.as_decimal() / dec!(5) + dec!(90);
+            bar.close = Price::try_new(close.round_dp(2)).unwrap();
+            (bar.low, bar.high, bar.open) = (bar.close, bar.close, bar.close);
+        }
+        Ok(fund)
+    }
+}
+
 fn quotes(now: i64) -> Vec<Row> {
     let row = |name: &str, last: Decimal, pct: f64, age: i64| {
         let id: InstrumentId = name.parse().unwrap();
@@ -154,13 +198,13 @@ fn save_trades(folder: &Path, now: i64) {
     let mut trades = Vec::new();
     for (at, (symbol, .., qty, _)) in SHARES.iter().take(6).enumerate() {
         let days = closes(at, now);
-        for (n, (ago, side, part)) in [(700, "buy", 2), (260, "buy", 2), (80, "sell", 4)]
+        for (n, (ago, side, quarters)) in [(700, "buy", 3), (260, "buy", 2), (80, "sell", 1)]
             .into_iter()
             .enumerate()
         {
             let wanted = now / DAY - ago;
             let (_, price) = days.iter().rfind(|(day, _)| *day <= wanted).unwrap();
-            let (qty, price) = (Decimal::from(qty / part), dec(*price));
+            let (qty, price) = (Decimal::from(qty * quarters) / dec!(4), dec(*price));
             // The second share was split after the first trade.
             let (qty, price) = if at == 1 && n == 0 {
                 (qty / dec!(2), price * dec!(2))
@@ -308,6 +352,9 @@ async fn a_page_to_look_at() {
         settings +=
             &format!("[[lots]]\nsymbol = \"{symbol}\"\nqty = \"{qty}\"\nunit_cost = \"{cost}\"\n");
     }
+    settings += "[[groups]]\nname = \"Long term\"\nwatch = [\"DECCANST.NS\", \"KAVPAINT.NS\", \"NILGTEA.NS\", \"BRMB\"]\n";
+    settings +=
+        "[[groups]]\nname = \"Small bets\"\nwatch = [\"KONKAN.NS\", \"SAHYADRI.NS\", \"HALC\"]\n";
     let config = dir.join("stockwise.toml");
     std::fs::write(&config, settings).unwrap();
     let time = now();
@@ -328,6 +375,14 @@ async fn a_page_to_look_at() {
             Box::pin(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
                 Ok(history(&id, now))
+            })
+        }),
+        earn: Arc::new(|folder, _, now| {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let now_ns = now * 1_000_000_000;
+                let list = Some(PriceList::Groww);
+                returns::report_daily(&MadeUp(now), &folder, now_ns, list).await
             })
         }),
         ..App::new(Some(config), WorkspaceConfig::default())

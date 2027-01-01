@@ -1,6 +1,6 @@
 //! Every strategy file shipped in `examples/strategies/` must still load.
 
-use stockwise_engine::{DEFAULT_ORDER_QTY, Weights, resolve_strategy_spec};
+use stockwise_engine::{DEFAULT_ORDER_QTY, Figures, Weights, resolve_strategy_spec};
 use stockwise_types::{InstrumentId, Qty};
 
 #[test]
@@ -27,6 +27,7 @@ fn every_example_strategy_loads() {
                         spec.with_symbols(if named { &[] } else { &symbols })
                             .for_backtest()
                             .with_references(Vec::new())
+                            .with_figures(Figures::default())
                             .build()
                     });
             if let Err(err) = built {

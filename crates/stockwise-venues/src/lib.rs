@@ -4,6 +4,7 @@ pub mod backup;
 pub mod broker_quotes;
 pub mod brokers;
 mod currency;
+pub mod edgar;
 pub mod feeds;
 pub mod frames;
 pub mod history;

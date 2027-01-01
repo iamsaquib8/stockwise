@@ -38,6 +38,7 @@ fn app(settings: PathBuf, asked: Arc<AtomicUsize>) -> App {
         signals: PathBuf::from("/nonexistent/signals.db"),
         trades: Ok(PathBuf::from("/nonexistent/holdings")),
         past: Arc::new(|id, now| Box::pin(async move { Ok(share::tests::past(&id, now)) })),
+        earn: Arc::new(|_, _, _| Box::pin(async { anyhow::bail!("not asked in this test") })),
         now: || NOW,
         ..App::new(Some(settings), config())
     }
@@ -434,13 +435,15 @@ async fn what_the_broker_holds_is_apart_and_asked_for_once_a_minute() {
 }
 
 /// Every address that shows something about the user.
-const PRIVATE: [&str; 6] = [
+const PRIVATE: [&str; 8] = [
     "/",
     "/content",
     "/holdings",
     "/content/holdings",
     "/share?n=1",
     "/content/share?n=1",
+    "/holdings?sort=-part&group=0&line=25",
+    "/content/holdings?sort=name&group=0&line=10",
 ];
 
 #[tokio::test]
@@ -519,6 +522,27 @@ async fn only_known_questions_are_answered() {
         let (status, _) = server.get(&format!("/share{question}"), &[]).await;
         assert_eq!(status, 200, "{question}");
     }
+    for question in [
+        "?",
+        "?sort=",
+        "?sort=x",
+        "?sort=--part",
+        "?sort=part&sort=part",
+        "?group=x",
+        "?group=99999",
+        "?line=4",
+        "?line=51",
+        "?line=0",
+        "?line=25&",
+        "?group=Long%20term",
+    ] {
+        for path in ["/holdings", "/content/holdings"] {
+            let (status, _) = server.get(&format!("{path}{question}"), &[]).await;
+            assert_eq!(status, 404, "{path}{question}");
+        }
+    }
+    let known = server.get("/holdings?sort=-gain&group=0&line=20", &[]);
+    assert_eq!(known.await.0, 200);
     for path in [
         "/holdings?n=1",
         "/content?x",
@@ -708,6 +732,75 @@ async fn a_request_that_got_lost_is_made_again() {
     assert!(see().await.chart.is_some());
 }
 
+fn with_trades(dir: &Path) -> PathBuf {
+    let folder = dir.join("holdings");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = serde_json::json!({"format": 1, "broker": "groww", "trades": [{
+        "id": "1", "date": "2026-01-05", "time": null, "side": "buy", "isin": "INE000A00001",
+        "symbol": "TCS.NS", "name": "Made up", "exchange": "NSE", "quantity": "20", "price": "1000",
+        "value": "20000", "currency": "INR", "charges": null,
+    }]});
+    std::fs::write(folder.join("groww-trades.json"), file.to_string()).unwrap();
+    folder
+}
+
+#[tokio::test]
+async fn what_the_trades_earned_is_worked_out_once_behind_the_page() {
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
+    let dir = folder("earned");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let app = Arc::new(App {
+        trades: Ok(with_trades(&dir)),
+        earn: Arc::new(move |_, _, now| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                anyhow::ensure!(now != NOW, "no <network>");
+                Ok(list::tests::report())
+            })
+        }),
+        now: || CLOCK.load(Ordering::SeqCst),
+        ..app(settings(&dir), Arc::default())
+    });
+    let view = app.current().await;
+    let see = async || list_page::holdings(&view, list::Listed::default(), &app.earned().await);
+    for _ in 0..5 {
+        let html = see().await;
+        assert!(
+            html.contains("data-waiting") && html.contains("being worked out"),
+            "{html}"
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let html = see().await;
+    assert!(
+        html.contains("no &lt;network&gt;") && !html.contains("data-waiting"),
+        "{html}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    CLOCK.store(NOW + 61, Ordering::SeqCst);
+    see().await;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let html = see().await;
+    assert!(html.contains("So far your shares in India made"), "{html}");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn without_trades_no_price_is_asked_for() {
+    let app = Arc::new(App {
+        earn: Arc::new(|_, _, _| panic!("there is nothing to work out")),
+        ..app(settings(&folder("no-trades")), Arc::default())
+    });
+    let view = app.current().await;
+    let html = list_page::holdings(&view, list::Listed::default(), &app.earned().await);
+    assert!(
+        html.contains("stockwise holdings trades orders.xlsx"),
+        "{html}"
+    );
+}
+
 #[tokio::test]
 async fn a_stale_past_response_does_not_overwrite_a_newer_one() {
     use stockwise_types::Price;
@@ -855,4 +948,48 @@ async fn a_trades_folder_error_is_reported_in_the_story() {
         "{:?}",
         story.missing
     );
+}
+
+#[tokio::test]
+async fn what_was_earned_stays_when_it_cannot_be_worked_out_again() {
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
+    let dir = folder("earned-again");
+    let app = Arc::new(App {
+        trades: Ok(with_trades(&dir)),
+        earn: Arc::new(|_, _, now| {
+            Box::pin(async move {
+                anyhow::ensure!(now != NOW + PAST_SECS + 1, "rate <limited>");
+                Ok(list::tests::report())
+            })
+        }),
+        now: || CLOCK.load(Ordering::SeqCst),
+        ..app(settings(&dir), Arc::default())
+    });
+    let view = app.current().await;
+    let see = async || {
+        app.earned().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        list_page::holdings(&view, list::Listed::default(), &app.earned().await)
+    };
+    let (made, why) = ("So far your shares in India made", "rate &lt;limited&gt;");
+    let html = see().await;
+    assert!(html.contains(made) && !html.contains(why), "{html}");
+    CLOCK.store(NOW + PAST_SECS + 1, Ordering::SeqCst);
+    let html = see().await;
+    assert!(html.contains(made) && html.contains(why), "{html}");
+    CLOCK.store(NOW + PAST_SECS + PAST_RETRY_SECS + 2, Ordering::SeqCst);
+    let html = see().await;
+    assert!(html.contains(made) && !html.contains(why), "{html}");
+}
+
+#[tokio::test]
+async fn the_list_says_why_the_trades_folder_is_not_found() {
+    let app = Arc::new(App {
+        trades: Err("cannot find your settings folder".into()),
+        earn: Arc::new(|_, _, _| panic!("there is nothing to work out")),
+        ..app(settings(&folder("no-folder")), Arc::default())
+    });
+    let view = app.current().await;
+    let html = list_page::holdings(&view, list::Listed::default(), &app.earned().await);
+    assert!(html.contains("cannot find your settings folder"), "{html}");
 }

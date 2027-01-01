@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use stockwise_engine::PriceList;
 use stockwise_engine::benchmark::display_money;
 use stockwise_engine::money_weighted::Yearly;
-use stockwise_engine::returns::{Returns, plain_name};
+use stockwise_engine::returns::{DayValue, Returns, plain_name};
 use stockwise_engine::verdict::Verdict;
 use stockwise_types::Currency;
 
@@ -307,6 +307,40 @@ pub(super) fn text(report: &Report) -> String {
     out
 }
 
+/// A day in the words of `--csv` and `--json`: amounts with two decimals, growth in percent since the first day.
+fn day_fields(d: &DayValue) -> [(&'static str, Option<String>); 5] {
+    let amount = |amount: Decimal| {
+        let mut rounded = amount.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+        rounded.rescale(2);
+        rounded.to_string()
+    };
+    let pct = |growth: f64| format!("{:.2}", (growth - 1.0) * 100.0 + 0.0);
+    [
+        ("day", Some(d.day.to_string())),
+        ("value", Some(amount(d.value))),
+        ("index_value", d.index.map(amount)),
+        ("growth_pct", Some(pct(d.growth))),
+        ("index_growth_pct", d.index_growth.map(pct)),
+    ]
+}
+
+fn day_json(d: &DayValue) -> Value {
+    let fields = day_fields(d).into_iter();
+    fields
+        .map(|(name, text)| (name.to_string(), json!(text)))
+        .collect()
+}
+
+/// One row for each day.
+pub(super) fn csv(report: &Report) -> String {
+    let mut out = String::from("day,value,index_value,growth_pct,index_growth_pct\n");
+    for d in report.daily.iter().flat_map(|daily| &daily.days) {
+        let fields = day_fields(d).map(|(_, text)| text.unwrap_or_default());
+        out += &(fields.join(",") + "\n");
+    }
+    out
+}
+
 pub(in crate::cli) fn json(report: &Report) -> Value {
     let r = &report.returns;
     let exact = |amount: Decimal| {
@@ -376,6 +410,16 @@ pub(in crate::cli) fn json(report: &Report) -> Value {
         "left_out": r.left_out,
         "notes": notes(report),
     });
+    if let Some(daily) = &report.daily {
+        out["days"] = daily.days.iter().map(day_json).collect();
+        for (share, line) in r
+            .shares
+            .iter()
+            .zip(out["shares"].as_array_mut().into_iter().flatten())
+        {
+            line["index_profit"] = json!(daily.in_index.get(&share.instrument).map(|p| exact(*p)));
+        }
+    }
     if r.period_from.is_some() {
         let pct = |mut p: Decimal| {
             p.rescale(1);

@@ -344,7 +344,10 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
 
 - **Today:** how your holdings (typed `[[lots]]` and [imported](#holdings) ones) did, which of them did it, and what needs
   attention.
-- **Holdings:** each share with its part, value, latest day and average cost, as in `watch --portfolio`.
+- **Holdings:** each share with its part, value, latest day and average cost, as in `watch --portfolio`, and its profit after
+  charges next to the same money in the index, as in [`holdings returns`](#what-your-shares-earned). Sort it by a column, show one
+  market or one of your `[[groups]]`, or search it. Below are the weights with a line that you move, your shares and the same
+  money in the index on each day, and how far both were below their best day.
 - **A share:** open it from Today, from Holdings or with `/`. Its closing price over 1 month to 10 years, with your own buys
   and sales, your average cost, the 200-day average, dividends, splits, and the ENTER and EXIT that one of your rules
   [gave](#saved-signals). Below it are your trades, the last answer of each rule, and your notes on paper orders.
@@ -367,8 +370,16 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
 - **Older prices of a share** are the saved ones at first. When you open a share, StockWise also asks the price source for
   10 years of its daily prices, dividends and splits, at most once an hour. They stay in memory and are not saved. Without
   them your trades are in the list and not on the chart, because it is not known whether the share was split since.
+- **What your shares earned** needs your [dated trades](#dated-trades). When you open Holdings, StockWise asks the price source for
+  the prices of all shares you traded, at most once an hour, and works it out behind the page. Nothing of it is saved. Shares
+  outside India are not measured.
+- **The line for the largest share** is only arithmetic. It is forgotten when you leave the page, changes no setting, counts no
+  charges and no tax, and is no advice.
+- **The fall below the best day** counts only how prices and dividends moved. Money that you put in or took out is no gain and no fall.
 - **`h` hides your amounts,** numbers of shares and costs, so that you can show the screen to others. On the chart the line of
-  your average cost goes away, and your trades show only their day. Percents and prices stay. Your browser remembers this, and light or dark (`t`).
+  your average cost goes away, and your trades show only their day. Percents and prices stay. On Holdings the value
+  over time goes away too, as do the arrows beside your profits, and the list cannot be sorted by an amount. Your browser
+  remembers this, and light or dark (`t`).
 - **Keys:** `1` and `2` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
   `→` read a chart, `Esc` goes back, `?` lists them. Without JavaScript all views open and show their charts and tables.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
@@ -587,6 +598,12 @@ counts is in [What your shares earned](returns.md).
 |---|---|
 | `--from <DATE>` | First day to count (`YYYY-MM-DD`). Shares held then start at the previous close |
 | `--to <DATE>` | Last day to count. Default: the last day with a closing price |
+| `--daily` | The value on each day too. Needs `--json` or `--csv` |
+
+With `--daily`, `--json` also has `days`, and `index_profit` for each share: what the same money earned in the index fund. `--csv`
+prints one row for each day. A day has `day`, `value`, `index_value`, `growth_pct` and `index_growth_pct`. Growth is what one
+rupee that was in from the first day became, in percent, so money that you put in or take out does not change it. A day on which
+a price is missing is left out.
 
 ### What it takes to reach your weights
 
@@ -940,7 +957,7 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 10 of 240 symbols chosen, 31 passed, 6 without an answer. Since 1 Dec 2026: 3 new, 2 gone.
 
   PLACE  SYMBOL  RESULT  RANK  DAYS TO SELL  WHY
-      1  AAA.NS  NEW     0.62           0.4  passed all 2 conditions
+      1  AAA.NS  NEW     0.62           0.4  passed both conditions
      14  BBB.NS  STAYS   0.31           2.5  chosen before, and not below place 20
       -  CCC.NS  GONE       -           1.1  `close > sma(200)` does not hold (close 88.1, sma(200) 91.4)
 
@@ -966,7 +983,9 @@ growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
 - **Days to sell** is the value of the position divided by 10% of the average turnover of 20 days, the part of the volume that
   [a backtest allows](methodology.md#large-orders). A share that takes many days is hard to leave when it falls.
 - **No answer** when prices are old, missing, or too few for an average. It is never counted as passed or as failed. Old is a price from before the last
-  day on which the exchange traded, from 30 minutes after its close on. A screen without any price is not saved.
+  day on which the exchange traded, from 30 minutes after its close on. A screen without any price or any answer is not saved.
+- **Does not apply** when a symbol cannot have what the rule asks for, such as the [dividends](backtesting.md#rules-on-dividends) of an index. That is
+  not counted as failed either.
 - **Another symbol in the rule**, such as `^GSPC`, has to have the price of the last day on which its own exchange traded. Otherwise nothing is screened. Where the
   holidays of its exchange are not known here, you get a warning instead, and its last price is used.
 - **A locked share.** When an Indian share ended the day [at its price limit](methodology.md#indian-shares-at-their-price-limit), the reason says so.
@@ -982,6 +1001,11 @@ Ready files to copy and change are in `examples/strategies/`. They are examples 
 | `screen_low_swings.toml` | What moves least from day to day |
 | `screen_unusual_volume.toml` | What has far more volume today than usual |
 | `screen_etf_trend.toml` | The four strongest funds, for a short list |
+| `screen_score.toml` | A [score](backtesting.md#a-score-of-several-values) of a rising price and small swings |
+| `screen_dividends.toml` | What paid most in the last year for its price |
+| `screen_growth.toml` | US companies whose revenue and earnings grow |
+| `screen_quality.toml` | US companies that earn much on their equity with little debt |
+| `screen_value.toml` | US companies that are cheap for what they earn |
 
 ### Saved screens
 
@@ -1018,16 +1042,69 @@ add keys and values.
 | Key of a row | Meaning |
 |---|---|
 | `symbol`, `kind` | The symbol with its venue, and `listed` (a share or a fund), `index` or `coin` |
-| `status` | `chosen`, `stays` (chosen before and not below `keep`), `no_room` (passed, others are better), `out` or `no_answer` |
+| `status` | `chosen`, `stays` (chosen before and not below `keep`), `no_room` (passed, others are better), `out`, `no_answer` or `does_not_apply` (it cannot have what the rule asks for, such as the dividends of an index) |
 | `change` | `new` or `gone` against the last saved screen of the same symbols from an earlier day, or `null` |
 | `place`, `rank` | Its place among those that passed, and the value of `rank_by`. `null` without one |
 | `why` | The reason in words. The text can change between versions |
 | `day`, `close`, `source` | The last finished day, its close as text, and where the price is from |
 | `official_close` | `false` when that close, or the last one of a symbol that the rule looks at, was not official yet, so that it could still change. `null` when it is not known |
 | `days_to_sell` | See above. `null` when the turnover is not known |
+| `parts` | With a [score](backtesting.md#a-score-of-several-values): each part's `name` and the `place` of the symbol in it, from 0 to 100. Left out without one |
+| `figures` | The [company figures](backtesting.md#rules-on-company-figures) that the rule looks at, each with `name`, `value`, `source`, `period_end` and `published`. Left out when there are none |
 
 `screen check --json` adds `since` (the day it was compared with), `saved` (`new`, `same` or `differs`) and `not_saved`, the reason. `--csv` has a line for
 each symbol.
+
+### Did a high rank do better?
+
+```bash
+stockwise screen score examples/strategies/screen_momentum.toml --file my-list.txt
+```
+
+Shows whether the symbols with a high rank did better than the rest of the same list. It works for a score and for any other `rank_by`.
+
+```text
+growth on my-list.txt, USD: did a high rank do better than the rest of the list?      (made-up numbers)
+
+The past, tested again, 3 Jan 2022 to 1 Dec 2026
+
+  EACH MONTH      SYMBOLS    AVERAGE  AFTER CHARGES  AHEAD OF THE LIST
+  Best                 20       1.3%           1.1%  31 of 59
+  Group 2              20       1.1%           0.9%  28 of 59
+  Last                 20       0.8%           0.6%  25 of 59
+  The whole list      104       1.0%           1.0%  -
+
+  No proof that a high rank did better than the rest of your list. The best group was 0.1 points a
+  month ahead after charges, and that can be luck (score 41, needs 95, counting 12 settings).
+  The list is from today. Shares that failed before are missing, and that can make a ranking look
+  better than it was.
+
+Your saved screens: none yet with this rule and list. `stockwise screen check` saves one, and from
+then on this is the record that counts.
+```
+
+- **Groups.** In each period of `every`, the symbols that passed are cut into three groups of the same size by their rank, or into five when 50 pass. Each group is bought
+  at the first open after the choice and sold at the first one after the next choice.
+- **Two records, never mixed.** The past is tested again on the list that you have today. The saved screens were made before anybody knew what would follow, and nobody
+  can choose their lists afterwards. Only they are out of sample in the full sense, and they need two years of monthly screens before they say anything.
+- **The verdict** needs 24 finished periods and at least 15 symbols that passed in each. The best group has to be ahead of the whole list in equal parts after charges,
+  and by more than the [luckiest of all settings tried](methodology.md#how-a-ranking-is-scored) would be.
+- **It tells you** when half of the lead came from three symbols, when most of the best group was from one industry (if your figures name it), and which symbols lost their
+  prices on the way.
+
+`--from` is the first day of the past to test, five years ago by default. The list has to be in one currency. `--json` has `past` and `saved`, each with `verdict`
+(`too_few`, `no_proof` or `ahead`), `periods`, `from`, `to`, `groups`, `list`, `points`, `tries`, `confidence`, `overfit`, `few`, `gone` and `industry`. `saved` is `null`
+without a saved screen. `--csv` has one line for each group.
+
+### Your own company figures
+
+```bash
+stockwise screen figures import my-figures.csv
+stockwise screen figures list
+```
+
+Loads [company figures from a file](backtesting.md#company-figures-from-a-file) for rules such as `roe > 0.15`. `--replace` forgets what was loaded before.
+`--json` of `import` has `lines`, `symbols`, `dated` (whether the file has the days of publication), `unused_columns`, `notes` (what looks like a mistake, such as percents without their sign) and `path`.
 
 ## run
 
@@ -1230,7 +1307,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `figures.json` (company figures of yours), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `best-days.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
@@ -1264,6 +1341,7 @@ default_mode = "paper"        # "live" is refused
 # quotes = "openalgo"         # ask your own OpenAlgo server first for NSE and BSE prices
 # notify = ["desktop"]        # paper orders, risk limits, price feeds, `run --once`, `signal check --tell-changes`
 # test_log = false            # do not save your backtests, and do not count earlier ones
+# sec_contact = "Your Name you@example.com"  # who asks the SEC for company figures; sent there only
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]

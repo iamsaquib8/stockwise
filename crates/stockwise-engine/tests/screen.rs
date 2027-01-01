@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::price_limit::LimitDay;
 use stockwise_engine::screen::{days_to_sell, in_one_currency, locked, usual_turnover};
 use stockwise_engine::{
-    CostModel, FillModel, FillTiming, Judged, ReplayConfig, Status, TomlStrategySpec, check_screen,
-    judge, run_replay,
+    CostModel, Figures, FillModel, FillTiming, Judged, ReplayConfig, ShareFigures, Status,
+    TomlStrategySpec, check_screen, judge, run_replay,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Price, RiskLimits, Side};
+use stockwise_types::{
+    Bar, Currency, Dividend, InstrumentId, MarketEvent, Money, Price, RiskLimits, Side,
+};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 /// Thursday, 2 January 2025, counted from 1970-01-01.
@@ -96,14 +98,29 @@ fn free_of_charge() -> ReplayConfig {
 
 #[test]
 fn a_screen_chooses_what_the_basket_holds_after_the_same_day() {
+    same_as_the_basket(
+        "rank_by = 'return(20)'\nhold_if = ['close > sma(30)']",
+        "",
+        3,
+    );
+}
+
+#[test]
+fn a_score_chooses_the_same_in_a_screen_and_in_a_basket() {
+    let rule = "rank_by = 'score'\nhold_if = ['close > sma(30)']";
+    let table = "[score]\n'return(20)' = '60%'\n'-atr(10) / close' = '40%'";
+    same_as_the_basket(rule, table, 0);
+}
+
+fn same_as_the_basket(rule: &str, table: &str, least_stays: usize) {
     let names = [
         "AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III", "JJJ",
     ];
     let days = weekdays(320);
     let shares: Vec<Vec<Bar>> = (1..).zip(names).map(|(n, s)| walk(s, n, &days)).collect();
     let ids: Vec<InstrumentId> = names.iter().map(|s| id(s)).collect();
-    let spec = spec("top = 3\nkeep = 5\nrank_by = 'return(20)'\nhold_if = ['close > sma(30)']\nmin_trade = '0.01%'")
-        .with_symbols(&ids);
+    let body = format!("top = 3\nkeep = 5\n{rule}\nmin_trade = '0.01%'\n{table}");
+    let spec = spec(&body).with_symbols(&ids);
     let mut events: Vec<MarketEvent> = shares.concat().into_iter().map(MarketEvent::Bar).collect();
     events.sort_by_key(MarketEvent::ts_ns);
     let cfg = free_of_charge();
@@ -147,7 +164,7 @@ fn a_screen_chooses_what_the_basket_holds_after_the_same_day() {
         before = chosen;
     }
     assert!(
-        compared > 8 && stayed > 2,
+        compared > 8 && stayed >= least_stays,
         "{compared} months, {stayed} stayed"
     );
 }
@@ -279,6 +296,152 @@ fn a_basket_with_a_limit_on_turnover_leaves_out_what_trades_too_little() {
     assert_eq!(bought, BTreeSet::from(["BUSY"]));
 }
 
+fn dividend(symbol: &str, day: i64, amount: Decimal) -> Dividend {
+    Dividend {
+        instrument: id(symbol),
+        ex_ns: day * DAY_NS + DAY_NS * 29 / 48,
+        amount,
+    }
+}
+
+#[test]
+fn the_dividends_of_the_last_year_count_from_their_day() {
+    let days = weekdays(300);
+    let bars: Vec<Bar> = days
+        .iter()
+        .map(|d| bar("PAYS", *d, dec!(50), dec!(1000)))
+        .collect();
+    // One more than a year before the last bar, one within it, and one on the day after.
+    let last = days[299];
+    let paid = [
+        dividend("PAYS", last - 365, dec!(9)),
+        dividend("PAYS", last - 100, dec!(1)),
+        dividend("PAYS", last, dec!(0.5)),
+        dividend("PAYS", last + 1, dec!(7)),
+    ];
+    let seen = |first: i64, upto: usize, figures: Option<ShareFigures>| {
+        let known = figures.unwrap_or_else(|| ShareFigures::with_dividends(first * DAY_NS, &paid));
+        let mut figures = Figures::default();
+        figures.insert(id("PAYS"), known);
+        let spec = spec("hold_if = ['dividend_yield > 0.02']").with_figures(figures);
+        let one = judged(&spec, &[bars[..upto].to_vec()], &[]).remove(0);
+        (one.status, one.checks[0].seen[0].1)
+    };
+    assert_eq!(seen(days[0], 300, None), (Status::Chosen, Some(0.03)));
+    // The day before, the last dividend was not paid yet and the first one still counted.
+    let (status, paid_before) = seen(days[0], 299, None);
+    assert_eq!(status, Status::Chosen);
+    assert!((paid_before.unwrap() - 0.2).abs() < 1e-9, "{paid_before:?}");
+    // Dividends that are known for less than a year, or not at all, are not taken for none.
+    assert_eq!(seen(last - 364, 300, None), (Status::NoAnswer, None));
+    let unknown = Some(ShareFigures::without_dividends());
+    assert_eq!(seen(days[0], 300, unknown), (Status::NoAnswer, None));
+}
+
+#[test]
+fn what_cannot_pay_dividends_is_not_called_a_failure() {
+    let shares = [series("^GSPC", &[100; 30]), series("AAA", &[100; 30])];
+    let mut figures = Figures::default();
+    figures.insert(id("AAA"), ShareFigures::with_dividends(0, &[]));
+    let rule =
+        "top = 2\nrank_by = 'dividend_yield'\nhold_if = ['dividend_yield >= 0', 'close > 200']";
+    let spec = spec(rule);
+    let without = judge(&spec, &[], &BTreeSet::new()).unwrap_err().to_string();
+    assert!(
+        without.contains("the rules look at dividend_yield"),
+        "{without}"
+    );
+    let judged = judged(&spec.with_figures(figures), &shares, &[]);
+    assert_eq!(judged[0].status, Status::DoesNotApply);
+    let why: Vec<&str> = judged[0].against().map(|c| c.text.as_str()).collect();
+    assert_eq!(why, ["dividend_yield >= 0", "rank_by"]);
+    assert_eq!(judged[1].status, Status::Out);
+}
+
+#[test]
+fn one_condition_of_several_is_enough_where_another_cannot_apply() {
+    let shares = [series("^GSPC", &[100; 30]), series("BTC-USD", &[100; 30])];
+    let status = |any: &str, also: &str| {
+        let spec = spec(&format!("hold_if = [{{ any_of = [{any}] }}{also}]"));
+        let spec = spec.with_figures(Figures::default());
+        judged(&spec, &shares, &[])
+            .into_iter()
+            .map(|j| j.status)
+            .collect::<Vec<_>>()
+    };
+    let paid = "'dividend_yield > 0'";
+    let with = |other: &str| format!("{paid}, '{other}'");
+    assert_eq!(status(&with("close > 1"), ""), [Status::Chosen; 2]);
+    assert_eq!(status(&with("close > 200"), ""), [Status::Out; 2]);
+    assert_eq!(status(&with("close > sma(50)"), ""), [Status::NoAnswer; 2]);
+    let both = format!("{paid}, 'dividend_yield < 1'");
+    assert_eq!(status(&both, ""), [Status::DoesNotApply; 2]);
+    // Alone it is still needed.
+    assert_eq!(
+        status(&with("close > 1"), ", 'dividend_yield > 0'"),
+        [Status::DoesNotApply; 2]
+    );
+}
+
+#[test]
+fn a_yield_at_the_limit_is_not_above_it() {
+    let days = weekdays(300);
+    let yields = |close: Decimal, paid: &[Decimal], rule: &str| {
+        let bars: Vec<Bar> = days
+            .iter()
+            .map(|d| bar("PAYS", *d, close, dec!(1000)))
+            .collect();
+        let paid: Vec<Dividend> = (1..)
+            .zip(paid)
+            .map(|(n, amount)| dividend("PAYS", days[299] - 10 * n, *amount))
+            .collect();
+        let mut figures = Figures::default();
+        figures.insert(id("PAYS"), ShareFigures::with_dividends(0, &paid));
+        let spec = spec(&format!("hold_if = ['{rule}']")).with_figures(figures);
+        judged(&spec, &[bars], &[])[0].status
+    };
+    assert_eq!(
+        yields(dec!(10), &[dec!(0.1), dec!(0.2)], "dividend_yield > 0.03"),
+        Status::Out
+    );
+    for percent in 1..=9 {
+        for close in [dec!(3.07), dec!(41.3), dec!(77), dec!(1234.5)] {
+            let limit = Decimal::new(percent, 2);
+            let paid = [close * limit];
+            let above = format!("dividend_yield > {limit}");
+            assert_eq!(yields(close, &paid, &above), Status::Out, "{close} {limit}");
+            let least = format!("dividend_yield >= {limit}");
+            assert_eq!(
+                yields(close, &paid, &least),
+                Status::Chosen,
+                "{close} {limit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_figure_has_no_bars_and_belongs_to_the_symbol() {
+    for wrong in [
+        "dividend_yield[5] > 0",
+        "dividend_yield on 1w > 0",
+        "dividend_yield of KO > 0",
+    ] {
+        let spec = spec(&format!("hold_if = ['{wrong}']"));
+        let said = check_screen(&spec, &[id("AAPL")]).unwrap_err().to_string();
+        assert!(said.contains("no `[n]`, `on` or `of`"), "{said}");
+    }
+    let spec = spec("hold_if = ['dividend_yield > 0.03']");
+    assert!(spec.figure_names().unwrap() == ["dividend_yield"] && spec.warmup_bars() >= 253);
+    let said = spec
+        .with_symbols(&[id("AAPL")])
+        .build()
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(said.contains("this command does not know"), "{said}");
+}
+
 #[test]
 fn money_and_plain_numbers_are_told_apart() {
     let found = |condition: &str| {
@@ -305,8 +468,63 @@ fn money_and_plain_numbers_are_told_apart() {
         "volume > 2 * avg_volume(20)[1]",
         "atr(20) / close < 0.03",
         "close - sma(20) > atr(14)",
+        "dividend_yield > 0.03",
     ] {
         assert_eq!(found(condition), None, "{condition}");
+    }
+}
+
+#[test]
+fn a_score_adds_places_and_not_values() {
+    // return(1) of 1, 2, 3 and 400%, and the volume the other way round.
+    let share = |symbol: &str, close: i64, volume: i64| {
+        let mut bars = series(symbol, &[100, close]);
+        bars[1].volume = Decimal::from(volume);
+        bars
+    };
+    let shares = [
+        share("AAA", 101, 40),
+        share("BBB", 102, 30),
+        share("CCC", 103, 30),
+        share("DDD", 500, 10),
+        share("EEE", 90, 90),
+    ];
+    let table = "top = 2\nrank_by = 'score'\nhold_if = ['close > 100']\n[score]\n'return(1)' = '70%'\n'volume' = '30%'";
+    let found = judged(&spec(table), &shares, &[]);
+    // EEE did not pass, so nobody is compared with it. Places in return: 0, 33.3, 66.7, 100; in volume: 100, 50, 50, 0.
+    let round = |rank: f64| (rank * 10.0).round() / 10.0;
+    let ranks: Vec<Option<f64>> = found.iter().map(|one| one.rank.map(round)).collect();
+    assert_eq!(
+        ranks,
+        [Some(30.0), Some(38.3), Some(61.7), Some(70.0), None]
+    );
+    assert_eq!(found[1].parts[1], ("volume".to_string(), 50.0));
+    assert!(found[4].parts.is_empty());
+    let status: Vec<Status> = found.iter().map(|one| one.status).collect();
+    use Status::{Chosen, NoRoom, Out};
+    assert_eq!(status, [NoRoom, NoRoom, Chosen, Chosen, Out]);
+
+    // Without one part there is no score, and the others are ranked among themselves.
+    let more = [&shares[..2], &[series("NEW", &[150])]].concat();
+    let found = judged(&spec(table), &more, &[]);
+    assert_eq!((found[2].status, found[2].rank), (Status::NoAnswer, None));
+    assert_eq!(found[2].against().next().unwrap().text, "score");
+    assert_eq!(found[0].rank.map(round), Some(30.0));
+}
+
+#[test]
+fn a_score_has_nearby_weights_to_try() {
+    let table = "top = 2\nrank_by = 'score'\n[score]\n'volume' = '33.3%'\n'close / open' = '66.7%'";
+    let spec = spec(table).with_symbols(&[id("AAPL"), id("MSFT")]);
+    let nearby = spec.parameter_neighbourhood();
+    let weights: Vec<String> = nearby.iter().map(|one| one.params_label()).collect();
+    let first = "every=month top=2 score=close/open:33.35%,volume:66.65%";
+    assert!(
+        weights.iter().any(|label| label.starts_with(first)),
+        "{weights:#?}"
+    );
+    for one in &nearby {
+        one.clone().build().unwrap();
     }
 }
 
@@ -331,6 +549,22 @@ fn files_that_cannot_screen_are_refused() {
             "can't have [weights]",
         ),
         (format!("{basket}keep = 5"), "needs top and rank_by"),
+        (
+            format!("{basket}top = 2\nrank_by = 'score'"),
+            "needs a table",
+        ),
+        (
+            format!("{basket}{ranked}\n[score]\nclose = '100%'"),
+            "only with rank_by = \"score\"",
+        ),
+        (
+            format!("{basket}top = 2\nrank_by = 'score'\n[score]\nclose = '90%'"),
+            "add up to 90%",
+        ),
+        (
+            format!("{basket}top = 2\nrank_by = 'score'\n[score]\n'close >' = '100%'"),
+            "[score] \"close >\"",
+        ),
         (format!("{basket}{ranked}\nkeep = 1"), "less than top"),
         (
             format!("{basket}min_turnover = {{ INR = '5' }}"),
@@ -392,6 +626,21 @@ fn a_share_at_its_price_limit_is_noticed() {
     assert_eq!(locked(&bars), LimitDay::Up);
     assert!(locked(&bars).stops(Side::Buy));
     assert_eq!(locked(&bars[..1]), LimitDay::Free);
+}
+
+#[test]
+fn a_small_change_of_a_weight_makes_another_rule() {
+    let settings = |first: &str, second: &str| {
+        let rule = format!(
+            "top = 2\nrank_by = 'score'\n[score]\n'return(20)' = '{first}'\n'close' = '{second}'"
+        );
+        spec(&rule).signal_settings()
+    };
+    assert_ne!(
+        settings("50.001%", "49.999%").1,
+        settings("49.999%", "50.001%").1
+    );
+    assert_eq!(settings("50.0%", "50%"), settings("50%", "50.00%"));
 }
 
 #[test]

@@ -1,7 +1,10 @@
 //! `stockwise dashboard`: a private, read-only page about the holdings in `stockwise.toml`.
 
+mod chart;
 mod facts;
 mod limits;
+mod list;
+mod list_page;
 mod page;
 mod server;
 mod share;
@@ -12,29 +15,33 @@ pub(super) use server::open_file;
 use super::broker::{self, Held};
 use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
+use super::returns::{self, Report};
 use super::statusbar::{self, Row};
 use super::{OutputFormat, account, holdings, last_test, load_config, paper};
 use anyhow::Result;
 use facts::{Sources, View, view, wanted};
+use list::{Earned, Later};
 use share::{Asked, Past, Story};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use stockwise_engine::PriceList;
 use stockwise_engine::insights::{Insight, Kind};
 use stockwise_types::InstrumentId;
-use stockwise_venues::{History, KeylessRouter, MarketFeed, VenueError};
+use stockwise_venues::{History, KeylessRouter, MarketFeed, VenueError, YahooFeed};
 use tokio::sync::Mutex;
 
 pub(super) const DEFAULT_PORT: u16 = 8788;
 /// Prices younger than this are not asked for again, whoever asks.
 const FRESH_SECS: i64 = 5;
-/// Older prices of a share are asked for again after this long, and sooner when there was no answer.
+/// Older prices, and what the trades earned, are asked for again after this long, and sooner when there was no answer.
 const PAST_SECS: i64 = 3_600;
 const PAST_RETRY_SECS: i64 = 60;
 const NS_PER_SEC: i64 = 1_000_000_000;
-/// How long the price source may take for the older prices of a share.
+/// How long the price source may take for the older prices of a share, and for those of all traded shares.
 const PAST_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+const EARNED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
 /// The broker is asked for the holdings at most this often.
 const HELD_SECS: i64 = 60;
 
@@ -47,22 +54,15 @@ type Look = Arc<dyn Fn(Option<PathBuf>) -> Pin<Box<dyn Future<Output = ()> + Sen
 type AskingPast = Pin<Box<dyn Future<Output = Result<History>> + Send>>;
 /// Asks for the older daily prices of a share, up to this time in Unix seconds.
 type AskPast = Arc<dyn Fn(InstrumentId, i64) -> AskingPast + Send + Sync>;
+type AskingEarned = Pin<Box<dyn Future<Output = Result<Report>> + Send>>;
+/// Works out what the trades in this folder earned, with the price list of the settings.
+type AskEarned = Arc<dyn Fn(PathBuf, PriceList, i64) -> AskingEarned + Send + Sync>;
 type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
 
 #[derive(Default)]
 struct Pasts {
     next_turn: u64,
-    entries: BTreeMap<InstrumentId, PastEntry>,
-}
-
-#[derive(Clone, Default)]
-struct PastEntry {
-    asked_at: i64,
-    latest_turn: u64,
-    answered_turn: u64,
-    past: Past,
-    /// Why the latest refresh of cached `Past::Known` failed.
-    refresh_error: Option<String>,
+    entries: BTreeMap<InstrumentId, Answer<History>>,
 }
 
 /// Everything behind the page. It holds the last settings that could be read.
@@ -84,6 +84,8 @@ struct App {
     past: AskPast,
     /// What the price source said of the past of a share. Only here and never on disk.
     pasts: Mutex<Pasts>,
+    earn: AskEarned,
+    earned: Mutex<Answer<Report>>,
     /// The shares in the order in which this run first saw them. Addresses have the number, never the name.
     numbers: std::sync::Mutex<Vec<InstrumentId>>,
     now: fn() -> i64,
@@ -142,6 +144,15 @@ impl App {
                 })
             }),
             pasts: Mutex::new(Pasts::default()),
+            earn: Arc::new(|folder, charges, now| {
+                Box::pin(async move {
+                    let feed = YahooFeed::new()?;
+                    let charges = returns::named_price_list(charges);
+                    let report = returns::report_daily(&feed, &folder, now * NS_PER_SEC, charges);
+                    tokio::time::timeout(EARNED_PATIENCE, report).await?
+                })
+            }),
+            earned: Mutex::new(Answer::default()),
             numbers: std::sync::Mutex::new(Vec::new()),
             now: || chrono::Utc::now().timestamp(),
             last: Mutex::new(Last {
@@ -189,24 +200,15 @@ impl App {
         let (past, past_error) = {
             let mut pasts = self.pasts.lock().await;
             let known = pasts.entries.get(&id);
-            let due = known.is_none_or(|entry| {
-                let wait = match &entry.past {
-                    // Asking ends after `PAST_PATIENCE`. After that the answer got lost.
-                    Past::Asking | Past::Failed(_) => PAST_RETRY_SECS,
-                    Past::Known(_) => PAST_SECS,
-                };
-                !(0..wait).contains(&(now - entry.asked_at))
-            });
+            let due = known.is_none_or(|entry| entry.is_due(now, PAST_PATIENCE));
             let (past, past_error) = known
-                .map(|entry| (entry.past.clone(), entry.refresh_error.clone()))
+                .map(|entry| (entry.known.clone(), entry.refresh_error.clone()))
                 .unwrap_or_default();
             if due {
                 pasts.next_turn += 1;
                 let turn = pasts.next_turn;
                 let entry = pasts.entries.entry(id.clone()).or_default();
-                // What is known stays until there is something newer.
-                entry.asked_at = now;
-                entry.latest_turn = turn;
+                entry.start(now, turn);
                 let (app, id) = (Arc::clone(self), id.clone());
                 tokio::spawn(async move { app.ask_past(id, now, turn).await });
             }
@@ -241,43 +243,40 @@ impl App {
     async fn ask_past(&self, id: InstrumentId, now: i64, turn: u64) {
         let answer = (self.past)(id.clone(), now).await;
         let mut pasts = self.pasts.lock().await;
-        let entry = pasts.entries.entry(id).or_default();
-        // A newer response already landed; do not overwrite it.
-        if turn < entry.answered_turn {
-            return;
+        pasts
+            .entries
+            .entry(id)
+            .or_default()
+            .settle(answer, now, turn);
+    }
+
+    /// What the imported trades earned, from what is known. It is worked out behind the page, like older prices.
+    async fn earned(self: &Arc<Self>) -> Earned {
+        let folder = match &self.trades {
+            Ok(folder) => folder.clone(),
+            Err(why) => return Earned::Later(Later::Failed(why.clone())),
+        };
+        // A damaged file is told by the report.
+        if holdings::saved_trades(&folder).is_ok_and(|all| all.is_empty()) {
+            return Earned::NoTrades;
         }
-        match answer {
-            Ok(history) => {
-                entry.answered_turn = turn;
-                entry.past = Past::Known(Box::new(history));
-                entry.refresh_error = None;
-                if turn == entry.latest_turn {
-                    entry.asked_at = now;
-                }
-            }
-            Err(err) => {
-                // A newer request is already in flight; do not flash an older failure.
-                if turn < entry.latest_turn {
-                    return;
-                }
-                let reason = match err.downcast_ref() {
-                    Some(VenueError::NotFound(_)) => "it does not know this share".into(),
-                    _ => format!("{err:#}"),
-                };
-                entry.answered_turn = turn;
-                match &entry.past {
-                    // An older answer is better than none, and is asked for again sooner.
-                    Past::Known(_) => {
-                        entry.refresh_error = Some(reason);
-                        entry.asked_at = now - PAST_SECS + PAST_RETRY_SECS;
-                    }
-                    _ => {
-                        entry.past = Past::Failed(reason);
-                        entry.asked_at = now;
-                    }
-                }
-            }
+        let now = (self.now)();
+        let mut earned = self.earned.lock().await;
+        let told = match (&earned.known, &earned.refresh_error) {
+            (Later::Known(report), Some(why)) => Earned::Older(Arc::clone(report), why.clone()),
+            (known, _) => Earned::Later(known.clone()),
+        };
+        if earned.is_due(now, EARNED_PATIENCE) {
+            let turn = earned.latest_turn + 1;
+            earned.start(now, turn);
+            let app = Arc::clone(self);
+            tokio::spawn(async move {
+                let charges = app.last.lock().await.cfg.charges;
+                let answer = (app.earn)(folder, charges, now).await;
+                app.earned.lock().await.settle(answer, now, turn);
+            });
         }
+        told
     }
 
     /// With current prices.
@@ -398,6 +397,85 @@ impl App {
                 detail: said.clone(),
             }));
         view
+    }
+}
+
+/// An answer that arrives behind the page, and the requests for it.
+struct Answer<T> {
+    asked_at: i64,
+    /// The newest request. 0 when nothing was asked.
+    latest_turn: u64,
+    /// The newest request that was answered.
+    answered_turn: u64,
+    known: Later<T>,
+    /// Why the latest refresh of what is known failed.
+    refresh_error: Option<String>,
+}
+
+// By hand, because `T` itself needs no default.
+impl<T> Default for Answer<T> {
+    fn default() -> Self {
+        Self {
+            asked_at: 0,
+            latest_turn: 0,
+            answered_turn: 0,
+            known: Later::Asking,
+            refresh_error: None,
+        }
+    }
+}
+
+impl<T> Answer<T> {
+    /// Whether to ask again. A request that takes longer than `patience` got lost.
+    fn is_due(&self, now: i64, patience: std::time::Duration) -> bool {
+        let patience = i64::try_from(patience.as_secs()).unwrap_or(PAST_SECS);
+        let wait = match self.known {
+            Later::Asking => patience.max(PAST_RETRY_SECS),
+            Later::Failed(_) => PAST_RETRY_SECS,
+            Later::Known(_) => PAST_SECS,
+        };
+        self.latest_turn == 0 || !(0..wait).contains(&(now - self.asked_at))
+    }
+
+    /// What is known stays until there is something newer.
+    fn start(&mut self, now: i64, turn: u64) {
+        self.asked_at = now;
+        self.latest_turn = turn;
+    }
+
+    /// Keeps the answer to request `turn`, which was made at `now`.
+    fn settle(&mut self, answer: Result<T>, now: i64, turn: u64) {
+        // A newer response already landed; do not overwrite it.
+        if turn < self.answered_turn {
+            return;
+        }
+        match answer {
+            Ok(known) => {
+                self.answered_turn = turn;
+                self.known = Later::Known(Arc::new(known));
+                self.refresh_error = None;
+                if turn == self.latest_turn {
+                    self.asked_at = now;
+                }
+            }
+            // A newer request is already in flight; do not flash an older failure.
+            Err(_) if turn < self.latest_turn => {}
+            Err(err) => {
+                let reason = match err.downcast_ref() {
+                    Some(VenueError::NotFound(_)) => "it does not know this share".into(),
+                    _ => format!("{err:#}"),
+                };
+                self.answered_turn = turn;
+                if matches!(self.known, Later::Known(_)) {
+                    // An older answer is better than none, and is asked for again sooner.
+                    self.refresh_error = Some(reason);
+                    self.asked_at = now - PAST_SECS + PAST_RETRY_SECS;
+                } else {
+                    self.known = Later::Failed(reason);
+                    self.asked_at = now;
+                }
+            }
+        }
     }
 }
 

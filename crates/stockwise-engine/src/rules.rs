@@ -19,6 +19,7 @@ mod outside;
 
 use crate::calendar::BarSize;
 use crate::error::EngineError;
+use crate::figures::{self, Figures};
 use crate::fill::first_price_ts_ns;
 use crate::indicators::{
     AtrState, BollingerState, EmaState, MacdState, PriorExtremeState, RsiState, SmaState,
@@ -36,6 +37,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 use stockwise_bus::EventEnvelope;
 use stockwise_bus::hours::Hours;
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, OrderIntent, Qty};
@@ -81,7 +83,9 @@ const NAMES: &[(&str, &str)] = &[
 ];
 
 fn allowed_names() -> String {
-    let names: Vec<String> = NAMES.iter().map(|(n, args)| format!("{n}{args}")).collect();
+    let names = NAMES.iter().map(|(n, args)| format!("{n}{args}"));
+    let figures = figures::NAMES.iter().map(|n| (*n).to_string());
+    let names: Vec<String> = names.chain(figures).collect();
     names.join(", ")
 }
 
@@ -152,12 +156,16 @@ pub(crate) struct RuleText {
     pub(crate) hold_if: Vec<RuleCondition>,
     /// The value symbols are ranked by (`kind = "rebalance"`).
     pub(crate) rank_by: Option<String>,
+    /// The parts of a score and how much each counts, instead of `rank_by` (`kind = "rebalance"`).
+    pub(crate) score: Vec<(String, f64)>,
     /// The least turnover a symbol needs to be held, by the currency it trades in (`kind = "rebalance"`).
     pub(crate) min_turnover: BTreeMap<Currency, Decimal>,
     /// The size of the bars that the rules are judged on, once that is known.
     pub(crate) base: Option<BarSize>,
     /// The traded symbols, as far as they are known.
     pub(crate) symbols: Vec<InstrumentId>,
+    /// What is known of their companies, once a command has loaded it.
+    pub(crate) figures: Option<Arc<Figures>>,
 }
 
 impl RuleText {
@@ -166,6 +174,7 @@ impl RuleText {
         let lists = [&self.entry, &self.exit, &self.filter, &self.hold_if];
         lists.iter().all(|list| list.is_empty())
             && self.rank_by.is_none()
+            && self.score.is_empty()
             && self.min_turnover.is_empty()
     }
 }
@@ -214,7 +223,9 @@ impl fmt::Display for Indicator {
 impl Indicator {
     /// Check the arguments of `name`.
     fn new(name: &str, args: &[f64]) -> Result<Self, String> {
-        let Some(&(name, usage)) = NAMES.iter().find(|(n, _)| *n == name) else {
+        let figure = figures::NAMES.iter().find(|n| **n == name).copied();
+        let known = NAMES.iter().find(|(n, _)| *n == name).copied();
+        let Some((name, usage)) = known.or(figure.map(|n| (n, ""))) else {
             return Err(format!("unknown name `{name}`; use {}", allowed_names()));
         };
         let (windows, width) = match (usage, args) {
@@ -258,6 +269,9 @@ impl Indicator {
     /// Bars of size `base` until the first value, in a rule on `symbols`.
     fn warmup(&self, base: BarSize, symbols: &[InstrumentId]) -> usize {
         let own = match (self.name, &self.windows[..]) {
+            (name, []) if figures::is_figure(name) => {
+                figures::bars_for(name, base, symbols).unwrap_or_default()
+            }
             ("rsi" | "highest" | "lowest" | "return", [n]) => n + 1,
             ("stoch_k", [n, k]) => n + k - 1,
             ("stoch_d", [n, k, d]) => n + k + d - 2,
@@ -278,6 +292,11 @@ impl Indicator {
             .saturating_add(1)
     }
 
+    /// Whether it is no price and no indicator, but something known of the company.
+    fn is_figure(&self) -> bool {
+        figures::is_figure(self.name)
+    }
+
     /// Whether it is an amount in the currency of the judged symbol, as 1, or not, as 0. One of another symbol is
     /// the same for all.
     fn money(&self) -> i32 {
@@ -289,7 +308,11 @@ impl Indicator {
             "stoch_k",
             "stoch_d",
         ];
-        i32::from(self.of.is_none() && !plain.contains(&self.name))
+        i32::from(
+            self.of.is_none()
+                && !plain.contains(&self.name)
+                && (!self.is_figure() || self.name == figures::MARKET_CAP),
+        )
     }
 
     /// Whether both are lines of one indicator, such as `macd(12, 26, 9)` and its signal.
@@ -816,6 +839,16 @@ impl Parser {
         indicator.lag = self.bar_offset()?;
         indicator.on = self.larger_bars()?;
         indicator.of = self.other_symbol()?;
+        if indicator.is_figure()
+            && (indicator.lag > 0 || indicator.on.is_some() || indicator.of.is_some())
+        {
+            return Err(ParseError {
+                at: start,
+                message: format!(
+                    "`{name}` is what is known of the company that day, so it has no `[n]`, `on` or `of`"
+                ),
+            });
+        }
         self.no_bars_here(&indicator)?;
         if indicator.of.is_some() && *self.peek() == Token::Symbol("[") {
             let bracket_at = self.at();
@@ -980,6 +1013,7 @@ fn invalid_text(place: &str, text: &str, e: &ParseError) -> EngineError {
 struct Rules {
     base: Option<BarSize>,
     symbols: Vec<InstrumentId>,
+    figures: Option<Arc<Figures>>,
     indicators: Vec<Indicator>,
     conditions: Vec<Condition>,
     /// Each condition as written.
@@ -989,6 +1023,8 @@ struct Rules {
     filter: Vec<Range<usize>>,
     hold_if: Vec<Range<usize>>,
     rank: Option<Value>,
+    /// The parts of a score.
+    score: Vec<Value>,
     /// Where `turnover(20)` is in `indicators`, and the least it may be.
     min_turnover: Option<(usize, BTreeMap<Currency, Decimal>)>,
 }
@@ -999,10 +1035,13 @@ impl Rules {
         let mut rules = Self {
             base: text.base,
             symbols: text.symbols.clone(),
+            figures: text.figures.clone(),
             ..Self::default()
         };
-        let basket =
-            !text.hold_if.is_empty() || text.rank_by.is_some() || !text.min_turnover.is_empty();
+        let basket = !text.hold_if.is_empty()
+            || text.rank_by.is_some()
+            || !text.score.is_empty()
+            || !text.min_turnover.is_empty();
         for (list, items) in [("entry", &text.entry), ("exit", &text.exit)] {
             if items.is_empty() && !basket {
                 return invalid(format!(
@@ -1046,6 +1085,12 @@ impl Rules {
                 parse_rank(text).map_err(|e| invalid_text("rank_by", text, &e))?;
             value.renumber(&rules.share(found.into_iter().map(|(_, i)| i)));
             rules.rank = Some(value);
+        }
+        for (part, _) in &text.score {
+            let (mut value, found) =
+                parse_rank(part).map_err(|e| invalid_text("[score]", part, &e))?;
+            value.renumber(&rules.share(found.into_iter().map(|(_, i)| i)));
+            rules.score.push(value);
         }
         if !text.min_turnover.is_empty() {
             let turnover = Indicator::new("turnover", &[TURNOVER_BARS as f64])
@@ -1233,6 +1278,16 @@ pub(crate) fn in_one_currency(text: &RuleText) -> Result<Option<String>, EngineE
     Ok(found.map(|i| rules.texts[i].clone()))
 }
 
+/// The figures of a company that the rules look at, such as `dividend_yield`.
+pub(crate) fn figure_names(text: &RuleText) -> Result<Vec<&'static str>, EngineError> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rules = Rules::parse(text)?;
+    let figures = rules.indicators.iter().filter(|i| i.is_figure());
+    Ok(figures.map(|i| i.name).collect())
+}
+
 /// The sizes of the larger bars that the rules look at.
 pub(crate) fn larger_sizes(text: &RuleText) -> Vec<BarSize> {
     if text.is_empty() {
@@ -1354,9 +1409,13 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
             filter: list(&text.filter),
             hold_if: list(&text.hold_if),
             rank_by: text.rank_by.as_deref().map(rewrite),
+            score: (text.score.iter())
+                .map(|(part, weight)| (rewrite(part), *weight))
+                .collect(),
             min_turnover: text.min_turnover.clone(),
             base: text.base,
             symbols: text.symbols.clone(),
+            figures: text.figures.clone(),
         });
     }
     Ok(out)
@@ -1415,6 +1474,10 @@ impl RuleState {
         let values: Vec<Option<f64>> = own
             .map(|(i, (running, indicator))| match running {
                 _ if indicator.of.is_some() => outside.at(i, now),
+                _ if indicator.is_figure() => {
+                    let figures = rules.figures.as_ref();
+                    figures.and_then(|f| f.value(id, indicator.name, bar.end_ns, bar.close))
+                }
                 Own::Each(running) => running.update(indicator.name, bar),
                 Own::Larger(larger) => larger.own(id, bar, now),
             })
@@ -1462,6 +1525,11 @@ impl Watched {
         if found.iter().any(|(_, i)| i.of.is_some()) {
             return Err(EngineError::InvalidStrategySpec(format!(
                 "condition \"{text}\" looks at another symbol with `of`, which only strategy files can"
+            )));
+        }
+        if let Some((_, figure)) = found.iter().find(|(_, i)| i.is_figure()) {
+            return Err(EngineError::InvalidStrategySpec(format!(
+                "condition \"{text}\" looks at `{figure}`, which only strategy files can"
             )));
         }
         if found.iter().any(|(_, i)| i.on.is_some()) {
@@ -1584,6 +1652,17 @@ impl Screen {
         self.states.get(instrument)?.0.rank
     }
 
+    /// What its rank is made of at the last bar: the parts of the score, or only the value of `rank_by`. `None` while
+    /// one of them is not known, and without a ranking.
+    pub(crate) fn parts(&self, instrument: &InstrumentId) -> Option<Vec<f64>> {
+        let state = &self.states.get(instrument)?.0;
+        if self.rules.score.is_empty() {
+            return state.rank.map(|rank| vec![rank]);
+        }
+        let parts = self.rules.score.iter().map(|part| part.eval(&state.values));
+        parts.collect()
+    }
+
     /// What each thing a symbol needs to be held said at its last bar: the conditions of `hold_if` in the order
     /// of the file, then `min_turnover`, then `rank_by`, which only has to be known. `None` without any bar. An index can
     /// have nothing to check, because it has no turnover.
@@ -1600,13 +1679,30 @@ impl Screen {
             }
             once
         };
+        // Without figures, nothing says that one does not apply.
+        let applies = |used: &[usize]| {
+            used.iter().all(|i| {
+                let name = rules.indicators[*i].name;
+                let known = rules
+                    .figures
+                    .as_ref()
+                    .filter(|_| rules.indicators[*i].is_figure());
+                known.is_none_or(|figures| figures.applies(instrument, name))
+            })
+        };
         let mut checks: Vec<Check> = (rules.hold_if.iter())
             .map(|any| {
-                let judged = &state.judged[any.clone()];
-                let used = rules.conditions[any.clone()]
-                    .iter()
-                    .flat_map(|c| [c.left.used(), c.right.used()].concat());
+                let used = (rules.conditions[any.clone()].iter())
+                    .map(|c| [c.left.used(), c.right.used()].concat());
+                let used: Vec<Vec<usize>> = used.collect();
+                // One condition of several is enough, so those that cannot apply do not count while another does.
+                let judged = state.judged[any.clone()].iter().zip(&used);
+                let judged: Vec<Option<bool>> = judged
+                    .filter(|(_, used)| applies(used))
+                    .map(|(holds, _)| *holds)
+                    .collect();
                 Check {
+                    applies: !judged.is_empty(),
                     text: rules.texts[any.clone()].join(" OR "),
                     holds: if judged.contains(&Some(true)) {
                         Some(true)
@@ -1615,7 +1711,7 @@ impl Screen {
                     } else {
                         Some(false)
                     },
-                    seen: seen(used.collect()),
+                    seen: seen(used.concat()),
                 }
             })
             .collect();
@@ -1623,6 +1719,7 @@ impl Screen {
             let least = least.map_or("?".to_string(), |least| least.normalize().to_string());
             checks.push(Check {
                 text: format!("turnover({TURNOVER_BARS}) >= {least}"),
+                applies: true,
                 holds,
                 seen: seen(vec![at]),
             });
@@ -1630,8 +1727,18 @@ impl Screen {
         if let Some(rank) = &rules.rank {
             checks.push(Check {
                 text: "rank_by".into(),
+                applies: applies(&rank.used()),
                 holds: state.rank.map(|_| true),
                 seen: seen(rank.used()),
+            });
+        }
+        if !rules.score.is_empty() {
+            let used: Vec<usize> = rules.score.iter().flat_map(Value::used).collect();
+            checks.push(Check {
+                text: "score".into(),
+                applies: applies(&used),
+                holds: self.parts(instrument).map(|_| true),
+                seen: seen(used),
             });
         }
         Some(checks)
@@ -1645,6 +1752,8 @@ pub struct Check {
     pub text: String,
     /// `None` when too little is known to say.
     pub holds: Option<bool>,
+    /// Whether the symbol can have what the condition names. An index, for example, pays no dividends.
+    pub applies: bool,
     /// Each price and indicator in it, with its value.
     pub seen: Vec<(String, Option<f64>)>,
 }

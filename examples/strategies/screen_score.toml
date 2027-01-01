@@ -1,0 +1,14 @@
+# Screen: a score of two things, a rising price over six months and small swings from day to day.
+# The weights are an example and not a finding. Look at the record before you believe in them:
+#   stockwise screen score examples/strategies/screen_score.toml --file my-list.txt
+name = "screen_score"
+kind = "rebalance"
+every = "month"
+top = 10
+keep = 20
+rank_by = "score"
+hold_if = ["close > sma(200)"]
+
+[score]
+"return(126)" = "60%"
+"-atr(20) / close" = "40%"

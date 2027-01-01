@@ -1,0 +1,10 @@
+# Screen: the 10 US companies that earn most on their equity, with little debt.
+# A high figure can also come from a very small equity. Company figures need sec_contact in your settings.
+#   stockwise screen check examples/strategies/screen_quality.toml --file my-list.txt
+name = "screen_quality"
+kind = "rebalance"
+every = "quarter"
+top = 10
+keep = 20
+rank_by = "roe"
+hold_if = ["roe > 0.15", "debt_to_equity < 0.5"]

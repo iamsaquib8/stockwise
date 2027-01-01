@@ -167,6 +167,10 @@ pub enum ConfigError {
     #[error("invalid quotes {0:?}: expected \"openalgo\" or \"free\"")]
     InvalidQuotes(String),
 
+    /// A `sec_contact` that cannot be sent.
+    #[error("sec_contact {0}")]
+    InvalidContact(#[from] stockwise_venues::edgar::ContactError),
+
     /// Invalid refresh interval (`refresh_ms = 0`).
     #[error("refresh_ms must be strictly positive, got {0}")]
     InvalidRefreshMs(u64),
@@ -316,6 +320,8 @@ pub struct WorkspaceConfig {
     pub ai_apps: AiApps,
     /// Whether finished backtests are noted in the log that later ones count.
     pub test_log: bool,
+    /// What the user tells the SEC when company figures are asked for. Sent there only.
+    pub sec_contact: Option<String>,
     /// User-added exchange holidays and special sessions declared via `[[holidays]]`.
     pub holidays: ExtraDays,
 }
@@ -382,6 +388,7 @@ impl Default for WorkspaceConfig {
             practice_orders: PracticeOrders::default(),
             ai_apps: AiApps::default(),
             test_log: true,
+            sec_contact: None,
             max_drawdown_pct: None,
             holidays: ExtraDays::default(),
             risk: RiskLimits {
@@ -452,6 +459,11 @@ impl WorkspaceConfig {
                     })?
             }
         };
+
+        let sec_contact = (raw.sec_contact.as_deref())
+            .map(stockwise_venues::edgar::check_contact)
+            .transpose()?
+            .map(String::from);
 
         let charges = match raw.charges {
             None => defaults.charges,
@@ -605,6 +617,7 @@ impl WorkspaceConfig {
             practice_orders: raw.practice_orders,
             ai_apps: raw.ai_apps,
             test_log: raw.test_log.unwrap_or(defaults.test_log),
+            sec_contact,
             max_drawdown_pct,
             holidays,
         })
@@ -868,6 +881,7 @@ struct RawWorkspaceConfig {
     #[serde(default)]
     ai_apps: AiApps,
     test_log: Option<bool>,
+    sec_contact: Option<String>,
     #[serde(default)]
     holidays: Vec<RawHoliday>,
 }
