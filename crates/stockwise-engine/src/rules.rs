@@ -27,7 +27,7 @@ use crate::indicators::{
 use crate::reason::{Reasons, of_signal};
 use crate::short::Direction;
 use crate::strategies::{event_high_low_close, market_submit, next_order_id};
-use crate::strategy::{Strategy, StrategyContext};
+use crate::strategy::{HeldOff, Strategy, StrategyContext};
 use larger::{Larger, Now};
 use outside::Outside;
 use rust_decimal::Decimal;
@@ -498,6 +498,16 @@ enum Value {
 }
 
 impl Value {
+    /// Whether it needs a bar of a symbol that is not traded.
+    fn looks_outside(&self, indicators: &[Indicator]) -> bool {
+        match self {
+            Self::Number(_) => false,
+            Self::Indicator(i) => indicators[*i].of.is_some(),
+            Self::Negative(v) => v.looks_outside(indicators),
+            Self::Math(_, a, b) => a.looks_outside(indicators) || b.looks_outside(indicators),
+        }
+    }
+
     fn eval(&self, indicators: &[Option<f64>]) -> Option<f64> {
         let value = match self {
             Self::Number(v) => *v,
@@ -1154,6 +1164,51 @@ impl Rules {
         Some((holds, *at, least.copied()))
     }
 
+    /// See [`Strategy::held_off`]. `holds` says which conditions hold.
+    fn held_off(&self, holds: &[bool]) -> Option<HeldOff> {
+        let outside = |n: usize| {
+            let Condition { left, right, .. } = &self.conditions[n];
+            [left, right]
+                .iter()
+                .any(|v| v.looks_outside(&self.indicators))
+        };
+        let mut conditions = Vec::new();
+        let mut only = true;
+        for any in self.entry.iter().chain(&self.filter) {
+            if holds[any.clone()].contains(&true) {
+                continue;
+            }
+            // Where a condition on the share itself would do as well, the other symbol is not the reason.
+            if any.clone().all(outside) {
+                let texts = any.clone().map(|n| format!("`{}`", self.texts[n]));
+                let texts: Vec<_> = texts.collect();
+                let verb = if texts.len() > 1 {
+                    "hold"
+                } else {
+                    "does not hold"
+                };
+                let neither = if texts.len() > 1 { "none of " } else { "" };
+                conditions.push(format!("{neither}{} {verb}", texts.join(", ")));
+            } else {
+                only = false;
+            }
+        }
+        // Nothing is bought on a bar whose exit conditions hold.
+        let of_share = |any: &Range<usize>| any.clone().any(|n| holds[n] && !outside(n));
+        let exits = self
+            .exit
+            .iter()
+            .all(|any| holds[any.clone()].contains(&true));
+        if exits && self.exit.iter().all(of_share) {
+            only = false;
+        } else if exits {
+            let others = self.exit.iter().filter(|any| !of_share(any));
+            let others = others.flat_map(|any| any.clone()).filter(|n| holds[*n]);
+            conditions.extend(others.map(|n| format!("`{}` holds", self.texts[n])));
+        }
+        (!conditions.is_empty()).then_some(HeldOff { conditions, only })
+    }
+
     /// The indicators that have a window, in the order they are written.
     fn windowed(&self) -> impl Iterator<Item = &Indicator> {
         self.indicators.iter().filter(|i| !i.windows.is_empty())
@@ -1609,6 +1664,8 @@ pub struct RulesStrategy {
     seq: u64,
     reasons: Reasons,
     states: BTreeMap<InstrumentId, RuleState>,
+    /// Which conditions held on the last bar, and of which symbol it was.
+    last: Option<(InstrumentId, Vec<bool>)>,
 }
 
 impl RulesStrategy {
@@ -1629,6 +1686,7 @@ impl RulesStrategy {
             seq: 0,
             reasons: Reasons::new(),
             states: BTreeMap::new(),
+            last: None,
         })
     }
 
@@ -1661,6 +1719,9 @@ impl Strategy for RulesStrategy {
             .update(&self.rules, &instrument, &bar, &mut self.outside);
         let all = |list: &[Range<usize>]| list.iter().all(|any| holds[any.clone()].contains(&true));
 
+        if self.rules.indicators.iter().any(|i| i.of.is_some()) {
+            self.last = Some((instrument.clone(), holds.clone()));
+        }
         let held = self.direction.held(ctx, &instrument);
         let exit = all(&self.rules.exit);
         let (side, qty, list) = if held > Decimal::ZERO && exit {
@@ -1688,6 +1749,11 @@ impl Strategy for RulesStrategy {
 
     fn on_reference(&mut self, bar: &Bar) {
         self.outside.push(bar);
+    }
+
+    fn held_off(&self, instrument: &InstrumentId) -> Option<HeldOff> {
+        let (_, holds) = self.last.as_ref().filter(|(last, _)| last == instrument)?;
+        self.rules.held_off(holds)
     }
 }
 
@@ -1977,6 +2043,42 @@ mod tests {
     }
 
     #[test]
+    fn conditions_on_another_symbol_are_named_when_they_stop_a_buy() {
+        let held_off = |rules: &str, close: i64| {
+            let text = format!("name = 't'\nkind = 'rules'\norder_qty = '1'\n{rules}");
+            let spec: TomlStrategySpec = toml::from_str(&text).unwrap();
+            let index = session("^GSPC", NEW_YORK, &[100]);
+            let mut strategy = spec.with_references(index).build().unwrap();
+            let share = session("AAPL", NEW_YORK, &[close]);
+            let id = share[0].instrument.clone();
+            let share: Vec<_> = share.into_iter().map(MarketEvent::Bar).collect();
+            run_replay(strategy.as_mut(), &share, &cfg()).unwrap();
+            strategy
+                .held_off(&id)
+                .map(|why| (why.conditions.join(" and "), why.only))
+        };
+        let filter =
+            "entry = ['close > 5']\nfilter = ['close of ^GSPC > 150']\nexit = ['close < 2']";
+        let why = "`close of ^GSPC > 150` does not hold";
+        assert_eq!(held_off(filter, 10), Some((why.into(), true)));
+        // The share itself gives no signal either.
+        assert_eq!(held_off(filter, 4), Some((why.into(), false)));
+        assert_eq!(held_off(filter, 1), Some((why.into(), false)));
+        assert_eq!(held_off(&filter.replace("150", "50"), 10), None);
+        assert_eq!(held_off(&filter.replace(" of ^GSPC", ""), 10), None);
+        // Another condition of the same item would do.
+        let any =
+            "entry = [{ any_of = ['close > 50', 'close of ^GSPC > 150'] }]\nexit = ['close < 2']";
+        assert_eq!(held_off(any, 10), None);
+        // The rule sells on it, so it does not buy.
+        let sells =
+            "entry = ['close > 5']\nexit = [{ any_of = ['close < 2', 'close of ^GSPC < 150'] }]";
+        let why = "`close of ^GSPC < 150` holds";
+        assert_eq!(held_off(sells, 10), Some((why.into(), true)));
+        assert_eq!(held_off(sells, 1), None);
+    }
+
+    #[test]
     fn a_day_without_a_bar_of_the_other_symbol_keeps_its_last_value() {
         use Side::{Buy, Sell};
         let index = session("^GSPC", NEW_YORK, &[100, 200, 0, 0, 100, 100, 0, 200, 200]);
@@ -2035,7 +2137,7 @@ mod tests {
     fn rules_that_look_at_another_symbol_need_its_prices() {
         let message = error("entry = ['close of ^NSEI > 1']\nexit = ['close < 1']");
         assert!(
-            message.contains("^NSEI") && message.contains("backtest"),
+            message.contains("^NSEI") && message.contains("not loaded"),
             "{message}"
         );
         let alert = Watched::new("close of ^NSEI > 1").unwrap_err().to_string();

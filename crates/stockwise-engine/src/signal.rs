@@ -6,7 +6,7 @@ use crate::dividends::DividendSet;
 use crate::reason::Reasons;
 use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
 use crate::sim::{FillTiming, OpenOrder};
-use crate::strategy::{Strategy, StrategyContext};
+use crate::strategy::{HeldOff, Strategy, StrategyContext};
 use crate::toml_strategy::TomlStrategySpec;
 use crate::validation::{cold_symbols, period_count, split_warmup};
 use crate::volume::FillModel;
@@ -166,6 +166,10 @@ impl Strategy for LastDay {
         self.inner.bars_to_wait(instrument)
     }
 
+    fn held_off(&self, instrument: &InstrumentId) -> Option<HeldOff> {
+        self.inner.held_off(instrument)
+    }
+
     fn warnings(&self) -> Vec<String> {
         self.inner.warnings()
     }
@@ -238,6 +242,8 @@ pub struct ShareSignal {
     /// While the rule waits after a sale (`wait_after_exit`): how many more days have to end until a signal
     /// to buy counts.
     pub waits: Option<usize>,
+    /// While the rule holds nothing and buys nothing: the conditions on other symbols that are a reason for it.
+    pub held_off: Option<HeldOff>,
     /// The last finished day.
     pub last_bar: Bar,
     /// Open time of the first tested bar.
@@ -413,8 +419,16 @@ pub fn test_share(
     }
     let (answer, since_ns) = read_answer(&last_day, &result, &tested);
     let waits = last_day.bars_to_wait(&instrument);
+    let waits = waits.filter(|_| answer == Answer::Out);
+    let held_off = last_day.held_off(&instrument);
+    let held_off = held_off.filter(|_| answer == Answer::Out);
     Ok(ShareSignal {
-        waits: waits.filter(|_| answer == Answer::Out),
+        // While it waits after a sale it would not buy anyway.
+        held_off: held_off.map(|why| HeldOff {
+            only: why.only && waits.is_none(),
+            ..why
+        }),
+        waits,
         instrument,
         answer,
         since_ns,
