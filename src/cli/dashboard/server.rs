@@ -3,7 +3,8 @@
 //! The holdings files are private to their owner, so the page is too: the address carries a key,
 //! other websites are refused, and nothing here can change anything.
 
-use super::{App, page};
+use super::share::Asked;
+use super::{App, page, share_page};
 use crate::cli::error::bail_invalid;
 use anyhow::{Context, Result};
 use axum::Router;
@@ -131,15 +132,51 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
     }
     let typed =
         |kind: &'static str, body: String| ([(header::CONTENT_TYPE, kind)], body).into_response();
+    let html = |body: String| typed("text/html; charset=utf-8", body);
+    let nothing = || StatusCode::NOT_FOUND.into_response();
+    // Only a page of a share is asked something. It is read into numbers and known words here.
+    let asked = match (rest, request.uri.query()) {
+        ("/share" | "/content/share", Some(query)) => match Asked::parse(query) {
+            Some(asked) => asked,
+            None => return nothing(),
+        },
+        ("/share" | "/content/share", None) | (_, Some(_)) => return nothing(),
+        (_, None) => Asked::default(),
+    };
     match rest {
-        "/" => typed(
-            "text/html; charset=utf-8",
-            page::page(&Arc::clone(app).at_once().await),
-        ),
-        "/content" => typed(
-            "text/html; charset=utf-8",
-            page::content(&app.current().await),
-        ),
+        "/" => html(page::page(&Arc::clone(app).at_once().await)),
+        "/content" => html(page::content(&app.current().await)),
+        "/holdings" => {
+            let view = Arc::clone(app).at_once().await;
+            let list = share_page::holdings(&view);
+            html(page::shell(
+                page::Place::Holdings,
+                "content/holdings",
+                &view,
+                &list,
+            ))
+        }
+        "/content/holdings" => html(share_page::holdings(&app.current().await)),
+        "/share" | "/content/share" => {
+            let whole = rest == "/share";
+            let view = if whole {
+                Arc::clone(app).at_once().await
+            } else {
+                app.current().await
+            };
+            let share = match app.story(asked, &view).await {
+                Some(story) => share_page::share(&view, &story),
+                // Sold or taken out of the settings while its page was open.
+                None if app.knows(asked.number) => share_page::gone(&view),
+                None => return nothing(),
+            };
+            if whole {
+                let from = format!("content/{}", asked.address());
+                html(page::shell(page::Place::Share, &from, &view, &share))
+            } else {
+                html(share)
+            }
+        }
         "/app.css" => typed("text/css; charset=utf-8", CSS.into()),
         "/app.js" => typed("text/javascript; charset=utf-8", JS.into()),
         _ => StatusCode::NOT_FOUND.into_response(),

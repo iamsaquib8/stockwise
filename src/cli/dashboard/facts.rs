@@ -80,6 +80,41 @@ pub(super) struct View {
     /// Why prices are not from the source that the user chose.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub source_notes: Vec<String>,
+    /// The shares with a page of their own: the holdings, then what only the paper account has.
+    #[serde(skip)]
+    pub shares: Vec<Share>,
+}
+
+/// One share as the pages show it. The numbers are those of `watch --portfolio`.
+#[derive(Debug, Clone)]
+pub(super) struct Share {
+    /// Its number in the addresses of this run, so that no address names a share.
+    pub number: usize,
+    pub id: InstrumentId,
+    /// As in `stockwise.toml`.
+    pub symbol: String,
+    pub currency: Option<Currency>,
+    /// `None` when only the paper account has it.
+    pub held: Option<Own>,
+    pub last: Option<Decimal>,
+    /// The change since the previous close, such as `TCS.NS is up 0.77%.`
+    pub movement: Option<String>,
+    pub day_pct: Option<Decimal>,
+    /// The day of the price at its exchange.
+    pub made_on: Option<NaiveDate>,
+    pub age_secs: Option<i64>,
+}
+
+/// What the user has of a share, in its own currency.
+#[derive(Debug, Clone)]
+pub(super) struct Own {
+    pub qty: Decimal,
+    pub value: Option<Decimal>,
+    /// Against what was paid.
+    pub gain: Option<Decimal>,
+    pub part: Option<Decimal>,
+    /// Average price paid; `None` when it is not known.
+    pub cost: Option<Decimal>,
 }
 
 /// The last backtest and what to think of it.
@@ -100,6 +135,8 @@ pub(super) struct Sources<'a> {
     pub held: Option<&'a Held>,
     pub test: Option<TestFact>,
     pub paper: Account,
+    /// Shares of the paper account, which have a page too.
+    pub also: Vec<InstrumentId>,
     /// No prices have been asked for yet; `rows` are the ones saved last time.
     pub loading: bool,
     /// Unix seconds.
@@ -198,6 +235,26 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         })
         .collect();
 
+    let held = positions.iter().filter(|p| !p.lots.is_empty());
+    let held = facts.iter().zip(&report.holdings).zip(held);
+    let mut shares: Vec<Share> = held
+        .map(|((fact, held), position)| Share {
+            held: Some(Own {
+                qty: held.qty,
+                value: held.value,
+                gain: held.gain.filter(|_| fact.cost.is_some()),
+                part: held.pct_of_total,
+                cost: fact.cost,
+            }),
+            ..share(&position.instrument, held.currency, rows, from.now)
+        })
+        .collect();
+    for id in &from.also {
+        if shares.iter().all(|s| s.id != *id) {
+            shares.push(share(id, id.quote_currency().ok(), rows, from.now));
+        }
+    }
+
     let (rates, missing) = rates(&facts, rows, cfg.currency, at);
     let mut troubles = Vec::new();
     troubles.extend(
@@ -269,6 +326,34 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         test,
         broker: from.held.cloned(),
         source_notes: source_notes(rows).into_iter().map(String::from).collect(),
+        shares,
+    }
+}
+
+/// The price of `id` and how it moved.
+fn share(id: &InstrumentId, currency: Option<Currency>, rows: &[Row], now: i64) -> Share {
+    let symbol = short(&id.to_string());
+    let name = id.to_string();
+    let row = rows.iter().find(|r| r.id == name);
+    let last = row.and_then(|r| r.last);
+    let day_pct = row.and_then(|r| change_pct(r.last?, r.prev?));
+    let made = row.and_then(|r| r.ts_ns);
+    let today = local_date(id, now * NS_PER_SEC);
+    Share {
+        number: 0,
+        currency,
+        held: None,
+        last,
+        movement: day_pct.zip(made).map(|(pct, ts_ns)| {
+            insights::movement(&symbol, pct, &day(local_date(id, ts_ns), today))
+        }),
+        day_pct,
+        made_on: last.and(made).map(|ts_ns| local_date(id, ts_ns)),
+        age_secs: last
+            .and(made)
+            .map(|ts_ns| (now - ts_ns / NS_PER_SEC).max(0)),
+        id: id.clone(),
+        symbol,
     }
 }
 

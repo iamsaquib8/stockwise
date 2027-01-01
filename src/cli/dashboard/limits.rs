@@ -344,4 +344,4 @@ fn held(position: &Position, prices: &BTreeMap<InstrumentId, Price>) -> Held {
 
 #[cfg(test)]
 #[path = "limits_tests.rs"]
-mod tests;
+pub(crate) mod tests;
