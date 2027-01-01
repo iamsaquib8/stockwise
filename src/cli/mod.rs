@@ -44,6 +44,7 @@ mod run_days;
 mod run_log;
 mod run_status;
 pub mod runtime;
+mod screens;
 #[cfg(test)]
 mod second_source_tests;
 mod signals;
@@ -341,7 +342,7 @@ pub enum YesNo {
     No,
 }
 
-/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Report`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Signal`, `Run`, `Compare`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Report`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Signal`, `Screen`, `Run`, `Compare`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -511,6 +512,17 @@ pub enum Command {
         /// Signal operation.
         #[command(subcommand)]
         action: signals::SignalCommand,
+    },
+    /// Choose shares, funds and coins from your own lists by your own rule.
+    ///
+    /// Every screen is saved with its whole list, so that later you can see whether the rule was any good.
+    #[command(
+        after_help = "Example: stockwise screen check examples/strategies/screen_momentum.toml --file my-list.txt"
+    )]
+    Screen {
+        /// Screen operation.
+        #[command(subcommand)]
+        action: screens::ScreenCommand,
     },
     /// Run a strategy on live prices with paper money.
     #[command(after_help = "Example: stockwise run sma-cross --symbols AAPL,MSFT")]
@@ -1274,6 +1286,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Signal { action }) => {
             signals::execute(&cfg, action, own_webhook, format).await
         }
+        Some(Command::Screen { action }) => screens::execute(&cfg, action, format).await,
         Some(Command::Run {
             strategy,
             status: true,

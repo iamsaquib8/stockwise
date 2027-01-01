@@ -25,7 +25,7 @@ failure.
 
 ## Symbols from a file
 
-`backtest`, `run`, `vault pull` and `signal check` take `--file <LIST>` instead of symbols on the command line:
+`backtest`, `run`, `vault pull`, `signal check` and `screen check` take `--file <LIST>` instead of symbols on the command line:
 
 ```bash
 stockwise backtest sma-cross --file my-basket.txt
@@ -818,6 +818,107 @@ signals that the verdict is about) and `signals`. Each of `enter`, `exit` and `o
 `waiting` or `no_price`), `trading_days`, `from`, `to`, `return_pct` and `against_index`. `--csv` prints one row for
 each ENTER and EXIT with these names, after `strategy`, `settings` and `settings_hash`.
 
+## screen
+
+```bash
+stockwise screen check examples/strategies/screen_momentum.toml --file my-list.txt
+stockwise screen check examples/strategies/screen_etf_trend.toml --symbols SPY,QQQ,GLD,TLT,EFA,VNQ
+```
+
+`screen check` shows which symbols of your list a [basket file](backtesting.md#baskets) would choose after the last finished
+day, and why. It works for shares, ETFs, indices and coins. The same file can be given to `backtest` and `run`, so what you screen is
+what you test.
+
+```text
+growth on my-list.txt, INR, after 31 Dec 2026      (made-up numbers)
+10 of 240 symbols chosen, 31 passed, 6 without an answer. Since 1 Dec 2026: 3 new, 2 gone.
+
+  PLACE  SYMBOL  RESULT  RANK  DAYS TO SELL  WHY
+      1  AAA.NS  NEW     0.62           0.4  passed all 2 conditions
+     14  BBB.NS  STAYS   0.31           2.5  chosen before, and not below place 20
+      -  CCC.NS  GONE       -           1.1  `close > sma(200)` does not hold (close 88.1, sma(200) 91.4)
+
+  Not shown: 203 out, 20 without room, 6 without an answer. `--all` shows them with the reason.
+```
+
+| Option | Meaning |
+|---|---|
+| `--file <LIST>`, `--group <NAME>`, `--symbols` | What to choose from: [a text file](#symbols-from-a-file), a group of your settings, or symbols. The first two can be given several times. Each list is ranked and saved on its own. At most 500 symbols together |
+| `--holdings` | Instead of a list: which of your imported holdings meet the conditions. `top` and `rank_by` are not used |
+| `--amount <MONEY>` | The value of a position for "days to sell". Default: the starting cash of the paper account, divided by `top` |
+| `--all` | Every symbol with its reason. Without it a list of more than 25 shows the chosen ones and those that are gone. `--json` and `--csv` always have all |
+| `--out <LIST>` | Write the chosen symbols to a file for `--file`. It replaces only a file that it wrote itself |
+| `--no-log` | Do not save the screen |
+
+- **You bring the list.** StockWise ships no lists of an index, because they need a licence and go out of date. Today's members are also those
+  that [did well](backtesting.md#the-trap-of-todays-list).
+- **Several currencies.** A list with rupees and dollars gives two tables, each with its own places. A condition that compares money with a
+  plain number, such as `close > 100`, is refused for it, because it would mean something else in each. `min_turnover` has an amount
+  for each currency.
+- **`keep`** needs to know what was chosen before. That is the last saved screen of the same rule and list from an earlier day. So a screen each
+  day can differ from a basket that decides once a month.
+- **Days to sell** is the value of the position divided by 10% of the average turnover of 20 days, the part of the volume that
+  [a backtest allows](methodology.md#large-orders). A share that takes many days is hard to leave when it falls.
+- **No answer** when prices are old, missing, or too few for an average. It is never counted as passed or as failed.
+- **A locked share.** When an Indian share ended the day [at its price limit](methodology.md#indian-shares-at-their-price-limit), the reason says so.
+- **Your holdings stay private.** `--holdings` is never saved, and `--out` is refused with it.
+
+Ready files to copy and change are in `examples/strategies/`. They are examples of rules and not advice, and nobody says that they earn money:
+
+| File | Chooses |
+|---|---|
+| `screen_momentum.toml` | What rose most in six months and is above its 200-day average |
+| `screen_near_high.toml` | What is closest to its highest price of a year |
+| `screen_large_fall.toml` | What fell furthest from it |
+| `screen_low_swings.toml` | What moves least from day to day |
+| `screen_unusual_volume.toml` | What has far more volume today than usual |
+| `screen_etf_trend.toml` | The four strongest funds, for a short list |
+
+### Saved screens
+
+```bash
+stockwise screen list
+stockwise screen list --symbols INFY.NS
+stockwise screen list --strategy ./growth.toml --json
+```
+
+`screen check` saves each screen with its whole list, also the symbols that were left out. Nobody can choose that list afterwards, so after some
+months it is the honest one: a share that fails later is still in it. With `--symbols` you see what became of these symbols.
+
+- **One screen for each rule, list and day.** The first one stays. A list with other symbols in it is saved beside it.
+- **A saved screen never changes.** StockWise has no command that changes or deletes one. The file is `screens.db` beside `paper.db`, and on Linux and
+  macOS only you can read it.
+- **A changed rule is another rule** with screens of its own. Its name does not matter.
+
+With `--json`, `screens` has one object for each screen. This is version 1 of the format, which `format` names. Later versions of StockWise may
+add keys and values.
+
+| Key | Meaning |
+|---|---|
+| `format` | `1` |
+| `day` | The newest finished day of its symbols, such as `2026-12-31` |
+| `made_at_ns` | When it was made, in nanoseconds since 1970 (UTC) |
+| `list`, `list_kind` | The name of the list, and `file`, `group` or `symbols`. `screen check --holdings` prints `holdings` |
+| `currency` | The currency of all its symbols |
+| `strategy`, `settings`, `settings_hash` | The name of the rule, its settings, and their fingerprint, which tells rules apart |
+| `version` | The version of StockWise that made it |
+| `amount` | The value of a position for `days_to_sell`, as text |
+| `top`, `keep` | From the file, or `null` |
+| `rows` | One object for each symbol, those with a place first |
+
+| Key of a row | Meaning |
+|---|---|
+| `symbol`, `kind` | The symbol with its venue, and `listed` (a share or a fund), `index` or `coin` |
+| `status` | `chosen`, `stays` (chosen before and not below `keep`), `no_room` (passed, others are better), `out` or `no_answer` |
+| `change` | `new` or `gone` against the last saved screen from an earlier day, or `null` |
+| `place`, `rank` | Its place among those that passed, and the value of `rank_by`. `null` without one |
+| `why` | The reason in words. The text can change between versions |
+| `day`, `close`, `source` | The last finished day, its close as text, and where the price is from |
+| `days_to_sell` | See above. `null` when the turnover is not known |
+
+`screen check --json` adds `since` (the day it was compared with), `saved` (`new`, `same` or `differs`) and `not_saved`, the reason. `--csv` has a line for
+each symbol.
+
 ## run
 
 ```bash
@@ -1018,7 +1119,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `best-days.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.

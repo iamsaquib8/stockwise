@@ -18,6 +18,7 @@ in any release, and the changelog will say so.
 | `.swv` files and their index `catalog.db` (vault) | A newer StockWise reads files written since 1.0, converting them if needed | A new format gets a new [number](#version-numbers). Older versions need not read it |
 | `paper.db` and `accounts/<name>/paper.db` (paper ledgers) | A newer StockWise opens a ledger written since 1.0, converting it if needed | The tables inside. Use `order` commands, not SQL |
 | `signals.db` (saved signals) | A newer StockWise opens a log written since 1.0, converting it if needed. A saved signal never changes | The tables inside. Use `signal list`, not SQL |
+| `screens.db` (saved screens) | A newer StockWise opens a file written since 1.0, converting it if needed. A saved screen never changes | The tables inside. Use `screen list --json`, whose keys are [documented](commands.md#saved-screens) |
 | `alerts.db` (alerts told) | A newer StockWise opens a file written since 1.0, converting it if needed | The tables inside. Use `alert check`, not SQL |
 | `tested.jsonl` (your backtests) | A newer StockWise reads a list written since 1.0 | The keys inside. Use `tested --json`. A line that cannot be read is left out, with a warning |
 | `holdings/*.json`, `holdings/*-trades.json`, `paused.json`, `best-days.json` | A newer StockWise reads files written since 1.0 | The keys inside. Use `holdings`, `pause` and `resume`, not the files directly |
@@ -61,6 +62,7 @@ unchanged, with a message to update** (except `tested.jsonl`, which leaves out l
 | `.swv` files | The first four bytes, `SWV1` | Not a price file |
 | `catalog.db` | SQLite's `user_version` | Read as 1, and then numbered |
 | `signals.db` | SQLite's `user_version` | An empty log |
+| `screens.db` | SQLite's `user_version` | No screen was saved yet |
 | `tested.jsonl` | `format` in each line | Left out |
 | `alerts.db` | SQLite's `user_version` | No alert was checked yet |
 | `paper.db` | SQLite's `user_version`, already higher than 1 | [Converted after a copy is saved](paper.md#going-back-to-an-older-version) |
@@ -77,6 +79,7 @@ that are gone.
 
 - **Broker connectors.** They have not been checked against real accounts.
 - **`run --live` and `run --yes-live`.** `--live` is refused and `--yes-live` has no effect.
+- **`screen check` and `screen list`**, which are new.
 - **Practice orders.** `order confirm`, `[practice_orders]` and the three MCP tools for an Alpaca practice
   account.
 - **WASM strategies.** They do not load.

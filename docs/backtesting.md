@@ -120,6 +120,7 @@ conditions, or group them with `any_of`.
 |---|---|
 | `open`, `high`, `low`, `close`, `volume` | The current bar |
 | `sma(n)`, `ema(n)`, `rsi(n)`, `atr(n)`, `avg_volume(n)` | Include the current bar |
+| `turnover(n)` | The average of close times volume over the last `n` bars, in the currency of the symbol |
 | `highest(n)`, `lowest(n)` | Highest high and lowest low of the `n` bars before this one |
 | `macd`, `macd_signal`, `macd_hist`, each `(fast, slow, signal)` | All three numbers are required |
 | `bb_upper(n[, k])`, `bb_lower(n[, k])` | Bollinger bands, `k` is 2 by default |
@@ -254,7 +255,9 @@ min_trade = "0.5%"                # default
 | `drift` | Also rebalance when a holding is this many points of the account away from its target |
 | `weights` | `"equal"` (default), or a `[weights]` table at the end of the file, such as `AAPL = "40%"`. At most 100% in total |
 | `hold_if` | A symbol that fails gets weight zero until the next rebalance. Needs `every` |
+| `min_turnover` | Hold a symbol only if its average turnover of the last 20 bars is at least this: `{ INR = "50000000", USD = "5000000" }`, an amount for each currency. An index has no turnover, so this does not count for it. Needs `every` |
 | `top`, `rank_by` | Hold only the best `top` symbols. Needs `every` |
+| `keep` | A symbol that is held is sold only once it falls below this place, and not as soon as it leaves the `top`. With `top = 10` and `keep = 20`, one on place 14 stays. This saves trades. At least `top` |
 | `min_trade` | Leave out orders below this share of the account |
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
@@ -263,6 +266,9 @@ All symbols share one currency. Only whole shares are bought, never short. Stops
 `--size` cannot be used. A target above `max_position_weight_pct` (25% by default) is refused, so an
 equal-weight basket needs at least four symbols. Put a long list in a text file and use
 [`--file`](commands.md#symbols-from-a-file).
+
+[`stockwise screen check`](commands.md#screen) shows what a basket file with `hold_if`, `min_turnover` or `rank_by` would
+choose from a list today, and why.
 
 ## How a backtest runs
 
@@ -500,6 +506,9 @@ who was in an index in the past, and it has no list of today's members.
   fault, so the difference between them says more about the strategy. The index itself does not have it.
 - **Use the members of the first day of the test** if you can find that list, with those that left later. A
   company that left the market often has no prices at Yahoo, so part of the fault stays.
+- **Do not test the symbols that a screen chose on the days before.** `screen check --out` writes those that rose
+  most, for example, so a test of the months in which they rose looks good whatever the rule is worth. `backtest` warns
+  when such a file is used for earlier days. Test the basket file on the whole list instead.
 - **A test on paper from today on does not have this fault.** `stockwise run` starts with today's list
   and only sees what comes after it.
 
@@ -554,6 +563,12 @@ differences between `run` and a backtest did to your own strategy, use
 - **A list of today's shares leaves out those that failed** and left an index or the market, so a backtest on
   it looks better than it was. The report says so, but cannot correct it. See
   [the trap of today's list](#the-trap-of-todays-list).
+- **A screen knows prices only.** Company figures such as growth, debt or earnings are not in the rules yet
+  ([issue 682](https://github.com/iamsaquib8/stockwise/issues/682)). It reads daily prices of Yahoo, Binance and Coinbase and never uses the
+  second source. A list of 500 symbols took about 6 seconds each the first time in our try, which is most of an hour.
+- **A basket in `run` needs the closing prices of all its symbols.** With a long list one of them is often late, and
+  then nothing is decided that day. And a share that you take out of the list while the basket holds it is not sold: sell
+  it yourself.
 - **Bars of 5 minutes to an hour reach back only about a month** for shares, because the free sources keep
   no older minutes. Exchanges whose hours StockWise does not know to the minute, such as those in Tel Aviv,
   Auckland, São Paulo and Mexico, are refused for these sizes. A weekly bar works everywhere.

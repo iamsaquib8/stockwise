@@ -1,0 +1,9 @@
+# Screen: the 10 symbols that move least in a day for their price, while they are above their 200-day average.
+#   stockwise screen check examples/strategies/screen_low_swings.toml --file my-list.txt
+name = "screen_low_swings"
+kind = "rebalance"
+every = "month"
+top = 10
+keep = 20
+rank_by = "-atr(20) / close"
+hold_if = ["close > sma(200)"]

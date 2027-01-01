@@ -1,0 +1,9 @@
+# Screen: the 4 funds that rose most in the last 126 bars, while they are above their 200-day average. What has no
+# trend stays in cash. It works for indices and coins too.
+#   stockwise screen check examples/strategies/screen_etf_trend.toml --symbols SPY,QQQ,GLD,TLT,EFA,VNQ
+name = "screen_etf_trend"
+kind = "rebalance"
+every = "month"
+top = 4
+rank_by = "return(126)"
+hold_if = ["close > sma(200)"]

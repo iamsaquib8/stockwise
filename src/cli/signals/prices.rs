@@ -34,7 +34,7 @@ const SETTLED_NS: i64 = 20 * 60 * 1_000_000_000;
 const INDEX_DAYS: i64 = 15;
 
 /// Current daily bars of one share.
-pub(super) struct Loaded {
+pub(in crate::cli) struct Loaded {
     /// The share, with what the price feed quotes it in.
     pub id: InstrumentId,
     /// Finished days, those that warm the rule up included.
@@ -52,14 +52,14 @@ pub(super) struct Loaded {
 
 /// Loaded prices of the symbols that strategy rules look at without trading them.
 #[derive(Default)]
-pub(super) struct References {
+pub(in crate::cli) struct References {
     pub bars: Vec<Bar>,
     pub warnings: Vec<String>,
     pub instead: Vec<Instead>,
 }
 
 /// What [`load`] found.
-pub(super) struct Prices {
+pub(in crate::cli) struct Prices {
     /// One per share, in the order given. `Err` is the reason for NO ANSWER.
     pub shares: Vec<(InstrumentId, Result<Loaded, String>)>,
     /// Bars of each market's index, or why there are none. Key: its [`market_index`] symbol, and
@@ -190,7 +190,7 @@ pub(super) async fn load(
 }
 
 /// [`load`] plus the index trading days already checked, so reference symbols can reuse them.
-pub(super) async fn load_with_days(
+pub(in crate::cli) async fn load_with_days(
     feed: &dyn MarketFeed,
     vault: &Vault,
     ids: &[InstrumentId],
@@ -223,7 +223,7 @@ pub(super) async fn load_with_days(
 
 /// Load the finished daily bars of the symbols that `spec`'s rules look at, checked to be current
 /// at `now_ns`. Runs only when at least one share in `shares` loaded.
-pub(super) async fn load_references(
+pub(in crate::cli) async fn load_references(
     feed: &dyn MarketFeed,
     vault: &Vault,
     spec: &stockwise_engine::TomlStrategySpec,
@@ -424,7 +424,7 @@ async fn load_indices(
 }
 
 /// What a market's index says about its last trading day.
-pub(super) struct IndexDay {
+pub(in crate::cli) struct IndexDay {
     /// Its newest day, also when that is only a saved one.
     newest: Option<NaiveDate>,
     /// Why it could not be updated.
@@ -566,6 +566,6 @@ fn last_day(bars: &[Bar]) -> Option<NaiveDate> {
     Some(local_date(&bar.instrument, bar.open_ts_ns))
 }
 
-pub(super) fn day_text(day: NaiveDate) -> String {
+pub(in crate::cli) fn day_text(day: NaiveDate) -> String {
     day.format("%-d %b %Y").to_string()
 }

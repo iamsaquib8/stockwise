@@ -142,7 +142,7 @@ fn a_basket_has_no_signal() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     let why = "a basket compares shares with each other, so it has no signal for one share; \
-               use `stockwise backtest`";
+               use `stockwise screen check` to see what it would choose, or `stockwise backtest`";
     assert!(err.contains(why), "{err}");
     std::fs::remove_dir_all(&home).unwrap();
 }

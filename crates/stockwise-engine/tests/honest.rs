@@ -111,7 +111,10 @@ fn later_prices_never_change_earlier_trades() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|e| e == "toml") {
             let spec = resolve_strategy_spec(path.to_str().unwrap(), Qty::new(Decimal::ONE));
-            specs.push(spec.unwrap());
+            let mut spec = spec.unwrap();
+            // Some choose the best ten of a longer list than this one.
+            spec.top = spec.top.map(|top| top.min(4));
+            specs.push(spec);
         }
     }
     assert!(specs.len() > 3, "no example strategies found");

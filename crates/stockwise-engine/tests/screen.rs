@@ -256,6 +256,7 @@ fn too_little_turnover_is_a_reason_but_not_for_an_index() {
     assert_eq!(judged[1].status, Status::Chosen);
     assert_eq!(usual_turnover(&shares[0]), Some(dec!(100000)));
     assert_eq!(usual_turnover(&shares[0][..19]), None);
+    assert_eq!(usual_turnover(&shares[1]), None);
     // 10% of 100,000 a day.
     assert_eq!(days_to_sell(dec!(25000), dec!(100000)), Some(2.5));
 }

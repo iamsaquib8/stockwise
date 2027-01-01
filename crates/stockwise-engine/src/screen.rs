@@ -168,9 +168,13 @@ pub fn judge(
     Ok(judged)
 }
 
-/// The average of price times volume of the last 20 `bars`. `None` when there are fewer, or none was traded.
+/// The average of price times volume of the last 20 `bars`. `None` when there are fewer or none was traded, and for
+/// an index, which nobody can sell.
 #[must_use]
 pub fn usual_turnover(bars: &[Bar]) -> Option<Decimal> {
+    if bars.last()?.instrument.symbol().starts_with('^') {
+        return None;
+    }
     let last = bars.get(bars.len().checked_sub(TURNOVER_BARS)?..)?;
     let sum = last.iter().try_fold(Decimal::ZERO, |sum, bar| {
         sum.checked_add(bar.close.as_decimal().checked_mul(bar.volume)?)

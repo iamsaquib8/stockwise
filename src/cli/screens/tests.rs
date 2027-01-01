@@ -1,0 +1,651 @@
+use super::{
+    About, CheckArgs, List, ScreenCommand, Screened, check, lists, log_path, may_write, output,
+    screen, write_list,
+};
+use crate::cli::config::WorkspaceConfig;
+use crate::cli::history::{DAY_NS, day_of};
+use crate::cli::symbol_file::SymbolFile;
+use crate::cli::{Cli, Command};
+use async_trait::async_trait;
+use chrono::{DateTime, Datelike, Weekday};
+use clap::Parser;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use stockwise_engine::{KeptAs, ListKind, ScreenLog, Status, TomlStrategySpec};
+use stockwise_types::{Bar, InstrumentId, Price, StartingCash, Tick, private_fs};
+use stockwise_vault::Vault;
+use stockwise_venues::{History, MarketFeed, VenueError};
+
+const HOUR_NS: i64 = 3_600 * 1_000_000_000;
+const FIRST: &str = "2025-06-02";
+
+/// A price source in memory.
+struct Feed(Vec<Bar>);
+
+#[async_trait]
+impl MarketFeed for Feed {
+    fn id(&self) -> &str {
+        "test"
+    }
+
+    async fn fetch_quote(&self, _: &InstrumentId) -> Result<Tick, VenueError> {
+        Err(VenueError::Disconnected("test".into()))
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        unreachable!()
+    }
+
+    async fn fetch_history(
+        &self,
+        id: &InstrumentId,
+        _: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<History, VenueError> {
+        if !self.0.iter().any(|bar| bar.instrument == *id) {
+            return Err(VenueError::NotFound("test".into()));
+        }
+        let asked = |b: &&Bar| b.instrument == *id && (from_ns..=to_ns).contains(&b.open_ts_ns);
+        Ok(History {
+            bars: self.0.iter().filter(asked).cloned().collect(),
+            unofficial: None,
+            dividends: Vec::new(),
+            splits: Vec::new(),
+            odd: Vec::new(),
+            hours: None,
+        })
+    }
+}
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(tag: &str) -> Self {
+        let name = format!("stockwise-screen-{tag}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        private_fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn log(&self) -> PathBuf {
+        self.0.join("screens.db")
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn at(time: &str) -> i64 {
+    let time = DateTime::parse_from_rfc3339(time).unwrap();
+    time.timestamp_nanos_opt().unwrap()
+}
+
+/// Weekdays from [`FIRST`] to `last`. The price begins at 100 and changes by `step` a day.
+fn series(symbol: &str, last: &str, step: Decimal, volume: i64) -> Vec<Bar> {
+    let id: InstrumentId = symbol.parse().unwrap();
+    let (open, hours) = if id.is_indian_market() {
+        (15 * HOUR_NS / 4, 25 * HOUR_NS / 4)
+    } else {
+        (29 * HOUR_NS / 2, 13 * HOUR_NS / 2)
+    };
+    let midnight = |day: &str| at(&format!("{day}T00:00:00Z"));
+    let days = (midnight(FIRST)..=midnight(last)).step_by(usize::try_from(DAY_NS).unwrap());
+    let is_open = |day: &i64| {
+        !matches!(
+            DateTime::from_timestamp_nanos(*day).weekday(),
+            Weekday::Sat | Weekday::Sun
+        )
+    };
+    let mut close = dec!(100);
+    days.filter(is_open)
+        .map(|day| {
+            close += step;
+            let price = Price::try_new(close).unwrap();
+            Bar {
+                instrument: id.clone(),
+                open_ts_ns: day + open,
+                close_ts_ns: day + open + hours - 1,
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: Decimal::from(volume),
+            }
+        })
+        .collect()
+}
+
+const RULE: &str = "top = 2\nkeep = 3\nrank_by = 'return(20)'\nhold_if = ['close > sma(50)']";
+
+fn spec(body: &str) -> TomlStrategySpec {
+    let text = format!("name = 'growth'\nkind = 'rebalance'\nevery = 'month'\n{body}");
+    TomlStrategySpec::from_toml(&text).unwrap()
+}
+
+fn list(symbols: &[&str]) -> List {
+    List {
+        name: "my-list.txt".into(),
+        kind: Some(ListKind::File),
+        ids: symbols.iter().map(|s| s.parse().unwrap()).collect(),
+        file: None,
+    }
+}
+
+/// Four US shares that rise at different speeds, one that falls, and the index, up to `last`.
+fn us(last: &str) -> Vec<Bar> {
+    [
+        series("SLOW", last, dec!(0.1), 1000),
+        series("FAST", last, dec!(2), 1000),
+        series("MID", last, dec!(1), 1000),
+        series("SINKS", last, dec!(-0.2), 1000),
+        series("^GSPC", last, dec!(0.3), 1000),
+    ]
+    .concat()
+}
+
+const US: [&str; 4] = ["SLOW", "FAST", "MID", "SINKS"];
+
+async fn screened(
+    folder: &Folder,
+    bars: Vec<Bar>,
+    now: &str,
+    spec: &TomlStrategySpec,
+    lists: &[List],
+    log: Option<&Path>,
+) -> anyhow::Result<Vec<Screened>> {
+    let vault = Vault::open(&folder.0.join("vault")).unwrap();
+    let cash = StartingCash::default();
+    let about = About {
+        amount: None,
+        cash: &cash,
+        log,
+    };
+    check(spec, lists)?;
+    let now_ns = at(now);
+    let feed = Feed(
+        bars.into_iter()
+            .filter(|b| b.close_ts_ns <= now_ns)
+            .collect(),
+    );
+    Ok(screen(&feed, &vault, spec, lists, &about, &|| now_ns)
+        .await?
+        .0)
+}
+
+fn results(one: &Screened) -> Vec<(&str, Status, Option<usize>)> {
+    let rows = one.screen.rows.iter();
+    rows.map(|row| (row.symbol.symbol(), row.status, row.place))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_list_is_judged_saved_and_compared_with_the_day_before() {
+    let folder = Folder::new("saved");
+    let (log, lists) = (folder.log(), [list(&US)]);
+    let friday = "2026-03-06T22:00:00Z";
+    let first = screened(
+        &folder,
+        us("2026-03-06"),
+        friday,
+        &spec(RULE),
+        &lists,
+        Some(&log),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        results(&first[0]),
+        [
+            ("FAST", Status::Chosen, Some(1)),
+            ("MID", Status::Chosen, Some(2)),
+            ("SLOW", Status::NoRoom, Some(3)),
+            ("SINKS", Status::Out, None),
+        ]
+    );
+    assert_eq!(first[0].screen.day.to_string(), "2026-03-06");
+    assert_eq!((first[0].since, first[0].saved), (None, Ok(KeptAs::New)));
+    assert_eq!(first[0].screen.amount, Some(dec!(50000)));
+    let why = &first[0].screen.rows[3].why;
+    assert!(
+        why.starts_with("`close > sma(50)` does not hold (close "),
+        "{why}"
+    );
+
+    // On Monday SLOW jumps to the first place, and MID stays on the third.
+    let mut bars = us("2026-03-09");
+    let slow = bars
+        .iter_mut()
+        .rfind(|b| b.instrument.symbol() == "SLOW")
+        .unwrap();
+    for price in [
+        &mut slow.open,
+        &mut slow.high,
+        &mut slow.low,
+        &mut slow.close,
+    ] {
+        *price = Price::try_new(dec!(900)).unwrap();
+    }
+    let monday = "2026-03-09T22:00:00Z";
+    let second = screened(
+        &folder,
+        bars.clone(),
+        monday,
+        &spec(RULE),
+        &lists,
+        Some(&log),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        results(&second[0]),
+        [
+            ("SLOW", Status::NoRoom, Some(1)),
+            ("FAST", Status::Chosen, Some(2)),
+            ("MID", Status::Stays, Some(3)),
+            ("SINKS", Status::Out, None),
+        ]
+    );
+    assert_eq!(second[0].since.unwrap().to_string(), "2026-03-06");
+
+    // The same rule without `keep` is another rule, without a screen before it.
+    let other = spec("top = 2\nrank_by = 'return(20)'\nhold_if = ['close > sma(50)']");
+    let other = screened(&folder, bars.clone(), monday, &other, &lists, Some(&log))
+        .await
+        .unwrap();
+    assert_eq!(other[0].since, None);
+    let again = screened(&folder, bars, monday, &spec(RULE), &lists, Some(&log))
+        .await
+        .unwrap();
+    assert_eq!(again[0].saved, Ok(KeptAs::Same));
+    let saved = ScreenLog::open_existing(&log)
+        .unwrap()
+        .unwrap()
+        .screens()
+        .unwrap();
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[2], first[0].screen);
+}
+
+#[tokio::test]
+async fn each_currency_has_places_of_its_own() {
+    let folder = Folder::new("currencies");
+    let last = "2026-03-06";
+    let bars = [
+        us(last),
+        series("AAA.NS", last, dec!(3), 1000),
+        series("^NSEI", last, dec!(0.1), 1000),
+    ]
+    .concat();
+    let mixed = [list(&["FAST", "AAA.NS", "SLOW"])];
+    let now = "2026-03-06T22:00:00Z";
+    let found = screened(&folder, bars.clone(), now, &spec(RULE), &mixed, None)
+        .await
+        .unwrap();
+    let all: Vec<_> = found
+        .iter()
+        .map(|one| (one.screen.currency.code(), results(one)))
+        .collect();
+    let chosen = |symbol, place| (symbol, Status::Chosen, Some(place));
+    assert_eq!(
+        all,
+        [
+            ("INR", vec![chosen("AAA.NS", 1)]),
+            ("USD", vec![chosen("FAST", 1), chosen("SLOW", 2)]),
+        ]
+    );
+    assert_eq!(found[0].saved, Err("because of `--no-log`"));
+
+    let said = screened(
+        &folder,
+        bars.clone(),
+        now,
+        &spec("hold_if = ['close > 100']"),
+        &mixed,
+        None,
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        said.contains("`close > 100` compares money") && said.contains("INR and USD"),
+        "{said}"
+    );
+    // An amount for each currency: 1,000 shares at about 700 and 500.
+    let limit = spec("min_turnover = { INR = '600000', USD = '900000' }");
+    let found = screened(&folder, bars, now, &limit, &mixed, None)
+        .await
+        .unwrap();
+    assert_eq!(found[0].screen.rows[0].status, Status::Chosen);
+    assert!(
+        found[1]
+            .screen
+            .rows
+            .iter()
+            .all(|row| row.status == Status::Out)
+    );
+}
+
+#[tokio::test]
+async fn a_symbol_without_prices_has_no_answer_and_its_line() {
+    let folder = Folder::new("missing");
+    let path = folder.write("mine.txt", "FAST\nNOSUCH\nSHORT\n");
+    let file = SymbolFile::read(&path).unwrap();
+    let lists = [List {
+        name: "mine.txt".into(),
+        kind: Some(ListKind::File),
+        ids: file.ids(),
+        file: Some(file),
+    }];
+    let mut bars = us("2026-03-06");
+    let short = series("SHORT", "2026-03-06", dec!(1), 1000);
+    bars.extend_from_slice(&short[short.len() - 30..]);
+    let found = screened(
+        &folder,
+        bars,
+        "2026-03-06T22:00:00Z",
+        &spec(RULE),
+        &lists,
+        None,
+    )
+    .await
+    .unwrap();
+    let row = |symbol: &str| {
+        found[0]
+            .screen
+            .rows
+            .iter()
+            .find(|r| r.symbol.symbol() == symbol)
+            .unwrap()
+    };
+    assert_eq!(row("NOSUCH").status, Status::NoAnswer);
+    assert!(
+        row("NOSUCH").why.starts_with("line 2 of `mine.txt`: "),
+        "{}",
+        row("NOSUCH").why
+    );
+    assert_eq!(row("NOSUCH").close, None);
+    assert_eq!(row("SHORT").why, "too few prices for `sma(50)`");
+}
+
+#[tokio::test]
+async fn holdings_are_shown_and_never_saved() {
+    let folder = Folder::new("holdings");
+    let lists = [List {
+        name: super::HOLDINGS.into(),
+        kind: None,
+        ..list(&US)
+    }];
+    let rule = spec("hold_if = ['close > sma(50)']");
+    let found = screened(
+        &folder,
+        us("2026-03-06"),
+        "2026-03-06T22:00:00Z",
+        &rule,
+        &lists,
+        None,
+    )
+    .await
+    .unwrap();
+    let text = output::human(&found, &rule, false);
+    assert!(text.contains("3 of 4 holdings meet your rule."), "{text}");
+    assert!(
+        text.contains("MEETS") && text.contains("Not saved: holdings are never saved."),
+        "{text}"
+    );
+    assert!(
+        !text.contains("PLACE") && !text.contains("The list is from today"),
+        "{text}"
+    );
+    assert_eq!(output::json(&found)["screens"][0]["list_kind"], "holdings");
+}
+
+#[tokio::test]
+async fn the_table_says_what_is_not_shown_and_the_json_has_all() {
+    let folder = Folder::new("table");
+    let symbols: Vec<String> = (0..30u8)
+        .map(|n| {
+            format!(
+                "Q{}{}",
+                char::from(b'A' + n / 10),
+                char::from(b'A' + n % 10)
+            )
+        })
+        .collect();
+    let bars = (0..30).flat_map(|n| {
+        series(
+            &symbols[n as usize],
+            "2026-03-06",
+            Decimal::new(n - 9, 2),
+            1000,
+        )
+    });
+    let bars: Vec<Bar> = bars.chain(us("2026-03-06")).collect();
+    let names: Vec<&str> = symbols.iter().map(String::as_str).collect();
+    let rule = spec(RULE);
+    let found = screened(
+        &folder,
+        bars,
+        "2026-03-06T22:00:00Z",
+        &rule,
+        &[list(&names)],
+        None,
+    )
+    .await
+    .unwrap();
+    let text = output::human(&found, &rule, false);
+    assert!(
+        text.starts_with(
+            "growth on my-list.txt, USD, after 6 Mar 2026\n2 of 30 symbols chosen, 20 passed.\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Not shown: 10 out, 18 without room, 0 without an answer."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Days to sell: for a position of 50000 USD, at 10% of the usual volume."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Output of a rule you chose. Not advice."),
+        "{text}"
+    );
+    assert!(output::human(&found, &rule, true).contains("does not hold"));
+    let json = output::json(&found);
+    assert_eq!(json["screens"][0]["rows"].as_array().unwrap().len(), 30);
+    let keys: BTreeSet<&str> = json["screens"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "amount",
+            "currency",
+            "day",
+            "format",
+            "keep",
+            "list",
+            "list_kind",
+            "made_at_ns",
+            "not_saved",
+            "rows",
+            "saved",
+            "settings",
+            "settings_hash",
+            "since",
+            "strategy",
+            "top",
+            "version"
+        ])
+    );
+    let keys: BTreeSet<&str> = json["screens"][0]["rows"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "change",
+            "close",
+            "day",
+            "days_to_sell",
+            "kind",
+            "place",
+            "rank",
+            "source",
+            "status",
+            "symbol",
+            "why"
+        ])
+    );
+    assert_eq!(json["screens"][0]["format"], json!(1));
+    let csv = output::csv(found.iter().map(|one| &one.screen), |_| true);
+    assert_eq!(csv.lines().count(), 31);
+    assert!(
+        csv.starts_with("day,list,currency,strategy,symbol,kind,status,"),
+        "{csv}"
+    );
+}
+
+#[tokio::test]
+async fn the_chosen_symbols_are_written_with_their_day() {
+    let folder = Folder::new("out");
+    let now = "2026-03-06T22:00:00Z";
+    let found = screened(
+        &folder,
+        us("2026-03-06"),
+        now,
+        &spec(RULE),
+        &[list(&US)],
+        None,
+    )
+    .await
+    .unwrap();
+    let path = folder.0.join("chosen.txt");
+    may_write(&path).unwrap();
+    write_list(&path, &found).unwrap();
+    // It may be replaced, and a file of the user may not.
+    may_write(&path).unwrap();
+    let own = folder.write("own.txt", "AAPL\n");
+    assert!(
+        may_write(&own)
+            .unwrap_err()
+            .to_string()
+            .contains("left alone")
+    );
+
+    let file = SymbolFile::read(&path).unwrap();
+    let ids: Vec<String> = file.ids().iter().map(ToString::to_string).collect();
+    assert_eq!(ids, ["AUTO:FAST", "AUTO:MID"]);
+    let warned = |day: &str| file.chosen_later(day.parse().unwrap());
+    assert!(warned("2026-03-05").unwrap().contains("on 2026-03-06"));
+    assert_eq!(warned("2026-03-06"), None);
+    assert_eq!(
+        SymbolFile::read(&own)
+            .unwrap()
+            .chosen_later("2020-01-01".parse().unwrap()),
+        None
+    );
+
+    let none = spec("hold_if = ['close > 2 * sma(50)']");
+    let found = screened(&folder, us("2026-03-06"), now, &none, &[list(&US)], None)
+        .await
+        .unwrap();
+    assert!(
+        write_list(&path, &found)
+            .unwrap_err()
+            .to_string()
+            .contains("no symbol was chosen")
+    );
+}
+
+fn args(line: &[&str]) -> Result<CheckArgs, clap::Error> {
+    let line = ["stockwise", "screen", "check", "rule.toml"]
+        .iter()
+        .chain(line);
+    match Cli::try_parse_from(line)?.command {
+        Some(Command::Screen {
+            action: ScreenCommand::Check(args),
+        }) => Ok(args),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn several_lists_are_read_and_each_keeps_its_name() {
+    let folder = Folder::new("lists");
+    let a = folder.write("a.txt", "AAPL\nMSFT\n");
+    let b = folder.write("b.txt", "AAPL, KO\n");
+    let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+    let cfg = "[[groups]]\nname = \"india\"\nwatch = [\"INFY.NS\"]\n";
+    let cfg = WorkspaceConfig::load_from_str(cfg).unwrap();
+    let args = |line: &[&str]| args(line).unwrap();
+    let asked = args(&[
+        "--file",
+        a,
+        "--file",
+        b,
+        "--group",
+        "india",
+        "--symbols",
+        "AAPL",
+    ]);
+    let found = lists(&cfg, &asked, &asked.symbols).unwrap();
+    let names: Vec<(&str, usize)> = found
+        .iter()
+        .map(|l| (l.name.as_str(), l.ids.len()))
+        .collect();
+    assert_eq!(
+        names,
+        [("a.txt", 2), ("b.txt", 2), ("india", 1), ("AAPL", 1)]
+    );
+    check(&spec(RULE), &found).unwrap();
+    let twice = args(&["--file", a, "--file", a]);
+    let twice = lists(&cfg, &twice, &[]).unwrap();
+    let said = check(&spec(RULE), &twice).unwrap_err().to_string();
+    assert!(said.contains("two lists are called `a.txt`"), "{said}");
+}
+
+#[test]
+fn the_command_line_is_checked() {
+    for wrong in [
+        &[][..],
+        &["--holdings", "--symbols", "AAPL"],
+        &["--holdings", "--out", "x.txt"],
+    ] {
+        assert!(args(wrong).is_err(), "{wrong:?}");
+    }
+    args(&["--holdings"]).unwrap();
+    assert_eq!(log_path().file_name().unwrap(), "screens.db");
+    let long: Vec<String> = (0..501).map(|n| format!("S{n}")).collect();
+    let long: Vec<&str> = long.iter().map(String::as_str).collect();
+    let said = check(&spec(RULE), &[list(&long)]).unwrap_err().to_string();
+    assert!(said.contains("at most 500"), "{said}");
+    assert_eq!(day_of(at("2026-03-06T00:00:00Z")), "2026-03-06");
+}

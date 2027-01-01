@@ -5,6 +5,7 @@ use crate::cli::account;
 use crate::cli::compare::{self, Comparison};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
+use crate::cli::exchange_time::local_date;
 use crate::cli::history;
 use crate::cli::last_test;
 use crate::cli::quotes::{self, QuoteRow, emit_quotes};
@@ -695,6 +696,15 @@ async fn backtest(
         output.unofficial_closes.clone_from(&unofficial_closes);
         output.assessment.warnings.extend(not_adjusted.clone());
         output.assessment.warnings.extend(about);
+        let first = events
+            .first()
+            .map(|event| local_date(event.instrument(), event.ts_ns()));
+        let chosen_later = query
+            .file
+            .as_ref()
+            .zip(first)
+            .and_then(|(file, first)| file.chosen_later(first));
+        output.assessment.warnings.extend(chosen_later);
         outputs.push(output);
     }
     let now = chrono::Utc::now().timestamp();

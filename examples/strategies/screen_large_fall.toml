@@ -1,0 +1,9 @@
+# Screen: the 10 symbols that fell furthest below their highest price of the last 252 bars, at least 30%.
+# A share that fell a lot often falls further. Test the rule before you believe in it.
+#   stockwise screen check examples/strategies/screen_large_fall.toml --file my-list.txt
+name = "screen_large_fall"
+kind = "rebalance"
+every = "month"
+top = 10
+rank_by = "highest(252) / close"
+hold_if = ["close < 0.7 * highest(252)"]

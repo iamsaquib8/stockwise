@@ -291,6 +291,10 @@ impl Draft {
             Ok(copied) => self.add("saved_signals", usize::from(copied)),
             Err(why) => self.lacks("your saved signals", &why),
         }
+        match self.database(&places.signals.with_file_name("screens.db"), "screens.db") {
+            Ok(copied) => self.add("saved_screens", usize::from(copied)),
+            Err(why) => self.lacks("your saved screens", &why),
+        }
         match self.database(&places.account.with_file_name("alerts.db"), "alerts.db") {
             Ok(copied) => self.add("alert_notes", usize::from(copied)),
             Err(why) => self.lacks("the notes of which alerts were told", &why),

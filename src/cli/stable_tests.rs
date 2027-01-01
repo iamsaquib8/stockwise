@@ -75,7 +75,7 @@ const STABLE: &[(&str, &str)] = &[
 ];
 
 /// Commands that are intentionally not stable (experimental).
-const EXCLUDED_COMMANDS: &[&str] = &["order confirm"];
+const EXCLUDED_COMMANDS: &[&str] = &["order confirm", "screen check", "screen list"];
 
 /// Options on stable commands that are intentionally excluded (experimental, deprecated, or hidden).
 const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
