@@ -206,6 +206,22 @@ pub(super) async fn paper(
     if let Some(warning) = about_coins {
         eprintln!("warning: {warning}");
     }
+    let mut bse_ids: Vec<String> = ids
+        .iter()
+        .filter(|id| stockwise_venues::symbols::is_bse_listing(id))
+        .map(ToString::to_string)
+        .collect();
+    if !bse_ids.is_empty() {
+        let more = match bse_ids.len() {
+            0..=5 => String::new(),
+            n => format!(" and {} more", n - 5),
+        };
+        bse_ids.truncate(5);
+        eprintln!(
+            "warning: BSE listing(s) {}{more}: verify group (T/XT/Z are delivery-only), price band (5%/10% circuits), and daily turnover",
+            bse_ids.join(", ")
+        );
+    }
     let basket = spec.kind == StrategyKind::Rebalance;
     let picks = spec.max_positions.is_some();
     let looked_at = spec

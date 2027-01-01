@@ -245,9 +245,246 @@ pub fn names_no_market(id: &InstrumentId) -> bool {
     word && id.quote_currency().is_err()
 }
 
+/// BSE equity and SME groups recognized from exchange files and metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BseGroup {
+    /// Large-cap, liquid main-board equity.
+    A,
+    /// Other main-board equity.
+    B,
+    /// Equity group `E`.
+    E,
+    /// Trade-to-Trade (delivery-only; no intraday/margin).
+    T,
+    /// BSE-only smaller equity group.
+    X,
+    /// BSE-only Trade-to-Trade (delivery-only; no intraday/margin).
+    XT,
+    /// Surveillance / non-compliance Trade-to-Trade group.
+    Z,
+    /// Partly paid / surveillance Trade-to-Trade group.
+    ZP,
+    /// Group `P`.
+    P,
+    /// BSE SME main board.
+    M,
+    /// BSE SME Trade-to-Trade (delivery-only; no intraday/margin).
+    MT,
+    /// BSE SME equity segment.
+    MS,
+}
+
+impl BseGroup {
+    /// Parse a BSE group code, ignoring case and surrounding whitespace.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "A" => Some(Self::A),
+            "B" => Some(Self::B),
+            "E" => Some(Self::E),
+            "T" => Some(Self::T),
+            "X" => Some(Self::X),
+            "XT" => Some(Self::XT),
+            "Z" => Some(Self::Z),
+            "ZP" => Some(Self::ZP),
+            "P" => Some(Self::P),
+            "M" => Some(Self::M),
+            "MT" => Some(Self::MT),
+            "MS" => Some(Self::MS),
+            _ => None,
+        }
+    }
+
+    /// The canonical uppercase BSE group code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::E => "E",
+            Self::T => "T",
+            Self::X => "X",
+            Self::XT => "XT",
+            Self::Z => "Z",
+            Self::ZP => "ZP",
+            Self::P => "P",
+            Self::M => "M",
+            Self::MT => "MT",
+            Self::MS => "MS",
+        }
+    }
+
+    /// Whether settlement is Trade-to-Trade (delivery-only; intraday and margin disallowed).
+    #[must_use]
+    pub const fn is_trade_to_trade(self) -> bool {
+        matches!(self, Self::T | Self::XT | Self::MT | Self::Z | Self::ZP)
+    }
+
+    /// Whether the group belongs to the BSE SME board.
+    #[must_use]
+    pub const fn is_sme(self) -> bool {
+        matches!(self, Self::M | Self::MT | Self::MS)
+    }
+
+    /// Factual trading warning for delivery-only, SME, or BSE-only small-cap groups.
+    #[must_use]
+    pub const fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::T | Self::XT => Some(
+                "Trade-to-Trade group (delivery-only; intraday and margin orders are disallowed)",
+            ),
+            Self::MT => {
+                Some("BSE SME Trade-to-Trade group (delivery-only, thin liquidity, lot-size rules)")
+            }
+            Self::Z | Self::ZP => {
+                Some("surveillance Trade-to-Trade group (delivery-only; high liquidity risk)")
+            }
+            Self::M | Self::MS => {
+                Some("BSE SME board (thin liquidity, wider spreads, lot-size rules)")
+            }
+            Self::X => Some("BSE-only small/micro-cap group (check turnover and circuit bands)"),
+            Self::A | Self::B | Self::E | Self::P => None,
+        }
+    }
+}
+
+/// Whether `raw` is a 6-digit BSE numeric scrip code (starting with `5`, e.g. `500325`).
+#[must_use]
+pub fn is_bse_scrip_code(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 6 && trimmed.starts_with('5') && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Normalize a BSE numeric scrip code (`500325`, `500325.BO`, or `BSE:500325`) to `500325.BO`.
+#[must_use]
+pub fn normalize_bse_scrip(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    let stem = upper
+        .strip_prefix("BSE:")
+        .or_else(|| upper.strip_prefix("BSE_EQ:"))
+        .or_else(|| upper.strip_suffix(".BO"))
+        .unwrap_or(&upper);
+    is_bse_scrip_code(stem).then(|| format!("{stem}.BO"))
+}
+
+/// Whether `id` names a BSE listing (`.BO` suffix or `BSE` / `BSE_EQ` venue).
+#[must_use]
+pub fn is_bse_listing(id: &InstrumentId) -> bool {
+    id.symbol().ends_with(".BO") || id.venue().starts_with("BSE")
+}
+
+/// Extract the 6-digit BSE scrip code from `id` when it is a numeric BSE listing (e.g. `500325.BO`).
+#[must_use]
+pub fn bse_scrip_code(id: &InstrumentId) -> Option<&str> {
+    if !is_bse_listing(id) {
+        return None;
+    }
+    let stem = id.symbol().strip_suffix(".BO").unwrap_or(id.symbol());
+    is_bse_scrip_code(stem).then_some(stem)
+}
+
+/// Concise warning about BSE-specific settlement, SME, or liquidity/circuit risk.
+///
+/// Returns `None` for non-BSE instruments. When `group` is `None`, still flags BSE listings
+/// (especially numeric `5xxxxx.BO` scrip codes) because StockWise does not bundle the live
+/// BSE surveillance/group master.
+#[must_use]
+pub fn bse_listing_warning(
+    id: &InstrumentId,
+    group: Option<BseGroup>,
+    intraday: bool,
+) -> Option<String> {
+    if !is_bse_listing(id) {
+        return None;
+    }
+    if let Some(group) = group {
+        if let Some(warn) = group.warning() {
+            let extra = if intraday && group.is_trade_to_trade() {
+                "; intraday order not permitted on delivery-only segment"
+            } else {
+                ""
+            };
+            return Some(format!(
+                "{id} is in BSE group {}: {warn}{extra}",
+                group.as_str()
+            ));
+        }
+        return None;
+    }
+    let kind = if bse_scrip_code(id).is_some() {
+        "BSE numeric scrip code"
+    } else {
+        "BSE listing"
+    };
+    let intraday_note = if intraday {
+        "; confirm it is not in a delivery-only (T/XT/MT/Z) group before placing an intraday order"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{id} ({kind}): verify BSE group (T/XT/Z are delivery-only), price band (5%/10% circuits), and daily turnover{intraday_note}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bse_scrip_and_group_helpers_behave_as_documented() {
+        assert!(is_bse_scrip_code("500325"));
+        assert!(is_bse_scrip_code("543210"));
+        assert!(!is_bse_scrip_code("400325"));
+        assert!(!is_bse_scrip_code("50032"));
+        assert!(!is_bse_scrip_code("5003250"));
+        assert!(!is_bse_scrip_code("INFY"));
+
+        assert_eq!(normalize_bse_scrip("500325").as_deref(), Some("500325.BO"));
+        assert_eq!(
+            normalize_bse_scrip(" 500325.bo ").as_deref(),
+            Some("500325.BO")
+        );
+        assert_eq!(
+            normalize_bse_scrip("BSE:500325").as_deref(),
+            Some("500325.BO")
+        );
+        assert_eq!(normalize_bse_scrip("INFY.NS"), None);
+
+        let scrip: InstrumentId = "500325.BO".parse().unwrap();
+        let named: InstrumentId = "INFY.BO".parse().unwrap();
+        let nse: InstrumentId = "INFY.NS".parse().unwrap();
+        assert!(is_bse_listing(&scrip));
+        assert!(is_bse_listing(&named));
+        assert!(!is_bse_listing(&nse));
+        assert_eq!(bse_scrip_code(&scrip), Some("500325"));
+        assert_eq!(bse_scrip_code(&named), None);
+        assert_eq!(bse_scrip_code(&nse), None);
+
+        for t2t in ["T", "XT", "MT", "Z", "ZP"] {
+            let g = BseGroup::parse(t2t).unwrap();
+            assert!(g.is_trade_to_trade(), "{t2t}");
+            assert!(g.warning().is_some(), "{t2t}");
+        }
+        for sme in ["M", "MT", "MS"] {
+            let g = BseGroup::parse(sme).unwrap();
+            assert!(g.is_sme(), "{sme}");
+        }
+        assert_eq!(BseGroup::parse("a"), Some(BseGroup::A));
+        assert_eq!(BseGroup::parse("A").unwrap().warning(), None);
+        assert_eq!(bse_listing_warning(&nse, None, false), None);
+        assert!(
+            bse_listing_warning(&scrip, None, true)
+                .unwrap()
+                .contains("intraday")
+        );
+        assert!(
+            bse_listing_warning(&named, Some(BseGroup::XT), true)
+                .unwrap()
+                .contains("delivery-only")
+        );
+        assert_eq!(bse_listing_warning(&named, Some(BseGroup::A), false), None);
+    }
 
     #[test]
     fn aliases_do_not_overlap_other_tables_and_parse() {

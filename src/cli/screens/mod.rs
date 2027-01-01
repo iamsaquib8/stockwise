@@ -540,6 +540,21 @@ async fn screen(
     shares.retain(|(id, _)| ids.contains(id));
     let spec = spec.clone().with_references(references);
     let mut warnings: Vec<String> = late;
+    // Flag BSE listings with repeated circuit-locked sessions in the last 20 trading days.
+    for (id, share) in &shares {
+        let Ok(loaded) = share else { continue };
+        if !stockwise_venues::symbols::is_bse_listing(&loaded.id) {
+            continue;
+        }
+        let (up, down) = stockwise_engine::price_limit::locked_days_in(&loaded.bars, 20);
+        let total = up + down;
+        if total >= 2 {
+            warnings.push(format!(
+                "{} (BSE): locked at price limit on {total} of the last 20 sessions ({up} up, {down} down); check circuit band and liquidity",
+                short(&id.to_string())
+            ));
+        }
+    }
     // When the prices of a whole market are late, the loader has nothing newer to compare them with.
     let mut perhaps = Vec::new();
     for (id, share) in &mut shares {

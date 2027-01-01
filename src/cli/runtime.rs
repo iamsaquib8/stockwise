@@ -95,6 +95,11 @@ pub(super) async fn watch_rows(
                 Ok(quoted) => {
                     statusbar::keep_row(&id, &statusbar::Row::shown(&id, &quoted, now));
                     rows.push(QuoteRow::shown(&id, &quoted));
+                    if let Some(note) =
+                        stockwise_venues::symbols::bse_listing_warning(&id, None, false)
+                    {
+                        errors.push(note);
+                    }
                     break;
                 }
                 Err(err) => err,

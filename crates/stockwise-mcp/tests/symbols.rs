@@ -152,11 +152,13 @@ async fn find_symbol_returns_bounded_sanitized_matches_with_exchange_and_currenc
     assert_eq!(first["currency"], "INR");
     assert_eq!(first["currency_note"], Value::Null);
 
-    // 2nd match: falls back to `longname` and `exchange`.
+    // 2nd match: falls back to `longname` and `exchange`, and flags BSE metadata.
     assert_eq!(matches[1]["symbol"], "EXMP.BO");
     assert_eq!(matches[1]["name"], "Example Industries");
     assert_eq!(matches[1]["exchange"], "BSE");
     assert_eq!(matches[1]["currency"], "INR");
+    assert!(matches[1]["bse_note"].as_str().unwrap().contains("BSE"));
+    assert!(matches[1].get("bse_scrip_code").is_none());
 
     // 3rd match: London listing without currency -> null, never guessed.
     assert_eq!(matches[2]["symbol"], "VOD.L");
@@ -199,6 +201,47 @@ async fn find_symbol_handles_no_match() {
         out["note"].as_str().unwrap().contains("No matching"),
         "{out}"
     );
+}
+
+#[tokio::test]
+async fn find_symbol_normalizes_bse_scrip_codes_and_tags_bse_matches() {
+    let dir = TempDir::new();
+    let body = json!({
+        "quotes": [
+            {
+                "symbol": "543210.BO",
+                "shortname": "Micro Cap Ltd",
+                "exchDisp": "BSE",
+                "quoteType": "EQUITY"
+            }
+        ]
+    })
+    .to_string();
+    let (url, seen) = local_server(move |_| ("200 OK", body.clone())).await;
+    let server = StockWiseMcpServer::new(router_to(&dir, &url, &url, &url));
+
+    let out = call_ok(&server, "find_symbol", json!({ "query": "543210" })).await;
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec!["/v1/finance/search?q=543210.BO&quotesCount=8&newsCount=0"]
+    );
+    assert_eq!(out["query"], "543210");
+    assert_eq!(out["count"], 1);
+    assert_eq!(out["matches"][0]["symbol"], "543210.BO");
+    assert_eq!(out["matches"][0]["bse_scrip_code"], "543210");
+    assert!(
+        out["matches"][0]["bse_note"]
+            .as_str()
+            .unwrap()
+            .contains("T/XT/Z")
+    );
+
+    let (empty_url, _) = local_server(|_| ("200 OK", r#"{"quotes":[]}"#.to_string())).await;
+    let empty_server = StockWiseMcpServer::new(router_to(&dir, &empty_url, &empty_url, &empty_url));
+    let empty = call_ok(&empty_server, "find_symbol", json!({ "query": "543210" })).await;
+    assert_eq!(empty["count"], 0);
+    assert!(empty["note"].as_str().unwrap().contains("543210.BO"));
 }
 
 #[tokio::test]
