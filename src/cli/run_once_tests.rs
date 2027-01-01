@@ -1086,9 +1086,12 @@ async fn the_first_download_is_tried_again_while_the_network_fails() {
             .is_err()
     );
     assert_eq!(clock.now_ns(), began);
-    let never =
-        super::once::patiently(&clock, super::once::PATIENCE_NS, failing(usize::MAX, offline))
-            .await;
+    let never = super::once::patiently(
+        &clock,
+        super::once::PATIENCE_NS,
+        failing(usize::MAX, offline),
+    )
+    .await;
     assert!(format!("{:#}", never.unwrap_err()).contains("slow"));
     assert!((HOUR_NS..2 * HOUR_NS).contains(&(clock.now_ns() - began)));
 }
@@ -1773,7 +1776,10 @@ async fn no_wait_fails_fast_on_transient_network_errors() {
     assert_eq!(attempts.get(), 1);
     assert_eq!(clock.now_ns(), 0);
     let why = format!("{err:#}");
-    assert!(why.contains("offline") && !why.contains("for an hour"), "{why}");
+    assert!(
+        why.contains("offline") && !why.contains("for an hour"),
+        "{why}"
+    );
 
     let days = us_days(16);
     let db = Db::new("no-wait-down");

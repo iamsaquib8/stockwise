@@ -501,7 +501,8 @@ not clear, and decides nothing.
   its shares, when you changed its settings, when a `run` was on in between, and after a start that was interrupted.
 - **When a closing price is late** or there is no connection, it tries for up to an hour. Then it fails and names
   the share, and you can start it again until the market opens. The other shares are traded, but a basket needs
-  the prices of all.
+  the prices of all. With `--no-wait` it skips the wait and fails right away instead, which keeps scheduled runs from
+  stalling when a free feed drops one or two daily bars.
 - **For a long list** use [`--file`](commands.md#symbols-from-a-file), with the full path of the file when the
   computer starts it. A changed list is a changed setting for a basket, so it rebalances at once.
   A sale that is still waiting then is finished first, with its old quantity. That share gets to its new weight at

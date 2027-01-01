@@ -981,10 +981,7 @@ impl Runner<'_> {
             .as_ref()
             .map_or(PATIENCE_NS, |o| o.patience_ns);
         if patience_ns == 0 {
-            bail!(
-                "{}. Nothing was decided there; {AGAIN}",
-                texts.join(", ")
-            );
+            bail!("{}. Nothing was decided there; {AGAIN}", texts.join(", "));
         }
         bail!(
             "{}. That did not change within an hour, so nothing was decided there; {AGAIN}",
