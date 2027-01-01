@@ -151,6 +151,45 @@ pub struct TomlStrategySpec {
     pub may_sell_short: bool,
 }
 
+/// Coins and shares in one strategy whose trades in `run` a backtest cannot show, see
+/// [`TomlStrategySpec::check_symbols`].
+#[derive(Clone, Copy)]
+enum UnlikeRun {
+    /// `run` can choose between the shares hours before the day of a coin is over.
+    Chooses,
+    /// The weeks end on different days, and a basket waits for all of its symbols.
+    NeverTrades,
+}
+
+impl UnlikeRun {
+    const fn refusal(self) -> &'static str {
+        match self {
+            Self::Chooses => {
+                "max_positions cannot choose between coins and shares, because their days end at different times; \
+                 leave max_positions out, or test the coins and the shares separately"
+            }
+            Self::NeverTrades => {
+                "a basket of coins and shares needs daily or shorter bars, because their weeks end on different \
+                 days; use daily bars, or test the coins and the shares separately"
+            }
+        }
+    }
+
+    const fn warning(self) -> &'static str {
+        match self {
+            Self::Chooses => {
+                "max_positions chooses between coins and shares here, and their bars can end at different times. So \
+                 `run` can choose before the day of a coin has ended, and a backtest of this is refused. Start one \
+                 `run` for the coins and one for the shares to avoid it"
+            }
+            Self::NeverTrades => {
+                "this basket will never trade: it has coins and shares on weekly bars, and their weeks end on \
+                 different days. Use `--resolution 1d`"
+            }
+        }
+    }
+}
+
 impl TomlStrategySpec {
     /// Read the text of a strategy file.
     pub fn from_toml(text: &str) -> Result<Self, EngineError> {
@@ -329,25 +368,8 @@ impl TomlStrategySpec {
     pub fn check_symbols(&self) -> Result<(), EngineError> {
         rules::check_sizes(&self.rule_text())?;
         rules::check_sizes(&self.rank_text())?;
-        if has_coins_and_shares(&self.symbols) {
-            let refused = if self.max_positions.is_some() {
-                // `run` can choose between the shares hours before the day of a coin is over.
-                Some(
-                    "max_positions cannot choose between coins and shares, because their days end at different times",
-                )
-            } else if self.kind == StrategyKind::Rebalance && self.bars == Some(BarSize::WEEK) {
-                // Their weeks end on different days, and a basket waits for all of its symbols.
-                Some(
-                    "a basket of coins and shares needs daily or shorter bars, because their weeks end on different days",
-                )
-            } else {
-                None
-            };
-            if let Some(why) = refused {
-                return Err(EngineError::InvalidStrategySpec(format!(
-                    "{why}; test the coins and the shares separately, or change that setting"
-                )));
-            }
+        if let Some(unlike) = self.unlike_run() {
+            return Err(EngineError::InvalidStrategySpec(unlike.refusal().into()));
         }
         if self.short_terms()?.is_none() {
             return Ok(());
@@ -356,6 +378,25 @@ impl TomlStrategySpec {
             Some(why) => Err(EngineError::InvalidStrategySpec(why)),
             None => Ok(()),
         }
+    }
+
+    /// How `run` trades coins and shares together in another way than a backtest would.
+    fn unlike_run(&self) -> Option<UnlikeRun> {
+        if !has_coins_and_shares(&self.symbols) {
+            return None;
+        }
+        if self.max_positions.is_some() {
+            return Some(UnlikeRun::Chooses);
+        }
+        let weekly = self.bars == Some(BarSize::WEEK);
+        (weekly && self.kind == StrategyKind::Rebalance).then_some(UnlikeRun::NeverTrades)
+    }
+
+    /// What the user has to know before `run` trades these coins and shares together. It needs
+    /// [`Self::with_symbols`] and [`Self::on_bars`].
+    #[must_use]
+    pub fn warning_for_run(&self) -> Option<&'static str> {
+        self.unlike_run().map(UnlikeRun::warning)
     }
 
     /// Bars needed of each of [`Self::reference_symbols`] before every condition can hold.

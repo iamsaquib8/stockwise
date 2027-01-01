@@ -180,6 +180,11 @@ pub(super) async fn paper(
         .on_bars(frame.bar_size());
     spec.check_limits(&cfg.risk)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    let about_coins = spec.warning_for_run();
+    // Before the prices are loaded, which can take a while.
+    if let Some(warning) = about_coins {
+        eprintln!("warning: {warning}");
+    }
     let basket = spec.kind == StrategyKind::Rebalance;
     let picks = spec.max_positions.is_some();
     let looked_at = spec
@@ -289,6 +294,9 @@ pub(super) async fn paper(
     let status = status.inspect_err(|e| {
         eprintln!("warning: AI apps cannot see this run, its status file failed: {e}");
     });
+    if let (Ok(status), Some(warning)) = (&status, about_coins) {
+        status.warning(&format!("warning: {warning}"));
+    }
     let mut kept = run_log::Settings::of(
         started_ns,
         strategy_spec,
