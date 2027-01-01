@@ -917,6 +917,7 @@ add keys and values.
 | `place`, `rank` | Its place among those that passed, and the value of `rank_by`. `null` without one |
 | `why` | The reason in words. The text can change between versions |
 | `day`, `close`, `source` | The last finished day, its close as text, and where the price is from |
+| `official_close` | `false` when that close, or the last one of a symbol that the rule looks at, was not official yet, so that it could still change. `null` when it is not known |
 | `days_to_sell` | See above. `null` when the turnover is not known |
 | `parts` | With a [score](backtesting.md#a-score-of-several-values): each part's `name` and the `place` of the symbol in it, from 0 to 100. Left out without one |
 | `figures` | The [company figures](backtesting.md#rules-on-company-figures) that the rule looks at, each with `name`, `value`, `source`, `period_end` and `published`. Left out when there are none |

@@ -100,6 +100,9 @@ pub struct SavedRow {
     /// The last finished day, at the exchange of the symbol, and its close. `None` without prices.
     pub day: Option<NaiveDate>,
     pub close: Option<Decimal>,
+    /// Whether that close, and those of the symbols that the rule only looks at, were the official ones. `None` without
+    /// prices, or when it is not known.
+    pub official_close: Option<bool>,
     /// How long it takes to sell [`SavedScreen::amount`].
     pub days_to_sell: Option<f64>,
     /// Where the price is from, such as `yahoo`.
@@ -408,6 +411,7 @@ mod tests {
             why: "passed".into(),
             day: Some("2026-03-05".parse().unwrap()),
             close: Some(dec!(1234.5678901234567890)),
+            official_close: Some(false),
             days_to_sell: None,
             source: "yahoo".into(),
             change: None,
