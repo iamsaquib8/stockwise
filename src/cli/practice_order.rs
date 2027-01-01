@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use stockwise_engine::benchmark::group_thousands;
 use stockwise_engine::{EngineError, LiveBackplane, LiveConfirmation, LiveOrderRouter};
@@ -542,6 +542,9 @@ impl Person for Terminal {
 
     fn answer(&mut self, prompt: &str) -> Result<String> {
         print!("{prompt}");
+        std::io::stdout()
+            .flush()
+            .context("the prompt could not be shown")?;
         let mut line = String::new();
         std::io::stdin()
             .read_line(&mut line)

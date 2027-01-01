@@ -1,0 +1,1 @@
+- `order confirm`: flush the confirmation prompt so the code is shown before waiting for input ([#485](https://github.com/iamsaquib8/stockwise/issues/485)).
