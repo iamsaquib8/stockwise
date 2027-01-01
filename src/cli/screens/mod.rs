@@ -13,10 +13,13 @@ use crate::cli::signals::prices::{Loaded, day_text, load};
 use crate::cli::symbol_file::{CHOSEN_ON, SymbolFile};
 use crate::cli::{OutputFormat, account, exchange_time, figures, holdings, paper, symbols};
 use anyhow::{Context, Result, bail};
+use chrono::{Datelike, NaiveDate};
 use clap::{ArgGroup, Args, Subcommand};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use stockwise_bus::holidays::{ExtraDays, closed_holiday, exchange_date, is_trading_day};
+use stockwise_bus::hours::{close_final_ns, session_ns};
 use stockwise_engine::price_limit::LimitDay;
 use stockwise_engine::screen::{
     check_screen, days_to_sell, in_one_currency, locked, usual_turnover,
@@ -138,7 +141,7 @@ struct Screened {
     /// `None` for holdings.
     kind: Option<ListKind>,
     /// The day of the screen it was compared with.
-    since: Option<chrono::NaiveDate>,
+    since: Option<NaiveDate>,
     /// What became of it in the file of screens, or why it is not there.
     saved: Result<KeptAs, &'static str>,
 }
@@ -214,6 +217,7 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     let log = (!args.no_log && !args.holdings).then(log_path);
     let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
     let about = About {
+        holidays: &cfg.holidays,
         edgar: edgar.as_ref(),
         own: &own,
         cache: figures::cache(),
@@ -340,8 +344,40 @@ fn one_meaning(
     Ok(())
 }
 
+/// The newest finished trading day of the exchange of `id`, when `last`, the day of its newest price, is before it. Also
+/// whether the holidays of that year are known here: otherwise the day can have been one. `None` too where the hours are
+/// not known.
+fn day_without_price(
+    id: &InstrumentId,
+    last: Option<NaiveDate>,
+    now_ns: i64,
+    holidays: &ExtraDays,
+) -> Option<(NaiveDate, bool)> {
+    /// Free prices can be so late. A day that has just ended is not asked for.
+    const SETTLED_NS: i64 = 30 * 60 * 1_000_000_000;
+    let is_over = |day: NaiveDate| {
+        let session = session_ns(id, i64::from(day.to_epoch_days()))?;
+        Some(close_final_ns(id, session.start, session.end) + SETTLED_NS <= now_ns)
+    };
+    let today = exchange_date(id, now_ns);
+    let days = today.iter_days().rev().take(14);
+    let mut trading = days.filter(|day| is_trading_day(id, *day, holidays));
+    let day = trading.find(|day| is_over(*day) == Some(true))?;
+    if last.is_some_and(|last| last >= day) {
+        return None;
+    }
+    let first = NaiveDate::from_ymd_opt(day.year(), 1, 1)?;
+    let mut year = first
+        .iter_days()
+        .take_while(|other| other.year() == day.year());
+    let known = year.any(|day| closed_holiday(id, day, &ExtraDays::default()).is_some());
+    Some((day, known))
+}
+
 /// What a screen needs besides the rule and the lists.
 struct About<'a> {
+    /// Holidays that the user added.
+    holidays: &'a ExtraDays,
     edgar: Option<&'a Edgar>,
     /// Company figures of the user.
     own: &'a Own,
@@ -390,10 +426,26 @@ async fn screen(
     let mut shares = load(feed, vault, &all, bars, from_ns, began_ns)
         .await
         .shares;
-    let (mut references, mut early) = (Vec::new(), Vec::new());
+    let (mut references, mut early, mut late) = (Vec::new(), Vec::new(), Vec::new());
     for id in &looked_at {
         match shares.iter().find(|(share, _)| share == id) {
             Some((_, Ok(share))) => {
+                // The loader compares a symbol with others of its market, and here it can be the only one.
+                let last = last_day(&share.id, &share.bars);
+                match day_without_price(&share.id, last, began_ns, about.holidays) {
+                    Some((day, true)) => bail!(
+                        "the rules look at {}, and it has no current price: no price for {}",
+                        short(&id.to_string()),
+                        day_text(day)
+                    ),
+                    Some((day, false)) => late.push(format!(
+                        "the rules look at {}, which has no price for {}. It is not known here whether that was a holiday, \
+                         so the price before it was used",
+                        short(&id.to_string()),
+                        day_text(day)
+                    )),
+                    None => {}
+                }
                 if share.unofficial.is_some() {
                     early.push(short(&id.to_string()));
                 }
@@ -413,7 +465,7 @@ async fn screen(
     }
     shares.retain(|(id, _)| ids.contains(id));
     let spec = spec.clone().with_references(references);
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = late;
     let loaded = shares.iter().filter_map(|(_, share)| share.as_ref().ok());
     let loaded = loaded.map(|share| (&share.id, &share.bars[..], vault));
     let sources = about.sources(feed, began_ns);
@@ -506,7 +558,7 @@ fn bars<'a>(
     }
 }
 
-fn last_day(id: &InstrumentId, bars: &[Bar]) -> Option<chrono::NaiveDate> {
+fn last_day(id: &InstrumentId, bars: &[Bar]) -> Option<NaiveDate> {
     Some(exchange_time::local_date(id, bars.last()?.open_ts_ns))
 }
 
