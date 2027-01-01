@@ -1,6 +1,7 @@
 //! What bars longer than a minute need to know of the calendar: which days make up a week, and how many
 //! bars a year has. [`stockwise_bus::hours`] has the hours of the exchanges.
 
+use crate::periods::{has_coins_and_shares, sets_calendar};
 use crate::replay::TRADING_DAYS_PER_YEAR;
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_bus::hours::Hours;
@@ -141,12 +142,13 @@ fn weeks_apart<'a>(bars: impl Iterator<Item = &'a Bar>) -> bool {
 }
 
 /// How many bars of the size of `events` a year has, for figures by the year. Daily and one-minute bars
-/// count as 252, as they always did here.
+/// count as 252, as they always did here. With coins and shares together, only the bars of shares count.
 #[must_use]
 pub fn bars_per_year(events: &[MarketEvent]) -> f64 {
+    let both = has_coins_and_shares(events.iter().map(MarketEvent::instrument));
     let bars = || {
-        events.iter().filter_map(|event| match event {
-            MarketEvent::Bar(bar) => Some(bar),
+        events.iter().filter_map(move |event| match event {
+            MarketEvent::Bar(bar) if sets_calendar(event, both) => Some(bar),
             _ => None,
         })
     };

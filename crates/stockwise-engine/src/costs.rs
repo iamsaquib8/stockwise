@@ -6,6 +6,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use stockwise_types::{Currency, InstrumentId, Money, Price, Qty, Side};
 
 /// Name of [`CostModel::uk_shares`].
@@ -184,6 +185,10 @@ pub struct CostModel {
     /// saved with an order never have it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange_change: Option<ExchangeChange>,
+    /// The instruments of a backtest that pay other charges than these, each with its own model. [`Self::of`]
+    /// looks them up. Empty everywhere else.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub others: BTreeMap<InstrumentId, CostModel>,
 }
 
 /// A new exchange charge.
@@ -235,40 +240,35 @@ impl PriceList {
         .or_else(|| CostModel::for_order(instrument, intraday))
     }
 
-    /// The one cost model and currency of `ids`, or why they cannot be in one backtest. Those whose
-    /// currency only the price feed knows are left out until it has named it; `None` when that is all
-    /// of them.
+    /// The charges and the currency of `ids` in one backtest, or why they cannot be in one. Instruments that
+    /// pay other charges than the first one are in [`CostModel::others`]. Those whose currency only the price
+    /// feed knows are left out until it has named it; `None` when that is all of them.
     pub fn for_all(
         self,
         ids: &[InstrumentId],
         fallback: Currency,
     ) -> Result<Option<(CostModel, Currency)>, String> {
-        let known: Vec<(&InstrumentId, CostModel, Currency)> = ids
+        let mut known = ids
             .iter()
             .filter(|id| !id.currency_from_feed() || id.unit().is_some())
-            .map(|id| (id, self.for_instrument(id), id.infer_currency(fallback)))
-            .collect();
-        let Some((first, model, currency)) = known.first() else {
+            .map(|id| (id, self.for_instrument(id), id.infer_currency(fallback)));
+        let Some((first, mut model, currency)) = known.next() else {
             return Ok(None);
         };
-        for (id, other, ccy) in &known {
-            if other.name == model.name && other != model {
+        for (id, other, ccy) in known {
+            if ccy != currency {
                 return Err(format!(
-                    "`{first}` and `{id}` have different charges (`{}`), so they cannot be in one replay; run separate backtests per exchange",
-                    model.name,
-                ));
-            }
-            if other.name != model.name || ccy != currency {
-                return Err(format!(
-                    "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
-                    model.name,
+                    "cannot mix currencies in one backtest (`{first}` trades in {}, `{id}` in {}), because one \
+                     account holds one currency; run a separate backtest for each currency",
                     currency.code(),
-                    other.name,
                     ccy.code(),
                 ));
             }
+            if other != model.of(first) {
+                model.others.insert(id.clone(), other);
+            }
         }
-        Ok(Some((model.clone(), *currency)))
+        Ok(Some((model, currency)))
     }
 }
 
@@ -327,6 +327,40 @@ pub(crate) fn most_payable(
 }
 
 impl CostModel {
+    /// The charges of `instrument`.
+    #[must_use]
+    pub fn of(&self, instrument: &InstrumentId) -> Self {
+        Self {
+            short: self.short,
+            others: BTreeMap::new(),
+            ..self.others.get(instrument).unwrap_or(self).clone()
+        }
+    }
+
+    /// This model and those of [`Self::others`], each one once.
+    #[must_use]
+    pub fn each(&self) -> Vec<&Self> {
+        let mut all = vec![self];
+        for other in self.others.values() {
+            if !all.contains(&other) {
+                all.push(other);
+            }
+        }
+        all
+    }
+
+    /// The names in [`Self::each`], such as `us-zero and crypto-bps`.
+    #[must_use]
+    pub fn names(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for model in self.each() {
+            if !names.contains(&model.name.as_str()) {
+                names.push(&model.name);
+            }
+        }
+        names.join(" and ")
+    }
+
     /// The charges of an order placed at `ns`: those that count on that day, whatever comes later.
     #[must_use]
     pub fn at(&self, ns: i64) -> Self {
@@ -356,6 +390,7 @@ impl CostModel {
             size: None,
             short: None,
             exchange_change: None,
+            others: BTreeMap::new(),
         }
     }
 
@@ -381,6 +416,7 @@ impl CostModel {
             size: None,
             short: None,
             exchange_change: None,
+            others: BTreeMap::new(),
         }
     }
 

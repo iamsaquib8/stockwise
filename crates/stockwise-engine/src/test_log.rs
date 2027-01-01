@@ -220,7 +220,7 @@ impl TestEntry {
             to: tested.period.1,
             resolution: tested.resolution.into(),
             source: tested.source.into(),
-            charges: config.cost_model.name.clone(),
+            charges: config.cost_model.names(),
             fill_timing: config.fill_timing,
             fill_model: config.fill_model,
             dividends: config.dividends.counted,

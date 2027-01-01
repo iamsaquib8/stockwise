@@ -1,6 +1,6 @@
 //! Every strategy file shipped in `examples/strategies/` must still load.
 
-use stockwise_engine::{DEFAULT_ORDER_QTY, resolve_strategy_spec};
+use stockwise_engine::{DEFAULT_ORDER_QTY, Weights, resolve_strategy_spec};
 use stockwise_types::{InstrumentId, Qty};
 
 #[test]
@@ -21,8 +21,10 @@ fn every_example_strategy_loads() {
                     // Baskets take their symbols from the command line, and the commands load the prices
                     // of other symbols that rules look at.
                     .and_then(|spec| {
+                        // A table of weights names its symbols itself.
+                        let named = matches!(spec.weights, Some(Weights::Table(_)));
                         // One sells short, which only a backtest does.
-                        spec.with_symbols(&symbols)
+                        spec.with_symbols(if named { &[] } else { &symbols })
                             .for_backtest()
                             .with_references(Vec::new())
                             .build()
