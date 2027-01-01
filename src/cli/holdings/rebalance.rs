@@ -273,8 +273,7 @@ struct Plan {
     fees_by_broker: BTreeMap<&'static str, Decimal>,
     slippage: Decimal,
     cash_left: Decimal,
-    /// Another round would give the same trades.
-    #[serde(skip)]
+    /// The trades fit their own charges. Otherwise a weight can be slightly off, and a warning says so.
     settled: bool,
 }
 
@@ -404,6 +403,10 @@ fn sales(costs: Costs<'_>, share: &Share, price: Price, quantity: Decimal) -> Re
 
 /// The trades that bring `shares` to what `wish` says, and where that leaves them.
 fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
+    plan_in(ROUNDS, wish, shares, costs)
+}
+
+fn plan_in(rounds: usize, wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
     let value = |share: &Share| {
         let price = share.price.as_ref().ok()?.as_decimal();
         share.held().checked_mul(price)
@@ -465,7 +468,7 @@ fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
     // Purchases whose charges are too large. The others get the money.
     let mut too_dear: BTreeMap<InstrumentId, Order1> = BTreeMap::new();
     let mut settled = false;
-    for _ in 0..ROUNDS {
+    for _ in 0..rounds {
         let (mut trades, mut dropped): (Vec<Order1>, Vec<Order1>) = Default::default();
         let mut wanted = Vec::new();
         for share in shares.iter().filter(|share| !steady(share)) {
@@ -552,6 +555,10 @@ fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
             steady(share),
             left_out.iter().any(|t| t.id == share.id),
         );
+        // Whole shares are not the reason when another round could still change the trade.
+        if !settled && line.note.as_deref() == Some(WHOLE_SHARES) {
+            line.note = Some("not reached: the plan did not settle with its own charges".into());
+        }
         line
     });
     Ok(Plan {
@@ -581,6 +588,8 @@ fn plan(wish: &Wish, shares: &[Share], costs: Costs<'_>) -> Result<Plan> {
         trades: made,
     })
 }
+
+const WHOLE_SHARES: &str = "not reached with whole shares";
 
 /// Why `line` is not at its target after the plan.
 fn note(wish: &Wish, share: &Share, line: &Line, steady: bool, dear: bool) -> Option<String> {
@@ -616,7 +625,7 @@ fn note(wish: &Wish, share: &Share, line: &Line, steady: bool, dear: bool) -> Op
     } else if over && wish.cash.is_some() {
         "above its target, and `--cash` sells nothing".into()
     } else if over {
-        "not reached with whole shares".into()
+        WHOLE_SHARES.into()
     } else if line.quantity_after.is_zero() {
         format!("not reached: one share costs {}", money(Some(price)))
     } else if price > Decimal::ZERO
@@ -625,7 +634,7 @@ fn note(wish: &Wish, share: &Share, line: &Line, steady: bool, dear: bool) -> Op
     {
         "not reached: the money is not enough for more shares".into()
     } else {
-        "not reached with whole shares".into()
+        WHOLE_SHARES.into()
     })
 }
 

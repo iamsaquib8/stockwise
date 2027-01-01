@@ -939,3 +939,68 @@ fn a_plan_never_spends_or_sells_more_than_there_is() {
         }
     }
 }
+
+/// Many cheap shares, for which the smallest brokerage and the flat charge are a large part of each sale.
+#[test]
+fn a_plan_settles_or_says_that_it_did_not() {
+    let mut seed = 11_u64;
+    let mut next = |most: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % most
+    };
+    let mut sold = 0;
+    for _ in 0..150 {
+        let prices: Vec<Decimal> = (0..40)
+            .map(|_| Decimal::new(next(3_000) as i64 + 50, 2))
+            .collect();
+        let mut shares = one_share_each(&prices, true);
+        for share in &mut shares {
+            share.parts[0].quantity = Decimal::from(next(200) + 1);
+        }
+        let most = Decimal::new(next(50) as i64 + 10, 1);
+        let wish = Wish {
+            rule: Rule::Most(most),
+            cash: None,
+            drift: None,
+        };
+        // So few rounds are not enough for all of them.
+        for rounds in [1, 2, 3, ROUNDS] {
+            let plan = plan_in(rounds, &wish, &shares, &groww).unwrap();
+            adds_up(&plan);
+            sold += plan.trades.len();
+            assert!(plan.settled || rounds < ROUNDS, "{most}");
+            for line in &plan.shares {
+                let note = line.note.as_deref().unwrap_or_default();
+                assert!(plan.settled || note != WHOLE_SHARES, "{line:?}");
+                let over = line.weight_after_pct.unwrap() > most + dec!(0.0001);
+                assert!(!over || !note.is_empty(), "{line:?}");
+                // A sale that brings money is never the reason to stay above the limit.
+                let dear = note.contains("costs more than it brings");
+                assert!(!over || !plan.settled || dear, "{line:?} {most}");
+            }
+        }
+    }
+    assert!(sold > 1_000, "{sold}");
+}
+
+/// The first split counts already. The new shares of the second one have no price yet, so the next order could be
+/// for five times as many.
+#[tokio::test]
+async fn nothing_is_traded_of_a_share_with_a_split_to_come() {
+    let folder = Folder::new("rebalance-to-come");
+    save(&folder, Broker::Groww, &THREE);
+    let first = ("ALPHA.NS", "2026-12-17", dec!(2), dec!(1));
+    let second = ("ALPHA.NS", "2026-12-22", dec!(5), dec!(1));
+    for (splits, traded) in [(vec![first], true), (vec![first, second], false)] {
+        let mut feed = Feed { splits, ..three() };
+        for (_, _, time) in &mut feed.prices {
+            *time = "2026-12-21T09:59:00Z";
+        }
+        let seen = see(&folder, feed, &args(Some("40%"), None)).await.unwrap();
+        let alpha = line(&seen, "ALPHA.NS");
+        assert_eq!(alpha.quantity, dec!(200));
+        assert_eq!(alpha.change < dec!(0), traded, "{alpha:?}");
+        let why = alpha.note.as_deref().unwrap_or_default();
+        assert_eq!(why.contains("see the note on its split"), !traded, "{why}");
+    }
+}
