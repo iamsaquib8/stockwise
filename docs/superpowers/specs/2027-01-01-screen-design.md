@@ -1,6 +1,6 @@
 # Screens: design
 
-- **Date:** 1 January 2027. **Status:** proposed for [issue 682](https://github.com/iamsaquib8/stockwise/issues/682); nothing is built.
+- **Date:** 1 January 2027. **Status:** approved by the owner the same day, for [issue 682](https://github.com/iamsaquib8/stockwise/issues/682).
 - **Widened the same day:** for every kind of share and fund, not only small and mid-size growth shares.
 - **Why:** someone with a list of shares, ETFs, indices or coins wants to know which ones fit their own rule today, and
   whether choosing that way was ever better than holding the whole list.

@@ -131,6 +131,18 @@ impl TomlStrategySpec {
                 " It holds the {top} symbols with the highest {}.",
                 rank.trim()
             ));
+            if let Some(keep) = self.keep {
+                held.push_str(&format!(
+                    " One that it holds is sold only below place {keep}."
+                ));
+            }
+        }
+        if let Some(least) = &self.min_turnover {
+            let least: Vec<String> = least.iter().map(|(c, a)| format!("{a} {c}")).collect();
+            held.push_str(&format!(
+                " It holds a symbol only if its average turnover of 20 bars is at least {}.",
+                least.join(" or ")
+            ));
         }
         let hold_if = list(&self.hold_if);
         if !hold_if.is_empty() {

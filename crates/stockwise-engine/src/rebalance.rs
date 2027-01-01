@@ -21,10 +21,12 @@ use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
 use crate::today::session_day;
 use crate::toml_strategy::TomlStrategySpec;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price, Qty, Side,
@@ -136,6 +138,8 @@ pub(crate) struct Plan {
     /// The weight each symbol gets when it is held.
     weights: BTreeMap<InstrumentId, Decimal>,
     top: Option<usize>,
+    /// See [`TomlStrategySpec::keep`].
+    keep: Option<usize>,
 }
 
 impl Plan {
@@ -174,6 +178,8 @@ impl TomlStrategySpec {
             ("weights", self.weights.is_some()),
             ("hold_if", self.hold_if.is_some()),
             ("top", self.top.is_some()),
+            ("keep", self.keep.is_some()),
+            ("min_turnover", self.min_turnover.is_some()),
             // `max_positions` ranks its symbols too.
             (
                 "rank_by",
@@ -211,7 +217,7 @@ impl TomlStrategySpec {
         match unused.iter().find(|(_, set)| *set) {
             Some((name, _)) => invalid(format!(
                 "`{name}` can't be used with kind = \"rebalance\"; it uses weights, every, drift, \
-                 hold_if, top, rank_by and min_trade"
+                 hold_if, min_turnover, top, keep, rank_by and min_trade"
             )),
             None => Ok(()),
         }
@@ -224,7 +230,10 @@ impl TomlStrategySpec {
         let drift = self.drift.as_deref().map(|raw| pct("drift", raw));
         let min_trade = self.min_trade.as_deref().map(|raw| pct("min_trade", raw));
 
-        let screened = self.hold_if.is_some() || self.top.is_some() || self.rank_by.is_some();
+        let screened = self.hold_if.is_some()
+            || self.top.is_some()
+            || self.rank_by.is_some()
+            || self.min_turnover.is_some();
         match self.every {
             None if self.drift.is_none() => {
                 return invalid(
@@ -235,8 +244,8 @@ impl TomlStrategySpec {
             }
             None if screened => {
                 return invalid(
-                    "hold_if, top and rank_by are judged once in each period, so they need every \
-                     = \"month\" (or week, quarter, year)"
+                    "hold_if, min_turnover, top and rank_by are judged once in each period, so they need \
+                     every = \"month\" (or week, quarter, year)"
                         .into(),
                 );
             }
@@ -309,6 +318,23 @@ impl TomlStrategySpec {
                     .into(),
             );
         }
+        match (self.keep, self.top) {
+            (None, _) => {}
+            (Some(_), None) => {
+                return invalid(
+                    "keep says below which place a symbol is sold, so it needs top and rank_by"
+                        .into(),
+                );
+            }
+            (Some(keep), Some(top)) if keep < top => {
+                return invalid(format!(
+                    "keep = {keep} is less than top = {top}; a symbol is bought among the best {top} and sold \
+                     below place {keep}, so keep has to be {top} or more"
+                ));
+            }
+            _ => {}
+        }
+        let limits = self.turnover_limits()?;
         let currencies: BTreeSet<Currency> = weights
             .keys()
             // One that is not known yet is compared by the command, once the price feed has named it.
@@ -317,13 +343,49 @@ impl TomlStrategySpec {
         if currencies.len() > 1 {
             return invalid("all symbols of a basket must trade in the same currency".into());
         }
+        if let Some(missing) = currencies.iter().find(|c| !limits.contains_key(c))
+            && !limits.is_empty()
+        {
+            return invalid(format!(
+                "min_turnover has no amount for {missing}, in which these symbols trade; add one, such as \
+                 {missing} = \"5000000\""
+            ));
+        }
         Ok(Plan {
             every: self.every,
             drift: drift.transpose()?,
             min_trade: min_trade.transpose()?.unwrap_or(DEFAULT_MIN_TRADE_PCT),
             weights,
             top: self.top,
+            keep: self.keep,
         })
+    }
+
+    /// `min_turnover` by currency. Empty without one.
+    pub(crate) fn turnover_limits(&self) -> Result<BTreeMap<Currency, f64>, EngineError> {
+        let mut limits = BTreeMap::new();
+        for (name, raw) in self.min_turnover.iter().flatten() {
+            let currency: Currency = match name.parse() {
+                Ok(currency) => currency,
+                Err(_) => return invalid(format!("min_turnover: {name:?} is not a currency")),
+            };
+            let amount = Decimal::from_str(raw.trim()).ok();
+            let Some(amount) = amount
+                .filter(|a| *a > Decimal::ZERO)
+                .and_then(|a| a.to_f64())
+            else {
+                return invalid(format!(
+                    "min_turnover: {name} needs an amount above 0, such as \"5000000\", got {raw:?}"
+                ));
+            };
+            if limits.insert(currency, amount).is_some() {
+                return invalid(format!("min_turnover has two amounts for {currency}"));
+            }
+        }
+        if self.min_turnover.is_some() && limits.is_empty() {
+            return invalid("min_turnover needs a currency, such as { USD = \"5000000\" }".into());
+        }
+        Ok(limits)
     }
 
     pub(crate) fn rebalance_label(&self) -> String {
@@ -336,6 +398,15 @@ impl TomlStrategySpec {
         }
         if let Some(top) = self.top {
             parts.push(format!("top={top}"));
+        }
+        if let Some(keep) = self.keep {
+            parts.push(format!("keep={keep}"));
+        }
+        if let Ok(limits) = self.turnover_limits()
+            && !limits.is_empty()
+        {
+            let limits: Vec<String> = limits.iter().map(|(c, a)| format!("{c}:{a}")).collect();
+            parts.push(format!("min_turnover={}", limits.join(",")));
         }
         let text = self.rule_text();
         if !text.is_empty() {
@@ -467,7 +538,7 @@ impl RebalanceStrategy {
     }
 
     /// Weight of every symbol until the next rebalance.
-    fn choose(&self) -> BTreeMap<InstrumentId, Decimal> {
+    fn choose(&self, ctx: &StrategyContext<'_>) -> BTreeMap<InstrumentId, Decimal> {
         let mut targets = self.plan.weights.clone();
         for (instrument, weight) in &mut targets {
             // Without conditions a symbol keeps its target before it is listed, so that the drift
@@ -485,9 +556,14 @@ impl RebalanceStrategy {
                 .filter(|i| self.screen.passes(i))
                 .filter_map(|i| Some((self.screen.rank(i)?, i)))
                 .collect();
-            ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-            for (_, instrument) in ranked.into_iter().take(top) {
-                targets.insert(instrument.clone(), self.plan.weights[instrument]);
+            by_rank(&mut ranked);
+            let held = ranked.iter().map(|(_, i)| {
+                let position = ctx.ledger.position(i);
+                position.is_some_and(|p| p.net_qty() > Decimal::ZERO)
+            });
+            let chosen = chosen(&held.collect::<Vec<_>>(), top, self.plan.keep);
+            for ((_, instrument), _) in ranked.iter().zip(chosen).filter(|(_, chosen)| *chosen) {
+                targets.insert((*instrument).clone(), self.plan.weights[*instrument]);
             }
         }
         targets
@@ -520,7 +596,7 @@ impl RebalanceStrategy {
         let mut out = Vec::new();
         let mut unsold = BTreeSet::new();
         if self.memory.targets.is_empty() || period != self.memory.period {
-            self.memory.targets = self.choose();
+            self.memory.targets = self.choose(ctx);
             self.memory.period = period;
             self.made_up = self.memory.due.take();
             (out, unsold) = self.cancel_outdated();
@@ -692,6 +768,24 @@ impl RebalanceStrategy {
         self.reasons.push((id.clone(), reason));
         market_submit(id, instrument, side, Qty::new(qty))
     }
+}
+
+/// Put the highest rank first, and equal ones in the order of their names.
+pub(crate) fn by_rank(ranked: &mut [(f64, &InstrumentId)]) {
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+}
+
+/// Which places are held after a choice. `held` says for each place, the best first, whether it is held now.
+/// What is held stays down to place `keep`, and the best of the others fill up to `top`.
+pub(crate) fn chosen(held: &[bool], top: usize, keep: Option<usize>) -> Vec<bool> {
+    let keep = keep.unwrap_or(0).min(held.len());
+    let mut chosen = vec![false; held.len()];
+    let stay = (0..keep).filter(|place| held[*place]);
+    let others = (0..held.len()).filter(|place| *place >= keep || !held[*place]);
+    for place in stay.chain(others).take(top) {
+        chosen[place] = true;
+    }
+    chosen
 }
 
 /// Quantity that makes up `target` percent of `equity`, rounded down.
