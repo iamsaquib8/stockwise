@@ -64,8 +64,10 @@ pub struct Filer {
     pub fund: bool,
     /// The industry as the SEC names it today.
     pub industry: Option<String>,
-    /// The number of its newest quarterly or yearly report.
+    /// The number of its newest quarterly or yearly report, and the day on which it was filed.
     pub newest: Option<String>,
+    #[serde(default)]
+    pub newest_filed: Option<NaiveDate>,
 }
 
 /// What was known of a company once a filing was there.
@@ -259,18 +261,17 @@ fn filer(answer: &Value) -> Filer {
     const COMMODITY_TRUST: &str = "6221";
     let sic = answer["sic"].as_str().unwrap_or_default();
     let recent = &answer["filings"]["recent"];
-    let forms = recent["form"].as_array().into_iter().flatten();
-    let newest = forms
-        .zip(recent["accessionNumber"].as_array().into_iter().flatten())
-        .find(|(form, _)| form.as_str().is_some_and(is_report))
-        .and_then(|(_, number)| number.as_str());
+    let mut forms = recent["form"].as_array().into_iter().flatten();
+    let newest = forms.position(|form| form.as_str().is_some_and(is_report));
+    let of_newest = |column: &str| recent[column][newest?].as_str();
     Filer {
         fund: answer["entityType"].as_str() != Some("operating") || sic == COMMODITY_TRUST,
         industry: answer["sicDescription"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(String::from),
-        newest: newest.map(String::from),
+        newest: of_newest("accessionNumber").map(String::from),
+        newest_filed: of_newest("filingDate").and_then(|day| day.parse().ok()),
     }
 }
 
@@ -655,12 +656,14 @@ mod tests {
         let of = |kind: &str, sic: &str| {
             filer(
                 &json!({ "entityType": kind, "sic": sic, "sicDescription": "Made up", "filings": { "recent": {
-                "form": ["8-K", "10-Q/A", "10-K"], "accessionNumber": ["1", "2", "3"] } } }),
+                "form": ["8-K", "10-Q/A", "10-K"], "accessionNumber": ["1", "2", "3"],
+                "filingDate": ["2025-08-03", "2025-08-02", "2025-02-10"] } } }),
             )
         };
         assert!(!of("operating", "3571").fund);
         assert!(of("other", "").fund && of("investment", "").fund && of("operating", "6221").fund);
         assert_eq!(of("operating", "1").newest.as_deref(), Some("2"));
+        assert_eq!(of("operating", "1").newest_filed, Some(day("2025-08-02")));
     }
 
     #[test]
