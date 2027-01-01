@@ -336,7 +336,9 @@ async fn a_basket_of_a_coin_and_a_share_trades_as_its_backtest() {
     let db = Db::new("compare-coin-basket");
     let mut session = Session1::daily(&bars);
     session.basket = true;
-    let past = start(&db, &session, text, after(&days, 4), after(&days, 24)).await;
+    // On a Monday morning, when the days of both are over. Between two closes a backtest lacks the price of one.
+    let from_ns = first + 7 * DAY_NS + HOUR_NS;
+    let past = start(&db, &session, text, from_ns, after(&days, 24)).await;
     let weekend = |ts_ns: i64| (ts_ns.div_euclid(DAY_NS) + 3) % 7 >= 5;
     for fill in db.fills() {
         // What was decided on Friday fills when the coin's Saturday begins.
