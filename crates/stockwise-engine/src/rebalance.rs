@@ -523,10 +523,11 @@ pub(crate) fn neighbours(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
         out.push(TomlStrategySpec {
             hold_if: spec.hold_if.as_ref().map(|_| text.hold_if),
             rank_by: text.rank_by.or_else(|| spec.rank_by.clone()),
-            score: (spec.score.as_ref()).map(|_| {
+            score: spec.score.as_ref().map(|original| {
                 text.score
                     .iter()
-                    .map(|(part, w)| (part.clone(), percent(*w)))
+                    .zip(original.values())
+                    .map(|((part, _), weight)| (part.clone(), weight.clone()))
                     .collect()
             }),
             ..spec.clone()
@@ -534,12 +535,6 @@ pub(crate) fn neighbours(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
     }
     out.extend(other_weights(spec));
     out
-}
-
-/// A part of 1 as a percentage with two digits.
-fn percent(weight: f64) -> String {
-    let weight = Decimal::from_f64(weight * 100.0).unwrap_or_default();
-    format!("{}%", weight.round_dp(2).normalize())
 }
 
 /// The score with each part in turn counting half as much and half as much again, and the others making up for it.
@@ -558,6 +553,7 @@ fn other_weights(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
             let others = (1.0 - weight) / (1.0 - parts[changed].1);
             let mut left = Decimal::ONE_HUNDRED;
             let mut score = BTreeMap::new();
+            let mut valid = true;
             for (n, (part, old)) in parts.iter().enumerate() {
                 let new = if n == changed { weight } else { old * others };
                 let new = Decimal::from_f64(new * 100.0)
@@ -565,13 +561,19 @@ fn other_weights(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
                     .round_dp(2);
                 // The last one takes what rounding left, so that they are 100% together.
                 let new = if n + 1 == parts.len() { left } else { new };
+                if new <= Decimal::ZERO || new >= Decimal::ONE_HUNDRED {
+                    valid = false;
+                    break;
+                }
                 left -= new;
                 score.insert(part.clone(), format!("{}%", new.normalize()));
             }
-            out.push(TomlStrategySpec {
-                score: Some(score),
-                ..spec.clone()
-            });
+            if valid {
+                out.push(TomlStrategySpec {
+                    score: Some(score),
+                    ..spec.clone()
+                });
+            }
         }
     }
     out
@@ -1115,5 +1117,68 @@ mod tests {
         assert_eq!(periods(Every::Quarter), [-1, 0, 0, 0, 1, 3]);
         assert_eq!(periods(Every::Year), [-1, 0, 0, 0, 0, 0]);
         assert_eq!(periods(Every::Week), [-1, 0, 8, 8, 13, 52]);
+    }
+
+    #[test]
+    fn neighbours_keep_exact_score_weights_and_skip_degenerate_rounding() {
+        let toml = r#"
+name = "s"
+kind = "rebalance"
+every = "month"
+top = 2
+rank_by = "score"
+[score]
+"return(20)" = "33.333%"
+"return(60)" = "33.333%"
+"return(120)" = "33.334%"
+"#;
+        let spec = TomlStrategySpec::from_toml(toml).unwrap();
+        let found = neighbours(&spec);
+        // Any neighbour created by scaling rule windows preserves the original 3-decimal weights summing to 100%.
+        let window_scaled: Vec<_> = found
+            .iter()
+            .filter(|s| {
+                s.score.as_ref().is_some_and(|m| {
+                    m.keys()
+                        .any(|k| k != "return(20)" && k != "return(60)" && k != "return(120)")
+                })
+            })
+            .collect();
+        assert!(!window_scaled.is_empty());
+        for s in window_scaled {
+            let mut weights: Vec<&str> = s
+                .score
+                .as_ref()
+                .unwrap()
+                .values()
+                .map(String::as_str)
+                .collect();
+            weights.sort_unstable();
+            assert_eq!(weights, ["33.333%", "33.333%", "33.334%"]);
+            assert!(s.score_weights().is_ok());
+        }
+
+        // Degenerate rounding (99.9975% -> 100%, leaving 0% for the other part) is skipped.
+        let extreme = TomlStrategySpec::from_toml(
+            r#"
+name = "e"
+kind = "rebalance"
+every = "month"
+top = 2
+rank_by = "score"
+[score]
+"return(20)" = "99.995%"
+"return(60)" = "0.005%"
+"#,
+        )
+        .unwrap();
+        for s in other_weights(&extreme) {
+            let weights = s.score_weights().unwrap();
+            assert!(
+                weights
+                    .iter()
+                    .all(|(_, w)| *w > Decimal::ZERO && *w < Decimal::ONE_HUNDRED)
+            );
+        }
     }
 }

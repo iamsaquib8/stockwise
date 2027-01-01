@@ -158,7 +158,7 @@ pub(super) async fn score(
         .filter_map(|id| id.quote_currency().ok())
         .collect();
     let currency = match currencies.len() {
-        0 => bail!("there are no prices of these symbols"),
+        0 => bail_invalid!("there are no prices of these symbols"),
         1 => currencies.first().copied().unwrap_or(Currency::USD),
         _ => bail_invalid!(
             "{} has symbols in several currencies; use a list for each",
