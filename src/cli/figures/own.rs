@@ -3,6 +3,7 @@
 //! They are user data, so they are in the data folder and not in the cache. A share with figures of its own never gets
 //! any from elsewhere, so that two sources are not mixed.
 
+use super::DIVIDENDS;
 use crate::cli::error::bail_invalid;
 use crate::cli::holdings::{FileRow, file_rows};
 use crate::cli::{OutputFormat, account, csv_escape, symbols};
@@ -16,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use stockwise_engine::{Item, Origin, ShareFigures};
+use stockwise_engine::{Item, Origin, ShareFigures, TomlStrategySpec};
 use stockwise_types::{InstrumentId, private_fs};
 
 const FORMAT: u32 = 1;
@@ -77,7 +78,27 @@ pub(in crate::cli) fn path() -> PathBuf {
 }
 
 impl Own {
-    pub(in crate::cli) fn open(path: &Path) -> Result<Self> {
+    /// What the user loaded, for a command that runs `specs`. Nothing is read when none of them looks at a company, so
+    /// that a damaged file stops only what needs it.
+    pub(in crate::cli) fn needed_by<'a>(
+        specs: impl IntoIterator<Item = &'a TomlStrategySpec>,
+    ) -> Result<Self> {
+        Self::needed_at(&path(), specs)
+    }
+
+    fn needed_at<'a>(
+        path: &Path,
+        specs: impl IntoIterator<Item = &'a TomlStrategySpec>,
+    ) -> Result<Self> {
+        for spec in specs {
+            if spec.figure_names()?.iter().any(|name| *name != DIVIDENDS) {
+                return Self::open(path);
+            }
+        }
+        Ok(Self::default())
+    }
+
+    fn open(path: &Path) -> Result<Self> {
         let text = match std::fs::read(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -371,6 +392,38 @@ pub(in crate::cli) fn import(
     Ok(())
 }
 
+/// A line for each day of a share, and one for a fund, which has no days.
+fn csv(own: &Own) -> String {
+    let mut out = format!(
+        "symbol,fund,industry,published,period_end,source,{}\n",
+        FIGURES.join(",")
+    );
+    for (id, share) in &own.shares {
+        let mut line = |entry: Option<&Entry>| {
+            let day = |day: Option<NaiveDate>| day.map_or_else(String::new, |day| day.to_string());
+            let figures = FIGURES.map(|name| {
+                let value = entry.and_then(|entry| entry.figures.get(name));
+                value.map_or_else(String::new, f64::to_string)
+            });
+            let cells = [
+                csv_escape(&id.to_string()),
+                share.fund.to_string(),
+                csv_escape(share.industry.as_deref().unwrap_or_default()),
+                day(entry.map(|entry| entry.published)),
+                day(entry.and_then(|entry| entry.period_end)),
+                csv_escape(entry.map_or("", |entry| &entry.source)),
+                figures.join(","),
+            ];
+            out.push_str(&format!("{}\n", cells.join(",")));
+        };
+        if share.entries.is_empty() {
+            line(None);
+        }
+        share.entries.iter().for_each(|entry| line(Some(entry)));
+    }
+    out
+}
+
 /// `screen figures list`.
 pub(in crate::cli) fn list(format: OutputFormat) -> Result<()> {
     let own = Own::open(&path())?;
@@ -383,34 +436,7 @@ pub(in crate::cli) fn list(format: OutputFormat) -> Result<()> {
             let out = json!({ "symbols": rows.collect::<Vec<_>>() });
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
-        OutputFormat::Csv => {
-            println!(
-                "symbol,fund,industry,published,period_end,source,{}",
-                FIGURES.join(",")
-            );
-            for (id, share) in &own.shares {
-                for entry in &share.entries {
-                    let figures = FIGURES.map(|name| {
-                        entry
-                            .figures
-                            .get(name)
-                            .map_or_else(String::new, f64::to_string)
-                    });
-                    println!(
-                        "{},{},{},{},{},{},{}",
-                        csv_escape(&id.to_string()),
-                        share.fund,
-                        csv_escape(share.industry.as_deref().unwrap_or_default()),
-                        entry.published,
-                        entry
-                            .period_end
-                            .map_or_else(String::new, |day| day.to_string()),
-                        csv_escape(&entry.source),
-                        figures.join(",")
-                    );
-                }
-            }
-        }
+        OutputFormat::Csv => print!("{}", csv(&own)),
         OutputFormat::Human if own.shares.is_empty() => println!(
             "You have loaded no company figures. `stockwise screen figures import my-figures.csv` loads a file."
         ),

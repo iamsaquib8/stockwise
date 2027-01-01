@@ -212,7 +212,7 @@ async fn run_check(cfg: &WorkspaceConfig, args: &CheckArgs, format: OutputFormat
     }
     check(&spec, &lists)?;
     let ids = lists.iter().flat_map(|list| &list.ids);
-    let own = figures::Own::open(&figures::own_path())?;
+    let own = figures::Own::needed_by([&spec])?;
     figures::check(&spec, ids, cfg.sec_contact.as_deref(), &own)?;
     let vault = Vault::open(&paper::vault_dir())?;
     let feed = KeylessRouter::new()?;
