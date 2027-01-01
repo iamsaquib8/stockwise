@@ -672,6 +672,8 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--own-prices` | Prices you loaded with `vault import`, without dividends. Downloaded ones are not used |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
 | `--walkforward`, `--monte-carlo <N>`, `--cpcv` | [Checks for luck](backtesting.md#checking-for-luck) |
+| `--grid <SPEC>` | Sweep parameter combinations in parallel (for example `fast=10,20,30;slow=50,100,200`) with automatic CPCV/PBO, DSR and `tested` logging. A `[grid]` table in a strategy TOML works the same way |
+| `--max-pbo <THRESHOLD>` | Flag combos and reject a grid whose PBO exceeds `<THRESHOLD>` (between `0.0` and `1.0`) |
 
 ## tested
 

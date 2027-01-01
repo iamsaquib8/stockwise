@@ -14,6 +14,7 @@ pub mod exits;
 pub mod figures;
 pub mod file_format;
 pub mod fill;
+pub mod grid;
 pub mod indicators;
 pub mod insights;
 pub mod ledger;
@@ -66,6 +67,10 @@ pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
 pub use figures::{Figures, Item, Origin, ShareFigures};
 pub use file_format::{FormatVersion, SETTINGS_FILE_FORMAT, STRATEGY_FILE_FORMAT, newer_format};
+pub use grid::{
+    DEFAULT_MAX_GRID_COMBINATIONS, ExpandedGrid, GridConfig, GridEvaluation, GridReport, GridSpec,
+    GridTrial, HARD_MAX_GRID_COMBINATIONS, expand_grid, run_grid_search,
+};
 pub use indicators::{
     AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, PriorExtremeState,
     RsiState, SmaState, StochasticState, StochasticValue, VwapState,

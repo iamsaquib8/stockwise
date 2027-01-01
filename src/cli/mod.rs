@@ -15,6 +15,7 @@ pub mod error;
 mod exchange_time;
 mod figures;
 mod folder;
+mod grid;
 pub mod history;
 mod holdings;
 mod kite_order;
@@ -448,6 +449,12 @@ pub enum Command {
         /// Cross-validate nearby parameter sets (CPCV): how often the best in-sample set ranks at or below the median out of sample (PBO).
         #[arg(long)]
         cpcv: bool,
+        /// Sweep a parameter grid in parallel (e.g. `fast=10,20,30;slow=50,100,200`) with automatic PBO/DSR luck accounting.
+        #[arg(long, value_name = "SPEC")]
+        grid: Option<String>,
+        /// Reject the grid (and flag combos) whose PBO exceeds this threshold in `[0.0, 1.0]`.
+        #[arg(long, value_name = "THRESHOLD")]
+        max_pbo: Option<f64>,
         /// Number of Monte Carlo bootstrap iterations.
         #[arg(long)]
         monte_carlo: Option<u32>,
@@ -1217,6 +1224,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             strategy,
             walkforward,
             cpcv,
+            grid,
+            max_pbo,
             monte_carlo,
             fill,
             slippage,
@@ -1256,6 +1265,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 others: strategy[1..].to_vec(),
                 walkforward: *walkforward,
                 cpcv: *cpcv,
+                grid: grid.clone(),
+                max_pbo: *max_pbo,
                 monte_carlo: *monte_carlo,
                 fill_timing,
                 fill_model: FillModel::from_options(
