@@ -6,7 +6,7 @@
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -218,7 +218,8 @@ impl ShareFigures {
         let sum = year.fold(Decimal::ZERO, |sum, (_, amount)| {
             sum.saturating_add(*amount)
         });
-        Some(sum.to_f64()? / close)
+        // In decimals up to here, so that a yield of exactly 3% is not above 0.03.
+        sum.checked_div(Decimal::from_f64(close)?)?.to_f64()
     }
 }
 
