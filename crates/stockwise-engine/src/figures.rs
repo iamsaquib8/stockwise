@@ -4,7 +4,7 @@
 //! missing stays missing: a condition on it does not hold, and nothing is ranked by it.
 
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use std::collections::BTreeMap;
 use stockwise_types::{Dividend, InstrumentId};
 
@@ -72,7 +72,8 @@ impl ShareFigures {
         let sum = year.fold(Decimal::ZERO, |sum, (_, amount)| {
             sum.saturating_add(*amount)
         });
-        Some(sum.to_f64()? / close)
+        // In decimals up to here, so that a yield of exactly 3% is not above 0.03.
+        sum.checked_div(Decimal::from_f64(close)?)?.to_f64()
     }
 }
 
