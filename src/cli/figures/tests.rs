@@ -474,3 +474,17 @@ async fn a_basket_is_not_sold_because_the_sec_does_not_answer() {
     let (_, about) = loaded(&folder, &sec, &feed, &["MADE"], "2025-08-05").await;
     assert!(about.ensure_answers(&[], 1).is_err());
 }
+
+#[test]
+fn reverse_split_multiplies_before_dividing() {
+    let splits = [(day("2025-06-02"), dec!(1), dec!(3))];
+    assert_eq!(
+        super::split_adjusted(day("2025-02-01"), dec!(300), &splits),
+        Some(dec!(100))
+    );
+    // A split on or before the share-count day does not apply again.
+    assert_eq!(
+        super::split_adjusted(day("2025-06-02"), dec!(300), &splits),
+        Some(dec!(300))
+    );
+}

@@ -108,31 +108,42 @@ impl Own {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("cannot read `{}`", path.display())),
         };
-        let found: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
-        if found["format"]
-            .as_u64()
-            .is_some_and(|format| format > u64::from(FORMAT))
-        {
-            bail_invalid!(
-                "`{}` was saved by a newer version; update stockwise",
-                path.display()
-            );
-        }
-        serde_json::from_value(found).with_context(|| {
-            format!(
-                "`{}` is damaged; delete it and import your files again",
+        let damaged = |err: serde_json::Error| {
+            anyhow::anyhow!(
+                "`{}` is damaged ({err}); delete it and import your files again",
                 path.display()
             )
-        })
+        };
+        let found: serde_json::Value = serde_json::from_slice(&text).map_err(damaged)?;
+        if let Some(format) = found["format"].as_u64() {
+            if format > u64::from(FORMAT) {
+                bail_invalid!(
+                    "`{}` was saved by a newer version; update stockwise",
+                    path.display()
+                );
+            }
+            if format == 0 {
+                bail_invalid!(
+                    "`{}` is damaged (invalid format version 0); delete it and import your files again",
+                    path.display()
+                );
+            }
+        }
+        serde_json::from_value(found).map_err(damaged)
     }
 
     fn save(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_vec_pretty(self)?;
         let new = path.with_extension(format!("{}.tmp", std::process::id()));
-        (path.parent().map_or(Ok(()), private_fs::create_dir_all))
+        let saved = (path.parent().map_or(Ok(()), private_fs::create_dir_all))
             .and_then(|()| private_fs::write(&new, &text))
-            .and_then(|()| std::fs::rename(&new, path))
-            .with_context(|| format!("cannot save `{}`", path.display()))
+            // Windows refuses this for a file that is open for reading only.
+            .and_then(|()| std::fs::File::options().write(true).open(&new)?.sync_all())
+            .and_then(|()| std::fs::rename(&new, path));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&new);
+        }
+        saved.with_context(|| format!("cannot save `{}`", path.display()))
     }
 
     pub(super) fn of(&self, id: &InstrumentId) -> Option<&Share> {
@@ -176,7 +187,8 @@ impl Share {
             // A figure that a later line leaves out is missing from then on.
             for name in FIGURES {
                 if let Some(item) = Item::named(name) {
-                    known.add(item, entry.figures.get(name).copied(), &origin);
+                    let value = entry.figures.get(name).copied();
+                    known.add(item, value, &origin);
                 }
             }
         }
@@ -264,6 +276,7 @@ fn read(rows: &[FileRow], source: &str, today: NaiveDate) -> Result<Read> {
             FIGURES.join(", ")
         );
     }
+    let has_published = column(PUBLISHED).is_some();
     let (mut lines, mut mistakes) = (Vec::new(), Vec::new());
     let mut plain: [Plain; PARTS.len()] = Default::default();
     for row in rows {
@@ -276,7 +289,7 @@ fn read(rows: &[FileRow], source: &str, today: NaiveDate) -> Result<Read> {
             continue;
         }
         let cell = |name: &str| column(name).map_or("", |n| row.cell(n));
-        match line(row.cell(symbol), &cell, source, today) {
+        match line(row.cell(symbol), &cell, source, today, has_published) {
             Ok(line) => {
                 for (name, plain) in PARTS.iter().zip(&mut plain) {
                     let value = line.entry.figures.get(*name);
@@ -309,7 +322,7 @@ fn read(rows: &[FileRow], source: &str, today: NaiveDate) -> Result<Read> {
                 .filter(|n| !n.is_empty() && !is_known(n))
                 .cloned()
                 .collect(),
-            dated: column(PUBLISHED).is_some(),
+            dated: has_published,
             notes: (PARTS.iter().zip(&plain))
                 .filter_map(|(name, plain)| plain.note(name))
                 .collect(),
@@ -334,6 +347,7 @@ fn line<'a>(
     cell: &dyn Fn(&str) -> &'a str,
     source: &str,
     today: NaiveDate,
+    has_published: bool,
 ) -> Result<Line> {
     if symbol.is_empty() {
         bail_invalid!("there is no symbol");
@@ -347,18 +361,23 @@ fn line<'a>(
             },
         }
     };
-    let (published, period_end) = (day(PUBLISHED)?.unwrap_or(today), day(PERIOD_END)?);
+    let fund = match cell(KIND).to_ascii_lowercase().as_str() {
+        "" | "company" | "share" => false,
+        "fund" | "etf" => true,
+        _ => bail_invalid!("`kind` has to be `company` or `fund`"),
+    };
+    let published = match day(PUBLISHED)? {
+        Some(day) => day,
+        None if has_published && !fund => bail_invalid!("`published` is missing"),
+        None => today,
+    };
+    let period_end = day(PERIOD_END)?;
     if published > today {
         bail_invalid!("`published` is in the future");
     }
     if period_end.is_some_and(|end| end > published) {
         bail_invalid!("the period ends after the day on which its figures were published");
     }
-    let fund = match cell(KIND).to_ascii_lowercase().as_str() {
-        "" | "company" | "share" => false,
-        "fund" | "etf" => true,
-        _ => bail_invalid!("`kind` has to be `company` or `fund`"),
-    };
     let mut figures = BTreeMap::new();
     for name in FIGURES {
         if let Some(value) = number(cell(name)).with_context(|| format!("`{name}`"))? {
