@@ -127,3 +127,37 @@ fn it_only_reads_and_says_without_a_connection_that_it_does_not_know() {
         .collect();
     assert!(changed.is_empty(), "{changed:?}");
 }
+
+/// The start of `run` ends at the first price it needs, as nothing may be downloaded. The warning comes before that.
+#[test]
+fn run_says_at_its_start_what_it_does_with_coins_and_shares() {
+    let home = Home::new("coins");
+    let basket = "name = 'mix'\nkind = 'rebalance'\nevery = 'month'\n[weights]\nAAPL = '20%'\n\"BTC-USD\" = '5%'\n";
+    let picks = "name = 'picks'\nkind = 'rules'\nsize = '10%'\nmax_positions = 1\nentry = ['close > 1']\nexit = ['close < 1']\n";
+    std::fs::write(home.0.join("basket.toml"), basket).unwrap();
+    std::fs::write(home.0.join("picks.toml"), picks).unwrap();
+    for (file, size, warning) in [
+        ("./basket.toml", "1w", Some("this basket will never trade")),
+        (
+            "./picks.toml",
+            "1d",
+            Some("max_positions chooses between coins and shares"),
+        ),
+        ("./basket.toml", "1d", None),
+    ] {
+        let out = home.run(&[
+            "run",
+            file,
+            "--symbols",
+            "AAPL,BTC-USD",
+            "--resolution",
+            size,
+        ]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("AAPL"), "{said}");
+        match warning {
+            Some(warning) => assert!(said.contains(&format!("warning: {warning}")), "{said}"),
+            None => assert!(!said.contains("coins"), "{said}"),
+        }
+    }
+}

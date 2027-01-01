@@ -430,6 +430,40 @@ fn hours_that_overlap_are_not_taken_for_one() {
     assert_eq!(result.equity_curve.len(), 72);
 }
 
+/// `run` trades on, and says what a backtest refuses.
+#[test]
+fn run_is_warned_of_what_a_backtest_refuses_and_of_nothing_else() {
+    let weekly = basket("every = 'month'").on_bars(BarSize::WEEK);
+    let warning = weekly.warning_for_run().unwrap();
+    assert!(
+        warning.contains("never trade") && warning.contains("--resolution 1d"),
+        "{warning}"
+    );
+    for size in ["1m", "1h", "1d"] {
+        let size = BarSize::parse(size).unwrap();
+        let usual = basket("every = 'month'").on_bars(size);
+        assert_eq!(usual.warning_for_run(), None);
+    }
+
+    let both = [id(SHARE), id(COIN)];
+    let rules =
+        "name = 'r'\nkind = 'rules'\nsize = '10%'\nentry = ['close > 1']\nexit = ['close < 1']\n";
+    let spec = |more: &str, ids: &[InstrumentId]| {
+        let spec: TomlStrategySpec = toml::from_str(&format!("{rules}{more}")).unwrap();
+        spec.with_symbols(ids).on_bars(BarSize::DAY)
+    };
+    let warning = spec("max_positions = 1", &both).warning_for_run().unwrap();
+    assert!(
+        warning.contains("max_positions") && warning.contains("before"),
+        "{warning}"
+    );
+    assert_eq!(spec("", &both).warning_for_run(), None);
+    for one in both {
+        let alone = spec("max_positions = 1", &[one]).on_bars(BarSize::WEEK);
+        assert_eq!(alone.warning_for_run(), None);
+    }
+}
+
 #[test]
 fn what_run_would_trade_in_another_way_is_refused() {
     let refused = |spec: TomlStrategySpec| spec.check_symbols().unwrap_err().to_string();
