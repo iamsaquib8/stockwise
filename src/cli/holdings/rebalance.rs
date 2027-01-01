@@ -291,17 +291,17 @@ fn order(
     (side, broker, quantity): (Side, Broker, Decimal),
 ) -> Result<Order1> {
     let model = costs(broker, &share.id);
-    let too_large = || format!("the amounts of {} are too large", share.id.symbol());
     // As `order --dry-run` does for a market order.
-    let cost = model
-        .estimate_order(side, price, Qty::new(quantity), Currency::INR, true)
-        .with_context(too_large)?;
-    let value = quantity
-        .checked_mul(price.as_decimal())
-        .with_context(too_large)?;
-    let filled = quantity
-        .checked_mul(cost.fill_price)
-        .with_context(too_large)?;
+    let Some(cost) = model.estimate_order(side, price, Qty::new(quantity), Currency::INR, true)
+    else {
+        bail_invalid!("the amounts of {} are too large", share.id.symbol());
+    };
+    let Some(value) = quantity.checked_mul(price.as_decimal()) else {
+        bail_invalid!("the amounts of {} are too large", share.id.symbol());
+    };
+    let Some(filled) = quantity.checked_mul(cost.fill_price) else {
+        bail_invalid!("the amounts of {} are too large", share.id.symbol());
+    };
     Ok(Order1 {
         symbol: share.id.symbol().into(),
         broker,
@@ -344,8 +344,11 @@ fn buys(
     let all: Decimal = full.iter().sum();
     let mut bought: Vec<Decimal> = wanted.iter().map(|(.., quantity)| *quantity).collect();
     if all > cash {
-        for quantity in &mut bought {
-            *quantity = (*quantity * cash.max(Decimal::ZERO) / all).floor();
+        for (n, quantity) in bought.iter_mut().enumerate() {
+            let Some(scaled) = quantity.checked_mul(cash.max(Decimal::ZERO)) else {
+                bail_invalid!("the amounts of {} are too large", wanted[n].0.id.symbol());
+            };
+            *quantity = (scaled / all).floor();
         }
         let mut paid = Vec::new();
         for (n, quantity) in bought.iter().enumerate() {
@@ -611,12 +614,30 @@ fn note(wish: &Wish, share: &Share, line: &Line, steady: bool, dear: bool) -> Op
         return None;
     }
     let price = line.price.unwrap_or_default();
-    Some(if steady {
-        format!(
-            "left alone: within `--drift` of its target, {} points away",
-            off.abs().round_dp(1).normalize()
-        )
-    } else if dear {
+    if steady {
+        let now_off = line.weight_pct? - target;
+        let now_pts = match wish.rule {
+            Rule::Most(_) => now_off.max(Decimal::ZERO),
+            Rule::Weights(_) => now_off.abs(),
+        }
+        .round_dp(1)
+        .normalize();
+        let after_pts = off.abs().round_dp(1).normalize();
+        return Some(
+            if matches!(wish.rule, Rule::Most(_)) && now_off <= Decimal::ZERO {
+                format!(
+                    "left alone: at or below its target before trades, {after_pts} points above after"
+                )
+            } else if now_pts == after_pts {
+                format!("left alone: within `--drift` of its target, {now_pts} points away")
+            } else {
+                format!(
+                    "left alone: within `--drift` of its target ({now_pts} points away before trades, {after_pts} after)"
+                )
+            },
+        );
+    }
+    Some(if dear {
         if wish.drift.is_some() {
             "left out: the charges are more than 1% of the trade".into()
         } else {
@@ -917,10 +938,16 @@ async fn preview<F: MarketFeed + 'static>(
     }
     let nameless = missing.filter(|left| !known.contains_key(&left.isin));
     let nameless: Vec<&str> = nameless.map(|left| left.isin.as_str()).collect();
-    if let Some(isin) = nameless.first() {
+    if !nameless.is_empty() {
+        let hint = nameless
+            .iter()
+            .copied()
+            .find(|isin| !isin.is_empty())
+            .map_or(String::new(), |isin| {
+                format!(". Import the file again with `--match {isin}=SYMBOL` to name one")
+            });
         warnings.push(format!(
-            "{} of the left out shares have no known symbol, so nothing is traded that could be one of them. Import \
-             the file again with `--match {isin}=SYMBOL` to name one",
+            "{} of the left out shares have no known symbol, so nothing is traded that could be one of them{hint}",
             nameless.len()
         ));
     }
@@ -960,6 +987,11 @@ async fn preview<F: MarketFeed + 'static>(
     if !plan.settled {
         warnings.push("the plan did not settle with its own charges, so a weight can be slightly off its target".into());
     }
+    let saved_trades = if plan.trades.iter().any(|t| t.side == "sell") {
+        super::saved_trades(folder)?
+    } else {
+        Vec::new()
+    };
     let today = trades::india(now_ns);
     for (broker, shown) in &imports {
         let sold: BTreeSet<InstrumentId> = (plan.trades.iter())
@@ -969,9 +1001,11 @@ async fn preview<F: MarketFeed + 'static>(
         if sold.is_empty() {
             continue;
         }
-        let mut all = super::saved_trades(folder)?;
-        all.retain(|(own, _)| own == broker);
-        let mut all: Vec<Trade> = all.into_iter().flat_map(|(_, trades)| trades).collect();
+        let mut all: Vec<Trade> = saved_trades
+            .iter()
+            .filter(|(own, _)| own == broker)
+            .flat_map(|(_, trades)| trades.iter().cloned())
+            .collect();
         all.retain(|t| {
             t.symbol
                 .parse::<InstrumentId>()

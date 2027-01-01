@@ -596,7 +596,8 @@ strategy. A basket that chooses its shares with `hold_if`, `top` or `rank_by` is
   later, the oldest first. This comes from your [dated trades](#dated-trades) at that broker, with splits. What you bought and sold
   on the same day does not count. When these are missing
   or make another number of shares, it says that. It calculates no tax.
-- **Rupees only.** A symbol in another currency is refused.
+- **Rupees only.** A symbol in another currency in `--target` is refused. An imported share whose price is not in
+  rupees is left out of every number with a warning and a note on its line.
 - **What leaves your computer:** the symbols, as for every price, and no quantity or amount. AI apps have no tool for
   this.
 

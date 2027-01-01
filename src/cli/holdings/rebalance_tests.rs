@@ -666,6 +666,155 @@ async fn nothing_new_is_bought_while_a_left_out_share_has_no_symbol() {
         "{:?}",
         seen.warnings
     );
+
+    // An empty ISIN skips printing a broken `--match =SYMBOL` hint.
+    let empty_folder = Folder::new("rebalance-nameless-empty");
+    save(&empty_folder, Broker::Groww, &THREE);
+    let path = snapshot_path(&empty_folder.saved(), Broker::Groww);
+    let mut saved: Snapshot = super::super::read_json(&path).unwrap().unwrap();
+    saved.left_out.push(super::super::LeftOut {
+        isin: String::new(),
+        name: "NO ISIN LIMITED".into(),
+        quantity: dec!(5),
+        reason: "the file has no average buy price".into(),
+    });
+    write_json(&path, &saved).unwrap();
+    let seen = see(&empty_folder, three(), &self::args(Some("40%"), None))
+        .await
+        .unwrap();
+    assert!(
+        seen.warnings
+            .iter()
+            .any(|w| w.contains("1 of the left out shares have no known symbol")),
+        "{:?}",
+        seen.warnings
+    );
+    assert!(
+        !seen.warnings.iter().any(|w| w.contains("--match")),
+        "{:?}",
+        seen.warnings
+    );
+}
+
+/// One priced split followed by one unpriced split leaves the share uncertain, names both splits, and produces no
+/// trade for it.
+#[tokio::test]
+async fn a_priced_split_followed_by_an_unpriced_one_produces_no_trade() {
+    let folder = Folder::new("rebalance-two-splits");
+    save(&folder, Broker::Groww, &THREE);
+    let mut feed = three();
+    feed.prices[0].2 = "2026-12-21T09:59:00Z";
+    feed.splits = vec![
+        ("ALPHA.NS", "2026-12-18", dec!(2), dec!(1)),
+        ("ALPHA.NS", "2026-12-22", dec!(5), dec!(1)),
+    ];
+    let seen = see(&folder, feed, &args(Some("40%"), None)).await.unwrap();
+    assert!(seen.plan.trades.is_empty(), "{:#?}", seen.plan.trades);
+    let note = line(&seen, "ALPHA.NS").note.as_deref().unwrap();
+    assert!(
+        note.contains("no trade is calculated") && note.contains("see the note on its split"),
+        "{note}"
+    );
+    assert!(
+        seen.warnings
+            .iter()
+            .any(|w| w.contains("not certain how many shares")),
+        "{:?}",
+        seen.warnings
+    );
+    assert!(
+        seen.notes.iter().any(|n| {
+            n.contains("2 for 1 on 2026-12-18")
+                && n.contains("5 for 1 on 2026-12-22")
+                && n.contains("once the new shares have a price")
+        }),
+        "{:?}",
+        seen.notes
+    );
+}
+
+#[test]
+fn buys_returns_invalid_input_instead_of_panicking_on_large_sub_rupee_quantity() {
+    let price = Price::try_new(dec!(0.0001)).unwrap();
+    let share = Share {
+        id: id("PENNY.NS"),
+        price: Ok(price),
+        made: None,
+        is_old: false,
+        unsure: None,
+        parts: Vec::new(),
+    };
+    let quantity = dec!(90_000_000_000_000_000);
+    let cash = dec!(1_000_000_000_000);
+    let err = buys(&groww, &[(&share, price, Broker::Groww, quantity)], cash).unwrap_err();
+    assert!(err.to_string().contains("too large"), "{err}");
+    assert_eq!(crate::cli::error::error_code(&err), "invalid_input");
+}
+
+#[test]
+fn steady_note_distinguishes_pre_and_post_rebalance_drift() {
+    let shares = vec![
+        Share {
+            id: id("A.NS"),
+            price: Ok(Price::try_new(dec!(4990)).unwrap()),
+            made: None,
+            is_old: false,
+            unsure: None,
+            parts: vec![Part {
+                broker: Broker::Groww,
+                quantity: dec!(1),
+            }],
+        },
+        Share {
+            id: id("B.NS"),
+            price: Ok(Price::try_new(dec!(501)).unwrap()),
+            made: None,
+            is_old: false,
+            unsure: None,
+            parts: vec![Part {
+                broker: Broker::Groww,
+                quantity: dec!(10),
+            }],
+        },
+    ];
+    let wish = Wish {
+        rule: Rule::Weights(BTreeMap::from([
+            (id("A.NS"), dec!(45)),
+            (id("B.NS"), dec!(5)),
+        ])),
+        cash: None,
+        drift: Some(dec!(5)),
+    };
+    let plan = plan(&wish, &shares, &groww).unwrap();
+    let a = plan.shares.iter().find(|l| l.symbol == "A.NS").unwrap();
+    assert_eq!(a.change, dec!(0));
+    let note = a.note.as_deref().unwrap();
+    assert!(
+        note.contains("4.9 points away before trades") && note.contains("5.1 after"),
+        "{note}"
+    );
+    assert!(!note.contains("target, 5.1 points"), "{note}");
+
+    let most_wish = Wish {
+        rule: Rule::Most(dec!(45)),
+        cash: None,
+        drift: Some(dec!(5)),
+    };
+    let below_then_over = Line {
+        weight_pct: Some(dec!(44)),
+        weight_after_pct: Some(dec!(46)),
+        ..a.clone()
+    };
+    let msg = note_for(&most_wish, &shares[0], &below_then_over);
+    assert!(
+        msg.contains("at or below its target before trades")
+            && msg.contains("1 points above after"),
+        "{msg}"
+    );
+}
+
+fn note_for(wish: &Wish, share: &Share, line: &Line) -> String {
+    note(wish, share, line, true, false).unwrap()
 }
 
 /// What one broker left out can be held at another one.

@@ -602,5 +602,17 @@ async fn a_split_to_come_is_not_certain_also_after_an_earlier_one() {
         let shown = &found[0].1;
         assert_eq!(shown.cfg.lots[0].qty.as_decimal(), dec!(20));
         assert_eq!(shown.split.iter().all(|(_, corrected)| *corrected), sure);
+        assert_eq!(shown.splits.len(), 1, "{:?}", shown.splits);
+        let note = &shown.splits[0];
+        assert!(note.contains("2 for 1 on 2026-12-10"), "{note}");
+        if sure {
+            assert!(!note.contains("once the new shares have a price"), "{note}");
+        } else {
+            assert!(
+                note.contains("5 for 1 on 2026-12-22")
+                    && note.contains("once the new shares have a price"),
+                "{note}"
+            );
+        }
     }
 }

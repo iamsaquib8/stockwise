@@ -288,9 +288,22 @@ fn correct(
         } else {
             ". Your broker pays out the fraction, so its next file has fewer"
         };
+        let coming: Vec<String> = later
+            .iter()
+            .filter(|s| !s.traded)
+            .map(|s| said(id, s))
+            .collect();
+        let pending = if coming.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ". Also split or bonus issue {}. Its new number shows once the new shares have a price",
+                coming.join(", then ")
+            )
+        };
         let text = format!(
             "{name}: split or bonus issue {}, after your {broker} file of {as_of}. {} shares at {} are shown as {} \
-             at {}{fraction}",
+             at {}{fraction}{pending}",
             done.join(", then "),
             number(quantity),
             number(average),
