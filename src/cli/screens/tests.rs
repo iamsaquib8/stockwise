@@ -620,6 +620,27 @@ fn a_missing_day_is_told_from_a_holiday() {
         Some((day("2026-03-06"), true))
     );
     assert_eq!(missing("BTC-USD", "2026-03-01", friday), None);
+    // India closes at 15:30, and its official close and free prices take the same half hour: until 16:00, 10:30 in UTC.
+    let wednesday = Some((day("2027-01-06"), true));
+    assert_eq!(missing("^NSEI", "2027-01-05", "2027-01-06T10:29:00Z"), None);
+    assert_eq!(
+        missing("^NSEI", "2027-01-05", "2027-01-06T10:30:00Z"),
+        wednesday
+    );
+    // A session with hours of its own is over after them, and not at the usual time.
+    let text = "[[holidays]]\nmarket = \"India\"\ndate = \"2027-10-29\"\nname = \"Evening\"\nsession = true\n\
+                open = \"18:00\"\nclose = \"19:00\"\n";
+    let own = WorkspaceConfig::load_from_str(text).unwrap().holidays;
+    let evening = |now: &str| {
+        let last = Some(day("2027-10-28"));
+        day_without_price(&"^NSEI".parse().unwrap(), last, at(now), &own)
+    };
+    assert_eq!(evening("2027-10-29T11:30:00Z"), None);
+    assert_eq!(evening("2027-10-29T13:59:00Z"), None);
+    assert_eq!(
+        evening("2027-10-29T14:00:00Z"),
+        Some((day("2027-10-29"), true))
+    );
 }
 
 #[tokio::test]
@@ -1060,4 +1081,21 @@ fn a_file_takes_one_list_in_one_currency() {
             .to_string()
             .contains("this command has 2")
     );
+}
+
+#[tokio::test]
+async fn a_screen_without_any_answer_is_not_saved() {
+    let folder = Folder::new("no-answer");
+    let (log, lists) = (folder.log(), [list(&US)]);
+    let now = "2026-03-06T22:00:00Z";
+    // Nobody can know it: there are prices, and no contact for the SEC.
+    let rule = spec("hold_if = ['roe > 0.1']");
+    let found = screened(&folder, us("2026-03-06"), now, &rule, &lists, Some(&log));
+    let found = found.await.unwrap();
+    let rows = &found[0].screen.rows;
+    assert!(
+        rows.iter()
+            .all(|row| row.status == Status::NoAnswer && row.close.is_some())
+    );
+    assert_eq!(found[0].saved, Err("no symbol has an answer"));
 }

@@ -64,10 +64,8 @@ pub struct Filer {
     pub fund: bool,
     /// The industry as the SEC names it today.
     pub industry: Option<String>,
-    /// The number of its newest quarterly or yearly report, and the day on which it was filed.
+    /// The number of its newest quarterly or yearly report.
     pub newest: Option<String>,
-    #[serde(default)]
-    pub newest_filed: Option<NaiveDate>,
 }
 
 /// What was known of a company once a filing was there.
@@ -75,6 +73,8 @@ pub struct Filer {
 pub struct Report {
     /// The day of the filing.
     pub filed: NaiveDate,
+    /// The numbers of the filings of that day. A correction can come on the same day.
+    pub filings: BTreeSet<String>,
     /// The end of the newest period in it.
     pub period_end: NaiveDate,
     /// The last four quarters against the four before. `None` when one of them is missing or the earlier ones were
@@ -263,15 +263,14 @@ fn filer(answer: &Value) -> Filer {
     let recent = &answer["filings"]["recent"];
     let mut forms = recent["form"].as_array().into_iter().flatten();
     let newest = forms.position(|form| form.as_str().is_some_and(is_report));
-    let of_newest = |column: &str| recent[column][newest?].as_str();
+    let newest = newest.and_then(|n| recent["accessionNumber"][n].as_str());
     Filer {
         fund: answer["entityType"].as_str() != Some("operating") || sic == COMMODITY_TRUST,
         industry: answer["sicDescription"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(String::from),
-        newest: of_newest("accessionNumber").map(String::from),
-        newest_filed: of_newest("filingDate").and_then(|day| day.parse().ok()),
+        newest: newest.map(String::from),
     }
 }
 
@@ -286,6 +285,8 @@ struct Fact {
     start: Option<NaiveDate>,
     end: NaiveDate,
     filed: NaiveDate,
+    /// The number of the filing.
+    filing: String,
     value: Decimal,
 }
 
@@ -309,6 +310,7 @@ fn facts(answer: &Value, family: &str, name: &str, unit: &str) -> Vec<Fact> {
                 start: day(fact, "start"),
                 end: day(fact, "end")?,
                 filed: day(fact, "filed")?,
+                filing: fact["accn"].as_str().unwrap_or_default().into(),
                 value: amount(&fact["val"])?,
             })
         })
@@ -410,9 +412,16 @@ fn reports(answer: &Value) -> Vec<Report> {
         "shares",
     );
     let of_periods = || [&income, &equity].into_iter().flatten().flatten();
-    let filings: BTreeSet<NaiveDate> = of_periods().map(|fact| fact.filed).collect();
+    // A correction can change one of them only.
+    let all = [&revenue, &income, &equity, &debt, &short, &parts];
+    let all = || all.into_iter().flatten().flatten().chain(&shares);
+    let mut filings: BTreeMap<NaiveDate, BTreeSet<String>> = BTreeMap::new();
+    for fact in all() {
+        let of_day = filings.entry(fact.filed).or_default();
+        of_day.insert(fact.filing.clone());
+    }
     let mut reports: Vec<Report> = Vec::new();
-    for filed in filings {
+    for (filed, filings) in filings {
         let Some(period_end) = of_periods()
             .filter(|f| f.filed <= filed)
             .map(|f| f.end)
@@ -420,6 +429,10 @@ fn reports(answer: &Value) -> Vec<Report> {
         else {
             continue;
         };
+        // A number of shares alone does not make the figures of long ago new.
+        if days(period_end, filed) > 400 {
+            continue;
+        }
         let at =
             |facts: &[Vec<Fact>]| -> Vec<Known> { facts.iter().map(|f| known(f, filed)).collect() };
         let first = |facts: &[Vec<Fact>]| at(facts).iter().find_map(|k| on_day(k, period_end));
@@ -430,17 +443,19 @@ fn reports(answer: &Value) -> Vec<Report> {
             .iter()
             .filter(|f| f.filed <= filed && days(f.end, filed) <= 200);
         // A later filing can correct the number of a day. Two numbers for one day in the same filing are two classes.
-        let newest = count.clone().map(|f| (f.end, f.filed)).max();
+        let of = |f: &Fact| (f.end, f.filed, f.filing.clone());
+        let newest = count.clone().map(of).max();
         let counts: BTreeSet<Decimal> = count
-            .filter(|f| Some((f.end, f.filed)) == newest)
+            .filter(|f| Some(of(f)) == newest)
             .map(|f| f.value)
             .collect();
         let count = match (newest, counts.first(), counts.len()) {
-            (Some((day, _)), Some(count), 1) => Some((day, *count)),
+            (Some((day, ..)), Some(count), 1) => Some((day, *count)),
             _ => None,
         };
         reports.push(Report {
             filed,
+            filings,
             period_end,
             revenue_growth: at(&revenue)
                 .iter()
@@ -656,14 +671,12 @@ mod tests {
         let of = |kind: &str, sic: &str| {
             filer(
                 &json!({ "entityType": kind, "sic": sic, "sicDescription": "Made up", "filings": { "recent": {
-                "form": ["8-K", "10-Q/A", "10-K"], "accessionNumber": ["1", "2", "3"],
-                "filingDate": ["2025-08-03", "2025-08-02", "2025-02-10"] } } }),
+                "form": ["8-K", "10-Q/A", "10-K"], "accessionNumber": ["1", "2", "3"] } } }),
             )
         };
         assert!(!of("operating", "3571").fund);
         assert!(of("other", "").fund && of("investment", "").fund && of("operating", "6221").fund);
         assert_eq!(of("operating", "1").newest.as_deref(), Some("2"));
-        assert_eq!(of("operating", "1").newest_filed, Some(day("2025-08-02")));
     }
 
     #[test]
@@ -757,5 +770,31 @@ mod tests {
         assert_eq!(read("0.1"), Some(dec!(0.1)));
         assert_eq!(read("-2.5e3"), Some(dec!(-2500)));
         assert_eq!(read("\"7\""), None);
+    }
+
+    #[test]
+    fn a_correction_of_one_figure_counts_too() {
+        let equity = |filed: &str| fact("", "2025-03-31", filed, 50.0);
+        let debt = |filed: &str, value| fact("", "2025-03-31", filed, value);
+        let names = [
+            ("StockholdersEquity", vec![equity("2025-04-30")]),
+            (
+                "LongTermDebt",
+                vec![debt("2025-04-30", 30.0), debt("2025-06-15", 20.0)],
+            ),
+        ];
+        let count = |filed: &str, value| fact("", "2025-04-20", filed, value);
+        // Two years later there is only a new number of shares.
+        let late = fact("", "2027-04-20", "2027-04-30", 9.0);
+        let shares = vec![count("2025-04-30", 7.0), count("2025-07-01", 8.0), late];
+        let reports = reports(&answer(&names, shares));
+        let filed: Vec<String> = reports.iter().map(|r| r.filed.to_string()).collect();
+        assert_eq!(filed, ["2025-04-30", "2025-06-15", "2025-07-01"]);
+        let debt: Vec<_> = reports.iter().map(|r| r.debt).collect();
+        assert_eq!(debt, [Some(dec!(30)), Some(dec!(20)), Some(dec!(20))]);
+        let counts = reports.iter().map(|r| r.shares.map(|(_, count)| count));
+        let counts: Vec<_> = counts.collect();
+        assert_eq!(counts, [Some(dec!(7)), Some(dec!(7)), Some(dec!(8))]);
+        assert!(reports.iter().all(|r| r.period_end == day("2025-03-31")));
     }
 }

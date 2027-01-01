@@ -76,7 +76,8 @@ impl MarketFeed for Feed {
 }
 
 /// The SEC on this computer. With a 1 for `newest` it has the first report of `MADE`. With a 2 the second one is in the list
-/// of filings only, with a 3 its figures are there too, and a zero means that it is down.
+/// of filings only, with a 3 its figures are there too. A 4 and a 5 are the same for a correction from the same day, and a zero
+/// means that it is down.
 struct Sec {
     url: String,
     asked: Arc<Mutex<Vec<String>>>,
@@ -128,8 +129,7 @@ impl Sec {
 fn said(path: &str, newest: usize) -> Option<Value> {
     let filer = |kind: &str| {
         json!({ "entityType": kind, "sic": "3571", "sicDescription": "Computers", "filings": { "recent": {
-            "form": ["10-K"], "accessionNumber": [newest.min(2).to_string()],
-            "filingDate": [if newest == 1 { "2025-02-10" } else { "2025-08-02" }] } } })
+            "form": ["10-K"], "accessionNumber": [(newest / 2 + 1).to_string()] } } })
     };
     Some(match path {
         "/files/company_tickers_exchange.json" => json!({
@@ -144,10 +144,13 @@ fn said(path: &str, newest: usize) -> Option<Value> {
                     "filed": format!("{}-02-10", year + 1), "val": value })
             };
             let at = |value: f64, later: f64| {
-                let mut all =
-                    vec![json!({ "end": "2024-12-31", "filed": "2025-02-10", "val": value })];
-                if newest == 3 {
-                    all.push(json!({ "end": "2025-06-30", "filed": "2025-08-02", "val": later }));
+                let of = |end: &str, filed: &str, number: &str, value: f64| json!({ "end": end, "filed": filed, "accn": number, "val": value });
+                let mut all = vec![of("2024-12-31", "2025-02-10", "1", value)];
+                if newest >= 3 {
+                    all.push(of("2025-06-30", "2025-08-02", "2", later));
+                }
+                if newest == 5 {
+                    all.push(of("2025-06-30", "2025-08-02", "3", 2.0 * later));
                 }
                 json!({ "units": { "USD": all } })
             };
@@ -337,6 +340,17 @@ async fn a_report_whose_figures_come_later_is_asked_for_again() {
     // From then on the short answer is enough.
     loaded(&folder, &sec, &feed, &["MADE"], "2025-08-05").await;
     assert_eq!(sec.asked(), [filer]);
+
+    // A correction from the same day is another filing.
+    let worth = |spec: &TomlStrategySpec| figure(spec, "book_yield", "2025-08-03");
+    for (newest, on, expected) in [(4, "2025-08-06", 0.5), (5, "2025-08-07", 1.0)] {
+        sec.newest.store(newest, Ordering::Relaxed);
+        let (spec, _) = loaded(&folder, &sec, &feed, &["MADE"], on).await;
+        assert_eq!(sec.asked(), [filer, facts], "{on}");
+        assert_eq!(worth(&spec), Some(expected), "{on}");
+    }
+    loaded(&folder, &sec, &feed, &["MADE"], "2025-08-08").await;
+    assert!(!sec.asked().contains(&facts.to_string()));
 }
 
 #[tokio::test]

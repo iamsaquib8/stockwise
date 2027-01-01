@@ -146,6 +146,8 @@ pub struct Figures(BTreeMap<InstrumentId, ShareFigures>);
 pub struct ShareFigures {
     /// Its dividends, the oldest first, and since when they are all known. `None` when they are not.
     dividends: Option<(i64, Vec<(i64, Decimal)>)>,
+    /// The opens of later days of which it is not known whether it paid, in order.
+    unsure: Vec<i64>,
     /// Whether it can pay dividends. An index and a coin cannot.
     pays: bool,
     /// What is known of the company, the oldest first. `None` for a fund, which has no figures of its own.
@@ -167,11 +169,21 @@ impl ShareFigures {
         }
     }
 
+    /// Name the days, by the opens of their bars, of which it is not known whether it paid. They only matter to the year
+    /// after them.
+    #[must_use]
+    pub fn unsure_on(mut self, mut opens: Vec<i64>) -> Self {
+        opens.sort_unstable();
+        self.unsure = opens;
+        self
+    }
+
     /// A share or a fund whose dividends are not known.
     #[must_use]
     pub const fn without_dividends() -> Self {
         Self {
             dividends: None,
+            unsure: Vec::new(),
             pays: true,
             company: Some(BTreeMap::new()),
             unknown: None,
@@ -237,7 +249,8 @@ impl ShareFigures {
     fn dividend_yield(&self, end_ns: i64, close: f64) -> Option<f64> {
         let (since_ns, paid) = self.dividends.as_ref()?;
         let from_ns = end_ns.checked_sub(YEAR_NS)?;
-        if from_ns < *since_ns {
+        let unsure = self.unsure.partition_point(|open_ns| *open_ns <= from_ns);
+        if from_ns < *since_ns || self.unsure.get(unsure).is_some_and(|open| *open <= end_ns) {
             return None;
         }
         let year = paid
@@ -337,6 +350,18 @@ mod tests {
         assert_eq!(figures.dividend_yield(end, -10.0), None);
         assert_eq!(figures.dividend_yield(end, f64::NAN), None);
         assert_eq!(figures.dividend_yield(end, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn a_day_without_known_dividends_spoils_only_the_year_after_it() {
+        let day = 86_400 * 1_000_000_000;
+        let paid = [div(390 * day, dec!(0.5))];
+        let figures = ShareFigures::with_dividends(0, &paid).unsure_on(vec![402 * day, 401 * day]);
+        // A bar that opened on a day closes within it.
+        let on = |n: i64| figures.dividend_yield(n * day + day / 2, 10.0);
+        assert_eq!(on(400), Some(0.05));
+        assert_eq!([on(401), on(402), on(500), on(766)], [None; 4]);
+        assert_eq!(on(767), Some(0.0));
     }
 
     #[test]
