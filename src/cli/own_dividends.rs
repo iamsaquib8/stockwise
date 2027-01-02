@@ -47,9 +47,9 @@ pub(super) fn own_part(
         held = match (own(&fill.client_order_id), fill.side) {
             (true, Side::Buy) => held.checked_add(qty).context(TOO_LARGE)?,
             (true, Side::Sell) => held.checked_sub(qty).context(TOO_LARGE)?.max(Decimal::ZERO),
-            (false, _) => held,
-        }
-        .min(all.max(Decimal::ZERO));
+            // They sell those of the strategy last. What it buys itself is its own, also while the account is short.
+            (false, _) => held.min(all.max(Decimal::ZERO)),
+        };
     }
     if all <= Decimal::ZERO || held <= Decimal::ZERO {
         return Ok(Decimal::ZERO);
@@ -187,12 +187,12 @@ mod tests {
             fill("a", Buy, 12, EX_DAY - 4),
         ];
         assert_eq!(part_of(dec!(4), &net_long), dec!(4));
-        // Manual short 10 + strategy buy 5 + manual cover 10 => net long 5, booked cash +10 => strategy gets 0.
+        // Manual short 10 + strategy buy 5 + manual cover 10 => net long 5, which are those of the strategy.
         let covered = [
             fill("b", Sell, 10, EX_DAY - 5),
             fill("a", Buy, 5, EX_DAY - 4),
             fill("b", Buy, 10, EX_DAY - 3),
         ];
-        assert_eq!(part_of(dec!(10), &covered), dec!(0));
+        assert_eq!(part_of(dec!(10), &covered), dec!(10));
     }
 }
