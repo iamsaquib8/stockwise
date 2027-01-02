@@ -4,6 +4,7 @@ use crate::app::{DeskState, DeskTab, OrderTicket, WatchRow};
 use crate::fit::{self, Col, truncate};
 use crate::marks::{Mark, Marks};
 use crate::search::SearchLine;
+use crate::split::SPLIT_WIDTH;
 use crate::totals::Total;
 use crate::watchlists::WatchlistPrompt;
 use rust_decimal::Decimal;
@@ -179,18 +180,30 @@ fn draw_watchlist_prompt(frame: &mut Frame<'_>, area: Rect, prompt: &WatchlistPr
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
-    let text = if state.search.is_some() {
-        " Enter Stay there   Esc Go back   Every letter goes into the line above"
+    // The longest that fits is shown, so that no key is cut off.
+    let texts: &[&str] = if state.search.is_some() {
+        &[" Enter Stay there   Esc Go back   Every letter goes into the line above"]
     } else if state.watchlist_prompt.is_some() {
-        " Enter Confirm   Esc Cancel   Use the keys shown above"
+        &[" Enter Confirm   Esc Cancel   Use the keys shown above"]
     } else if state.tab == DeskTab::Chart {
-        " 1-4 Tabs m Marks a Paper/Own j/k Move / Find w Lists o Order ! Halt r Refresh q Quit"
-    } else if area.width >= 136 {
-        " 1-4 Tabs  Tab Group  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
+        &[" 1-5 Tabs m Marks a Paper/Own j/k / Find w Lists o Order ! Halt r Load q Quit"]
+    } else if state.split.is_some() && state.tab == DeskTab::Watchlist {
+        &[
+            " 1-5 Tabs  H/L Left/Right List  Tab Group  W One List  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Halt  r Refresh  q Quit",
+            " 1-5 Tabs H/L Side Tab Grp W One a Acct / Find w List s Sort o Order ! Halt q Quit",
+            " 1-5 Tabs H/L Side Tab Grp W One / Find w List s Sort o Order ! Halt q Quit",
+        ]
     } else {
-        " 1-4 Tabs Tab Grp a Acct j/k / Find w List s Sort o Order ! Halt r Load q Quit"
+        &[
+            " 1-5 Tabs  Tab Group  W Two Lists  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)",
+            " 1-5 Tabs  Tab Group  W Two Lists  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Halt  r Refresh  q Quit",
+            " 1-5 Tabs Tab Grp W Two a Acct / Find w List s Sort o Order ! Halt r Load q Quit",
+        ]
     };
-    let footer = Paragraph::new(text).style(Style::default().fg(TEXT_MUTED).bg(BG_BAR));
+    let fits = |text: &&&str| text.chars().count() <= usize::from(area.width);
+    let text = texts.iter().find(fits).or(texts.last());
+    let footer = Paragraph::new(text.copied().unwrap_or_default())
+        .style(Style::default().fg(TEXT_MUTED).bg(BG_BAR));
     frame.render_widget(footer, area);
 }
 
@@ -287,6 +300,71 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     );
     frame.render_widget(summary, chunks[0]);
 
+    let list = |title: String, focused| ListPane {
+        rows: &rows,
+        row: state.selected_row,
+        title,
+        focused,
+        half: false,
+    };
+    let Some(other) = &state.split else {
+        draw_list(
+            frame,
+            chunks[1],
+            state,
+            &list(group_name.to_string(), false),
+        );
+        return;
+    };
+    let other_name = state
+        .groups
+        .get(other.group)
+        .map_or("None", |g| g.name.as_str());
+    if area.width < SPLIT_WIDTH {
+        let key = if other.on_left { 'H' } else { 'L' };
+        let title = format!("{group_name} ({key}: {other_name})");
+        draw_list(frame, chunks[1], state, &list(title, true));
+        return;
+    }
+    let sides = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(chunks[1]);
+    let (mine, its) = if other.on_left {
+        (sides[1], sides[0])
+    } else {
+        (sides[0], sides[1])
+    };
+    let focused = ListPane {
+        half: true,
+        ..list(group_name.to_string(), true)
+    };
+    draw_list(frame, mine, state, &focused);
+    let (rows, row) = state.other_rows(other);
+    let beside = ListPane {
+        rows: &rows,
+        row,
+        title: other_name.to_string(),
+        focused: false,
+        half: true,
+    };
+    draw_list(frame, its, state, &beside);
+}
+
+/// One list of the Watch tab.
+struct ListPane<'a> {
+    rows: &'a [&'a WatchRow],
+    /// The row under the cursor.
+    row: usize,
+    title: String,
+    /// It is one of two, and the keys go to it.
+    focused: bool,
+    /// It has half of the width.
+    half: bool,
+}
+
+fn draw_list(frame: &mut Frame<'_>, area: Rect, state: &DeskState, list: &ListPane<'_>) {
+    let rows = list.rows;
     let cells: Vec<Vec<Value>> = rows
         .iter()
         .map(|row| {
@@ -306,8 +384,15 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         })
         .collect();
     // Two borders and the two cells of the selection mark.
-    let avail = chunks[1].width.saturating_sub(4);
+    let avail = area.width.saturating_sub(4);
     let mut columns = WATCH_COLUMNS;
+    if list.half {
+        for (name, rank) in HALF_RANKS {
+            if let Some(col) = columns.iter_mut().find(|c| c.name == name) {
+                col.rank = rank;
+            }
+        }
+    }
     if rows.windows(2).any(|w| w[0].currency != w[1].currency)
         && let Some(ccy) = columns.iter_mut().find(|c| c.name == "CCY")
     {
@@ -315,26 +400,31 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     }
     let (header, table_rows, widths) = fit_table(&columns, cells, avail);
 
-    let title = if rows.is_empty() {
-        " Watchlist (no symbols: add some with --watch or in stockwise.toml) ".to_string()
-    } else {
-        format!(" Watchlist — {group_name} ")
+    let max = usize::from(area.width).saturating_sub(6);
+    let mark = match (list.focused, list.half) {
+        (true, _) => "> ",
+        (false, true) => "",
+        (false, false) => "Watchlist — ",
     };
-    let detail = state.selected_watch_row().map_or_else(String::new, |row| {
-        let max = usize::from(area.width).saturating_sub(6);
-        format!(
-            " {} ",
-            truncate(&row.state_detail_with(state.now_ns, &state.holidays), max)
-        )
+    let title = if rows.is_empty() {
+        format!("{mark}{} (no symbols: add some with w, then a)", list.title)
+    } else {
+        format!("{mark}{}", list.title)
+    };
+    let title = format!(" {title}");
+    let detail = rows.get(list.row).map_or_else(String::new, |row| {
+        let detail = row.state_detail_with(state.now_ns, &state.holidays);
+        format!(" {} ", truncate(&detail, max))
     });
+    let border = if list.focused { ACCENT } else { BORDER_MUTED };
 
     let table = Table::new(table_rows, widths)
         .header(header.style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(BORDER_MUTED))
-                .title(title)
+                .border_style(Style::default().fg(border))
+                .title(format!("{} ", truncate(&title, max)))
                 .title_bottom(detail),
         )
         .row_highlight_style(
@@ -346,9 +436,9 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 
     let mut table_state = TableState::default();
     if !rows.is_empty() {
-        table_state.select(Some(state.selected_row.min(rows.len() - 1)));
+        table_state.select(Some(list.row.min(rows.len() - 1)));
     }
-    frame.render_stateful_widget(table, chunks[1], &mut table_state);
+    frame.render_stateful_widget(table, area, &mut table_state);
 }
 
 /// One line per currency held, then everything in the configured currency if that is possible.
@@ -516,6 +606,9 @@ const fn col(name: &'static str, width: u16, rank: u8, right: bool) -> Col {
 /// Rank of `CCY` when the rows use several currencies: only the symbol and its price stay longer, so
 /// that no amount is read in the wrong currency.
 const MIXED_CCY_RANK: u8 = 11;
+
+/// Ranks where two lists share the width: how the day went, and how old the price is, stay before what is held.
+const HALF_RANKS: [(&str, u8); 4] = [("CHG%", 10), ("STATE", 9), ("U.PNL", 8), ("VALUE", 7)];
 
 const WATCH_COLUMNS: [Col; 12] = [
     col("SYMBOL", 11, 13, false),

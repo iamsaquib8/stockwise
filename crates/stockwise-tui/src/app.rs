@@ -2,6 +2,7 @@
 
 use crate::marks::ChartTrade;
 use crate::search::SearchLine;
+use crate::split::OtherList;
 use crate::totals::{FxRates, Totals, comparable_values};
 use crate::watchlists::{WatchlistAction, WatchlistPrompt};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -643,6 +644,8 @@ pub struct DeskState {
     pub proposal_prompt: Option<ProposalPrompt>,
     /// The in-TUI watchlist manager bar, while it is open.
     pub watchlist_prompt: Option<WatchlistPrompt>,
+    /// The list beside the active one, while two are shown.
+    pub split: Option<OtherList>,
     /// Signal for the runner event loop to exit cleanly.
     pub should_quit: bool,
 }
@@ -705,6 +708,7 @@ impl DeskState {
             selected_proposal: 0,
             proposal_prompt: None,
             watchlist_prompt: None,
+            split: None,
             should_quit: false,
             upcoming_dividends: Vec::new(),
         }
@@ -747,8 +751,13 @@ impl DeskState {
     /// Return rows of the active group sorted according to `self.sort`.
     #[must_use]
     pub fn sorted_rows(&self) -> Vec<&WatchRow> {
-        let mut rows = self.active_rows();
-        match self.sort {
+        self.rows_in_order(self.active_group, self.sort)
+    }
+
+    /// Rows of the group at `index` in the order `sort`.
+    pub(crate) fn rows_in_order(&self, index: usize, sort: SortOrder) -> Vec<&WatchRow> {
+        let mut rows = self.group_rows(index);
+        match sort {
             SortOrder::ChangePct => rows.sort_by(|a, b| {
                 cmp_opt_desc(a.change_pct, b.change_pct)
                     .then_with(|| a.instrument.cmp(&b.instrument))
@@ -786,13 +795,17 @@ impl DeskState {
         }
     }
 
-    /// Rows of the active group. The holdings group lists what the account on screen holds,
-    /// so on paper that includes paper positions that no group lists.
     fn active_rows(&self) -> Vec<&WatchRow> {
-        let Some(group) = self.active_group_state() else {
+        self.group_rows(self.active_group)
+    }
+
+    /// Rows of the group at `index`. The holdings group lists what the account on screen holds,
+    /// so on paper that includes paper positions that no group lists.
+    fn group_rows(&self, index: usize) -> Vec<&WatchRow> {
+        let Some(group) = self.groups.get(index) else {
             return Vec::new();
         };
-        if self.holdings_group == Some(self.active_group) && self.account() == Account::Paper {
+        if self.holdings_group == Some(index) && self.account() == Account::Paper {
             let held = group.rows.iter().filter(|r| r.held);
             held.chain(&self.unlisted).collect()
         } else {
@@ -844,10 +857,11 @@ impl DeskState {
         Totals::of(self.active_rows(), &self.fx, self.currency, self.now_ns)
     }
 
-    /// Exchange-rate quotes that the active group's totals need.
+    /// Exchange-rate quotes that the totals of the active group and the order of both lists need.
     #[must_use]
     pub fn needed_rates(&self) -> Vec<InstrumentId> {
-        let rows = self.active_rows();
+        let mut rows = self.active_rows();
+        rows.extend(self.split.iter().flat_map(|o| self.group_rows(o.group)));
         FxRates::needed(rows.iter().filter_map(|r| r.currency), self.currency)
     }
 
@@ -989,15 +1003,18 @@ impl DeskState {
         }
     }
 
-    /// Symbols that need live quotes: the active group, every open paper position and every
+    /// Symbols that need live quotes: the lists on screen, every open paper position and every
     /// waiting order.
     #[must_use]
     pub fn quoted_instruments(&self) -> Vec<InstrumentId> {
         let group = self.active_group_state().map_or(&[][..], |g| &g.symbols);
+        let other = self.split.as_ref().and_then(|o| self.groups.get(o.group));
+        let other = other.map_or(&[][..], |g| &g.symbols);
         let open = self.paper_positions.iter().map(|p| &p.instrument);
         let open = open.filter(|id| self.is_open(id));
         let waiting = self.waiting_orders.iter().map(|o| &o.instrument);
-        group.iter().chain(open).chain(waiting).cloned().collect()
+        let lists = group.iter().chain(other);
+        lists.chain(open).chain(waiting).cloned().collect()
     }
 
     pub(crate) fn is_waiting(&self, instrument: &InstrumentId) -> bool {
@@ -1442,9 +1459,16 @@ impl DeskState {
                 self.open_search();
                 None
             }
-            KeyCode::Char('w') | KeyCode::Char('W') => {
+            KeyCode::Char('w') => {
                 self.open_watchlist_manager();
                 None
+            }
+            KeyCode::Char('W') => {
+                self.toggle_split();
+                None
+            }
+            KeyCode::Char(side @ ('H' | 'L')) if self.tab == DeskTab::Watchlist => {
+                self.focus_list(side == 'H')
             }
             KeyCode::Char('!') => {
                 let armed = self.toggle_kill_switch();

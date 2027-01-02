@@ -117,16 +117,18 @@ These are **not in 0.9.0**. The first group is on `main` and works if you [build
 
 - **Screens.** Choose shares, ETFs or coins from your own list by your own rule, and see whether a high rank did better: [`screen check`, `screen score`](docs/commands.md#screen)
 - **Company figures and dividends in rules**, such as `roe`, `revenue_growth` and `dividend_yield` ([rules](docs/backtesting.md#rules-on-company-figures))
-- **A fuller dashboard**, with every holding, its price history and your own trades on it ([dashboard](docs/commands.md#dashboard))
+- **A fuller dashboard**, with every holding, its price history, your own trades on it, and your saved screens ([dashboard](docs/commands.md#dashboard))
 - **More about your shares:** concentration and sectors with `holdings risk`, [income from dividends](docs/commands.md#passive-income--yield) with `holdings income`, and the trades that would reach [weights you choose](docs/commands.md#what-it-takes-to-reach-your-weights) with `holdings rebalance`
 - **Orders you approve first.** `run --propose` puts paper orders in a [queue](docs/paper.md#semi-auto-approval-queue-run---propose) until you say yes
-- **Watchlists you can edit** from the desk, the command line or an AI app ([`watchlist`](docs/commands.md#watchlist))
+- **Watchlists you can edit** from the desk, the command line or an AI app ([`watchlist`](docs/commands.md#watchlist)), and [two of them side by side](docs/commands.md#two-lists-side-by-side) on the desk
 - **Many settings in one test**, with a check for luck ([`backtest --grid`](docs/backtesting.md#parameter-grid-search---grid)), and **a pause around earnings days**
 
 In review now, so details can change:
 
-- A [Paper view](https://github.com/iamsaquib8/stockwise/pull/729) and a [Screens view](https://github.com/iamsaquib8/stockwise/pull/726) in the dashboard
+- A [Paper view](https://github.com/iamsaquib8/stockwise/pull/729) in the dashboard
 - [Guards for stretched and failed breakouts](https://github.com/iamsaquib8/stockwise/pull/724), as a choice
+
+Planned for the desk: chart, order book and paper account [beside the list](https://github.com/iamsaquib8/stockwise/issues/733), a command palette and themes.
 
 Some features for Indian investors are experiments that only a special build has: [tax lots](docs/personal.md) and an [IPO tracker](docs/personal/ipo.md) today, and in review [mutual fund prices from AMFI](https://github.com/iamsaquib8/stockwise/pull/719). Longer plans are in the [roadmap](ROADMAP.md).
 

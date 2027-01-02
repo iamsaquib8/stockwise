@@ -6,6 +6,7 @@ mod fit;
 mod marks;
 pub mod runner;
 mod search;
+mod split;
 mod status;
 pub mod totals;
 pub mod ui;
@@ -15,6 +16,7 @@ pub use app::{DeskCommand, DeskState, DeskTab, OrderTicket, SortOrder, WatchGrou
 pub use marks::ChartTrade;
 pub use runner::{handle_submit_order, run_desk};
 pub use search::SearchLine;
+pub use split::OtherList;
 pub use totals::{FxRates, Total, Totals};
 pub use ui::draw;
 pub use watchlists::{WatchlistAction, WatchlistMode, WatchlistPrompt, WatchlistSource};
