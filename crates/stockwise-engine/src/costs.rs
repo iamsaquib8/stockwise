@@ -7,7 +7,7 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use stockwise_types::{Currency, InstrumentId, Money, Price, Qty, Side};
+use stockwise_types::{Currency, InstrumentId, Money, Position, Price, Qty, Side};
 
 /// Name of [`CostModel::uk_shares`].
 const UK_SHARES: &str = "uk-shares";
@@ -238,6 +238,18 @@ impl PriceList {
             Self::Groww => CostModel::groww(instrument, intraday),
         }
         .or_else(|| CostModel::for_order(instrument, intraday))
+    }
+
+    /// Price at which closing all of `position` leaves no loss after the closing charges of this
+    /// price list.
+    ///
+    /// Uses [`Self::for_instrument`] and delegates to [`CostModel::position_breakeven`]. Returns
+    /// `None` when no positive closing price breaks even, the position is flat or malformed, or
+    /// the arithmetic overflows.
+    #[must_use]
+    pub fn position_breakeven(self, position: &Position) -> Option<Decimal> {
+        self.for_instrument(&position.instrument)
+            .position_breakeven(position)
     }
 
     /// The charges and the currency of `ids` in one backtest, or why they cannot be in one. Instruments that
@@ -850,6 +862,182 @@ impl CostModel {
                 .flatten()
                 .map(Into::into),
         })
+    }
+
+    /// Price at which closing the entire open `position` leaves no loss after the closing charges
+    /// of this model and the opening fees already recorded on `position.lots`.
+    ///
+    /// Returns `None` when the position is flat, has mixed-sign lots, a non-positive multiplier,
+    /// a non-positive lot cost, arithmetic overflow, or no positive closing price breaks even
+    /// (for example, a short whose charges exceed its proceeds or a closing fee of 100% or more).
+    ///
+    /// For a date-dependent tariff (such as BSE's exchange fee change), call [`Self::at`] first.
+    /// When opening or closing charges are unknown, callers should not pass assumed zero fees in
+    /// their place.
+    #[must_use]
+    pub fn position_breakeven(&self, position: &Position) -> Option<Decimal> {
+        if position.multiplier <= Decimal::ZERO || position.lots.is_empty() {
+            return None;
+        }
+        let mut net_qty = Decimal::ZERO;
+        let mut signed_notional = Decimal::ZERO;
+        let mut open_fees = Decimal::ZERO;
+        let mut has_long = false;
+        let mut has_short = false;
+        let mut max_price_scale = 0_u32;
+
+        for lot in &position.lots {
+            let q = lot.qty.as_decimal();
+            open_fees = open_fees.checked_add(lot.fee)?;
+            if q.is_zero() {
+                continue;
+            }
+            if lot.unit_cost.as_decimal() <= Decimal::ZERO {
+                return None;
+            }
+            if q > Decimal::ZERO {
+                has_long = true;
+            } else {
+                has_short = true;
+            }
+            net_qty = net_qty.checked_add(q)?;
+            let lot_notional = q.checked_mul(lot.unit_cost.as_decimal())?;
+            signed_notional = signed_notional.checked_add(lot_notional)?;
+            max_price_scale = max_price_scale.max(lot.unit_cost.as_decimal().normalize().scale());
+        }
+
+        if net_qty.is_zero() || (has_long && has_short) {
+            return None;
+        }
+        let is_long = net_qty > Decimal::ZERO;
+        let exit_side = if is_long { Side::Sell } else { Side::Buy };
+        let abs_qty = net_qty.abs();
+        let qty = Qty::new(abs_qty);
+        let denom = abs_qty.checked_mul(position.multiplier)?;
+        if denom <= Decimal::ZERO {
+            return None;
+        }
+        let signed_cost = signed_notional.checked_mul(position.multiplier)?;
+        // Required price * denom before the closing fee:
+        //   long:  cost_basis + open_fees + exit_fee <= denom * price
+        //   short: proceeds   - open_fees - exit_fee >= denom * price
+        let base_total = if is_long {
+            signed_cost.checked_add(open_fees)?
+        } else {
+            signed_cost.abs().checked_sub(open_fees)?
+        };
+        // Two digits finer than the price itself, so sub-cent coins keep a usable value.
+        let scale = position
+            .currency
+            .minor_scale()
+            .max(max_price_scale)
+            .saturating_add(2)
+            .min(Decimal::MAX_SCALE);
+        let step = Decimal::new(1, scale);
+
+        let exit_fee_at = |p: Decimal| -> Option<Decimal> {
+            let close = Price::try_new(p).ok()?;
+            Some(
+                self.checked_fees(
+                    exit_side,
+                    close,
+                    qty,
+                    position.multiplier,
+                    position.currency,
+                )?
+                .amount,
+            )
+        };
+        let net_with_fee = |p: Decimal, exit_fee: Decimal| -> Option<Decimal> {
+            let close = Price::try_new(p).ok()?;
+            position
+                .checked_unrealized_pnl(close)
+                .ok()?
+                .checked_sub(exit_fee)
+        };
+        let net_at = |p: Decimal| -> Option<Decimal> { net_with_fee(p, exit_fee_at(p)?) };
+        let price_covering = |exit_fee: Decimal| -> Option<Decimal> {
+            let raw = if is_long {
+                base_total.checked_add(exit_fee)?.checked_div(denom)?
+            } else {
+                base_total.checked_sub(exit_fee)?.checked_div(denom)?
+            };
+            let strategy = if is_long {
+                RoundingStrategy::ToPositiveInfinity
+            } else {
+                RoundingStrategy::ToNegativeInfinity
+            };
+            let rounded = raw.round_dp_with_strategy(scale, strategy);
+            Some(if is_long && rounded <= Decimal::ZERO {
+                step
+            } else {
+                rounded
+            })
+        };
+
+        let avg_entry = signed_cost.abs().checked_div(denom)?;
+        let mut candidate = price_covering(exit_fee_at(avg_entry)?)?;
+        let mut settled = None;
+        let mut best_valid: Option<Decimal> = None;
+        let mut prev: Option<Decimal> = None;
+
+        for _ in 0..64 {
+            if candidate <= Decimal::ZERO {
+                return None;
+            }
+            let exit_fee = exit_fee_at(candidate)?;
+            let next = price_covering(exit_fee)?;
+            if let Some(net) = net_with_fee(candidate, exit_fee)
+                && net >= Decimal::ZERO
+            {
+                best_valid = Some(match best_valid {
+                    None => candidate,
+                    Some(cur) if is_long => cur.min(candidate),
+                    Some(cur) => cur.max(candidate),
+                });
+            }
+            if next == candidate {
+                settled = Some(candidate);
+                break;
+            }
+            // A rounding boundary can oscillate between two adjacent prices.
+            if prev == Some(next) {
+                settled = best_valid;
+                break;
+            }
+            prev = Some(candidate);
+            candidate = next;
+        }
+
+        let mut best = settled?;
+        // At Decimal::MAX_SCALE, checked_div may already have rounded by 1 ULP.
+        if net_at(best)? < Decimal::ZERO {
+            if is_long {
+                let bumped = best.checked_add(step)?;
+                if net_at(bumped)? < Decimal::ZERO {
+                    return None;
+                }
+                best = bumped;
+            } else {
+                return None;
+            }
+        }
+        // Step inward if a rounding boundary left a tighter valid neighbor.
+        for _ in 0..16 {
+            let neighbor = if is_long {
+                if best <= step {
+                    break;
+                }
+                best.checked_sub(step)?
+            } else {
+                best.checked_add(step)?
+            };
+            match net_at(neighbor) {
+                Some(n) if n >= Decimal::ZERO => best = neighbor,
+                _ => break,
+            }
+        }
+        Some(best.normalize())
     }
 
     /// Apply adverse slippage to `price` based on `side`, rejecting `slippage_bps >= 10_000`
@@ -1575,5 +1763,517 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn position_fill(
+        id: &InstrumentId,
+        side: Side,
+        px: Decimal,
+        qty: Decimal,
+        fee: Money,
+        ts_ns: i64,
+    ) -> stockwise_types::Fill {
+        stockwise_types::Fill {
+            client_order_id: format!("o-{ts_ns}"),
+            venue_order_id: format!("v-{ts_ns}"),
+            instrument: id.clone(),
+            side,
+            fill_price: Price::try_new(px).unwrap(),
+            fill_qty: Qty::new(qty),
+            fee,
+            ts_ns,
+        }
+    }
+
+    fn open_with_model(
+        symbol: &str,
+        currency: Currency,
+        model: &CostModel,
+        multiplier: Decimal,
+        fills: &[(Side, Decimal, Decimal)],
+    ) -> Position {
+        let id: InstrumentId = symbol.parse().unwrap();
+        let mut pos = Position::new(id.clone(), currency, multiplier);
+        for (i, &(side, px, qty)) in fills.iter().enumerate() {
+            let fee = model.compute_fees(
+                side,
+                Price::try_new(px).unwrap(),
+                Qty::new(qty),
+                multiplier,
+                currency,
+            );
+            pos.apply_fill(&position_fill(&id, side, px, qty, fee, (i + 1) as i64))
+                .unwrap();
+        }
+        pos
+    }
+
+    fn breakeven_step(pos: &Position) -> Decimal {
+        let max_price_scale = pos
+            .lots
+            .iter()
+            .filter(|l| !l.qty.as_decimal().is_zero())
+            .map(|l| l.unit_cost.as_decimal().normalize().scale())
+            .max()
+            .unwrap_or(0);
+        let scale = pos
+            .currency
+            .minor_scale()
+            .max(max_price_scale)
+            .saturating_add(2)
+            .min(Decimal::MAX_SCALE);
+        Decimal::new(1, scale)
+    }
+
+    fn net_to_close(pos: &Position, model: &CostModel, at: Decimal) -> Decimal {
+        let net_qty = pos.net_qty();
+        let exit_side = if net_qty > Decimal::ZERO {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
+        let close = Price::try_new(at).unwrap();
+        let exit_fee = model.compute_fees(
+            exit_side,
+            close,
+            Qty::new(net_qty.abs()),
+            pos.multiplier,
+            pos.currency,
+        );
+        pos.unrealized_pnl(close) - exit_fee.amount
+    }
+
+    /// Assert that closing at `be` leaves zero or the smallest positive step above it.
+    fn assert_tight_breakeven(pos: &Position, model: &CostModel, be: Decimal) {
+        let net = net_to_close(pos, model, be);
+        assert!(
+            net >= Decimal::ZERO,
+            "breakeven {be} for {} leaves a loss of {net}",
+            pos.instrument
+        );
+        let step = breakeven_step(pos);
+        let worse = if pos.net_qty() > Decimal::ZERO {
+            if be <= step {
+                return;
+            }
+            be - step
+        } else {
+            be + step
+        };
+        let worse_net = net_to_close(pos, model, worse);
+        assert!(
+            worse_net < Decimal::ZERO,
+            "neighbor {worse} for {} (step {step}) should lose, got {worse_net}",
+            pos.instrument
+        );
+    }
+
+    #[test]
+    fn position_breakeven_indian_shares_with_stt_dp_and_price_lists() {
+        // Single-lot long NSE:INFY under default in-delivery (STT + DP 15.93 + GST + brokerage).
+        let usual = CostModel::in_delivery();
+        let infy_pos = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &usual,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(1000), dec!(100))],
+        );
+        let be = PriceList::Usual.position_breakeven(&infy_pos).unwrap();
+        assert_eq!(be, dec!(1002.8567));
+        assert_eq!(net_to_close(&infy_pos, &usual, be), dec!(0));
+        assert_tight_breakeven(&infy_pos, &usual, be);
+
+        // Zerodha delivery: zero brokerage, DP 15.34, NSE exchange 0.00307%.
+        let zerodha = PriceList::Zerodha.for_instrument(&infy_pos.instrument);
+        let z_pos = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &zerodha,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(1000), dec!(100))],
+        );
+        let z_be = PriceList::Zerodha.position_breakeven(&z_pos).unwrap();
+        assert!(z_be < be, "zerodha {z_be} should be below usual {be}");
+        assert_tight_breakeven(&z_pos, &zerodha, z_be);
+
+        // Groww delivery: DP 23.60, flat brokerage capped at 20.
+        let groww = PriceList::Groww.for_instrument(&infy_pos.instrument);
+        let g_pos = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &groww,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(1000), dec!(100))],
+        );
+        let g_be = PriceList::Groww.position_breakeven(&g_pos).unwrap();
+        assert!(g_be > be, "groww {g_be} should be above usual {be}");
+        assert_tight_breakeven(&g_pos, &groww, g_be);
+
+        // Groww small-sale DP discontinuity: below ₹100 pays ₹4.13, at/above ₹100 pays ₹23.60.
+        let small_stay = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &groww,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(80), dec!(1))],
+        );
+        let small_be = groww.position_breakeven(&small_stay).unwrap();
+        assert!(small_be < dec!(100), "expected small-sale DP: {small_be}");
+        assert_tight_breakeven(&small_stay, &groww, small_be);
+
+        let small_cross = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &groww,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(95), dec!(1))],
+        );
+        let cross_be = groww.position_breakeven(&small_cross).unwrap();
+        assert!(cross_be > dec!(100), "expected full DP: {cross_be}");
+        assert_tight_breakeven(&small_cross, &groww, cross_be);
+
+        // BSE 2027 exchange fee reduction reflected when `.at(ts_ns)` is called.
+        let bse_id: InstrumentId = "BSE:SBIN".parse().unwrap();
+        let before_ns = chrono::DateTime::parse_from_rfc3339("2026-12-31T10:00:00+05:30")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let after_ns = chrono::DateTime::parse_from_rfc3339("2027-01-01T00:00:00+05:30")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let z_bse_before = PriceList::Zerodha.for_instrument(&bse_id).at(before_ns);
+        let z_bse_after = PriceList::Zerodha.for_instrument(&bse_id).at(after_ns);
+        let bse_pos = open_with_model(
+            "BSE:SBIN",
+            Currency::INR,
+            &z_bse_before,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(1000), dec!(1000))],
+        );
+        let be_before = z_bse_before.position_breakeven(&bse_pos).unwrap();
+        let be_after = z_bse_after.position_breakeven(&bse_pos).unwrap();
+        assert!(
+            be_after < be_before,
+            "BSE 2027 breakeven {be_after} should be below 2026 {be_before}"
+        );
+        assert_tight_breakeven(&bse_pos, &z_bse_before, be_before);
+        assert_tight_breakeven(&bse_pos, &z_bse_after, be_after);
+
+        // Indian intraday model (no DP charge, lower sell STT).
+        let intraday = CostModel::in_intraday();
+        let day_pos = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &intraday,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(1000), dec!(100))],
+        );
+        let day_be = intraday.position_breakeven(&day_pos).unwrap();
+        assert!(day_be < be);
+        assert_tight_breakeven(&day_pos, &intraday, day_be);
+    }
+
+    #[test]
+    fn position_breakeven_us_shares_crypto_and_uk_shares() {
+        // US zero-commission share.
+        let aapl = open_with_model(
+            "AAPL",
+            Currency::USD,
+            &CostModel::us_zero(),
+            Decimal::ONE,
+            &[(Side::Buy, dec!(200.25), dec!(50))],
+        );
+        assert_eq!(
+            PriceList::Usual.position_breakeven(&aapl),
+            Some(dec!(200.25))
+        );
+
+        // Non-terminating average across three US lots.
+        let third_long = open_with_model(
+            "AAPL",
+            Currency::USD,
+            &CostModel::us_zero(),
+            Decimal::ONE,
+            &[
+                (Side::Buy, dec!(100), dec!(1)),
+                (Side::Buy, dec!(100), dec!(1)),
+                (Side::Buy, dec!(101), dec!(1)),
+            ],
+        );
+        let third_be = PriceList::Usual.position_breakeven(&third_long).unwrap();
+        assert_eq!(third_be, dec!(100.3334));
+        assert_tight_breakeven(&third_long, &CostModel::us_zero(), third_be);
+
+        // Crypto coin at USDT scale 8 with fractional qty.
+        let crypto = CostModel::crypto_bps(dec!(10));
+        let btc = open_with_model(
+            "BINANCE:BTCUSDT",
+            Currency::USDT,
+            &crypto,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(64000), dec!(0.5))],
+        );
+        let btc_be = PriceList::Usual.position_breakeven(&btc).unwrap();
+        assert_eq!(btc_be, dec!(64128.12812812));
+        assert_eq!(net_to_close(&btc, &crypto, btc_be), dec!(0));
+        assert_tight_breakeven(&btc, &crypto, btc_be);
+
+        // Sub-cent coin priced in USD must not round up to a whole cent.
+        let meme = open_with_model(
+            "BINANCE:PEPEUSD",
+            Currency::USD,
+            &crypto,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(0.00001234), dec!(100_000_000))],
+        );
+        let meme_be = crypto.position_breakeven(&meme).unwrap();
+        assert!(meme_be > dec!(0.00001234) && meme_be < dec!(0.0000124));
+        assert_tight_breakeven(&meme, &crypto, meme_be);
+
+        // Crypto maker rebate (negative fee) lowers breakeven below entry price.
+        let rebate = CostModel::crypto_bps(dec!(-10));
+        let maker = open_with_model(
+            "BINANCE:ETHUSD",
+            Currency::USD,
+            &rebate,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(100), dec!(1))],
+        );
+        let maker_be = rebate.position_breakeven(&maker).unwrap();
+        assert_eq!(maker_be, dec!(99.8));
+        assert_tight_breakeven(&maker, &rebate, maker_be);
+
+        // UK share with 0.5% buy stamp duty already in lot fee.
+        let uk = CostModel::uk_shares();
+        let vod = open_with_model(
+            "VOD.L",
+            Currency::GBP,
+            &uk,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(10), dec!(100))],
+        );
+        let vod_be = PriceList::Usual.position_breakeven(&vod).unwrap();
+        assert_tight_breakeven(&vod, &uk, vod_be);
+    }
+
+    #[test]
+    fn position_breakeven_multi_lot_partial_fills_and_multiplier() {
+        let model = CostModel::in_delivery();
+        // Buy in two separate orders (flat brokerage charged twice), then partially sell 20.
+        let mut pos = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &model,
+            Decimal::ONE,
+            &[
+                (Side::Buy, dec!(1000), dec!(50)),
+                (Side::Buy, dec!(1100), dec!(50)),
+                (Side::Sell, dec!(1080), dec!(20)),
+            ],
+        );
+        assert_eq!(pos.net_qty(), dec!(80));
+        assert_eq!(pos.lots.len(), 2);
+
+        let be = model.position_breakeven(&pos).unwrap();
+        assert_tight_breakeven(&pos, &model, be);
+
+        // Closing the remaining 80 shares at `be` leaves non-negative incremental realized P&L.
+        let exit_fee = model.compute_fees(
+            Side::Sell,
+            Price::try_new(be).unwrap(),
+            Qty::new(dec!(80)),
+            Decimal::ONE,
+            Currency::INR,
+        );
+        let id = pos.instrument.clone();
+        let realized = pos
+            .apply_fill(&position_fill(&id, Side::Sell, be, dec!(80), exit_fee, 4))
+            .unwrap();
+        assert!(realized >= Decimal::ZERO, "realized={realized}");
+        assert_eq!(model.position_breakeven(&pos), None);
+
+        // Contract multiplier != 1 (e.g. futures multiplier = 50).
+        let fut_model = CostModel::crypto_bps(dec!(10));
+        let fut = open_with_model(
+            "CME:ESZ6",
+            Currency::USD,
+            &fut_model,
+            dec!(50),
+            &[
+                (Side::Buy, dec!(5000), dec!(2)),
+                (Side::Buy, dec!(5020), dec!(3)),
+            ],
+        );
+        let fut_be = fut_model.position_breakeven(&fut).unwrap();
+        assert_tight_breakeven(&fut, &fut_model, fut_be);
+    }
+
+    #[test]
+    fn position_breakeven_short_positions() {
+        // Single-lot short NSE:INFY in-delivery: tighter than estimate_order (exact 0 net).
+        let model = CostModel::in_delivery();
+        let short_infy = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &model,
+            Decimal::ONE,
+            &[(Side::Sell, dec!(1000), dec!(100))],
+        );
+        let be = PriceList::Usual.position_breakeven(&short_infy).unwrap();
+        assert_eq!(be, dec!(997.1497));
+        assert_eq!(net_to_close(&short_infy, &model, be), dec!(0));
+        assert_tight_breakeven(&short_infy, &model, be);
+
+        // Multi-lot short with partial cover.
+        let short_multi = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &model,
+            Decimal::ONE,
+            &[
+                (Side::Sell, dec!(1000), dec!(60)),
+                (Side::Sell, dec!(1050), dec!(40)),
+                (Side::Buy, dec!(990), dec!(20)),
+            ],
+        );
+        assert_eq!(short_multi.net_qty(), dec!(-80));
+        let multi_be = model.position_breakeven(&short_multi).unwrap();
+        assert_tight_breakeven(&short_multi, &model, multi_be);
+
+        // Short crypto coin.
+        let crypto = CostModel::crypto_bps(dec!(10));
+        let short_btc = open_with_model(
+            "BINANCE:BTCUSDT",
+            Currency::USDT,
+            &crypto,
+            Decimal::ONE,
+            &[(Side::Sell, dec!(64000), dec!(0.5))],
+        );
+        let btc_be = PriceList::Usual.position_breakeven(&short_btc).unwrap();
+        assert!(btc_be < dec!(64000));
+        assert_tight_breakeven(&short_btc, &crypto, btc_be);
+
+        // Short US stock with non-terminating average.
+        let short_third = open_with_model(
+            "AAPL",
+            Currency::USD,
+            &CostModel::us_zero(),
+            Decimal::ONE,
+            &[
+                (Side::Sell, dec!(100), dec!(1)),
+                (Side::Sell, dec!(100), dec!(1)),
+                (Side::Sell, dec!(101), dec!(1)),
+            ],
+        );
+        let third_be = PriceList::Usual.position_breakeven(&short_third).unwrap();
+        assert_eq!(third_be, dec!(100.3333));
+        assert_tight_breakeven(&short_third, &CostModel::us_zero(), third_be);
+
+        // Small short whose charges exceed proceeds has no positive breakeven.
+        let tiny_short = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &model,
+            Decimal::ONE,
+            &[(Side::Sell, dec!(1), dec!(10))],
+        );
+        assert_eq!(model.position_breakeven(&tiny_short), None);
+    }
+
+    #[test]
+    fn position_breakeven_returns_none_for_flat_invalid_impossible_overflow_or_unknown() {
+        let model = CostModel::in_delivery();
+        let id: InstrumentId = "NSE:INFY".parse().unwrap();
+
+        // Flat position.
+        let flat = Position::new(id.clone(), Currency::INR, Decimal::ONE);
+        assert_eq!(model.position_breakeven(&flat), None);
+
+        // Unknown fee schedule.
+        let pos = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &model,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(1000), dec!(10))],
+        );
+        let unknown_list: Option<PriceList> = None;
+        assert_eq!(
+            unknown_list.and_then(|pl| pl.position_breakeven(&pos)),
+            None
+        );
+
+        // Mixed-sign lots.
+        let mut mixed = Position::new(id.clone(), Currency::INR, Decimal::ONE);
+        mixed.lots.push(stockwise_types::Lot {
+            qty: Qty::new(dec!(10)),
+            unit_cost: Price::try_new(dec!(100)).unwrap(),
+            fee: Decimal::ZERO,
+            opened_ts_ns: 1,
+        });
+        mixed.lots.push(stockwise_types::Lot {
+            qty: Qty::new(dec!(-5)),
+            unit_cost: Price::try_new(dec!(105)).unwrap(),
+            fee: Decimal::ZERO,
+            opened_ts_ns: 2,
+        });
+        assert_eq!(model.position_breakeven(&mixed), None);
+
+        // Zero and negative multiplier.
+        for bad_mult in [Decimal::ZERO, dec!(-1)] {
+            let mut bad = pos.clone();
+            bad.multiplier = bad_mult;
+            assert_eq!(model.position_breakeven(&bad), None);
+        }
+
+        // Closing fee >= 100% leaves no breakeven for a long.
+        for bps in [dec!(10_000), dec!(1_000_000)] {
+            let all = CostModel::crypto_bps(bps);
+            let impossible = open_with_model(
+                "BINANCE:BTCUSD",
+                Currency::USD,
+                &all,
+                Decimal::ONE,
+                &[(Side::Buy, dec!(100), dec!(1))],
+            );
+            assert_eq!(all.position_breakeven(&impossible), None);
+        }
+
+        // Overflow is reported as None, never a panic.
+        let mut huge = Position::new("BINANCE:BTCUSD".parse().unwrap(), Currency::USD, dec!(1));
+        huge.lots.push(stockwise_types::Lot {
+            qty: Qty::new(dec!(1)),
+            unit_cost: Price::try_new(Decimal::MAX).unwrap(),
+            fee: Decimal::ZERO,
+            opened_ts_ns: 1,
+        });
+        assert_eq!(
+            CostModel::crypto_bps(dec!(1000)).position_breakeven(&huge),
+            None
+        );
+
+        let dust = open_with_model(
+            "NSE:INFY",
+            Currency::INR,
+            &model,
+            Decimal::ONE,
+            &[(Side::Buy, dec!(1000), Decimal::new(1, 28))],
+        );
+        assert_eq!(model.position_breakeven(&dust), None);
+
+        // Huge rebate exceeding cost basis clamps to the smallest positive step.
+        let mut rebated = Position::new("BINANCE:BTCUSD".parse().unwrap(), Currency::USD, dec!(1));
+        rebated.lots.push(stockwise_types::Lot {
+            qty: Qty::new(dec!(1)),
+            unit_cost: Price::try_new(dec!(0.01)).unwrap(),
+            fee: dec!(-0.05),
+            opened_ts_ns: 1,
+        });
+        assert_eq!(
+            CostModel::none().position_breakeven(&rebated),
+            Some(dec!(0.0001))
+        );
     }
 }
