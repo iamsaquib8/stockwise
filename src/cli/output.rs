@@ -269,6 +269,8 @@ mod tests {
         ("holdings returns", "json; csv is refused"),
         ("holdings rebalance", "json; csv is refused"),
         ("holdings risk", "json, csv"),
+        #[cfg(feature = "personal")]
+        ("holdings tax", "json, csv"),
         ("holdings income", "json, csv"),
         ("report", "json (saves and opens no page); csv is refused"),
         ("mcp", "none: stdout carries the MCP protocol"),

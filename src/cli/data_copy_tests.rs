@@ -147,6 +147,8 @@ fn full(tag: &str) -> Home {
     home.write("data/run-history/draft.new", "half");
     home.write("data/run-history/renames.log", RENAMED);
     home.write("data/tested.jsonl", "{}\n");
+    home.write("data/watchlists.json", "{}");
+    home.write("data/watchlists.json.lock", "");
     home.write("data/paused.json", "{}");
     home.write("data/best-days.json", "{}");
     home.write("data/reports/2026-11.html", "<p>");
@@ -207,6 +209,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
             ("saved_signals", 1),
             ("alert_notes", 1),
             ("holdings", 1),
+            ("watchlists", 1),
             ("tested", 1),
             ("reports", 1),
             ("settings", 1),
@@ -240,6 +243,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
         "run-history/renames.log",
         "signals.db",
         "tested.jsonl",
+        "watchlists.json",
     ];
     assert_eq!(names, want);
     let renamed = fs::read_to_string(copy.join("run-history/renames.log"));
