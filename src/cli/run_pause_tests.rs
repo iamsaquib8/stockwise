@@ -434,7 +434,7 @@ async fn a_pause_that_comes_while_prices_are_asked_for_counts_too() {
         let evening = after(&days, buy - 1) + HOUR_NS;
         session.run(&db, sma(), after(&days, 5), evening).await;
         let pauses = db.pauses();
-        session.meanwhile = Some(Arc::new(move || {
+        session.meanwhile = Some(Arc::new(move |_| {
             if breaks {
                 std::fs::write(pauses.path(), "{\"form").unwrap();
             } else {

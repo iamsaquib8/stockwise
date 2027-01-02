@@ -642,6 +642,7 @@ impl Runner<'_> {
             } else {
                 if let Some(state) = &kept.state {
                     self.strategy.restore(state)?;
+                    self.broker.resumed = true;
                 }
                 if self.settings.screen.is_some() {
                     let new = self.tracks.iter().filter(|t| !t.reference);

@@ -96,7 +96,8 @@ struct Venue {
     paying: Paying,
 }
 
-type Meanwhile = Arc<dyn Fn() + Send + Sync>;
+/// Gets the time.
+type Meanwhile = Arc<dyn Fn(i64) + Send + Sync>;
 
 /// How the venue answers about dividends.
 #[derive(Clone, Default)]
@@ -311,7 +312,7 @@ impl MarketFeed for Venue {
         to_ns: i64,
     ) -> Result<History, VenueError> {
         if let Some(meanwhile) = &self.meanwhile {
-            meanwhile();
+            meanwhile(self.clock.now_ns());
         }
         if let Some(refusal) = &self.refuses
             && refusal.id == *id
@@ -3372,7 +3373,7 @@ async fn run_does_not_wait_or_retry_on_a_known_holiday_and_moves_on() {
     let mut session = Session1::daily(&bars);
     let asked_clone = Arc::clone(&asked_on_holiday);
     let base_instant = tokio::time::Instant::now();
-    session.meanwhile = Some(Arc::new(move || {
+    session.meanwhile = Some(Arc::new(move |_| {
         let now = clock_start + i64::try_from(base_instant.elapsed().as_nanos()).unwrap();
         if (holiday_start..holiday_end).contains(&now) {
             asked_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -201,6 +201,10 @@ impl Strategy for RoomStrategy {
         self.inner.on_execution(env, ctx);
     }
 
+    fn on_staged(&mut self, id: &str, waits_as: &str) {
+        self.inner.on_staged(id, waits_as);
+    }
+
     fn on_reference(&mut self, bar: &Bar) {
         if let Some(ranks) = &mut self.ranks {
             ranks.on_reference(bar);

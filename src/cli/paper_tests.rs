@@ -354,6 +354,9 @@ fn status_lists_waiting_orders_after_the_fills() {
 #[test]
 fn only_orders_of_run_belong_to_a_strategy() {
     assert_eq!(strategy_order_id("run-12-sma-cross-1"), Some("sma-cross-1"));
+    // Approved at the second try.
+    let retried = strategy_order_id("run-12-sma-cross-1000000001");
+    assert_eq!(retried, Some("sma-cross-1"));
     assert_eq!(strategy_order_id("cli-12"), None);
     assert_eq!(strategy_order_id("run-x-1"), None);
 }

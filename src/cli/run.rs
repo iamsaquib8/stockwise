@@ -31,9 +31,9 @@ use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::calendar::{is_long, week_start};
 use stockwise_engine::{
     Broker, ByVolume, CostModel, DEFAULT_ORDER_QTY, EngineError, LimitedBy, LossLimit, NewPrice,
-    OpenOrder, OrderSize, PaperBackplane, PortfolioLedger, PriceList, Reason, SplitCheck, Strategy,
-    StrategyKind, end_bars, ends_of_time, fill::is_one_shot, price_jumped, resolve_strategy_source,
-    step,
+    OpenOrder, OrderSize, PaperBackplane, PortfolioLedger, PriceList, Proposal, ProposalQueue,
+    ProposalStatus, Reason, SplitCheck, Strategy, StrategyKind, end_bars, ends_of_time,
+    fill::is_one_shot, first_attempt, price_jumped, resolve_strategy_source, step,
 };
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
@@ -1174,6 +1174,16 @@ struct RunBroker {
     /// Clock reading captured just before strategy callbacks so staged proposals anchor expiry
     /// to wall time (or the deterministic test clock) instead of a stale bar close.
     staged_at_ns: Option<i64>,
+    /// The order that waits for an approval because of the last intent, with the strategy's id if it is known.
+    staged: Option<String>,
+    /// The strategy went on from what an earlier start saved, so it knows the orders of that one by their ids.
+    resumed: bool,
+}
+
+/// The id that the strategy gave, while it warmed up, to an order that an earlier start stored.
+fn replayed<'a>(ids: &'a BTreeMap<String, String>, stored: &str) -> Option<&'a str> {
+    let id = ids.get(stored).or_else(|| ids.get(first_attempt(stored)));
+    id.map(String::as_str)
 }
 
 enum PlaceError {
@@ -1298,6 +1308,8 @@ impl RunBroker {
             staging_currencies: BTreeSet::new(),
             staging_ledger: None,
             staged_at_ns: None,
+            staged: None,
+            resumed: false,
         }
     }
 
@@ -1308,10 +1320,7 @@ impl RunBroker {
             if matches!(event, ExecutionEvent::Cancelled { .. }) {
                 self.told_cancelled.insert(event.client_order_id().into());
             }
-            if let Some(id) = self
-                .replayed_ids
-                .get(event.client_order_id())
-                .map(String::as_str)
+            if let Some(id) = replayed(&self.replayed_ids, event.client_order_id())
                 .or_else(|| waiting::strategy_order_id(event.client_order_id()))
                 && let Some(about) = about.get(event.client_order_id())
             {
@@ -1724,12 +1733,14 @@ impl RunBroker {
         // By the day of the decision, as in a backtest. The order may count from the next day on.
         let costs = self.costs(instrument).at(decided_ns);
         if let Some(queue_path) = &self.propose_queue {
-            return self
+            let (answer, waiting) = self
                 .stage_proposal(
                     queue_path, &intent, instrument, reference, currency, &costs, &marks,
                     decided_ns,
                 )
-                .map_err(PlaceError::Queue);
+                .map_err(PlaceError::Queue)?;
+            self.staged = Some(self.known_id(&waiting).to_string());
+            return Ok(answer);
         }
         self.paper.set_allow_short(false);
         let answer = self.paper.submit_for_next_price(
@@ -1743,6 +1754,18 @@ impl RunBroker {
         );
         self.paper.set_allow_short(true);
         Ok(answer?)
+    }
+
+    /// The strategy's id of the order `stored`. One of an earlier start that it does not know keeps its own, because
+    /// the strategy counts its orders anew and would take it for another one.
+    fn known_id<'a>(&'a self, stored: &'a str) -> &'a str {
+        let own = stored
+            .strip_prefix(self.prefix.as_str())
+            .is_some_and(|rest| rest.starts_with('-'));
+        let counted = || waiting::strategy_order_id(stored).filter(|_| own || self.resumed);
+        replayed(&self.replayed_ids, stored)
+            .or_else(counted)
+            .unwrap_or(stored)
     }
 
     /// Take the account as it is now into the strategy's view of it. An approved order fills while
@@ -1770,6 +1793,7 @@ impl RunBroker {
         ledger
     }
 
+    /// The answer, and the id in the account of the order that waits now: this one, or an earlier one.
     #[allow(clippy::too_many_arguments)]
     fn stage_proposal(
         &self,
@@ -1781,7 +1805,7 @@ impl RunBroker {
         costs: &CostModel,
         marks: &BTreeMap<InstrumentId, Price>,
         decided_ns: i64,
-    ) -> std::result::Result<ExecutionEvent, EngineError> {
+    ) -> std::result::Result<(ExecutionEvent, String), EngineError> {
         let OrderIntent::Submit {
             client_order_id,
             side,
@@ -1825,13 +1849,14 @@ impl RunBroker {
                 && waiting::strategy_of(&order.client_order_id, &known) == Some(self.name.as_str())
         });
         if let Some(order) = approved {
-            return Ok(ExecutionEvent::Rejected {
+            let answer = ExecutionEvent::Rejected {
                 client_order_id: client_order_id.clone(),
                 reason: format!(
                     "already approved as {}, which waits for its price",
                     order.client_order_id
                 ),
-            });
+            };
+            return Ok((answer, order.client_order_id.clone()));
         }
         let ledger_view = self.staging_ledger_for(currency);
         let mut gate = stockwise_engine::RiskGate::new(self.risk.gate());
@@ -1902,10 +1927,11 @@ impl RunBroker {
                 proposal.risk_verdict.summary(),
             )
         };
-        Ok(ExecutionEvent::Rejected {
+        let answer = ExecutionEvent::Rejected {
             client_order_id: client_order_id.clone(),
             reason: status_note,
-        })
+        };
+        Ok((answer, proposal.client_order_id()))
     }
 }
 
@@ -1947,6 +1973,7 @@ impl Broker for RunBroker {
         intent: &OrderIntent,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        self.staged = None;
         let id = intent.client_order_id();
         if !self.trading || self.late.contains(intent.instrument()) {
             self.signals.push((intent.clone(), None, None));
@@ -1982,6 +2009,10 @@ impl Broker for RunBroker {
             .push((intent.clone(), Some(answer.clone()), None));
         self.executions.push(answer);
         Ok(vec![told])
+    }
+
+    fn staged(&self) -> Option<&str> {
+        self.staged.as_deref()
     }
 
     fn ledger(&self) -> &PortfolioLedger {
@@ -2033,6 +2064,13 @@ struct WarmUp {
     open_orders: Vec<OpenOrder>,
     /// Persisted mapping from stored account order id to its originating signal-bar close time.
     order_signals: BTreeMap<String, i64>,
+    /// The orders of the approval queue, those that wait for an approval and those that were approved, by their id
+    /// in the account. Each was proposed between the close of its signal bar and the next one.
+    proposed_ns: BTreeMap<String, i64>,
+    /// Those that wait for one, which a continuous `run` can still see approved.
+    proposals: Vec<Proposal>,
+    /// The strategy's id of the last order, when such a proposal is its own.
+    staged: Option<String>,
     /// Name of the strategy being warmed up, used to recognize its own historical fills.
     strategy_name: String,
     known_strategies: BTreeSet<String>,
@@ -2046,12 +2084,38 @@ struct WarmUp {
 
 impl WarmUp {
     fn told_fill(&self, fill: &Fill) -> Option<ExecutionEvent> {
-        let id = self
-            .replayed_ids
-            .get(&fill.client_order_id)
-            .map(String::as_str)
+        let id = replayed(&self.replayed_ids, &fill.client_order_id)
             .or_else(|| waiting::strategy_order_id(&fill.client_order_id))?;
         Some(with_id(&ExecutionEvent::Filled(fill.clone()), id))
+    }
+
+    /// Read from the approval queue when the strategy's orders were proposed, and which of them still wait.
+    fn know_proposals(
+        &mut self,
+        queue: Option<&std::path::Path>,
+        now_ns: i64,
+    ) -> Result<(), EngineError> {
+        let Some(path) = queue else { return Ok(()) };
+        let Some(queue) = ProposalQueue::open_read_only(path)? else {
+            return Ok(());
+        };
+        for proposal in queue.list_read_only(None, now_ns)? {
+            if proposal.strategy != self.strategy_name.trim() {
+                continue;
+            }
+            let waits = match proposal.status {
+                ProposalStatus::Pending | ProposalStatus::Approving => true,
+                ProposalStatus::Approved => false,
+                _ => continue,
+            };
+            let sent = proposal.execution_order_id.clone();
+            let id = sent.unwrap_or_else(|| proposal.client_order_id());
+            self.proposed_ns.insert(id, proposal.created_ns);
+            if waits {
+                self.proposals.push(proposal);
+            }
+        }
+        Ok(())
     }
 
     fn is_own_order(&self, stored_id: &str) -> bool {
@@ -2097,6 +2161,7 @@ impl Broker for WarmUp {
         intent: &OrderIntent,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        self.staged = None;
         if let OrderIntent::Submit {
             client_order_id,
             instrument,
@@ -2116,10 +2181,15 @@ impl Broker for WarmUp {
                     .get(instrument)
                     .and_then(VecDeque::front)
                     .copied();
+                let proposed_on_this_bar = |created_ns: i64| {
+                    created_ns >= now_ns && next_close.is_none_or(|next_ns| created_ns < next_ns)
+                };
                 let matches_recorded_signal = |stored_id: &str| {
-                    self.order_signals
-                        .get(stored_id)
+                    let signal = self.order_signals.get(stored_id);
+                    let proposed = self.proposed_ns.get(stored_id);
+                    signal
                         .map(|&signal_ns| signal_ns == now_ns)
+                        .or_else(|| proposed.map(|&ns| proposed_on_this_bar(ns)))
                 };
                 let matched_fill = self.fills.get(instrument).and_then(|fills| {
                     fills.iter().find(|f| {
@@ -2157,9 +2227,29 @@ impl Broker for WarmUp {
                         venue_order_id: order.client_order_id.clone(),
                     }]);
                 }
+                let waiting = self.proposals.iter().find(|p| {
+                    p.instrument == *instrument
+                        && p.side == *side
+                        && self.is_own_order(&p.client_order_id())
+                        && proposed_on_this_bar(p.created_ns)
+                });
+                if let Some(proposal) = waiting {
+                    // Another try to approve it changes the id.
+                    let stored = first_attempt(&proposal.client_order_id()).to_string();
+                    self.replayed_ids.insert(stored, client_order_id.clone());
+                    self.staged = Some(client_order_id.clone());
+                    return Ok(vec![ExecutionEvent::Rejected {
+                        client_order_id: client_order_id.clone(),
+                        reason: format!("{} waits for an approval", proposal.id),
+                    }]);
+                }
             }
         }
         Ok(not_placed(intent))
+    }
+
+    fn staged(&self) -> Option<&str> {
+        self.staged.as_deref()
     }
 
     fn ledger(&self) -> &PortfolioLedger {
@@ -2759,6 +2849,7 @@ impl Runner<'_> {
             if broker.remap_pending {
                 broker.open_orders = self.broker.paper.open_orders()?;
                 broker.order_signals = self.broker.paper.order_signals()?;
+                broker.know_proposals(self.broker.propose_queue.as_deref(), now_ns)?;
             }
         }
         // The queue holds the fills now, including those of the catch-up just before.
@@ -2802,11 +2893,7 @@ impl Runner<'_> {
         }
         for (id, fills) in &broker.fills {
             let untold = fills.iter().filter_map(|fill| {
-                let own = self
-                    .broker
-                    .replayed_ids
-                    .get(&fill.client_order_id)
-                    .map(String::as_str)
+                let own = replayed(&self.broker.replayed_ids, &fill.client_order_id)
                     .or_else(|| waiting::strategy_order_id(&fill.client_order_id))?;
                 Some(Untold::new(&ExecutionEvent::Filled(fill.clone()), own))
             });
