@@ -362,6 +362,7 @@ async fn a_page_to_look_at() {
     save_signals(&dir.join("signals.db"), time);
     save_paper(&dir.join("paper.db"));
     save_test(&dir.join("last-backtest.json"), time);
+    tests::save_proposals(&dir.join("paper.db"), time);
     let app = App {
         fetch: Arc::new(|_, _, now| Box::pin(async move { Ok(quotes(now)) })),
         look: Arc::new(|_| Box::pin(async {})),

@@ -948,7 +948,9 @@ fn old(secs: i64) -> String {
     format!("{} old", age(secs))
 }
 
-fn units(qty: Decimal, coin: bool) -> String {
+/// `1 share`, `1,200 shares`, or `0.5 units` of a coin.
+#[must_use]
+pub fn units(qty: Decimal, coin: bool) -> String {
     let qty = group_digits(&qty.normalize().to_string(), false);
     match (coin, qty.as_str()) {
         (true, _) => format!("{qty} units"),

@@ -275,6 +275,96 @@ async fn a_feed_that_stops_leaves_the_last_prices_marked_as_old() {
     );
 }
 
+/// Puts a made-up sale that the risk gate refused, and a purchase of a coin, in the queue beside `paper`.
+pub(super) fn save_proposals(paper: &Path, now: i64) {
+    use rust_decimal_macros::dec;
+    use stockwise_engine::{Charges, NewProposal, ProposalQueue, RiskRejectReason, RiskVerdict};
+    use stockwise_types::{Currency, OrderType, Side};
+    let path = stockwise_engine::proposal_queue::path_beside(paper);
+    let mut queue = ProposalQueue::open(&path).unwrap();
+    let too_large = RiskRejectReason::OrderNotionalExceeded {
+        notional: dec!(52412.35),
+        limit: dec!(45123),
+    };
+    let sale = NewProposal {
+        strategy: "trend".into(),
+        instrument: "KAVPAINT.NS".parse().unwrap(),
+        side: Side::Sell,
+        qty: dec!(37),
+        reference_price: dec!(1416.55),
+        currency: Currency::INR,
+        order_type: OrderType::Market,
+        cost_model: "groww".into(),
+        charges: Charges {
+            brokerage: dec!(21.01),
+            stt: dec!(52.02),
+            exchange: dec!(1.53),
+            sebi: dec!(0.0524),
+            gst: dec!(3.95),
+            stamp: dec!(7.86),
+            dp: dec!(15.34),
+        },
+        fees: dec!(101.76),
+        exit_fees: dec!(81.11),
+        breakeven_price: Some(dec!(1411.6076)),
+        risk_verdict: RiskVerdict::Rejected {
+            reason: too_large.to_string(),
+        },
+        rationale: "made up".into(),
+        created_ns: now * NS_PER_SEC,
+        expires_ns: (now + 86_400) * NS_PER_SEC,
+    };
+    let coin = NewProposal {
+        instrument: "BINANCE:SOLUSDT".parse().unwrap(),
+        side: Side::Buy,
+        qty: dec!(2.75),
+        reference_price: dec!(143.25),
+        currency: Currency::try_new("USDT", 8).unwrap(),
+        cost_model: "crypto".into(),
+        charges: Charges {
+            brokerage: dec!(0.3938),
+            ..Charges::default()
+        },
+        fees: dec!(0.3938),
+        exit_fees: dec!(0.3938),
+        breakeven_price: Some(dec!(143.5364)),
+        risk_verdict: RiskVerdict::Allowed,
+        ..sale.clone()
+    };
+    for proposal in [sale, coin] {
+        queue.stage(proposal).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_proposal_hides_everything_but_its_market_price() {
+    let dir = folder("proposals");
+    let paper = dir.join("paper.db");
+    save_proposals(&paper, NOW);
+    let app = App {
+        paper,
+        ..app(settings(&dir), Arc::default())
+    };
+    let html = page::content(&app.current().await);
+    let (shown, hidden) = (page::tests::text(&html), page::tests::hidden_text(&html));
+    // Parts of numbers, so that it does not matter how they are grouped and rounded.
+    let own = [
+        // The sale: shares, break-even, charges, and the order value and its limit in the verdict.
+        " 37 ", "411.6", "101.76", "21.01", "52.02", "1.53", "0.0524", "3.95", "7.86", "15.34",
+        "412.35", "123", // The coin: units, break-even, charges.
+        " 2.75 ", "143.5", "0.3938",
+    ];
+    for number in own {
+        assert!(shown.contains(number), "{number} is not shown: {shown}");
+    }
+    let readable: Vec<&str> = own.into_iter().filter(|n| hidden.contains(n)).collect();
+    assert!(readable.is_empty(), "still readable: {readable:?}");
+    for price in ["@ 1416.55 INR", "@ 143.25 USDT"] {
+        assert!(hidden.contains(price), "{price}: {hidden}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn every_run_has_its_own_key() {
     let (one, two) = (new_key().unwrap(), new_key().unwrap());
