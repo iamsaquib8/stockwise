@@ -1,6 +1,6 @@
 //! Pure `ratatui` rendering for the StockWise live terminal trading desk.
 
-use crate::app::{DeskState, DeskTab, OrderTicket, WatchRow};
+use crate::app::{DeskState, DeskTab, OrderTicket, WatchGroupState, WatchRow};
 use crate::fit::{self, Col, truncate};
 use crate::marks::{Mark, Marks};
 use crate::search::SearchLine;
@@ -301,28 +301,27 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     frame.render_widget(summary, chunks[0]);
 
     let list = |title: String, focused| ListPane {
+        group: state.active_group_state(),
         rows: &rows,
         row: state.selected_row,
         title,
         focused,
         half: false,
     };
+    let title_of = |index: usize| {
+        let group = state.groups.get(index);
+        group.map_or_else(|| "None".to_string(), WatchGroupState::title)
+    };
+    let mine_title = title_of(state.active_group);
     let Some(other) = &state.split else {
-        draw_list(
-            frame,
-            chunks[1],
-            state,
-            &list(group_name.to_string(), false),
-        );
+        draw_list(frame, chunks[1], state, &list(mine_title, false));
         return;
     };
-    let other_name = state
-        .groups
-        .get(other.group)
-        .map_or("None", |g| g.name.as_str());
     if area.width < SPLIT_WIDTH {
         let key = if other.on_left { 'H' } else { 'L' };
-        let title = format!("{group_name} ({key}: {other_name})");
+        let other = state.groups.get(other.group);
+        let other = other.map_or("None", |g| g.name.as_str());
+        let title = format!("{mine_title} ({key}: {other})");
         draw_list(frame, chunks[1], state, &list(title, true));
         return;
     }
@@ -337,14 +336,15 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     };
     let focused = ListPane {
         half: true,
-        ..list(group_name.to_string(), true)
+        ..list(mine_title, true)
     };
     draw_list(frame, mine, state, &focused);
     let (rows, row) = state.other_rows(other);
     let beside = ListPane {
+        group: state.groups.get(other.group),
         rows: &rows,
         row,
-        title: other_name.to_string(),
+        title: title_of(other.group),
         focused: false,
         half: true,
     };
@@ -353,6 +353,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 
 /// One list of the Watch tab.
 struct ListPane<'a> {
+    group: Option<&'a WatchGroupState>,
     rows: &'a [&'a WatchRow],
     /// The row under the cursor.
     row: usize,
@@ -406,14 +407,19 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, state: &DeskState, list: &ListPa
         (false, true) => "",
         (false, false) => "Watchlist — ",
     };
-    let title = if rows.is_empty() {
+    let title = if rows.is_empty() && list.group.is_some_and(|g| g.kind().is_some()) {
+        format!("{mark}{} (nothing now)", list.title)
+    } else if rows.is_empty() {
         format!("{mark}{} (no symbols: add some with w, then a)", list.title)
     } else {
         format!("{mark}{}", list.title)
     };
     let title = format!(" {title}");
     let detail = rows.get(list.row).map_or_else(String::new, |row| {
-        let detail = row.state_detail_with(state.now_ns, &state.holidays);
+        let mut detail = row.state_detail_with(state.now_ns, &state.holidays);
+        if let Some(why) = list.group.and_then(|g| g.why(&row.instrument)) {
+            detail = format!("{why} · {detail}");
+        }
         format!(" {} ", truncate(&detail, max))
     });
     let border = if list.focused { ACCENT } else { BORDER_MUTED };

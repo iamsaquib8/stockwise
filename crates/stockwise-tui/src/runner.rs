@@ -784,7 +784,10 @@ pub async fn run_desk(
     paper_db_path: PathBuf,
     starting_cash: StartingCash,
     watchlists: Option<crate::watchlists::WatchlistSource>,
+    logs: crate::auto::SavedLogs,
 ) -> Result<()> {
+    let mut logs_stamp = logs.stamp();
+    read_logs(&mut state, &logs);
     let mut paper = PaperBackplane::open(&paper_db_path)?;
     paper.set_starting_cash(starting_cash);
     sync_paper_state(&mut state, &mut paper)?;
@@ -863,6 +866,11 @@ pub async fn run_desk(
                         dirty = true;
                     }
                 }
+            }
+            let stamp = logs.stamp();
+            if stamp != logs_stamp {
+                logs_stamp = stamp;
+                dirty |= read_logs(&mut state, &logs);
             }
             limits_read = Instant::now();
         }
@@ -954,6 +962,16 @@ pub async fn run_desk(
     }
 
     Ok(())
+}
+
+/// Fill the lists of signals and of the newest screen. Returns whether the screen changes.
+fn read_logs(state: &mut DeskState, logs: &crate::auto::SavedLogs) -> bool {
+    let (answers, problem) = logs.read(now_ns());
+    let told = problem.is_some();
+    if let Some(problem) = problem {
+        state.status_line = problem;
+    }
+    state.set_answers(answers) || told
 }
 
 fn reload_watchlists(state: &mut DeskState, src: &crate::watchlists::WatchlistSource) -> bool {
@@ -2654,6 +2672,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// As if every price on the desk was made at `ts_ns`. A share can be in several lists.
+    fn priced_at(state: &mut DeskState, ts_ns: i64) {
+        state.rows_mut().for_each(|row| row.price_ts_ns = ts_ns);
+    }
+
     #[tokio::test]
     async fn a_session_that_opens_during_a_look_needs_another_one() {
         let (mut state, mut paper) = old_holding();
@@ -2664,7 +2687,7 @@ mod tests {
         let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
         let mut orders = WaitingOrders::new(market);
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
-        state.groups[0].rows[0].price_ts_ns = open_ns - 17 * 3_600_000_000_000;
+        priced_at(&mut state, open_ns - 17 * 3_600_000_000_000);
         orders.note_new_sessions(&state);
         // An exit at 9 for old shares, which the first price of 10 for a new one would fill.
         let exit = OrderIntent::Submit {
@@ -2683,7 +2706,7 @@ mod tests {
             .submit_for_next_price(&exit, price, usd, &free, &LIMITS, &none, open_ns)
             .unwrap();
         orders.catch_up(&paper).unwrap();
-        state.groups[0].rows[0].price_ts_ns = open_ns + 1;
+        priced_at(&mut state, open_ns + 1);
         for _ in 0..20 {
             orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
             assert!(orders.refuses(&state, &paper, "AAPL").is_some());
@@ -2713,9 +2736,8 @@ mod tests {
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
         // With a price of now, its first one of the session has asked for a look already.
         assert_eq!(orders.refuses(&state, &paper, "AAPL"), None);
-        for row in &mut state.groups[0].rows {
-            row.price_ts_ns = state.now_ns - 3 * 86_400_000_000_000;
-        }
+        let old = state.now_ns - 3 * 86_400_000_000_000;
+        priced_at(&mut state, old);
         let why = orders.refuses(&state, &paper, "AAPL");
         assert!(why.unwrap().contains("was split"));
         // Nothing of this one is held or ordered.
@@ -2766,11 +2788,11 @@ mod tests {
         let mut orders = WaitingOrders::new(market);
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
         // The last price of the evening before asks for nothing.
-        state.groups[0].rows[0].price_ts_ns = open_ns - 17 * 3_600_000_000_000;
+        priced_at(&mut state, open_ns - 17 * 3_600_000_000_000);
         orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
         assert!(orders.task.is_empty());
 
-        state.groups[0].rows[0].price_ts_ns = open_ns + 1;
+        priced_at(&mut state, open_ns + 1);
         // Without an answer nothing is corrected, and no order for that share is sent.
         orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
         while orders.task.try_join_next().is_none() {
@@ -2803,7 +2825,7 @@ mod tests {
             state.status_line
         );
         // Not again with the next price.
-        state.groups[0].rows[0].price_ts_ns = open_ns + 2;
+        priced_at(&mut state, open_ns + 2);
         orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
         assert!(orders.task.is_empty() && orders.unchecked.is_empty());
         assert_eq!(orders.refuses(&state, &paper, "AAPL"), None);
@@ -3087,17 +3109,18 @@ mod tests {
             let mut orders = WaitingOrders::new(market);
             let mut risk = LiveRisk::new(TIGHT, Arc::new(|| Ok(TIGHT)));
             // Before the open the desk read that the day began at the last close, per old share.
-            let row = &mut state.groups[0].rows[0];
-            row.price_ts_ns = open_ns - 17 * 3_600_000_000_000;
-            row.last = Some(px(dec!(100)));
-            row.start = Some(stockwise_engine::StartPrice {
-                price: px(dec!(100)),
-                day: now_ns().div_euclid(DAY_NS),
-                made_ns: row.price_ts_ns,
-            });
+            let aapl: InstrumentId = "AAPL".parse().unwrap();
+            for row in state.rows_mut().filter(|row| row.instrument == aapl) {
+                row.price_ts_ns = open_ns - 17 * 3_600_000_000_000;
+                row.last = (!starts).then(|| px(dec!(100)));
+                let start = stockwise_engine::StartPrice {
+                    price: px(dec!(100)),
+                    day: now_ns().div_euclid(DAY_NS),
+                    made_ns: row.price_ts_ns,
+                };
+                row.start = (!starts).then_some(start);
+            }
             if starts {
-                let row = &mut state.groups[0].rows[0];
-                (row.last, row.start) = (None, None);
                 orders.catch_up(&paper).unwrap();
             } else {
                 orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);

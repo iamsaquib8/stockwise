@@ -1243,6 +1243,10 @@ pub async fn run_tui(cfg: &WorkspaceConfig, desk: Desk<'_>, changes: Vec<String>
         paper_path,
         cfg.starting_cash.clone(),
         watchlists,
+        stockwise_tui::SavedLogs {
+            signals: super::signals::log_path(),
+            screens: super::screens::log_path(),
+        },
     )
     .await
 }
@@ -1269,7 +1273,7 @@ pub(super) fn desk_state(
     let ids = parse_ids(&default_symbols_or_fallback(symbols))?;
     let configured = cfg.all_watch_symbols();
     let typed = configured.is_empty() || ids != configured;
-    let mut groups = if typed {
+    let groups = if typed {
         vec![group("watch", ids)]
     } else {
         cfg.groups
@@ -1279,17 +1283,6 @@ pub(super) fn desk_state(
     };
 
     let declared = super::portfolio::declared_positions(cfg);
-    let unlisted: Vec<InstrumentId> = declared
-        .iter()
-        .map(|p| p.instrument.clone())
-        .filter(|id| groups.iter().all(|g| !g.symbols.contains(id)))
-        .collect();
-    let mut holdings_group = None;
-    if !unlisted.is_empty() {
-        holdings_group = Some(groups.len());
-        groups.push(group("holdings", unlisted));
-    }
-
     let mut state = stockwise_tui::DeskState::new(groups, cfg.currency, cfg.refresh_ms);
     state.charges = cfg.charges;
     state.risk_limits = Some(cfg.risk);
@@ -1314,8 +1307,8 @@ pub(super) fn desk_state(
         ));
     }
     state.declared_positions = declared;
-    state.holdings_group = holdings_group;
     state.typed_group = typed.then_some(0);
+    state.sync_positions();
     state.holidays = cfg.holidays.clone();
     state.earnings = std::sync::Arc::new(stockwise_engine::EarningsCalendar::load_default());
     Ok(state)
@@ -1517,7 +1510,7 @@ mod tests {
             .collect();
         let mut state = desk_state(&cfg, &symbols).unwrap();
         let names: Vec<_> = state.groups.iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(names, ["india", "us", "holdings"]);
+        assert_eq!(names, ["india", "us", "Holdings"]);
         let line = |state: &_| {
             let screen = stockwise_tui::render_text(state, 80, 24);
             let line = screen.lines().find(|l| l.contains("RELIANCE.NS"));

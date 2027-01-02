@@ -114,6 +114,24 @@ It only reads: neither the paper account nor your files change.
 - **Below 100 columns** there is no room for two, so the desk shows the one with the focus and names the other in its title.
 - **`W` again** shows one list, the one with the focus. The desk does not remember two lists when you close it.
 
+### Lists that fill themselves
+
+After your own lists the desk has up to four more. `Tab` reaches them, and each is there only while it has something in it.
+
+| List | What is in it |
+|---|---|
+| Holdings | All your holdings, typed and [imported](#holdings), also those that are in another list |
+| Paper | The open positions of the paper account |
+| Signals | Shares for which a rule said ENTER, HOLD or EXIT in the last 7 days, from your [saved signals](#signal). The newest answer of each rule counts |
+| Screen | What the [screen](#screen) that you saved last chose. The sort order `CUSTOM` (`s`) has the best place first |
+
+- **The line below the list** says why the selected share is in it: which rule said what on which day, or its place in the screen.
+  They are saved answers of your own rules, not advice, and the desk does not calculate them again.
+- **Holdings and Paper always show their own numbers,** so with `W` they can stand side by side. `a` goes from one to the other.
+- **You cannot change them.** `w`, then `a` puts the selected share into a watchlist of yours. They are not in
+  `watchlists.json`, and AI apps and `stockwise watchlist` do not see them.
+- **An open desk follows** new paper orders, signals and screens by itself.
+
 ### Find a share
 
 Press `/` and type a part of a symbol, such as `bank`. The desk goes to the first share that contains it: in the group on

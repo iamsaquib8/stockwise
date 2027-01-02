@@ -73,8 +73,8 @@ impl DeskState {
         (rows, row.unwrap_or(0))
     }
 
-    /// Find the other list again after the groups changed: by `name`, or at its old place.
-    pub(crate) fn keep_split(&mut self, name: Option<&str>) {
+    /// The groups changed: the other list is at `found` now, or gone, and then the one at its place is shown.
+    pub(crate) fn keep_split(&mut self, found: Option<usize>) {
         let count = self.groups.len();
         if count < 2 {
             self.split = None;
@@ -82,10 +82,6 @@ impl DeskState {
         let Some(other) = &mut self.split else {
             return;
         };
-        let found = self
-            .groups
-            .iter()
-            .position(|g| Some(g.name.as_str()) == name);
         other.group = found.unwrap_or(other.group).min(count - 1);
         if found.is_none() && other.group == self.active_group {
             other.group = (other.group + 1) % count;

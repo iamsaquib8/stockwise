@@ -98,11 +98,12 @@ way. The other list keeps its symbol, not its row: a new price can move the row.
 |---|---|---|
 | Holdings | Typed and imported holdings, all of them | |
 | Paper | Open positions of the paper account | |
-| Signals | The newest saved answer for each rule and share that is ENTER or HOLD | The day of the answer |
+| Signals | The newest saved answer for each rule and share, when it is ENTER, HOLD or EXIT and at most 7 days old | The rule, the answer and its day |
 | Screen | What the newest saved screen chose | The rule and the day |
 | Looked up | What was looked up since the desk was opened | |
 
-They can only be read: `w` and `d` say so. One without symbols is not shown. They are never written to `watchlists.json`.
+They can only be read: `w` and `d` say so. One without symbols is not shown, unless it is on the screen when it becomes empty.
+Holdings and Paper always show their own quantities, whatever `a` chose for the other lists, so the two can stand side by side. They are never written to `watchlists.json`.
 Saved answers are old facts, so their day is on the screen and nothing calls them advice.
 
 ## Notes
