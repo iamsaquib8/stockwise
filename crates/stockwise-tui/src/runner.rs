@@ -788,6 +788,7 @@ pub async fn run_desk(
     let mut paper = PaperBackplane::open(&paper_db_path)?;
     paper.set_starting_cash(starting_cash);
     sync_paper_state(&mut state, &mut paper)?;
+    sync_proposals(&mut state, &paper_db_path);
     for cash in paper.cash_balances()? {
         if let Some(note) = paper.starting_cash_note(cash.currency)? {
             state.status_line = note;
@@ -915,8 +916,15 @@ pub async fn run_desk(
                 Some(DeskCommand::RefreshNow) => {
                     feeds.restart();
                     detail.shown = None;
+                    sync_proposals(&mut state, &paper_db_path);
                 }
                 Some(DeskCommand::LookUp(id)) => look_up.ask(id),
+                Some(DeskCommand::ApproveProposal(id)) => {
+                    approve_proposal(&mut state, &mut paper, &mut risk, &paper_db_path, &id);
+                }
+                Some(DeskCommand::RejectProposal(id)) => {
+                    reject_proposal(&mut state, &paper_db_path, &id);
+                }
                 Some(DeskCommand::Watchlist(action)) => {
                     if let Some(src) = &watchlists {
                         let outcome = apply_watchlist_action(&mut state, src, action);
@@ -1093,6 +1101,279 @@ fn sync_paper_state(state: &mut DeskState, paper: &mut PaperBackplane) -> Result
     state.waiting_orders = waiting;
     state.sync_positions();
     Ok(())
+}
+
+fn sync_proposals(state: &mut DeskState, paper_db_path: &std::path::Path) {
+    let path = stockwise_engine::proposal_queue::path_beside(paper_db_path);
+    let now_ns = WallClock::new().now_ns();
+    if let Ok(Some(queue)) = stockwise_engine::ProposalQueue::open_read_only(&path)
+        && let Ok(items) = queue.list_read_only(None, now_ns)
+    {
+        state.proposals = items;
+        if state.selected_proposal >= state.proposals.len() {
+            state.selected_proposal = state.proposals.len().saturating_sub(1);
+        }
+    }
+}
+
+fn mark_at_cost(
+    positions: &[stockwise_types::Position],
+    currency: stockwise_types::Currency,
+    marks: &mut BTreeMap<InstrumentId, Price>,
+) {
+    for p in positions.iter().filter(|p| p.currency == currency) {
+        if let Some(cost) = waiting::average_cost(p) {
+            marks.entry(p.instrument.clone()).or_insert(cost);
+        }
+    }
+}
+
+fn is_live_paper_status(status: &str) -> bool {
+    matches!(status, "open" | "accepted" | "filled" | "partially_filled")
+}
+
+fn approve_proposal(
+    state: &mut DeskState,
+    paper: &mut PaperBackplane,
+    risk: &mut LiveRisk,
+    paper_db_path: &std::path::Path,
+    id: &str,
+) {
+    let path = stockwise_engine::proposal_queue::path_beside(paper_db_path);
+    let now_ns = WallClock::new().now_ns();
+    let mut queue = match stockwise_engine::ProposalQueue::open(&path) {
+        Ok(q) => q,
+        Err(e) => {
+            state.status_line = format!("Could not open approval queue: {e}");
+            return;
+        }
+    };
+    let proposal = match queue.begin_approval(id, now_ns) {
+        Ok(p) => p,
+        Err(stockwise_engine::EngineError::OrderNotFound(_)) => {
+            state.status_line = format!("Proposal {id} not found");
+            sync_proposals(state, paper_db_path);
+            return;
+        }
+        Err(stockwise_engine::EngineError::InvalidParameter { detail, .. }) => {
+            if let Ok(Some(existing)) = queue.get_read_only(id, now_ns)
+                && existing.status == stockwise_engine::ProposalStatus::Approving
+            {
+                let cid = existing.client_order_id();
+                match paper.order_status(&cid) {
+                    Ok(Some(st)) if is_live_paper_status(&st) => {
+                        let _ = sync_paper_state(state, paper);
+                        match queue.finish_approval(id, now_ns, Some(cid.clone())) {
+                            Ok(_) => {
+                                state.status_line =
+                                    format!("Recovered approved {id} -> paper order {cid}");
+                            }
+                            Err(e) => {
+                                state.status_line = format!(
+                                    "Paper order {cid} already placed, but could not mark {id} approved: {e}"
+                                );
+                            }
+                        }
+                        sync_proposals(state, paper_db_path);
+                        return;
+                    }
+                    Ok(Some(st)) if matches!(st.as_str(), "rejected" | "cancelled") => {
+                        let msg =
+                            format!("Previous attempt {cid} was {st}; released {id} for retry");
+                        let _ = queue.abort_approval_and_advance(id, Some(msg.clone()));
+                        state.status_line = msg;
+                        sync_proposals(state, paper_db_path);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            state.status_line = detail;
+            sync_proposals(state, paper_db_path);
+            return;
+        }
+        Err(e) => {
+            state.status_line = format!("Could not claim proposal {id}: {e}");
+            return;
+        }
+    };
+    let Ok(ref_price) = Price::try_new(proposal.reference_price) else {
+        let msg = format!("{id} has invalid reference price");
+        let _ = queue.abort_approval(id, Some(msg.clone()));
+        state.status_line = msg;
+        sync_proposals(state, paper_db_path);
+        return;
+    };
+    let client_order_id = proposal.client_order_id();
+    let intent = OrderIntent::Submit {
+        client_order_id: client_order_id.clone(),
+        instrument: proposal.instrument.clone(),
+        side: proposal.side,
+        qty: Qty::new(proposal.qty),
+        order_type: proposal.order_type,
+        tif: TimeInForce::Day,
+    };
+    let positions = match paper.positions() {
+        Ok(pos) => pos,
+        Err(e) => {
+            let msg = format!("Paper account error: {e}");
+            let _ = queue.abort_approval(id, Some(msg.clone()));
+            state.status_line = msg;
+            sync_proposals(state, paper_db_path);
+            return;
+        }
+    };
+    let mut marks = state.current_marks_map();
+    marks.insert(proposal.instrument.clone(), ref_price);
+    let reduces = match stockwise_venues::risk::only_reduces(
+        paper,
+        &proposal.instrument,
+        proposal.side,
+        Qty::new(proposal.qty),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("Paper account error: {e}");
+            let _ = queue.abort_approval(id, Some(msg.clone()));
+            state.status_line = msg;
+            sync_proposals(state, paper_db_path);
+            return;
+        }
+    };
+    if reduces {
+        mark_at_cost(&positions, proposal.currency, &mut marks);
+    } else if let Err(e) = paper.begin_currency(proposal.currency) {
+        let msg = format!("Paper account error: {e}");
+        let _ = queue.abort_approval(id, Some(msg.clone()));
+        state.status_line = msg;
+        sync_proposals(state, paper_db_path);
+        return;
+    }
+    risk.refresh();
+    let limits = with_key(state, risk.gate());
+    let costs = state
+        .charges
+        .for_instrument(&proposal.instrument)
+        .at(now_ns);
+    paper.set_allow_short(false);
+    let submitted = paper.submit_for_next_price(
+        &intent,
+        ref_price,
+        proposal.currency,
+        &costs,
+        &limits,
+        &marks,
+        now_ns,
+    );
+    paper.set_allow_short(true);
+    let event = match submitted {
+        Ok(ev) => ev,
+        Err(e) => {
+            match paper.order_status(&client_order_id) {
+                Ok(Some(st)) if is_live_paper_status(&st) => {
+                    let _ = sync_paper_state(state, paper);
+                    match queue.finish_approval(id, now_ns, Some(client_order_id.clone())) {
+                        Ok(_) => {
+                            state.status_line =
+                                format!("Approved {id} -> paper order {client_order_id}");
+                        }
+                        Err(fe) => {
+                            state.status_line = format!(
+                                "Paper order {client_order_id} placed, but could not mark {id} approved: {fe}"
+                            );
+                        }
+                    }
+                }
+                Ok(Some(st)) if matches!(st.as_str(), "rejected" | "cancelled") => {
+                    let msg = format!("Could not submit {id}: {e}");
+                    let _ = queue.abort_approval_and_advance(id, Some(msg.clone()));
+                    state.status_line = msg;
+                }
+                _ => {
+                    let msg = format!("Could not submit {id}: {e}");
+                    let _ = queue.abort_approval(id, Some(msg.clone()));
+                    state.status_line = msg;
+                }
+            }
+            sync_proposals(state, paper_db_path);
+            return;
+        }
+    };
+    let exec_id = match &event {
+        ExecutionEvent::Accepted {
+            client_order_id, ..
+        } => Some(client_order_id.clone()),
+        ExecutionEvent::Filled(fill) => Some(fill.client_order_id.clone()),
+        ExecutionEvent::Rejected { reason, .. } => {
+            let msg = format!("Paper account rejected {id}: {reason}");
+            match paper.order_status(&client_order_id) {
+                Ok(Some(st)) if is_live_paper_status(&st) => {
+                    let _ = sync_paper_state(state, paper);
+                    match queue.finish_approval(id, now_ns, Some(client_order_id.clone())) {
+                        Ok(_) => {
+                            state.status_line =
+                                format!("Recovered approved {id} -> paper order {client_order_id}");
+                        }
+                        Err(fe) => {
+                            state.status_line = format!(
+                                "Paper order {client_order_id} placed, but could not mark {id} approved: {fe}"
+                            );
+                        }
+                    }
+                }
+                Ok(Some(_)) => {
+                    let _ = queue.abort_approval_and_advance(id, Some(msg.clone()));
+                    state.status_line = msg;
+                }
+                _ => {
+                    let _ = queue.abort_approval(id, Some(msg.clone()));
+                    state.status_line = msg;
+                }
+            }
+            sync_proposals(state, paper_db_path);
+            return;
+        }
+        ExecutionEvent::Cancelled { .. } => {
+            let msg = format!("Proposal {id} was cancelled");
+            let _ = queue.abort_approval_and_advance(id, Some(msg.clone()));
+            state.status_line = msg;
+            sync_proposals(state, paper_db_path);
+            return;
+        }
+    };
+    let _ = sync_paper_state(state, paper);
+    match queue.finish_approval(id, now_ns, exec_id.clone()) {
+        Ok(_) => {
+            state.status_line = format!(
+                "Approved {id} -> paper order {}",
+                exec_id.as_deref().unwrap_or("-")
+            );
+        }
+        Err(e) => {
+            state.status_line = format!(
+                "Paper order {} placed, but could not mark {id} approved: {e}",
+                exec_id.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    sync_proposals(state, paper_db_path);
+}
+
+fn reject_proposal(state: &mut DeskState, paper_db_path: &std::path::Path, id: &str) {
+    let path = stockwise_engine::proposal_queue::path_beside(paper_db_path);
+    let now_ns = WallClock::new().now_ns();
+    let mut queue = match stockwise_engine::ProposalQueue::open(&path) {
+        Ok(q) => q,
+        Err(e) => {
+            state.status_line = format!("Could not open approval queue: {e}");
+            return;
+        }
+    };
+    match queue.reject(id, now_ns, Some("rejected in TUI".into())) {
+        Ok(_) => state.status_line = format!("Rejected {id}"),
+        Err(e) => state.status_line = format!("Could not reject {id}: {e}"),
+    }
+    sync_proposals(state, paper_db_path);
 }
 
 /// [`submit_order`] within the limits as they are now.
@@ -2859,5 +3140,321 @@ mod tests {
             let want = if split { (1, 0) } else { (0, 1) };
             assert_eq!((filled, open), want, "{}", state.status_line);
         }
+    }
+
+    #[test]
+    fn approve_proposal_rejects_short_sell_and_does_not_double_approve() {
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-tui-queue-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paper_db = dir.join("paper.db");
+        let qpath = stockwise_engine::proposal_queue::path_beside(&paper_db);
+        let now_ns = WallClock::new().now_ns();
+
+        let mut queue = stockwise_engine::ProposalQueue::open(&qpath).unwrap();
+        let stockwise_engine::StageOutcome::Staged(p) = queue
+            .stage(stockwise_engine::NewProposal {
+                strategy: "sma-cross".into(),
+                instrument: "AAPL".parse().unwrap(),
+                side: Side::Sell,
+                qty: dec!(5),
+                reference_price: dec!(180),
+                currency: stockwise_types::Currency::USD,
+                order_type: OrderType::Market,
+                cost_model: "us-zero".into(),
+                charges: stockwise_engine::Charges::default(),
+                fees: dec!(0),
+                exit_fees: dec!(0),
+                breakeven_price: Some(dec!(180)),
+                risk_verdict: stockwise_engine::RiskVerdict::Allowed,
+                rationale: "exit signal".into(),
+                created_ns: now_ns,
+                expires_ns: now_ns + stockwise_engine::DEFAULT_TTL_NS,
+            })
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
+        let mut paper = PaperBackplane::open(&paper_db).unwrap();
+        let limits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        };
+        let mut risk = LiveRisk::new(limits, Arc::new(move || Ok(limits)));
+
+        approve_proposal(&mut state, &mut paper, &mut risk, &paper_db, &p.id);
+        assert!(
+            state.status_line.contains("rejected"),
+            "{}",
+            state.status_line
+        );
+        assert!(paper.open_orders().unwrap().is_empty());
+        // Reverted to pending with reason recorded.
+        let stored = queue.get_read_only(&p.id, now_ns + 1).unwrap().unwrap();
+        assert_eq!(stored.status, stockwise_engine::ProposalStatus::Pending);
+        assert!(stored.decision_reason.is_some());
+
+        // Claiming in-flight prevents a second approval from submitting.
+        queue.begin_approval(&p.id, now_ns + 2).unwrap();
+        approve_proposal(&mut state, &mut paper, &mut risk, &paper_db, &p.id);
+        assert!(
+            state.status_line.contains("approving"),
+            "{}",
+            state.status_line
+        );
+        assert!(paper.open_orders().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approve_proposal_respects_halt_key_and_advances_attempt_on_retry() {
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-tui-queue-halt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paper_db = dir.join("paper.db");
+        let qpath = stockwise_engine::proposal_queue::path_beside(&paper_db);
+        let now_ns = WallClock::new().now_ns();
+
+        let mut queue = stockwise_engine::ProposalQueue::open(&qpath).unwrap();
+        let stockwise_engine::StageOutcome::Staged(p) = queue
+            .stage(stockwise_engine::NewProposal {
+                strategy: "sma-cross".into(),
+                instrument: "NVDA".parse().unwrap(),
+                side: Side::Buy,
+                qty: dec!(2),
+                reference_price: dec!(100),
+                currency: stockwise_types::Currency::USD,
+                order_type: OrderType::Market,
+                cost_model: "us-zero".into(),
+                charges: stockwise_engine::Charges::default(),
+                fees: dec!(0),
+                exit_fees: dec!(0),
+                breakeven_price: Some(dec!(100)),
+                risk_verdict: stockwise_engine::RiskVerdict::Allowed,
+                rationale: "buy signal".into(),
+                created_ns: now_ns,
+                expires_ns: now_ns + stockwise_engine::DEFAULT_TTL_NS,
+            })
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
+        state.kill_switch_armed = true;
+        let mut paper = PaperBackplane::open(&paper_db).unwrap();
+        let limits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        };
+        let mut risk = LiveRisk::new(limits, Arc::new(move || Ok(limits)));
+
+        approve_proposal(&mut state, &mut paper, &mut risk, &paper_db, &p.id);
+        assert!(
+            state.status_line.contains("kill switch"),
+            "{}",
+            state.status_line
+        );
+        let after_halt = queue.get_read_only(&p.id, now_ns + 1).unwrap().unwrap();
+        assert_eq!(after_halt.status, stockwise_engine::ProposalStatus::Pending);
+        assert_eq!(after_halt.approval_attempt, 1);
+
+        // Clearing the halt key allows retry to succeed with queue-prop-1-a1.
+        state.kill_switch_armed = false;
+        approve_proposal(&mut state, &mut paper, &mut risk, &paper_db, &p.id);
+        assert!(
+            state.status_line.contains("queue-prop-1-a1"),
+            "{}",
+            state.status_line
+        );
+        let approved = queue.get_read_only(&p.id, now_ns + 2).unwrap().unwrap();
+        assert_eq!(approved.status, stockwise_engine::ProposalStatus::Approved);
+        assert_eq!(
+            approved.execution_order_id.as_deref(),
+            Some("queue-prop-1-a1")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approve_proposal_uses_current_desk_marks_for_other_holdings() {
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-tui-queue-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paper_db = dir.join("paper.db");
+        let qpath = stockwise_engine::proposal_queue::path_beside(&paper_db);
+        let now_ns = WallClock::new().now_ns();
+        let aapl: InstrumentId = "AAPL".parse().unwrap();
+        let nvda: InstrumentId = "NVDA".parse().unwrap();
+
+        let mut paper = PaperBackplane::open(&paper_db).unwrap();
+        paper
+            .begin_currency(stockwise_types::Currency::USD)
+            .unwrap();
+        let limits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        };
+        let buy_aapl = OrderIntent::Submit {
+            client_order_id: "seed-aapl".into(),
+            instrument: aapl.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        paper
+            .execute_order(
+                &buy_aapl,
+                Price::try_new(dec!(150)).unwrap(),
+                stockwise_types::Currency::USD,
+                &CostModel::none(),
+                &limits,
+            )
+            .unwrap();
+
+        let mut queue = stockwise_engine::ProposalQueue::open(&qpath).unwrap();
+        let stockwise_engine::StageOutcome::Staged(p) = queue
+            .stage(stockwise_engine::NewProposal {
+                strategy: "sma-cross".into(),
+                instrument: nvda.clone(),
+                side: Side::Buy,
+                qty: dec!(2),
+                reference_price: dec!(120),
+                currency: stockwise_types::Currency::USD,
+                order_type: OrderType::Market,
+                cost_model: "us-zero".into(),
+                charges: stockwise_engine::Charges::default(),
+                fees: dec!(0),
+                exit_fees: dec!(0),
+                breakeven_price: Some(dec!(120)),
+                risk_verdict: stockwise_engine::RiskVerdict::Allowed,
+                rationale: "buy nvda".into(),
+                created_ns: now_ns,
+                expires_ns: now_ns + stockwise_engine::DEFAULT_TTL_NS,
+            })
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+
+        let group = crate::WatchGroupState::new("us", vec![aapl.clone(), nvda]);
+        let mut state = DeskState::new(vec![group], stockwise_types::Currency::USD, 1_000);
+        state.groups[0].rows[0].status = stockwise_venues::SymbolStatus::Polling;
+        state.apply_quote(&Tick {
+            instrument: aapl,
+            ts_ns: now_ns,
+            last: Price::try_new(dec!(155)).unwrap(),
+            size: Qty::new(dec!(10)),
+            bid: None,
+            ask: None,
+            session: stockwise_types::SessionState::Regular,
+        });
+        let mut risk = LiveRisk::new(limits, Arc::new(move || Ok(limits)));
+
+        approve_proposal(&mut state, &mut paper, &mut risk, &paper_db, &p.id);
+        assert!(
+            state.status_line.starts_with("Approved prop-1"),
+            "{}",
+            state.status_line
+        );
+        let stored = queue.get_read_only(&p.id, now_ns + 1).unwrap().unwrap();
+        assert_eq!(stored.status, stockwise_engine::ProposalStatus::Approved);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approve_proposal_recovers_in_flight_existing_paper_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-tui-queue-recover-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paper_db = dir.join("paper.db");
+        let qpath = stockwise_engine::proposal_queue::path_beside(&paper_db);
+        let now_ns = WallClock::new().now_ns();
+        let nvda: InstrumentId = "NVDA".parse().unwrap();
+
+        let mut queue = stockwise_engine::ProposalQueue::open(&qpath).unwrap();
+        let stockwise_engine::StageOutcome::Staged(p) = queue
+            .stage(stockwise_engine::NewProposal {
+                strategy: "sma-cross".into(),
+                instrument: nvda.clone(),
+                side: Side::Buy,
+                qty: dec!(1),
+                reference_price: dec!(100),
+                currency: stockwise_types::Currency::USD,
+                order_type: OrderType::Market,
+                cost_model: "us-zero".into(),
+                charges: stockwise_engine::Charges::default(),
+                fees: dec!(0),
+                exit_fees: dec!(0),
+                breakeven_price: Some(dec!(100)),
+                risk_verdict: stockwise_engine::RiskVerdict::Allowed,
+                rationale: "buy nvda".into(),
+                created_ns: now_ns,
+                expires_ns: now_ns + stockwise_engine::DEFAULT_TTL_NS,
+            })
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+        queue.begin_approval(&p.id, now_ns + 1).unwrap();
+
+        // Simulate paper order having committed before crash/finish_approval.
+        let mut paper = PaperBackplane::open(&paper_db).unwrap();
+        paper
+            .begin_currency(stockwise_types::Currency::USD)
+            .unwrap();
+        let limits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        };
+        paper
+            .execute_order(
+                &OrderIntent::Submit {
+                    client_order_id: "queue-prop-1".into(),
+                    instrument: nvda,
+                    side: Side::Buy,
+                    qty: Qty::new(dec!(1)),
+                    order_type: OrderType::Market,
+                    tif: TimeInForce::Ioc,
+                },
+                Price::try_new(dec!(100)).unwrap(),
+                stockwise_types::Currency::USD,
+                &CostModel::none(),
+                &limits,
+            )
+            .unwrap();
+
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
+        let mut risk = LiveRisk::new(limits, Arc::new(move || Ok(limits)));
+        approve_proposal(&mut state, &mut paper, &mut risk, &paper_db, &p.id);
+        assert!(
+            state.status_line.contains("Recovered approved prop-1"),
+            "{}",
+            state.status_line
+        );
+        let stored = queue.get_read_only(&p.id, now_ns + 2).unwrap().unwrap();
+        assert_eq!(stored.status, stockwise_engine::ProposalStatus::Approved);
+        assert_eq!(stored.execution_order_id.as_deref(), Some("queue-prop-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,7 @@
 use crate::benchmark::{Assessment, assess};
 use crate::costs::PriceList;
 use crate::dividends::DividendSet;
+use crate::earnings::{DEFAULT_BADGE_DAYS, EarningsBlock};
 use crate::reason::Reasons;
 use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
 use crate::sim::{FillTiming, OpenOrder};
@@ -170,6 +171,14 @@ impl Strategy for LastDay {
         self.inner.held_off(instrument)
     }
 
+    fn blocked_reason(&self, instrument: &InstrumentId) -> Option<String> {
+        self.inner.blocked_reason(instrument)
+    }
+
+    fn earnings_blocks(&self) -> Vec<EarningsBlock> {
+        self.inner.earnings_blocks()
+    }
+
     fn warnings(&self) -> Vec<String> {
         self.inner.warnings()
     }
@@ -244,6 +253,10 @@ pub struct ShareSignal {
     pub waits: Option<usize>,
     /// While the rule holds nothing and buys nothing: the conditions on other symbols that are a reason for it.
     pub held_off: Option<HeldOff>,
+    /// Explicit refusal reason when `avoid_earnings_days` suppressed an entry on the latest bar.
+    pub blocked_reason: Option<String>,
+    /// Upcoming earnings badge such as `"E: 3d"` when an earnings date is within the display horizon.
+    pub earnings_badge: Option<String>,
     /// The last finished day.
     pub last_bar: Bar,
     /// Open time of the first tested bar.
@@ -422,12 +435,19 @@ pub fn test_share(
     let waits = waits.filter(|_| answer == Answer::Out);
     let held_off = last_day.held_off(&instrument);
     let held_off = held_off.filter(|_| answer == Answer::Out);
+    let blocked_reason = last_day.blocked_reason(&instrument);
+    let earnings_badge = spec.earnings.as_ref().and_then(|cal| {
+        let date = stockwise_bus::holidays::exchange_date(&instrument, last_bar.open_ts_ns);
+        cal.badge(&instrument, date, DEFAULT_BADGE_DAYS)
+    });
     Ok(ShareSignal {
         // While it waits after a sale it would not buy anyway.
         held_off: held_off.map(|why| HeldOff {
             only: why.only && waits.is_none(),
             ..why
         }),
+        blocked_reason,
+        earnings_badge,
         waits,
         instrument,
         answer,

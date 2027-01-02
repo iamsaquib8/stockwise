@@ -64,6 +64,8 @@ pub(crate) fn see(cfg: &WorkspaceConfig, rows: &[Row]) -> View {
         paper: Account::None,
         also: Vec::new(),
         loading: false,
+        vault: None,
+        holdings_dir: None,
         now: NOW,
     })
 }
@@ -81,12 +83,17 @@ fn an_ordinary_evening() {
         "Down ₹5,096 today. NVDA took off ₹5,683; everything else added ₹587."
     );
     assert_eq!(
-        facts_of(&v),
+        &facts_of(&v)[..3],
         [
             "AAPL is 61% of your holdings.",
             "TCS.NS is 35% below what you paid.",
             "NVDA is down 4.33%.",
         ]
+    );
+    assert!(
+        v.attention.iter().any(|i| i.id.starts_with("risk:")),
+        "risk cap breaches should surface in attention: {:?}",
+        v.attention
     );
     assert_eq!(v.attention[2].compare, "The S&P 500 is down 0.57%.");
     assert_eq!(v.attention[1].age, "6h old");
@@ -151,6 +158,8 @@ fn loading_names_the_holdings_before_any_price() {
         paper: Account::None,
         also: Vec::new(),
         loading: true,
+        vault: None,
+        holdings_dir: None,
         now: NOW,
     });
     assert_eq!(v.state, State::Loading);
@@ -175,6 +184,8 @@ fn offline_keeps_the_last_numbers_and_says_when() {
         paper: Account::None,
         also: Vec::new(),
         loading: false,
+        vault: None,
+        holdings_dir: None,
         now: NOW + 2 * 3_600,
     });
     assert_eq!(v.state, State::Offline);
@@ -282,6 +293,8 @@ fn an_indian_morning_does_not_call_last_nights_prices_today() {
         paper: Account::None,
         also: Vec::new(),
         loading: false,
+        vault: None,
+        holdings_dir: None,
         now: morning,
     });
     // 09:30 on Wednesday in India is still Tuesday evening in New York, after its close.
@@ -304,6 +317,8 @@ fn an_indian_morning_does_not_call_last_nights_prices_today() {
         paper: Account::None,
         also: Vec::new(),
         loading: false,
+        vault: None,
+        holdings_dir: None,
         now: later,
     });
     assert!(
@@ -331,6 +346,8 @@ fn a_weekend_names_the_last_trading_day() {
         paper: Account::None,
         also: Vec::new(),
         loading: false,
+        vault: None,
+        holdings_dir: None,
         now: saturday,
     });
     assert!(
@@ -352,6 +369,8 @@ fn unreadable_settings_are_the_first_thing_to_fix() {
         paper: Account::None,
         also: Vec::new(),
         loading: false,
+        vault: None,
+        holdings_dir: None,
         now: NOW,
     });
     assert_eq!(facts_of(&v)[0], "stockwise.toml cannot be read.");
@@ -417,6 +436,8 @@ fn the_last_test_decides_the_next_step() {
             paper: Account::None,
             also: Vec::new(),
             loading: false,
+            vault: None,
+            holdings_dir: None,
             now: NOW,
         });
         v.next
@@ -460,6 +481,8 @@ fn prices_saved_hours_ago_say_so_before_new_ones_arrive() {
             paper: Account::None,
             also: Vec::new(),
             loading: true,
+            vault: None,
+            holdings_dir: None,
             now,
         })
     };
@@ -497,6 +520,8 @@ fn offline_over_a_weekend_keeps_the_real_day() {
         paper: Account::None,
         also: Vec::new(),
         loading: false,
+        vault: None,
+        holdings_dir: None,
         now: sunday,
     });
     assert!(

@@ -544,6 +544,10 @@ What is decided when the wait is over:
 - **Rules with `max_positions`:** when the wait was shorter than an hour, only shares that you hold are decided on, so
   sales go on. The others wait, because the missing share could be the one to buy. If you hold the missing share, it
   takes its place anyway, and all others are decided on.
+- **Rules with `avoid_earnings_days` or `exit_before_earnings_days`:** `run` loads the local corporate-event cache
+  and TOML/CSV overrides from your StockWise folders, suppresses new entries within `N` trading days of a known
+  earnings date (recording `blocked: earnings in N trading days (YYYY-MM-DD)`), and optionally closes open
+  positions within `M` trading days.
 - **Rules that look at another share or an index,** whose price is missing: when the wait was shorter than an hour,
   nothing is decided. The price of the day before is not used instead.
 - **After an hour or more,** and in the last three minutes before an open, it does what a `run` that stays on does:
@@ -862,3 +866,29 @@ The values above are the defaults. A refused order says why, and `order` exits w
   a halt from the file.
 
 Risk limits reduce mistakes. They do not prevent losses.
+
+## Semi-auto approval queue (`run --propose`)
+
+Pass `--propose` to `stockwise run` (or `stockwise run --once --propose`) to stage strategy decisions
+in a persistent local SQLite queue (`approval_queue.db` beside `paper.db`) instead of filling them
+automatically:
+
+```bash
+stockwise run sma-cross --symbols INFY.NS --once --propose
+stockwise order queue list
+stockwise order queue approve prop-1
+stockwise order queue reject prop-1
+```
+
+- Filter the list with `--status` (`pending`, `approved`, `rejected`, or `expired`), and add a note when
+  rejecting with `--reason`.
+
+- Each proposal records the strategy, symbol, side, exact `Decimal` quantity, reference price,
+  estimated itemized broker charges (Groww / Zerodha / US / UK), break-even price, pre-trade
+  risk-gate verdict, signal rationale, and expiry timestamp (24 hours by default).
+- Duplicate identical pending proposals are suppressed until the existing one is approved, rejected,
+  or expires.
+- Proposals rejected by the risk gate cannot be approved.
+- Pending proposals appear in the `Queue` tab (`5`) of `stockwise tui` (with `[a]` approve and `[x]`
+  reject confirmation prompts), as read-only attention cards in `stockwise dashboard`, and through the
+  read-only MCP tool `list_proposed_orders`. MCP never approves or confirms broker orders.
