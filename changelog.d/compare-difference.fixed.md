@@ -1,0 +1,1 @@
+- `compare` takes the difference of two percents from the numbers it shows: 9.47% and 9.27% are 0.20 apart, not 0.21.
