@@ -23,14 +23,15 @@ use super::{OutputFormat, account, holdings, last_test, load_config, paper};
 use anyhow::Result;
 use facts::{Sources, View, view, wanted};
 use list::{Earned, Later};
+use rust_decimal::Decimal;
 use share::{Asked, Past, Story};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use stockwise_engine::PriceList;
-use stockwise_engine::insights::{Insight, Kind};
-use stockwise_types::InstrumentId;
+use stockwise_engine::insights::{Insight, Kind, price, units};
+use stockwise_engine::{PriceList, Proposal};
+use stockwise_types::{Currency, InstrumentId};
 use stockwise_venues::{History, KeylessRouter, MarketFeed, VenueError, YahooFeed};
 use tokio::sync::Mutex;
 
@@ -416,41 +417,7 @@ impl App {
             if let Ok(pending) =
                 queue.list_read_only(Some(stockwise_engine::ProposalStatus::Pending), now_ns)
             {
-                for p in pending {
-                    let fee_detail = format!(
-                        "{} fees={} {} (brokerage={}, stt={}, exchange={}, sebi={}, gst={}, stamp={}, dp={}) | risk: {} | review with `stockwise order queue list`",
-                        p.cost_model,
-                        p.fees,
-                        p.currency.code(),
-                        p.charges.brokerage,
-                        p.charges.stt,
-                        p.charges.exchange,
-                        p.charges.sebi,
-                        p.charges.gst,
-                        p.charges.stamp,
-                        p.charges.dp,
-                        p.risk_verdict.summary(),
-                    );
-                    view.attention.push(Insight {
-                        id: format!("proposal:{}", p.id),
-                        kind: Kind::Look,
-                        fact: format!(
-                            "Pending proposal {}: {} {} {} @ {} {} ({})",
-                            p.id,
-                            p.side_str(),
-                            p.qty,
-                            p.instrument,
-                            p.reference_price,
-                            p.currency.code(),
-                            p.strategy,
-                        ),
-                        compare: p.breakeven_price.map_or_else(String::new, |b| {
-                            format!("break-even {b} {}", p.currency.code())
-                        }),
-                        age: String::new(),
-                        detail: fee_detail,
-                    });
-                }
+                view.attention.extend(pending.iter().map(proposal));
             }
         }
         #[cfg(feature = "personal")]
@@ -462,6 +429,58 @@ impl App {
         }
         view
     }
+}
+
+/// An order that waits for the user. Only the market price has its currency behind it: [`page::told`] marks the other
+/// numbers, so that the reader can hide them. The break-even is one of them, because it tells the charges.
+fn proposal(p: &Proposal) -> Insight {
+    let code = p.currency.code();
+    let amount = |amount| price(amount, p.currency);
+    let c = &p.charges;
+    Insight {
+        id: format!("proposal:{}", p.id),
+        kind: Kind::Look,
+        fact: format!(
+            "Pending proposal {}: {} {} of {} @ {} {code} ({})",
+            p.id,
+            p.side_str(),
+            units(p.qty, p.instrument.is_crypto_pair()),
+            p.instrument,
+            p.reference_price,
+            p.strategy,
+        ),
+        compare: p
+            .breakeven_price
+            .map_or_else(String::new, |b| format!("break-even {}", amount(b))),
+        age: String::new(),
+        detail: format!(
+            "{} fees {} (brokerage {}, stt {}, exchange {}, sebi {}, gst {}, stamp {}, dp {}) | risk: {} | review with `stockwise order queue list`",
+            p.cost_model,
+            amount(p.fees),
+            amount(c.brokerage),
+            amount(c.stt),
+            amount(c.exchange),
+            amount(c.sebi),
+            amount(c.gst),
+            amount(c.stamp),
+            amount(c.dp),
+            with_currency(&p.risk_verdict.summary(), p.currency),
+        ),
+    }
+}
+
+/// The reason of the risk gate with its bare numbers, which are amounts, written as amounts.
+fn with_currency(reason: &str, currency: Currency) -> String {
+    let words = reason.split(' ').map(|word| {
+        word.parse::<Decimal>().map_or_else(
+            |_| word.to_string(),
+            |amount| {
+                let sign = if amount.is_sign_negative() { "−" } else { "" };
+                format!("{sign}{}", price(amount, currency))
+            },
+        )
+    });
+    words.collect::<Vec<_>>().join(" ")
 }
 
 /// An answer that arrives behind the page, and the requests for it.

@@ -806,11 +806,13 @@ fn own_number(text: &str, before: Option<char>) -> usize {
         return 0;
     }
     let sign = text.chars().next().filter(|c| "₹$€£".contains(*c));
-    let code = matches!(text.as_bytes(), [a, b, c, b' ', ..] if [a, b, c].iter().all(|b| b.is_ascii_uppercase()));
-    let name = match (sign, code) {
-        (Some(sign), _) => sign.len_utf8(),
-        (None, true) => 4,
-        (None, false) => 0,
+    let stablecoins = ["USDT", "USDC", "BUSD", "FDUSD"];
+    let code = text.find(' ').map_or("", |end| &text[..end]);
+    let is_code = code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase());
+    let name = match sign {
+        Some(sign) => sign.len_utf8(),
+        None if is_code || stablecoins.contains(&code) => code.len() + 1,
+        None => 0,
     };
     let number = digits(&text[name..]);
     let after = &text[name + number..];

@@ -331,6 +331,7 @@ fn amounts_are_found_in_sentences() {
         ("10 shares × −$6.13 = −$61.25, or", "• shares × −• = −•, or"),
         ("1 share at AUD 1,200.50. Next", "• share at •. Next"),
         ("0.5 units", "• units"),
+        ("USDT 0.39 and FDUSD 12", "• and •"),
         (
             "sma(10) in 2026, 4.33%, Nifty 50",
             "sma(10) in 2026, 4.33%, Nifty 50",
