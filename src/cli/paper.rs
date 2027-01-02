@@ -451,6 +451,14 @@ impl Terms<'_> {
     }
 }
 
+/// What a dry run has printed.
+#[derive(Debug)]
+pub(super) struct Shown {
+    pub(super) preview: OrderPreview,
+    /// Below it, on stderr.
+    pub(super) notes: Vec<String>,
+}
+
 /// [`order_at`] without a stop and a note.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -474,6 +482,7 @@ pub(super) async fn order_on(
         feed, path, cfg, side, symbol, qty, terms, dry_run, intraday, format,
     )
     .await
+    .map(|shown| shown.map(|shown| shown.preview))
 }
 
 /// [`order`] with the prices of `feed` and the account at `path`. Returns what a dry run has printed.
@@ -489,7 +498,7 @@ pub(super) async fn order_at(
     dry_run: bool,
     intraday: bool,
     format: OutputFormat,
-) -> Result<Option<OrderPreview>> {
+) -> Result<Option<Shown>> {
     if let Err(why) = clean_note(terms.note.unwrap_or_default()) {
         bail_invalid!("{why}");
     }
@@ -564,15 +573,19 @@ pub(super) async fn order_at(
             }
             Ok(preview) => preview,
         };
-        crate::cli::emit_order_preview(format, &preview)?;
         let had = held_qty(&held, &id);
-        if let Some(note) = short_note(When::DryRun, side, qty_dec, had, selling, &id) {
+        let short = short_note(When::DryRun, side, qty_dec, had, selling, &id);
+        let listing = stockwise_venues::symbols::bse_listing_warning(&id, None, intraday);
+        let listing = listing.map(|note| format!("note: {note}"));
+        let shown = Shown {
+            preview,
+            notes: short.into_iter().chain(listing).collect(),
+        };
+        crate::cli::emit_order_preview(format, &shown.preview)?;
+        for note in &shown.notes {
             eprintln!("{note}");
         }
-        if let Some(note) = stockwise_venues::symbols::bse_listing_warning(&id, None, intraday) {
-            eprintln!("note: {note}");
-        }
-        return Ok(Some(preview));
+        return Ok(Some(shown));
     }
 
     let mut notes = Vec::new();

@@ -1826,6 +1826,7 @@ pub(crate) fn now_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feeds::no_sockets;
     use ratatui::crossterm::event::KeyCode;
     use rust_decimal_macros::dec;
     use stockwise_types::Money;
@@ -2720,7 +2721,7 @@ mod tests {
         sync_paper_state(&mut state, &mut paper).unwrap();
         let venue = Arc::new(AfterSplit(state.now_ns - 60_000_000_000, true.into()));
         let market: Arc<dyn MarketFeed> = Arc::clone(&venue) as _;
-        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), no_sockets());
         let mut orders = WaitingOrders::new(market);
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
         orders.catch_up(&paper).unwrap();
@@ -2875,7 +2876,7 @@ mod tests {
         sync_paper_state(&mut state, &mut paper).unwrap();
         assert_eq!(state.waiting_orders.len(), 1);
         let market: Arc<dyn MarketFeed> = Arc::new(ReverseSplit(state.now_ns - 60_000_000_000));
-        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), no_sockets());
         let mut orders = WaitingOrders::new(market);
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
         orders.catch_up(&paper).unwrap();
@@ -2956,7 +2957,7 @@ mod tests {
         let open_ns = state.now_ns - 60_000_000_000;
         // Asked before the open, the venue names no split.
         let market: Arc<dyn MarketFeed> = Arc::new(NoSplit(open_ns + 1));
-        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), no_sockets());
         let mut orders = WaitingOrders::new(market);
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
         priced_at(&mut state, open_ns - 17 * 3_600_000_000_000);
@@ -3003,7 +3004,7 @@ mod tests {
         let (mut state, mut paper) = old_holding();
         sync_paper_state(&mut state, &mut paper).unwrap();
         let market: Arc<dyn MarketFeed> = Arc::new(NoSplit(state.now_ns));
-        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), no_sockets());
         let mut orders = WaitingOrders::new(market);
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
         // With a price of now, its first one of the session has asked for a look already.
@@ -3031,7 +3032,7 @@ mod tests {
         let (mut state, mut paper) = old_holding();
         sync_paper_state(&mut state, &mut paper).unwrap();
         let market: Arc<dyn MarketFeed> = Arc::new(NoSplit(state.now_ns));
-        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), no_sockets());
         let mut orders = WaitingOrders::new(market);
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
         orders.catch_up(&paper).unwrap();
@@ -3056,7 +3057,7 @@ mod tests {
         let open_ns = state.now_ns - 60_000_000_000;
         let venue = Arc::new(AfterSplit(open_ns, true.into()));
         let market: Arc<dyn MarketFeed> = Arc::clone(&venue) as _;
-        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), no_sockets());
         let mut orders = WaitingOrders::new(market);
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
         // The last price of the evening before asks for nothing.
@@ -3377,7 +3378,7 @@ mod tests {
             } else {
                 Arc::new(AfterSplit(open_ns, (!answers).into()))
             };
-            let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+            let mut feeds = DeskFeeds::new(Arc::clone(&market), no_sockets());
             let mut orders = WaitingOrders::new(market);
             let mut risk = LiveRisk::new(TIGHT, Arc::new(|| Ok(TIGHT)));
             // Before the open the desk read that the day began at the last close, per old share.

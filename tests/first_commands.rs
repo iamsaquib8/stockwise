@@ -1,6 +1,9 @@
 //! What a new user sees from the first commands they try. All offline.
 #![cfg(unix)]
 
+mod offline;
+
+use offline::offline;
 use std::process::{Command, Output, Stdio};
 
 fn home(name: &str) -> std::path::PathBuf {
@@ -84,37 +87,16 @@ fn the_exchanges_own_files_are_off() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// What it shows with a quote is tested in `src/cli/same_charges_tests.rs`.
 #[test]
-fn previews_carry_no_internal_labels() {
-    let home = home("labels");
-    let out = command(
-        &home,
-        &["order", "buy", "AAPL", "1", "--limit", "100", "--dry-run"],
-    )
-    .output()
-    .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{out:?}");
-    assert!(
-        text.starts_with("[validated] BUY 1 AUTO:AAPL @ 100"),
-        "{text}"
-    );
-    assert!(!text.to_lowercase().contains("phase"), "{text}");
-    std::fs::remove_dir_all(&home).unwrap();
-}
-
-#[test]
-fn a_dry_run_sell_of_nothing_held_says_it_would_short() {
-    let home = home("short");
-    let out = command(
-        &home,
-        &["order", "sell", "TSLA", "1", "--limit", "100", "--dry-run"],
-    )
-    .output()
-    .unwrap();
+fn a_dry_run_without_a_current_quote_is_refused() {
+    let home = home("no-quote");
+    let args = ["order", "buy", "AAPL", "1", "--limit", "100", "--dry-run"];
+    let out = offline(&mut command(&home, &args)).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{out:?}");
-    assert!(err.contains("would open a short position"), "{err}");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(err.contains("no current quote for AUTO:AAPL"), "{err}");
+    assert!(out.stdout.is_empty(), "{out:?}");
     std::fs::remove_dir_all(&home).unwrap();
 }
 

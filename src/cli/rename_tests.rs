@@ -335,6 +335,21 @@ async fn nothing_changes_for_a_wrong_symbol_or_while_a_run_is_on() {
 }
 
 #[tokio::test]
+async fn holdings_of_a_newer_version_are_refused_and_stay() {
+    let world = World::new("newer");
+    world.write(
+        "groww.json",
+        r#"{"format":99,"broker":"groww","as_of":null,"holdings":[],"left_out":[]}"#,
+    );
+    let before = world.files();
+    let refused = world.rename(0, ["OLD.NS", "NEW.NS"], true).await;
+    let error = crate::cli::error::json_error(&refused.unwrap_err());
+    assert!(error.contains("\"invalid_input\""), "{error}");
+    assert!(error.contains("saved by a newer StockWise"), "{error}");
+    assert_eq!(world.files(), before);
+}
+
+#[tokio::test]
 async fn a_no_changes_no_file() {
     let world = World::new("no");
     let dir = run_days::dir_beside(&world.paper());

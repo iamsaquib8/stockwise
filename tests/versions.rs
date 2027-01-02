@@ -1,5 +1,8 @@
 //! What a script is told about versions and about what will be removed. All offline.
 
+mod offline;
+
+use offline::offline;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -17,14 +20,14 @@ impl Place {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_stockwise"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
+        command
             .args(args)
             .current_dir(&self.0)
             .env("HOME", &self.0)
             .env("STOCKWISE_DATA_DIR", self.0.join("data"))
-            .env_remove("STOCKWISE_HOME")
-            .output()
-            .unwrap()
+            .env_remove("STOCKWISE_HOME");
+        offline(&mut command).output().unwrap()
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -144,7 +147,7 @@ fn saved_data_of_a_newer_version_is_refused_with_the_same_code() {
         (
             "holdings/groww.json",
             r#"{"format":99,"broker":"groww","as_of":null,"holdings":[],"left_out":[]}"#,
-            &["--json", "order", "rename", "ZOMATO.NS", "ETERNAL.NS"][..],
+            &["--json", "holdings", "risk"][..],
         ),
         (
             "holdings/groww-trades.json",
