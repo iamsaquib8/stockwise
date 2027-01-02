@@ -10,6 +10,7 @@ use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::figures::Figures;
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
+use crate::grid::GridSpec;
 use crate::loss_limit::{LossLimit, LossLimited, parse_max_drawdown};
 use crate::periods::has_coins_and_shares;
 use crate::rebalance::{self, Every, RebalanceStrategy, Weights};
@@ -149,6 +150,9 @@ pub struct TomlStrategySpec {
     pub avoid_earnings_days: Option<usize>,
     /// Exit an open position when within this many trading days of a known upcoming earnings date.
     pub exit_before_earnings_days: Option<usize>,
+    /// Optional `[grid]` parameter sweep definition for `backtest --grid`.
+    #[serde(default)]
+    pub grid: Option<GridSpec>,
     /// The symbols of the run, set by [`Self::with_symbols`].
     #[serde(skip)]
     pub symbols: Vec<InstrumentId>,
@@ -260,6 +264,7 @@ impl TomlStrategySpec {
             min_trade: None,
             avoid_earnings_days: None,
             exit_before_earnings_days: None,
+            grid: None,
             symbols: Vec::new(),
             leaving: Vec::new(),
             references: None,
@@ -1407,6 +1412,7 @@ mod tests {
             exit_before_earnings_days: _,
             earnings: _,
             bars: _,
+            grid: _,
         } = resolve_strategy_spec("sma-cross", Qty::new(dec!(1))).unwrap();
 
         let rules = "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) > 70']";

@@ -15,6 +15,7 @@ pub mod error;
 mod exchange_time;
 mod figures;
 mod folder;
+mod grid;
 pub mod history;
 mod holdings;
 mod kite_order;
@@ -56,6 +57,7 @@ mod symbol_file;
 pub mod symbols;
 mod tested;
 mod vault_check;
+mod watchlist;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -448,6 +450,12 @@ pub enum Command {
         /// Cross-validate nearby parameter sets (CPCV): how often the best in-sample set ranks at or below the median out of sample (PBO).
         #[arg(long)]
         cpcv: bool,
+        /// Sweep a parameter grid in parallel (e.g. `fast=10,20,30;slow=50,100,200`) with automatic PBO/DSR luck accounting.
+        #[arg(long, value_name = "SPEC")]
+        grid: Option<String>,
+        /// Reject the grid (and flag combos) whose PBO exceeds this threshold in `[0.0, 1.0]`.
+        #[arg(long, value_name = "THRESHOLD")]
+        max_pbo: Option<f64>,
         /// Number of Monte Carlo bootstrap iterations.
         #[arg(long)]
         monte_carlo: Option<u32>,
@@ -645,6 +653,17 @@ pub enum Command {
         /// Offer no tool that changes the paper account or prepares an order.
         #[arg(long)]
         read_only: bool,
+    },
+    /// Change the watchlists of the desk: create, add to, remove from, rename, move and delete them.
+    ///
+    /// The `[[groups]]` of your settings file are where they start. The first change saves every list in
+    /// `watchlists.json` in the data folder, which then decides them; the settings file is never changed. An
+    /// open desk shows a change within seconds, also one made by an AI app.
+    #[command(after_help = "Example: stockwise watchlist add bse-smallcaps SHILCTECH.BO NETWEB.BO")]
+    Watchlist {
+        /// What to do.
+        #[command(subcommand)]
+        action: watchlist::WatchlistCommand,
     },
     /// Show where the paper account, saved prices and settings are.
     #[command(after_help = "Example: stockwise folder")]
@@ -1122,6 +1141,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     }
 
     let (cfg, used) = load_config_from(cli.config.as_deref())?;
+    let settings_lists = watchlist::settings_lists(&cfg);
+    if let Some(Command::Watchlist { action }) = &cli.command {
+        return watchlist::execute(&settings_lists, action, format);
+    }
+    let cfg = watchlist::with_saved(cfg);
     // Orders and limits go only where the user said themselves.
     let used = used.and_then(|path| std::path::absolute(path).ok());
     let own_webhook = cfg.account_webhook(used.as_deref());
@@ -1140,7 +1164,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             if format == OutputFormat::Human {
                 let (cfg, _, notes) = holdings::imported(&cfg, false).await?;
-                runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols, notes).await
+                let desk = runtime::Desk {
+                    config: cli.config.as_deref(),
+                    symbols: &effective_symbols,
+                    settings_lists,
+                };
+                runtime::run_tui(&cfg, desk, notes).await
             } else {
                 runtime::run_watch(&cfg, &effective_symbols, false, format, None).await
             }
@@ -1217,6 +1246,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             strategy,
             walkforward,
             cpcv,
+            grid,
+            max_pbo,
             monte_carlo,
             fill,
             slippage,
@@ -1256,6 +1287,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 others: strategy[1..].to_vec(),
                 walkforward: *walkforward,
                 cpcv: *cpcv,
+                grid: grid.clone(),
+                max_pbo: *max_pbo,
                 monte_carlo: *monte_carlo,
                 fill_timing,
                 fill_model: FillModel::from_options(
@@ -1496,6 +1529,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 &cfg,
                 (config, real),
                 &watch,
+                settings_lists,
                 &transport_norm,
                 *port,
                 *read_only,
@@ -1505,7 +1539,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Connect { .. } | Command::Folder { .. }) => {
             unreachable!("handled before loading config")
         }
-        Some(Command::Alert { .. }) => unreachable!("handled after loading config"),
+        Some(Command::Alert { .. } | Command::Watchlist { .. }) => {
+            unreachable!("handled after loading config")
+        }
     }
 }
 

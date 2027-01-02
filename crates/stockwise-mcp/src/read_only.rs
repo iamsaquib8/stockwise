@@ -66,8 +66,8 @@ pub(crate) fn refusal(name: &str) -> Option<ToolError> {
     }
     Some(ToolError::rejected(format!(
         "`{name}` is not available: the user connected this app with --read-only, so it cannot change the \
-         paper account or prepare orders. Nothing was changed. Do not try another way; only the user can \
-         connect it without --read-only"
+         paper account, change watchlists, or prepare orders. Nothing was changed. Do not try another way; \
+         only the user can connect it without --read-only"
     )))
 }
 

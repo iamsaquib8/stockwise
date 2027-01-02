@@ -21,10 +21,10 @@ use stockwise_types::{InstrumentId, MarketEvent};
 pub const MAX_CPCV_SPLITS: usize = 1_000;
 
 /// Contiguous time groups used by [`run_cpcv`] (`C(8, 4) = 70` splits).
-const CPCV_GROUPS: usize = 8;
+pub(crate) const CPCV_GROUPS: usize = 8;
 
 /// Fewest periods per group for [`run_cpcv`]; shorter groups give meaningless Sharpe ratios.
-const MIN_CPCV_GROUP_PERIODS: usize = 10;
+pub(crate) const MIN_CPCV_GROUP_PERIODS: usize = 10;
 
 /// Fewest bars before the first day for a strategy that needs any.
 const MIN_LEAD_BARS: usize = 250;
@@ -313,7 +313,7 @@ fn binomial(n: usize, k: usize) -> usize {
 }
 
 /// Lexicographic generation of all `k`-subsets of `0..n`.
-fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
+pub(crate) fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
     if k == 0 || k > n {
         return out;
@@ -332,7 +332,7 @@ fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
 }
 
 /// Cut `0..len` into `n` contiguous groups whose lengths differ by at most one.
-fn group_ranges(len: usize, n: usize) -> Vec<Range<usize>> {
+pub(crate) fn group_ranges(len: usize, n: usize) -> Vec<Range<usize>> {
     let (size, extra) = (len / n, len % n);
     let mut start = 0usize;
     (0..n)
@@ -361,7 +361,7 @@ fn runs(mask: &[bool]) -> Vec<Range<usize>> {
     out
 }
 
-fn train_ranges(
+pub(crate) fn train_ranges(
     groups: &[Range<usize>],
     test: &[usize],
     purge: usize,
@@ -383,7 +383,7 @@ fn train_ranges(
     runs(&keep)
 }
 
-fn test_ranges(groups: &[Range<usize>], test: &[usize]) -> Vec<Range<usize>> {
+pub(crate) fn test_ranges(groups: &[Range<usize>], test: &[usize]) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     for &g in test {
         let r = groups[g].clone();
@@ -395,7 +395,7 @@ fn test_ranges(groups: &[Range<usize>], test: &[usize]) -> Vec<Range<usize>> {
     out
 }
 
-fn sharpe_over(r: &[f64], ranges: &[Range<usize>]) -> f64 {
+pub(crate) fn sharpe_over(r: &[f64], ranges: &[Range<usize>]) -> f64 {
     let n: usize = ranges.iter().map(Range::len).sum();
     if n < 2 {
         return 0.0;
@@ -411,7 +411,7 @@ fn sharpe_over(r: &[f64], ranges: &[Range<usize>]) -> f64 {
 }
 
 /// Average-tie rank in `1..=values.len()` (`1` = lowest).
-fn average_rank(values: &[f64], idx: usize) -> f64 {
+pub(crate) fn average_rank(values: &[f64], idx: usize) -> f64 {
     let v = values[idx];
     let below = values.iter().filter(|x| **x < v).count();
     let tied = values.iter().filter(|x| **x == v).count().saturating_sub(1);
@@ -791,7 +791,7 @@ impl SplitMix64 {
     }
 }
 
-fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }

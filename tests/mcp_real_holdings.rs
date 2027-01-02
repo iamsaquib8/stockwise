@@ -262,7 +262,17 @@ fn with_the_line_the_three_tools_show_the_shares_and_no_other_does() {
     let only_reads = home.use_everything(&["--read-only"]);
     assert!(before == std::fs::read(&account).unwrap(), "it has changed");
     let mut left = said.tools.clone();
-    left.retain(|tool| !["place_paper_order", "cancel_paper_order"].contains(&tool.as_str()));
+    left.retain(|tool| {
+        ![
+            "place_paper_order",
+            "cancel_paper_order",
+            "create_watchlist",
+            "add_to_watchlist",
+            "remove_from_watchlist",
+            "delete_watchlist",
+        ]
+        .contains(&tool.as_str())
+    });
     assert_eq!(only_reads.tools, left);
     let content = |answer: &Value| answer["result"]["structuredContent"].clone();
     for (one, other) in only_reads.real.iter().zip(&said.real) {

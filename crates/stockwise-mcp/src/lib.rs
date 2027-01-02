@@ -23,6 +23,7 @@ mod streams;
 mod symbols;
 mod tested;
 mod tool_error;
+pub mod watchlists;
 
 pub use connect::{
     CLIENT_IDS, Client, ConnectReport, Format, SKILL, SKILLS, clients, register_client,
@@ -37,6 +38,7 @@ pub use server::{
 pub use signals::{AskSignals, SignalReader};
 pub use streams::StreamSettings;
 pub use tool_error::{ToolError, error_code, io_code};
+pub use watchlists::WatchlistStore;
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

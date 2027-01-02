@@ -278,7 +278,8 @@ async fn an_import_compares_with_the_holdings_after_the_splits_the_feed_names() 
     let now = on("2026-12-26").and_time(NaiveTime::MIN).and_utc();
     let now = now.timestamp_nanos_opt().unwrap();
     let feed = charts().await;
-    let look = || look(&feed, &folder.0, Broker::Groww, &file, now);
+    let password = PasswordArgs::default();
+    let look = || look(&feed, &folder.0, Broker::Groww, &file, now, &password);
 
     let found = look().await.unwrap();
     assert!(found.changed && found.differences.is_none());
@@ -330,21 +331,42 @@ async fn an_older_file_imported_last_says_which_numbers_count() {
              X LIMITED,X,INE000A00013,{side},{quantity},{quantity}00,NSE,1,05-01-2026 10:00 AM,Executed\n"
         ))
     };
-    let whole = look(&feed, &folder.0, Broker::Groww, &order("BUY", 12), now)
-        .await
-        .unwrap();
+    let whole = look(
+        &feed,
+        &folder.0,
+        Broker::Groww,
+        &order("BUY", 12),
+        now,
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
     save(&folder.0, Broker::Groww, &whole.merged.all).unwrap();
 
-    let part = look(&feed, &folder.0, Broker::Groww, &order("BUY", 10), now)
-        .await
-        .unwrap();
+    let part = look(
+        &feed,
+        &folder.0,
+        Broker::Groww,
+        &order("BUY", 10),
+        now,
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
     assert!(!part.changed);
     let text = preview(&part, Broker::Groww);
     assert!(text.contains("the saved numbers count"), "{text}");
 
-    let err = look(&feed, &folder.0, Broker::Groww, &order("SELL", 12), now)
-        .await
-        .unwrap_err();
+    let err = look(
+        &feed,
+        &folder.0,
+        Broker::Groww,
+        &order("SELL", 12),
+        now,
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("saved as a buy"), "{err}");
 }
 
@@ -360,12 +382,26 @@ async fn trades_saved_while_an_import_waited_are_not_lost() {
              X LIMITED,X,INE000A00013,BUY,1,10,NSE,{number},05-01-2026 10:00 AM,Executed\n"
         ))
     };
-    let waiting = look(&feed, &folder.0, Broker::Groww, &order(1), now)
-        .await
-        .unwrap();
-    let other = look(&feed, &folder.0, Broker::Groww, &order(2), now)
-        .await
-        .unwrap();
+    let waiting = look(
+        &feed,
+        &folder.0,
+        Broker::Groww,
+        &order(1),
+        now,
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
+    let other = look(
+        &feed,
+        &folder.0,
+        Broker::Groww,
+        &order(2),
+        now,
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
     save_agreed(&folder.0, Broker::Groww, &other).unwrap();
     let err = save_agreed(&folder.0, Broker::Groww, &waiting)
         .unwrap_err()
@@ -393,9 +429,16 @@ async fn overlapping_tradebooks_add_each_trade_of_an_order_once() {
     let sale = "X,INE000A00013,2026-02-03,BSE,EQ,A,sell,false,2.000000,60,11,7,2026-02-03T10:00:00";
     let option = "X26FEB100CE,,2026-01-06,NSE,FO,,buy,false,50,2,9,9,2026-01-06T10:00:00";
     let first = folder.file(&tradebook(&[old, old, one, two, option]));
-    let first = look(&feed, &folder.0, Broker::Zerodha, &first, now)
-        .await
-        .unwrap();
+    let first = look(
+        &feed,
+        &folder.0,
+        Broker::Zerodha,
+        &first,
+        now,
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(first.merged.added, 4);
     let text = preview(&first, Broker::Zerodha);
     for part in [
@@ -409,9 +452,16 @@ async fn overlapping_tradebooks_add_each_trade_of_an_order_once() {
     save(&folder.0, Broker::Zerodha, &first.merged.all).unwrap();
 
     let second = folder.file(&tradebook(&[old, old, two, sale]));
-    let second = look(&feed, &folder.0, Broker::Zerodha, &second, now)
-        .await
-        .unwrap();
+    let second = look(
+        &feed,
+        &folder.0,
+        Broker::Zerodha,
+        &second,
+        now,
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
     let merged = &second.merged;
     assert_eq!((merged.added, merged.corrected, merged.kept), (1, 0, 0));
     assert_eq!(merged.all.len(), 5);
@@ -442,7 +492,15 @@ async fn of_imports_that_save_at_the_same_moment_none_is_lost() {
             "Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status\n\
              X LIMITED,X,INE000A00013,BUY,1,10,NSE,{number},05-01-2026 10:00 AM,Executed\n"
         ));
-        let found = look(&feed, &folder.0, Broker::Groww, &file, now).await;
+        let found = look(
+            &feed,
+            &folder.0,
+            Broker::Groww,
+            &file,
+            now,
+            &PasswordArgs::default(),
+        )
+        .await;
         waiting.push(found.unwrap());
     }
     let at_once = std::sync::Barrier::new(waiting.len());
@@ -477,7 +535,15 @@ async fn a_trade_from_the_future_is_refused() {
     );
     let feed = charts().await;
     let now_ns = now.timestamp_nanos_opt().unwrap();
-    let found = look(&feed, &folder.0, Broker::Groww, &file, now_ns).await;
+    let found = look(
+        &feed,
+        &folder.0,
+        Broker::Groww,
+        &file,
+        now_ns,
+        &PasswordArgs::default(),
+    )
+    .await;
     let err = found.unwrap_err().to_string();
     assert!(err.contains("2026-12-28, which is in the future"), "{err}");
 }

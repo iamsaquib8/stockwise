@@ -234,7 +234,7 @@ hold_if = ["dividend_yield > 0.03"]
 rank_by = "dividend_yield"
 ```
 
-- **A dividend counts from its ex-date**, so a test never uses one early. Special dividends count like all others.
+- **A dividend counts from its ex-date**, so a test never uses one early. Special dividends count like all others. Paper accounts (`stockwise run` and `run --once`) credit ex-date cash dividends using the same rule.
 - **Unknown is not zero.** When the source does not have the dividends of the whole year, the condition does not hold, and the
   backtest names the share. A share that paid nothing has 0.
 - **An index or a coin pays none.** A [screen](commands.md#screen) says that the rule does not apply to it, and a backtest never buys it.
@@ -666,6 +666,35 @@ who was in an index in the past, and it has no list of today's members.
   when such a file is used for earlier days. Test the basket file on the whole list instead.
 - **A test on paper from today on does not have this fault.** `stockwise run` starts with today's list
   and only sees what comes after it.
+
+## Parameter grid search (`--grid`)
+
+Sweep multiple parameter combinations in parallel without hiding how many tries were made:
+
+```bash
+stockwise backtest sma-cross --symbols AAPL --from 2020-01-01 --grid "fast=10,20,30;slow=50,100,200" --max-pbo 0.5 --report grid.html
+```
+
+Or define a `[grid]` block inside a strategy `.toml` file:
+
+```toml
+name = "sma-grid"
+kind = "sma_cross"
+size = "25%"
+fast = 10
+slow = 50
+
+[grid]
+fast = [10, 20, 30]
+slow = [50, 100, 200]
+```
+
+Every evaluated combination is logged in `stockwise tested`, scored with a **Deflated Sharpe Ratio (DSR)**
+corrected for the full trial count, and evaluated with **CPCV / PBO** across purged and embargoed splits.
+Outputs show **Best raw in-sample** side by side with **Best luck-adjusted / lowest-PBO** so overfitting is
+obvious. Passing `--max-pbo <THRESHOLD>` flags combinations and rejects grids whose PBO exceeds the
+threshold. `--report <file.html>` saves a self-contained offline HTML report with a parameter heatmap and
+ranked table; `--json` and `--csv` emit machine-readable rows for every combination.
 
 ## Current limits
 

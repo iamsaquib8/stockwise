@@ -770,8 +770,8 @@ buys nothing and still sells. The limit can also be in the [strategy file](backt
 number counts. There is no limit unless you set one.
 
 - **Each strategy has its own money here:** what the account had before its first trade, with what its own trades have
-  made since, open positions at their price. Another strategy or an order of yours does not count. The paper account
-  books no dividends, so a backtest can be a little ahead.
+  made since, open positions at their price. Another strategy or an order of yours does not count. Ex-date cash
+  dividends are credited into paper accounts using the same rule as `backtest` (shares held over the prior close).
 - **It is looked at when a bar has closed** for all of its symbols. Purchases that wait then are cancelled. With several
   symbols on bars shorter than a day, or coins, one can fill before the last symbol has its close.
 - **You get one message**, on the screen and at the targets under `notify`.
@@ -802,7 +802,8 @@ the paper account.
 - **Fewer than 30 trades** on either side prove nothing, and the output says that.
 - **Restarts** with the same settings count as one run, from the first start to the last sign of life. A
   bar that has not ended yet is left out.
-- **The backtest** uses the default options of `backtest`: dividends, which paper trading does not have, and the
+- **The backtest** uses the default options of `backtest`: dividends (which `stockwise run` and `run --once` now
+  also credit on the ex-date into `paper_dividends` and cash), and the
   volume limit, which a `run` before version 0.9.0 did not have. The notes say when one of them made a
   difference. An order that filled on only one side because a share was locked at its price limit has that as its
   reason. The strategy file and the risk limits are those of the last start; a limit that you changed while
