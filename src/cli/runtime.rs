@@ -1221,6 +1221,10 @@ pub async fn run_tui(cfg: &WorkspaceConfig, desk: Desk<'_>, changes: Vec<String>
     if let Some(note) = held_note {
         state.status_line = note;
     }
+    #[cfg(feature = "personal")]
+    if let Some(alert) = super::ipo::tui_lockin_summary() {
+        state.persistent_note = Some(alert);
+    }
     add_trades(&mut state);
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let paper_path = paper::db_path();
