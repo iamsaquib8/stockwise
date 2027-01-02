@@ -44,7 +44,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use stockwise_bus::EventEnvelope;
 use stockwise_bus::hours::Hours;
-use stockwise_types::{Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Qty};
+use stockwise_types::{
+    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderIntent, Qty, Side,
+};
 
 /// Longest condition, in characters.
 const MAX_CONDITION_CHARS: usize = 200;
@@ -1912,6 +1914,37 @@ fn is_at_entry_cross(rules: &Rules, condition: &Condition) -> bool {
             .any(|idx| rules.indicators.get(idx).is_some_and(|i| i.at_entry))
 }
 
+/// Whether `fill`'s order opened the position currently held in `direction` for `fill.instrument`.
+/// Uses the order's `venue_order_id` so multiple partial fills from one opening order delivered
+/// together still match, while a position opened first by a different order (such as a manual buy)
+/// does not inherit this strategy's snapshot.
+fn opened_by_order(ctx: &StrategyContext<'_>, direction: Direction, fill: &Fill) -> bool {
+    let entry_sign = direction.entry().sign();
+    let mut net = Decimal::ZERO;
+    let mut opening: Option<&Fill> = None;
+    for seen in &ctx.ledger.fills {
+        if seen.instrument != fill.instrument {
+            continue;
+        }
+        let prev = net;
+        let delta = seen.fill_qty.as_decimal();
+        net = match seen.side {
+            Side::Buy => net + delta,
+            Side::Sell => net - delta,
+        };
+        if prev * entry_sign <= Decimal::ZERO && net * entry_sign > Decimal::ZERO {
+            opening = Some(seen);
+        } else if net * entry_sign <= Decimal::ZERO {
+            opening = None;
+        }
+    }
+    opening.is_some_and(|first| {
+        net * entry_sign > Decimal::ZERO
+            && first.side == direction.entry()
+            && first.venue_order_id == fill.venue_order_id
+    })
+}
+
 /// Long-only strategy that buys when its entry and filter conditions hold, and sells the whole
 /// position when its exit conditions hold.
 ///
@@ -2049,7 +2082,8 @@ impl Strategy for RulesStrategy {
                     self.pending_entries.remove(&fill.client_order_id)
                     && instrument == fill.instrument
                     && fill.side == self.direction.entry()
-                    && self.direction.held(ctx, &fill.instrument) == fill.fill_qty.as_decimal()
+                    && self.direction.held(ctx, &fill.instrument) > Decimal::ZERO
+                    && opened_by_order(ctx, self.direction, fill)
                 {
                     let state = self
                         .states
@@ -3600,6 +3634,127 @@ exit = ["close crosses below highest(2) at entry"]
                 side: Side::Sell,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn two_partial_fills_delivered_together_activate_entry_snapshot() {
+        use crate::ledger::PortfolioLedger;
+        use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
+        use stockwise_types::Fill;
+
+        let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+        let inst: InstrumentId = "AAPL".parse().unwrap();
+        let make = |day: i64, high: i64, low: i64, close: i64| {
+            EventEnvelope::new(
+                MonotonicSeq(day as u64),
+                day * DAY,
+                EventPriority::Market,
+                MarketEvent::Bar(Bar {
+                    instrument: inst.clone(),
+                    open_ts_ns: day * DAY,
+                    close_ts_ns: day * DAY + DAY / 2,
+                    open: px(close),
+                    high: px(high),
+                    low: px(low),
+                    close: px(close),
+                    volume: dec!(1_000),
+                }),
+            )
+        };
+        let mut strat = TomlStrategySpec::from_toml(
+            r#"
+name = "level"
+kind = "rules"
+order_qty = "10"
+entry = ["close > highest(2)"]
+exit = ["close < highest(2) at entry"]
+"#,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let mut ledger = PortfolioLedger::new();
+        ledger.set_cash(Money::new(dec!(100_000), Currency::USD));
+        let prices = BTreeMap::new();
+        let clock = SimulatedClock::new(0);
+
+        for day in [make(0, 100, 99, 100), make(1, 100, 99, 100)] {
+            let ctx = StrategyContext::new(&clock, &ledger, &prices);
+            assert!(strat.on_event(&day, &ctx).is_empty());
+        }
+
+        // Strategy emits a buy order for 10 shares that fills in two 5-share parts before delivery.
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+        let intents = strat.on_event(&make(2, 102, 100, 102), &ctx);
+        let order_id = intents[0].client_order_id().to_string();
+        let part1_ledger = Fill {
+            client_order_id: format!("run-123-{order_id}"),
+            venue_order_id: "paper-7".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            fill_price: px(101),
+            fill_qty: Qty::new(dec!(5)),
+            fee: Money::new(dec!(0), Currency::USD),
+            ts_ns: 3 * DAY,
+        };
+        let part2_ledger = Fill {
+            client_order_id: format!("run-123-{order_id}"),
+            venue_order_id: "paper-7".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            fill_price: px(102),
+            fill_qty: Qty::new(dec!(5)),
+            fee: Money::new(dec!(0), Currency::USD),
+            ts_ns: 4 * DAY,
+        };
+        ledger
+            .apply_fill(&part1_ledger, Currency::USD, Decimal::ONE)
+            .unwrap();
+        ledger
+            .apply_fill(&part2_ledger, Currency::USD, Decimal::ONE)
+            .unwrap();
+
+        let part1 = Fill {
+            client_order_id: order_id.clone(),
+            ..part1_ledger
+        };
+        let part2 = Fill {
+            client_order_id: order_id,
+            ..part2_ledger
+        };
+
+        // Both fills are delivered together while the ledger already holds all 10 shares,
+        // and with `run-<ts>-` prefixed ids stored in the ledger.
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+        strat.on_execution(
+            &EventEnvelope::new(
+                MonotonicSeq(10),
+                4 * DAY,
+                EventPriority::Execution,
+                ExecutionEvent::Filled(part1),
+            ),
+            &ctx,
+        );
+        strat.on_execution(
+            &EventEnvelope::new(
+                MonotonicSeq(11),
+                4 * DAY,
+                EventPriority::Execution,
+                ExecutionEvent::Filled(part2),
+            ),
+            &ctx,
+        );
+
+        let exits = strat.on_event(&make(4, 101, 98, 99), &ctx);
+        assert_eq!(exits.len(), 1);
+        assert!(matches!(
+            exits[0],
+            OrderIntent::Submit {
+                side: Side::Sell,
+                qty,
+                ..
+            } if qty.as_decimal() == dec!(10)
         ));
     }
 }

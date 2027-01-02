@@ -2548,6 +2548,51 @@ impl PaperBackplane {
         Ok(venue_order_id)
     }
 
+    /// Persist the signal-bar close timestamp that originated `client_order_id`, without bumping
+    /// `PRAGMA user_version` so older programs can keep reading the account.
+    pub fn record_order_signal(
+        &mut self,
+        client_order_id: &str,
+        signal_ns: i64,
+    ) -> Result<(), EngineError> {
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS order_signals (
+                client_order_id TEXT PRIMARY KEY,
+                signal_ns       INTEGER NOT NULL
+            )",
+            [],
+        )?;
+        self.conn.execute(
+            "INSERT INTO order_signals (client_order_id, signal_ns)
+             VALUES (?1, ?2)
+             ON CONFLICT(client_order_id) DO UPDATE SET signal_ns = excluded.signal_ns",
+            params![client_order_id, signal_ns],
+        )?;
+        Ok(())
+    }
+
+    /// Map of stored `client_order_id` to its originating signal-bar close timestamp, if recorded.
+    pub fn order_signals(&self) -> Result<BTreeMap<String, i64>, EngineError> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'order_signals')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(BTreeMap::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT client_order_id, signal_ns FROM order_signals")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (id, signal_ns): (String, i64) = row?;
+            out.insert(id, signal_ns);
+        }
+        Ok(out)
+    }
+
     fn next_venue_order_id(&mut self) -> String {
         self.fill_seq = self.fill_seq.saturating_add(1);
         format!("paper-{}", self.fill_seq)

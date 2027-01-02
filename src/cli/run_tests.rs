@@ -3858,6 +3858,133 @@ async fn warm_up_does_not_give_a_manual_position_an_entry_level() {
     assert_eq!(db.fills()[0].client_order_id, "cli-manual-1");
 }
 
+#[tokio::test(start_paused = true)]
+async fn restart_while_order_waits_past_next_bar_keeps_entry_level() {
+    let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+    let base = us_days(7);
+    let levels = [
+        (100, 99, 100, dec!(1_000)),
+        (100, 99, 100, dec!(1_000)),
+        (100, 99, 100, dec!(1_000)),
+        // Bar 3 triggers Buy (102 > highest(2) = 100).
+        (102, 100, 102, dec!(1_000)),
+        // Bar 4 has no trading (flat, zero volume), so the order stays open past the next bar.
+        (101, 101, 101, Decimal::ZERO),
+        // Bar 5 fills the resting Buy, then closes below the entry level (100).
+        (101, 98, 99, dec!(1_000)),
+        // Bar 6 fills the Sell exit.
+        (99, 97, 98, dec!(1_000)),
+    ];
+    let bars: Vec<Bar> = base
+        .into_iter()
+        .zip(levels)
+        .map(|(mut bar, (high, low, close, volume))| {
+            bar.open = px(if high == 101 && close == 99 {
+                101
+            } else {
+                close
+            });
+            bar.high = px(high);
+            bar.low = px(low);
+            bar.close = px(close);
+            bar.volume = volume;
+            bar
+        })
+        .collect();
+    let db = Db::new("restart-order-waits-open");
+    let session = Session1::daily(&bars);
+    // Stop after bar 4 while the bar-3 order is still open past the intervening bar.
+    let said1 = session
+        .run(
+            &db,
+            back_below_the_level(),
+            after(&bars, 2),
+            after(&bars, 4),
+        )
+        .await;
+    assert!(db.fills().is_empty(), "{said1:#?}");
+    let open = db.open().open_orders().unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(
+        db.open()
+            .order_signals()
+            .unwrap()
+            .get(&open[0].client_order_id),
+        Some(&bars[3].close_ts_ns)
+    );
+
+    // Restart while open; bar 5 fills Buy and closes below 100, bar 6 fills Sell.
+    let said2 = session
+        .run(
+            &db,
+            back_below_the_level(),
+            after(&bars, 4),
+            after(&bars, 6),
+        )
+        .await;
+    let sides: Vec<Side> = db.fills().into_iter().map(|f| f.side).collect();
+    assert_eq!(sides, [Side::Buy, Side::Sell], "{said2:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_after_delayed_fill_keeps_entry_level() {
+    let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+    let base = us_days(8);
+    let levels = [
+        (100, 99, 100, dec!(1_000)),
+        (100, 99, 100, dec!(1_000)),
+        (100, 99, 100, dec!(1_000)),
+        // Bar 3 triggers Buy (102 > highest(2) = 100).
+        (102, 100, 102, dec!(1_000)),
+        // Bar 4 has no trading (flat, zero volume), so the order stays open past bar 4.
+        (101, 101, 101, Decimal::ZERO),
+        // Bar 5 fills the Buy late, still closing above the entry level (100).
+        (101, 100, 101, dec!(1_000)),
+        // Bar 6 closes below the entry level (100), triggering Sell.
+        (100, 98, 99, dec!(1_000)),
+        // Bar 7 fills the Sell exit.
+        (99, 97, 98, dec!(1_000)),
+    ];
+    let bars: Vec<Bar> = base
+        .into_iter()
+        .zip(levels)
+        .map(|(mut bar, (high, low, close, volume))| {
+            bar.open = px(close);
+            bar.high = px(high);
+            bar.low = px(low);
+            bar.close = px(close);
+            bar.volume = volume;
+            bar
+        })
+        .collect();
+    let db = Db::new("restart-delayed-fill");
+    let session = Session1::daily(&bars);
+    // Run through bar 5 so the bar-3 order fills late after bar 4.
+    let said1 = session
+        .run(
+            &db,
+            back_below_the_level(),
+            after(&bars, 2),
+            after(&bars, 5),
+        )
+        .await;
+    assert_eq!(db.fills().len(), 1, "{said1:#?}");
+    assert_eq!(db.fills()[0].side, Side::Buy);
+    assert!(db.fills()[0].ts_ns >= bars[5].open_ts_ns);
+
+    // Restart after the delayed fill; warm-up restores bar 3's entry level (100).
+    let said2 = session
+        .run(
+            &db,
+            back_below_the_level(),
+            after(&bars, 5),
+            after(&bars, 7),
+        )
+        .await;
+    let sides: Vec<Side> = db.fills().into_iter().map(|f| f.side).collect();
+    assert_eq!(sides, [Side::Buy, Side::Sell], "{said2:#?}");
+}
+
 #[tokio::test]
 async fn propose_does_not_mutate_paper_db_anchors_expiry_and_avoids_refused_wording() {
     let db = Db::new("propose-no-mutate");

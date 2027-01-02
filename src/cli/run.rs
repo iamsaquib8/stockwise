@@ -1884,6 +1884,15 @@ impl Broker for RunBroker {
                 reason: format!("{e:#}"),
             },
         };
+        if matches!(intent, OrderIntent::Submit { .. })
+            && matches!(
+                answer,
+                ExecutionEvent::Accepted { .. } | ExecutionEvent::Filled(_)
+            )
+        {
+            self.paper
+                .record_order_signal(answer.client_order_id(), now_ns)?;
+        }
         let told = with_id(&answer, id);
         self.signals
             .push((intent.clone(), Some(answer.clone()), None));
@@ -1938,6 +1947,8 @@ struct WarmUp {
     bar_closes: BTreeMap<InstrumentId, VecDeque<i64>>,
     /// Resting orders from the account when warming up a continuous `run`.
     open_orders: Vec<OpenOrder>,
+    /// Persisted mapping from stored account order id to its originating signal-bar close time.
+    order_signals: BTreeMap<String, i64>,
     /// Name of the strategy being warmed up, used to recognize its own historical fills.
     strategy_name: String,
     known_strategies: BTreeSet<String>,
@@ -2021,13 +2032,20 @@ impl Broker for WarmUp {
                     .get(instrument)
                     .and_then(VecDeque::front)
                     .copied();
+                let matches_recorded_signal = |stored_id: &str| {
+                    self.order_signals
+                        .get(stored_id)
+                        .map(|&signal_ns| signal_ns == now_ns)
+                };
                 let matched_fill = self.fills.get(instrument).and_then(|fills| {
                     fills.iter().find(|f| {
                         f.side == *side
                             && f.ts_ns > now_ns
-                            && next_close.map_or(self.remap_pending, |next_ns| f.ts_ns <= next_ns)
                             && self.is_own_order(&f.client_order_id)
                             && !self.replayed_ids.contains_key(&f.client_order_id)
+                            && matches_recorded_signal(&f.client_order_id).unwrap_or_else(|| {
+                                next_close.map_or(self.remap_pending, |next_ns| f.ts_ns <= next_ns)
+                            })
                     })
                 });
                 if let Some(fill) = matched_fill {
@@ -2039,13 +2057,13 @@ impl Broker for WarmUp {
                     }]);
                 }
                 if self.remap_pending
-                    && next_close.is_none()
                     && let Some(order) = self.open_orders.iter().find(|o| {
                         o.instrument == *instrument
                             && o.side == *side
-                            && o.placed_ns >= now_ns
                             && self.is_own_order(&o.client_order_id)
                             && !self.replayed_ids.contains_key(&o.client_order_id)
+                            && matches_recorded_signal(&o.client_order_id)
+                                .unwrap_or_else(|| next_close.is_none() && o.placed_ns >= now_ns)
                     })
                 {
                     self.replayed_ids
@@ -2658,6 +2676,7 @@ impl Runner<'_> {
             }
             if broker.remap_pending {
                 broker.open_orders = self.broker.paper.open_orders()?;
+                broker.order_signals = self.broker.paper.order_signals()?;
             }
         }
         // The queue holds the fills now, including those of the catch-up just before.
