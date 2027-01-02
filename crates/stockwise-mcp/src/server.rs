@@ -1735,6 +1735,7 @@ fn tool_list_strategies() -> Value {
                 "oversold": "f64 (rsi_reversion, 0 < oversold < overbought < 100)",
                 "overbought": "f64 (rsi_reversion)",
                 "lookback": "usize (breakout, > 0)",
+                "max_extension_atr": "f64 (breakout, > 0), buy nothing while the close is more than this many atr(14) above sma(50); not set by default",
                 "order_qty": "string, a fixed quantity such as \"10\"",
                 "size": "string, share of account equity per buy, such as \"20%\"",
                 "risk_per_trade": "string, share of equity lost if the first stop is hit, such as \"1%\"; needs trailing_stop_pct, stop_loss_pct or atr_stop_mult",
@@ -1751,6 +1752,7 @@ fn tool_list_strategies() -> Value {
                 "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
                 "of SYMBOL": "in a condition or rank_by, looks at another symbol that is not traded, such as \"close of ^NSEI > sma(200) of ^NSEI\"; its bar counts once it has ended",
                 "on SIZE": "in a condition or rank_by, looks at larger bars than those of the test, such as \"close on 1w > sma(30) on 1w\" on daily bars; a larger bar counts for the bars that begin after it is over. With another symbol: \"sma(40) on 1w of ^NSEI\"",
+                "at entry": "in an exit condition, the value on the bar that gave the signal to buy, such as \"close < highest(55) at entry\" to sell a failed breakout",
                 "every, drift": "when to rebalance: \"week\", \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
                 "weights, hold_if, top, rank_by, min_trade": "rebalance: target weights and which symbols to hold"
             },

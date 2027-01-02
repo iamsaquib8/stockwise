@@ -63,9 +63,20 @@ impl TomlStrategySpec {
             ),
             StrategyKind::Breakout => {
                 let before = format!("of the {} bars before", self.lookback());
+                let near = |side: &str| match self.max_extension_atr {
+                    Some(atrs) => {
+                        format!(" and is at most {atrs} times atr(14) {side} sma(50)")
+                    }
+                    None => String::new(),
+                };
+                let (up, down) = if short {
+                    (String::new(), near("below"))
+                } else {
+                    (near("above"), String::new())
+                };
                 (
-                    format!("when a bar closes above the highest price {before}"),
-                    format!("when a bar closes below the lowest price {before}"),
+                    format!("when a bar closes above the highest price {before}{up}"),
+                    format!("when a bar closes below the lowest price {before}{down}"),
                 )
             }
             StrategyKind::Rules => {

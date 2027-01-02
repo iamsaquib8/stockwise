@@ -42,6 +42,7 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `fast`, `slow` | `sma_cross` | Window lengths, `fast < slow` |
 | `period`, `oversold`, `overbought` | `rsi_reversion` | RSI window and thresholds |
 | `lookback` | `breakout` | Channel length |
+| `max_extension_atr` | `breakout` | Buy nothing while the close is more than this many `atr(14)` [above its 50-day average](#breakouts-that-have-run-too-far), such as `3.0`. Not set by default |
 | `trailing_stop_pct` | all but baskets | Sell when a close is this far below the highest close since entry |
 | `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
 | `stop_loss_pct` | all but baskets | Sell when a close is this far or more below the price you paid, such as `"8"` |
@@ -131,6 +132,7 @@ conditions, or group them with `any_of`.
 | any of these, then `[m]` | The value `m` finished bars ago (`m` is 0 to 1000; `[0]` is the current bar). `highest(5)[1]` is what `highest(5)` was one bar ago. With another symbol, write `[m]` before `of`: `close[1] of ^NSEI` |
 | any of these, then `on 1w` | The same on [larger bars](#rules-that-look-at-larger-bars), such as weeks in a test on days |
 | any of these, then `of SYMBOL` | The same for [another symbol](#rules-that-look-at-another-symbol) |
+| any of these, then `at entry` | In `exit` only: the value on the bar that gave the signal to buy, as in `close < highest(55) at entry`. See [failed breakouts](#breakouts-that-have-run-too-far) |
 
 Conditions are judged on finished bars. While an indicator warms up, its condition is false. Exits
 win over entries on the same bar. After a stop, a level such as `close > sma(200)` can buy again on

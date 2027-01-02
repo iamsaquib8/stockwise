@@ -249,6 +249,30 @@ fn a_signal_that_waits_for_days_is_one_mark_of_the_chosen_rule() {
 }
 
 #[test]
+fn a_signal_to_buy_says_how_far_the_price_had_run_that_day() {
+    let log = vec![
+        entry("2026-12-18", "2026-12-18", Answer::Enter, "mine"),
+        entry("2026-12-18", "2026-12-18", Answer::Hold, "other"),
+        // There is no bar of this day yet.
+        entry("2027-01-05", "2027-01-05", Answer::Enter, "third"),
+    ];
+    let from = Sources {
+        signals: Ok(log),
+        ..sources()
+    };
+    let story = tell(TCS, from);
+    let run: Vec<Option<f64>> = story.rules.iter().map(|said| said.extension).collect();
+    // Each day is 1 higher than the one before, with a range of 1: 24.5 above the average of 50 days.
+    assert!(
+        run[0].is_some_and(|atrs| (atrs - 24.5).abs() < 1e-6),
+        "{run:?}"
+    );
+    assert_eq!(run[1..], [None, None]);
+    let html = share_page::share(&view(), &story);
+    assert!(html.contains("<small>extension: 24.5 ATR above 50-day</small>"));
+}
+
+#[test]
 fn a_period_shows_its_days_and_a_long_one_its_weeks() {
     let of = |period| tell(Asked { period, ..TCS }, sources()).chart.unwrap();
     let month = of(Period::Month);

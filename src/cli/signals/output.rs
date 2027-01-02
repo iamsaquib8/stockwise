@@ -12,7 +12,9 @@ use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::benchmark::{Benchmark, index_name, timing_sentence};
-use stockwise_engine::{Answer, MIN_TRADES, Saved, ShareSignal, StrategyKind, TomlStrategySpec};
+use stockwise_engine::{
+    Answer, MIN_TRADES, Saved, ShareSignal, StrategyKind, TomlStrategySpec, extension_text,
+};
 use stockwise_types::{Bar, Side};
 use stockwise_venues::Instead;
 
@@ -131,6 +133,12 @@ fn open_is_gone(row: &Row, signal: &ShareSignal) -> bool {
     orders && (row.opened_since == Some(true) || still_waits(signal))
 }
 
+/// For a signal to buy: how far the price has run, such as `2.3 ATR above 50-day`.
+fn bought_at(signal: &ShareSignal) -> Option<String> {
+    let extension = signal.extension.filter(|_| signal.answer == Answer::Enter);
+    extension.map(extension_text)
+}
+
 /// Why the rule buys nothing, when that is for another symbol that it looks at.
 fn no_buy(signal: &ShareSignal) -> Option<String> {
     let why = signal.held_off.as_ref()?;
@@ -196,6 +204,9 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     let mut out = wrapped(&start(signal.answer.word()), &headline(signal));
     let rule = format!("{}, on daily prices up to {last}", rule(spec));
     out.push_str(&line("Rule", &rule));
+    if let Some(text) = bought_at(signal) {
+        out.push_str(&line("Extension", &text));
+    }
     if let Some(instead) = &row.instead {
         out.push_str(&line("Prices", &instead.text()));
     }
@@ -550,6 +561,12 @@ fn notes(answered: &[(&Row, &ShareSignal)]) -> String {
             &format!("{}: market closed today for {holiday}", names.join(", ")),
         ));
     }
+    for (row, signal) in answered {
+        if let Some(text) = bought_at(signal) {
+            let text = format!("{}: extension: {text}", name(row));
+            out.push_str(&wrapped("  ", &text));
+        }
+    }
     out.push_str(&named(&open_is_gone, OPENED));
     for instead in answered.iter().filter_map(|(row, _)| row.instead.as_ref()) {
         out.push_str(&wrapped("  ", &instead.text()));
@@ -592,7 +609,7 @@ pub(super) fn json(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Value
 
 /// The keys of a share in JSON, which are the columns in CSV. Without an answer only the first three
 /// have a value, the share is not counted, and there are no warnings.
-fn fields(row: &Row) -> [(&'static str, Value); 28] {
+fn fields(row: &Row) -> [(&'static str, Value); 29] {
     let tested = row.tested();
     let signal = tested.ok();
     let of = |value: &dyn Fn(&ShareSignal) -> Value| signal.map_or(Value::Null, value);
@@ -676,6 +693,7 @@ fn fields(row: &Row) -> [(&'static str, Value); 28] {
             "would_buy_otherwise",
             of(&|s| json!(s.held_off.as_ref().map(|why| why.only))),
         ),
+        ("extension_atr", of(&|s| json!(s.extension))),
     ]
 }
 

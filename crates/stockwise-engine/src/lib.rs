@@ -11,6 +11,7 @@ pub mod costs;
 pub mod dividends;
 pub mod error;
 pub mod exits;
+mod extension;
 pub mod figures;
 pub mod file_format;
 pub mod fill;
@@ -66,6 +67,7 @@ pub use costs::{Brokerage, Charges, CostEstimate, CostModel, Least, PriceList, S
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
+pub use extension::{EXTENSION_ATR, EXTENSION_AVERAGE, extension, extension_text};
 pub use figures::{Figures, Item, Origin, ShareFigures};
 pub use file_format::{FormatVersion, SETTINGS_FILE_FORMAT, STRATEGY_FILE_FORMAT, newer_format};
 pub use grid::{

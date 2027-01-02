@@ -870,6 +870,52 @@ async fn a_list_starts_with_the_summary_and_is_never_sorted_by_record() {
     assert!(text.ends_with(ending), "{text}");
 }
 
+/// A signal to buy says how far the price has run, and no other answer does.
+#[tokio::test]
+async fn a_signal_to_buy_says_how_far_the_price_has_run() {
+    let vault = TempVault::new("extension");
+    let bars = [
+        ending("INFY.NS", "2026-03-05", &[110, 120, 120, 90, 90]),
+        ending("^NSEI", "2026-03-05", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    let base = rows(&feed, &vault, RULE, &["INFY.NS"]).await.remove(0);
+    let known = base.signal.as_ref().unwrap().extension;
+    assert!(known.is_some() && known == stockwise_engine::extension(&bars[0]));
+    let row = |answer: Answer, extension: Option<f64>| {
+        let mut signal = base.signal.clone().unwrap();
+        (signal.answer, signal.extension) = (answer, extension);
+        Row {
+            id: base.id.clone(),
+            signal: Ok(signal),
+            unofficial: false,
+            instead: None,
+            ref_instead: Vec::new(),
+            ref_unofficial: false,
+            opened_since: None,
+            holiday: None,
+            saved: None,
+        }
+    };
+    let human = |rows: &[Row]| output::human(rows, &rule(RULE), midnight(FROM));
+    let card = human(&[row(Answer::Enter, Some(5.26))]);
+    assert!(
+        card.contains("  Extension  : 5.3 ATR above 50-day\n"),
+        "{card}"
+    );
+    let list = human(&[row(Answer::Enter, Some(5.26)), row(Answer::Hold, Some(7.0))]);
+    assert_eq!(list.matches("ATR above").count(), 1, "{list}");
+    assert!(
+        list.contains("INFY.NS: extension: 5.3 ATR above 50-day"),
+        "{list}"
+    );
+    for quiet in [row(Answer::Hold, Some(5.26)), row(Answer::Enter, None)] {
+        assert!(!human(&[quiet]).contains("50-day"));
+    }
+    let json = output::json(&[row(Answer::Hold, Some(5.26))], &rule(RULE), 0);
+    assert_eq!(json["shares"][0]["extension_atr"], serde_json::json!(5.26));
+}
+
 #[tokio::test]
 async fn the_summary_counts_only_shares_with_the_whole_period() {
     let vault = TempVault::new("summary");

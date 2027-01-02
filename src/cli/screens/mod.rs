@@ -33,7 +33,7 @@ use stockwise_engine::screen::{
 use stockwise_engine::screen_log::SCREEN_FORMAT;
 use stockwise_engine::{
     DEFAULT_ORDER_QTY, Judged, KeptAs, ListKind, SavedFigure, SavedPart, SavedRow, SavedScreen,
-    ScreenLog, Status, TomlStrategySpec, judge, resolve_strategy_spec,
+    ScreenLog, Status, TomlStrategySpec, extension, judge, resolve_strategy_spec,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, Qty, StartingCash};
 use stockwise_vault::{SegmentKind, Vault};
@@ -765,6 +765,7 @@ fn fill(
             change: None,
             figures: sourced(spec, name, bars),
             parts: saved_parts(one),
+            extension_atr: extension(bars),
         });
     }
     let order = |row: &SavedRow| (row.place.is_none(), row.place, row.status);

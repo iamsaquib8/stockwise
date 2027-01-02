@@ -3,6 +3,7 @@
 use crate::benchmark::{Assessment, assess};
 use crate::costs::PriceList;
 use crate::dividends::DividendSet;
+use crate::extension::extension;
 use crate::reason::Reasons;
 use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
 use crate::sim::{FillTiming, OpenOrder};
@@ -246,6 +247,8 @@ pub struct ShareSignal {
     pub held_off: Option<HeldOff>,
     /// The last finished day.
     pub last_bar: Bar,
+    /// How many ATRs its close is above the 50-day average, from [`extension`]. `None` when that is not known.
+    pub extension: Option<f64>,
     /// Open time of the first tested bar.
     pub first_ns: i64,
     /// Whether the whole period asked for was there.
@@ -355,6 +358,7 @@ pub fn test_share(
     // A price of unknown currency must not be booked.
     let currency = instrument.quote_currency()?;
     let full_period = first.open_ts_ns <= from_ns.saturating_add(START_SLACK_NS);
+    let extension = extension(&bars);
     let events = bars.into_iter().map(MarketEvent::Bar).collect();
     // A young share warms up on its own first bars.
     let (earlier, events) = split_warmup(events, full_period.then_some(from_ns), warmup);
@@ -433,6 +437,7 @@ pub fn test_share(
         answer,
         since_ns,
         last_bar: last_bar.clone(),
+        extension,
         first_ns: first.open_ts_ns,
         full_period,
         result,

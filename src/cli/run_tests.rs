@@ -399,6 +399,14 @@ fn three_bars() -> Box<dyn Strategy> {
     spec.build().unwrap()
 }
 
+/// Buys above the highest price of two bars, and sells on a close back below that level.
+fn back_below_the_level() -> Box<dyn Strategy> {
+    let text = "name = \"level\"\nkind = \"rules\"\norder_qty = \"3\"\nentry = [\"close > highest(2)\"]\n\
+                exit = [\"close < highest(2) at entry\"]\n";
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+    spec.build().unwrap()
+}
+
 /// What has to be the same: bar the order filled in, side, size, price and fee.
 type Trade = (i64, Side, Qty, Price, Money);
 
@@ -1101,6 +1109,11 @@ async fn a_restart_goes_on_where_the_run_stopped() {
     let want = backtest_from(three_bars(), &bars, 5);
     assert!(want.len() > 6, "{want:?}");
     stopped_and_started("restart-three", three_bars, &bars, want).await;
+    // So does the level that a position was opened at.
+    let want = backtest(back_below_the_level(), &bars);
+    let sides: Vec<Side> = want.iter().map(|trade| trade.1).collect();
+    assert_eq!(sides, [Side::Buy, Side::Sell, Side::Buy]);
+    stopped_and_started("restart-level", back_below_the_level, &bars, want).await;
 }
 
 async fn stopped_and_started(

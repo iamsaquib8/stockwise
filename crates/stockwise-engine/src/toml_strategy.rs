@@ -7,6 +7,7 @@ pub use explain::Explained;
 use crate::calendar::BarSize;
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
+use crate::extension::EXTENSION_AVERAGE;
 use crate::figures::Figures;
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
 use crate::grid::GridSpec;
@@ -96,6 +97,8 @@ pub struct TomlStrategySpec {
     pub overbought: Option<f64>,
     /// Breakout prior lookback bars (for `breakout`).
     pub lookback: Option<usize>,
+    /// Open no position while the close is more than this many `atr(14)` beyond `sma(50)` (for `breakout`).
+    pub max_extension_atr: Option<f64>,
     /// Exit when a close is this many percent below the highest close since entry (above the lowest one
     /// when it sells short), as an
     /// exact decimal string (`"5"` means 5%).
@@ -234,6 +237,7 @@ impl TomlStrategySpec {
             oversold: None,
             overbought: None,
             lookback: None,
+            max_extension_atr: None,
             trailing_stop_pct: None,
             atr_stop_mult: None,
             atr_period: None,
@@ -655,11 +659,12 @@ impl TomlStrategySpec {
             ("oversold", self.oversold.is_some()),
             ("overbought", self.overbought.is_some()),
             ("lookback", self.lookback.is_some()),
+            ("max_extension_atr", self.max_extension_atr.is_some()),
         ];
         let (kind, used): (_, &[&str]) = match self.kind {
             StrategyKind::SmaCross => ("sma_cross", &["fast", "slow"]),
             StrategyKind::RsiReversion => ("rsi_reversion", &["period", "oversold", "overbought"]),
-            StrategyKind::Breakout => ("breakout", &["lookback"]),
+            StrategyKind::Breakout => ("breakout", &["lookback", "max_extension_atr"]),
             StrategyKind::Rules | StrategyKind::Rebalance => ("rules", &[]),
         };
         let Some((name, _)) = set.iter().find(|(n, set)| *set && !used.contains(n)) else {
@@ -806,7 +811,11 @@ impl TomlStrategySpec {
                 self.oversold(),
                 self.overbought()
             ),
-            StrategyKind::Breakout => format!("lookback={}", self.lookback()),
+            StrategyKind::Breakout => {
+                let cap = self.max_extension_atr;
+                let cap = cap.map_or_else(String::new, |cap| format!(" max_extension_atr={cap}"));
+                format!("lookback={}{cap}", self.lookback())
+            }
             StrategyKind::Rules => {
                 rules::label(&self.rule_text()).unwrap_or_else(|e| e.to_string())
             }
@@ -953,7 +962,10 @@ impl TomlStrategySpec {
         let signal = match self.kind {
             StrategyKind::SmaCross => self.slow(),
             StrategyKind::RsiReversion => self.period(),
-            StrategyKind::Breakout => self.lookback(),
+            StrategyKind::Breakout => match self.max_extension_atr {
+                Some(_) => self.lookback().max(EXTENSION_AVERAGE),
+                None => self.lookback(),
+            },
             // Rules that do not parse never run.
             StrategyKind::Rules | StrategyKind::Rebalance => {
                 rules::warmup_bars(&self.rule_text()).unwrap_or(0)
@@ -1154,9 +1166,17 @@ impl TomlStrategySpec {
                         "breakout requires lookback > 0".into(),
                     ));
                 }
-                Box::new(
-                    BreakoutStrategy::new(trimmed_name, lookback, qty).with_direction(direction),
-                )
+                let mut breakout =
+                    BreakoutStrategy::new(trimmed_name, lookback, qty).with_direction(direction);
+                if let Some(atrs) = self.max_extension_atr {
+                    if !atrs.is_finite() || atrs <= 0.0 {
+                        return Err(EngineError::InvalidStrategySpec(format!(
+                            "max_extension_atr must be a positive number, got {atrs}"
+                        )));
+                    }
+                    breakout = breakout.with_max_extension(atrs);
+                }
+                Box::new(breakout)
             }
             StrategyKind::Rules => {
                 let (text, bars) = (self.rule_text(), self.known_references()?);
@@ -1334,6 +1354,7 @@ mod tests {
             oversold: _,
             overbought: _,
             lookback: _,
+            max_extension_atr: _,
             trailing_stop_pct: _,
             atr_stop_mult: _,
             atr_period: _,
@@ -1386,6 +1407,16 @@ mod tests {
                 "lookback",
                 "kind='breakout'",
                 "kind='breakout'\nlookback=21",
+            ),
+            (
+                "max_extension_atr",
+                "kind='breakout'",
+                "kind='breakout'\nmax_extension_atr=3.0",
+            ),
+            (
+                "the value at entry",
+                "kind='rules'\nentry=['close > 5']\nexit=['close < highest(5)']",
+                "kind='rules'\nentry=['close > 5']\nexit=['close < highest(5) at entry']",
             ),
             (
                 "entry",

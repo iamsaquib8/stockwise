@@ -10,6 +10,9 @@
 //! `sma(200) of ^NSEI`. With `on` it is one of larger bars, as in `sma(30) on 1w` or `sma(30) on 1w of ^NSEI`:
 //! see [`larger`].
 //!
+//! With `at entry`, as in `highest(55) at entry`, it is the value on the bar that gave the signal to open the position
+//! that is held. That works in `exit` only.
+//!
 //! Every condition is judged when a bar has finished, on that bar and earlier ones only.
 //! `highest(n)` and `lowest(n)` leave the current bar out, so a close can break them; the averages
 //! include it. While an indicator warms up, its condition is false.
@@ -192,6 +195,8 @@ struct Indicator {
     on: Option<BarSize>,
     /// The symbol after `of`. Without one it is the traded symbol.
     of: Option<InstrumentId>,
+    /// Its value on the bar of the signal that opened the position, and not the one of now.
+    at_entry: bool,
 }
 
 /// A symbol as it is written: `AUTO:` only means that no venue was given.
@@ -214,9 +219,13 @@ impl fmt::Display for Indicator {
             write!(f, " on {}", size.name())?;
         }
         match &self.of {
-            Some(symbol) => write!(f, " of {}", short_name(symbol)),
-            None => Ok(()),
+            Some(symbol) => write!(f, " of {}", short_name(symbol))?,
+            None => {}
         }
+        if self.at_entry {
+            f.write_str(" at entry")?;
+        }
+        Ok(())
     }
 }
 
@@ -263,6 +272,7 @@ impl Indicator {
             lag: 0,
             on: None,
             of: None,
+            at_entry: false,
         })
     }
 
@@ -327,6 +337,7 @@ impl Indicator {
             && same_windows
             && self.on == other.on
             && self.of == other.of
+            && self.at_entry == other.at_entry
     }
 
     /// The same indicator with every window at `quarters / 4`, rounded up.
@@ -865,6 +876,7 @@ impl Parser {
                 message,
             });
         }
+        indicator.at_entry = self.at_entry()?;
         let end = self.tokens[self.next - 1].0.end;
         self.indicators.push((start..end, indicator));
         Ok(Value::Indicator(self.indicators.len() - 1))
@@ -905,6 +917,19 @@ impl Parser {
             return self.expected("`]`");
         }
         Ok(v as usize)
+    }
+
+    /// Whether `at entry` comes next.
+    fn at_entry(&mut self) -> Parsed<bool> {
+        if !matches!(self.peek(), Token::Word(w) if w == "at") {
+            return Ok(false);
+        }
+        self.advance();
+        if !matches!(self.peek(), Token::Word(w) if w == "entry") {
+            return self.expected("`entry` after `at`");
+        }
+        self.advance();
+        Ok(true)
     }
 
     /// The size of `on SIZE`, if that comes next.
@@ -1005,6 +1030,22 @@ fn invalid_text(place: &str, text: &str, e: &ParseError) -> EngineError {
     ))
 }
 
+/// Refuse `at entry` in `text`, one of a list that is judged while nothing is held.
+fn no_entry_yet(place: &str, text: &str, found: &Found) -> Result<(), EngineError> {
+    match found.iter().find(|(_, i)| i.at_entry) {
+        Some((at, _)) => Err(invalid_text(
+            place,
+            text,
+            &ParseError {
+                at: at.start,
+                message: "`at entry` works in `exit` only, because nothing is held before that"
+                    .into(),
+            },
+        )),
+        None => Ok(()),
+    }
+}
+
 // ── Compiled rules ──
 
 /// Parsed rules, ready to run. Each group holds when any of its conditions does; a list holds when
@@ -1068,6 +1109,9 @@ impl Rules {
                 for text in item.texts() {
                     let (condition, found) = parse_condition(text)
                         .map_err(|e| invalid_text(&format!("{list} item {n}"), text, &e))?;
+                    if list != "exit" {
+                        no_entry_yet(&format!("{list} item {n}"), text, &found)?;
+                    }
                     rules.add(condition, found.into_iter().map(|(_, i)| i));
                     rules.texts.push(text.trim().to_string());
                 }
@@ -1083,12 +1127,14 @@ impl Rules {
         if let Some(text) = &text.rank_by {
             let (mut value, found) =
                 parse_rank(text).map_err(|e| invalid_text("rank_by", text, &e))?;
+            no_entry_yet("rank_by", text, &found)?;
             value.renumber(&rules.share(found.into_iter().map(|(_, i)| i)));
             rules.rank = Some(value);
         }
         for (part, _) in &text.score {
             let (mut value, found) =
                 parse_rank(part).map_err(|e| invalid_text("[score]", part, &e))?;
+            no_entry_yet("[score]", part, &found)?;
             value.renumber(&rules.share(found.into_iter().map(|(_, i)| i)));
             rules.score.push(value);
         }
@@ -1382,7 +1428,7 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
             .collect();
         let keeps_order = base.iter().zip(&changed).all(|(a, a2)| {
             base.iter().zip(&changed).all(|(b, b2)| {
-                (a.name, a.on, &a.of) != (b.name, b.on, &b.of)
+                (a.name, a.on, &a.of, a.at_entry) != (b.name, b.on, &b.of, b.at_entry)
                     || a.windows.cmp(&b.windows) == a2.windows.cmp(&b2.windows)
             })
         });
@@ -1438,6 +1484,12 @@ struct RuleState {
     rank: Option<f64>,
     /// Each indicator at the last bar.
     values: Vec<Option<f64>>,
+    /// For `at entry`: each indicator now, and on the bar of the last signal to open a position. Both are empty when no
+    /// rule looks at it.
+    now: Vec<Option<f64>>,
+    entry: Vec<Option<f64>>,
+    /// Whether a position was held at the last bar.
+    held: bool,
     /// Whether each condition held at the last bar. `None` when too little was known.
     judged: Vec<Option<bool>>,
 }
@@ -1456,8 +1508,24 @@ impl RuleState {
             gaps: vec![None; rules.conditions.len()],
             rank: None,
             values: Vec::new(),
+            now: Vec::new(),
+            entry: Vec::new(),
+            held: false,
             judged: Vec::new(),
         }
+    }
+
+    /// Say whether a position is held at the next bar. The values of its entry end with it.
+    fn set_held(&mut self, held: bool) {
+        if self.held && !held {
+            self.entry.clear();
+        }
+        self.held = held;
+    }
+
+    /// Keep the values of the last bar, which gave a signal to open a position.
+    fn note_entry(&mut self) {
+        self.entry.clone_from(&self.now);
     }
 
     /// Whether each condition holds at `bar`. Always works through all of them, so no indicator or
@@ -1471,7 +1539,7 @@ impl RuleState {
     ) -> Vec<bool> {
         let now = Now::new(id, bar, self.base);
         let own = self.running.iter_mut().zip(&rules.indicators).enumerate();
-        let values: Vec<Option<f64>> = own
+        let mut values: Vec<Option<f64>> = own
             .map(|(i, (running, indicator))| match running {
                 _ if indicator.of.is_some() => outside.at(i, now),
                 _ if indicator.is_figure() => {
@@ -1482,6 +1550,15 @@ impl RuleState {
                 Own::Larger(larger) => larger.own(id, bar, now),
             })
             .collect();
+        if rules.indicators.iter().any(|i| i.at_entry) {
+            self.now.clone_from(&values);
+            for (i, indicator) in rules.indicators.iter().enumerate() {
+                if indicator.at_entry {
+                    let noted = self.entry.get(i).copied().flatten();
+                    values[i] = noted.filter(|_| self.held);
+                }
+            }
+        }
         self.rank = rules.rank.as_ref().and_then(|v| v.eval(&values));
         self.judged = rules
             .conditions
@@ -1535,6 +1612,11 @@ impl Watched {
         if found.iter().any(|(_, i)| i.on.is_some()) {
             return Err(EngineError::InvalidStrategySpec(format!(
                 "condition \"{text}\" looks at larger bars with `on`, which only strategy files can"
+            )));
+        }
+        if found.iter().any(|(_, i)| i.at_entry) {
+            return Err(EngineError::InvalidStrategySpec(format!(
+                "condition \"{text}\" looks at a purchase with `at entry`, which only the `exit` of a strategy file can"
             )));
         }
         let mut rules = Rules::default();
@@ -1822,21 +1904,23 @@ impl Strategy for RulesStrategy {
             return Vec::new();
         };
         let instrument = env.payload.instrument().clone();
-        let holds = self
+        let held = self.direction.held(ctx, &instrument);
+        let state = self
             .states
             .entry(instrument.clone())
-            .or_insert_with(|| RuleState::new(&self.rules))
-            .update(&self.rules, &instrument, &bar, &mut self.outside);
+            .or_insert_with(|| RuleState::new(&self.rules));
+        state.set_held(held > Decimal::ZERO);
+        let holds = state.update(&self.rules, &instrument, &bar, &mut self.outside);
         let all = |list: &[Range<usize>]| list.iter().all(|any| holds[any.clone()].contains(&true));
 
         if self.rules.indicators.iter().any(|i| i.of.is_some()) {
             self.last = Some((instrument.clone(), holds.clone()));
         }
-        let held = self.direction.held(ctx, &instrument);
         let exit = all(&self.rules.exit);
         let (side, qty, list) = if held > Decimal::ZERO && exit {
             (self.direction.exit(), Qty::new(held), &self.rules.exit)
         } else if held.is_zero() && !exit && all(&self.rules.entry) && all(&self.rules.filter) {
+            state.note_entry();
             (self.direction.entry(), self.order_qty, &self.rules.entry)
         } else {
             return Vec::new();

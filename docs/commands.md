@@ -840,10 +840,17 @@ about the test, such as cut orders or why your rule never traded. `saved` is `ne
 had an answer for that day, or `null`, and then `not_saved` says why unless there was no answer. `saved_signal` is the
 answer that the log has. `waits_days` says how many more days a rule with `wait_after_exit` waits after a sale. `no_buy_because` lists the
 conditions on another symbol that keep the rule from buying, and `would_buy_otherwise` says whether nothing else does;
-both are `null` when there is none. `--csv` prints one row for each share, with the same
+both are `null` when there is none. `extension_atr` is [how far the price has run](#how-far-a-price-has-run). `--csv` prints one row for each share, with the same
 names as columns. The exit code is 1 when no share has an answer.
 
 [How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.
+
+### How far a price has run
+
+An ENTER also says `extension: 2.3 ATR above 50-day`. That is the distance of the last close from the average of 50 days, counted in
+`atr(14)`, the average range of a day. A high number means that the price has already risen a lot without a rest, whatever your
+rule says about it. It is a measure, and no forecast: some shares go on rising from there. `screen check` shows it beside each symbol that is chosen,
+and the page of a share in the [dashboard](#dashboard) beside a saved ENTER. It is missing with fewer than 50 days of prices.
 
 ### Saved signals
 
@@ -1076,6 +1083,7 @@ add keys and values.
 | `day`, `close`, `source` | The last finished day, its close as text, and where the price is from |
 | `official_close` | `false` when that close, or the last one of a symbol that the rule looks at, was not official yet, so that it could still change. `null` when it is not known |
 | `days_to_sell` | See above. `null` when the turnover is not known |
+| `extension_atr` | [How far the price has run](#how-far-a-price-has-run), below zero when it is under its 50-day average. Left out when it is not known, and in the screens of `run --once` |
 | `parts` | With a [score](backtesting.md#a-score-of-several-values): each part's `name` and the `place` of the symbol in it, from 0 to 100. Left out without one |
 | `figures` | The [company figures](backtesting.md#rules-on-company-figures) that the rule looks at, each with `name`, `value`, `source`, `period_end` and `published`. Left out when there are none |
 
