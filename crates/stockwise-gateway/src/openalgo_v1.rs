@@ -355,6 +355,15 @@ pub async fn analyzer_toggle(
     };
 
     *state.mode.write().expect("mode lock") = next_mode;
+    state.ws.publish_system(
+        crate::ws::SystemChannel::Risk,
+        json!({
+            "event": "mode_changed",
+            "mode": next_mode.as_str(),
+            "analyze_mode": next_mode.is_analyze(),
+            "by": id.key_name,
+        }),
+    );
     log_audit(
         &state,
         &id.key_name,
@@ -1342,6 +1351,25 @@ async fn execute_single_paper_order(
     }
     let instrument =
         openalgo_to_instrument(exchange, symbol).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // Refuse execution when a streamed instrument's WebSocket feed has gone silent/stale.
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    if let Err(msg) = state
+        .ws
+        .staleness
+        .lock()
+        .expect("staleness lock")
+        .ensure_fresh_for_execution(&instrument, now_ns)
+    {
+        state.ws.publish_system(
+            crate::ws::SystemChannel::Risk,
+            json!({
+                "event": "stale_order_refused",
+                "instrument": instrument.to_string(),
+                "reason": msg,
+            }),
+        );
+        return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
+    }
     let currency = infer_currency(&instrument, Some(exchange));
     let tick = state
         .quotes
@@ -1390,6 +1418,25 @@ async fn execute_single_paper_order(
             &marks,
         )
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+    let (ex_label, sym_label) = instrument_to_openalgo(&instrument);
+    let status_label = match &event {
+        ExecutionEvent::Rejected { .. } => "rejected",
+        ExecutionEvent::Cancelled { .. } => "cancelled",
+        ExecutionEvent::Filled { .. } => "complete",
+        _ => "open",
+    };
+    state.ws.publish_system(
+        crate::ws::SystemChannel::OrderUpdate,
+        json!({
+            "orderid": client_order_id,
+            "symbol": sym_label,
+            "exchange": ex_label,
+            "action": if side == Side::Buy { "BUY" } else { "SELL" },
+            "quantity": decimal_to_f64(qty_dec),
+            "order_status": status_label,
+            "mode": state.current_mode().as_str(),
+        }),
+    );
     Ok((client_order_id, event))
 }
 

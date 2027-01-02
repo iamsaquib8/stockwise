@@ -16,6 +16,9 @@ pub struct GatewayLockInfo {
     pub pid: u32,
     /// Bound HTTP host:port (e.g. `"127.0.0.1:5000"`).
     pub http_addr: String,
+    /// Bound WebSocket host:port (e.g. `"127.0.0.1:8765"`), if enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_addr: Option<String>,
     /// Active gateway mode (`"analyze"`, `"propose"`, `"shadow_live"`, `"sandbox"`).
     pub mode: String,
     /// UTC start time.
@@ -42,6 +45,16 @@ pub struct GatewayLock {
 impl GatewayLock {
     /// Acquire `gateway.lock` inside `data_dir`, rejecting if a live PID holds it.
     pub fn acquire(data_dir: &Path, http_addr: String, mode: String) -> Result<Self, LockError> {
+        Self::acquire_with_ws(data_dir, http_addr, None, mode)
+    }
+
+    /// Acquire `gateway.lock` recording both HTTP and WebSocket bind addresses.
+    pub fn acquire_with_ws(
+        data_dir: &Path,
+        http_addr: String,
+        ws_addr: Option<String>,
+        mode: String,
+    ) -> Result<Self, LockError> {
         private_fs::create_dir_all(data_dir)?;
         let path = data_dir.join(LOCK_FILE_NAME);
         if let Some(existing) = read_lock_at(&path)
@@ -52,6 +65,7 @@ impl GatewayLock {
         let info = GatewayLockInfo {
             pid: std::process::id(),
             http_addr,
+            ws_addr,
             mode,
             started_at: Utc::now(),
         };

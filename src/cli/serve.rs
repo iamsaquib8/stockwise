@@ -13,8 +13,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use stockwise_engine::PaperBackplane;
 use stockwise_gateway::{
-    ApiKeyScope, AuditLog, AuthManager, GatewayLock, GatewayMode, GatewayState, IpCidr,
-    QuoteProvider, SymbolInfo, active_gateway, create_key, list_keys, revoke_key, serve,
+    ApiKeyScope, AuditLog, AuthManager, EventHub, GatewayLock, GatewayMode, GatewayState, IpCidr,
+    QuoteProvider, SymbolInfo, active_gateway, create_key, list_keys, revoke_key, serve, serve_ws,
 };
 use stockwise_types::{Bar, InstrumentId, OrderBookL2, Tick, folders};
 use stockwise_venues::{KeylessRouter, MarketFeed, OsKeyring, SecretBackend};
@@ -115,9 +115,14 @@ fn run_status(format: OutputFormat) -> Result<()> {
             }))?
         );
     } else if let Some(info) = active {
+        let ws = info
+            .ws_addr
+            .as_deref()
+            .map(|a| format!(", ws://{a}"))
+            .unwrap_or_default();
         println!(
-            "Gateway running (pid {}, http://{}, mode {}, since {})",
-            info.pid, info.http_addr, info.mode, info.started_at
+            "Gateway running (pid {}, http://{}{}, mode {}, since {})",
+            info.pid, info.http_addr, ws, info.mode, info.started_at
         );
     } else {
         println!("Gateway is not running in {}", data_dir.display());
@@ -201,11 +206,15 @@ fn run_key(
     }
 }
 
-/// Start the local StockWise HTTP gateway server.
+/// Start the local StockWise HTTP gateway and unified WebSocket multiplexer.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_server(
     cfg: &WorkspaceConfig,
     host: &str,
     port: u16,
+    ws_port: u16,
+    ws_max_symbols: usize,
+    stale_after_secs: u64,
     mode_raw: &str,
     trust_proxy: &[String],
 ) -> Result<()> {
@@ -231,10 +240,27 @@ pub(super) async fn run_server(
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .with_context(|| format!("invalid bind address `{host}:{port}`"))?;
+    let ws_bind: SocketAddr = format!("{host}:{ws_port}")
+        .parse()
+        .with_context(|| format!("invalid WebSocket bind address `{host}:{ws_port}`"))?;
+
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind StockWise gateway on {addr}"))?;
+    let ws_listener = TcpListener::bind(ws_bind)
+        .await
+        .with_context(|| format!("failed to bind StockWise WebSocket multiplexer on {ws_bind}"))?;
+    let bound = listener.local_addr()?;
+    let ws_bound = ws_listener.local_addr()?;
 
     let data_dir = folders::data_dir();
-    let _lock = GatewayLock::acquire(&data_dir, addr.to_string(), mode.as_str().to_string())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let _lock = GatewayLock::acquire_with_ws(
+        &data_dir,
+        bound.to_string(),
+        Some(ws_bound.to_string()),
+        mode.as_str().to_string(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let paper = PaperBackplane::open(&account::path()).with_context(|| {
         format!(
@@ -249,26 +275,27 @@ pub(super) async fn run_server(
     let auth = AuthManager::from_backend(&OsKeyring, cidrs)
         .context("failed to load gateway API keys from OS keyring")?;
 
-    let state = GatewayState::new(
+    let stale_after_ns = i64::try_from(stale_after_secs.max(1)).unwrap_or(30) * 1_000_000_000_i64;
+    let hub = EventHub::new(ws_max_symbols.max(1), stale_after_ns);
+
+    let state = GatewayState::new_with_ws(
         mode,
         paper,
         cfg.risk,
         cfg.charges,
         Arc::new(RouterQuoteProvider),
         audit,
-        auth,
+        auth.clone(),
+        hub.clone(),
         None,
         Some(data_dir),
     );
 
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind StockWise gateway on {addr}"))?;
-    let bound = listener.local_addr()?;
     eprintln!(
-        "StockWise gateway listening on http://{bound} (mode: {}, keys: {})",
+        "StockWise gateway listening on http://{bound} and ws://{ws_bound} (mode: {}, keys: {}, ws_budget: {})",
         mode.as_str(),
-        state.auth.key_count()
+        state.auth.key_count(),
+        ws_max_symbols.max(1),
     );
     if state.auth.key_count() == 0 {
         eprintln!(
@@ -276,7 +303,8 @@ pub(super) async fn run_server(
         );
     }
 
-    serve(listener, state)
-        .await
-        .context("gateway server exited")
+    tokio::select! {
+        http_res = serve(listener, state) => http_res.context("HTTP gateway server exited"),
+        ws_res = serve_ws(ws_listener, hub, auth) => ws_res.context("WebSocket multiplexer exited"),
+    }
 }

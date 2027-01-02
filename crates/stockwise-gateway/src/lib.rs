@@ -7,6 +7,8 @@ pub mod lock;
 pub mod openalgo_v1;
 pub mod state;
 pub mod v2;
+pub mod ws;
+pub mod ws_server;
 
 pub use audit::{AuditEntry, AuditError, AuditLog, LatencySummary, NewAuditEntry};
 pub use auth::{
@@ -19,6 +21,12 @@ pub use state::{
     GatewayMode, GatewayModeError, GatewayState, QuoteProvider, StaticQuoteProvider, SymbolInfo,
     infer_currency, instrument_to_openalgo, openalgo_to_instrument,
 };
+pub use ws::{
+    DEFAULT_MAX_WS_SYMBOLS, DEFAULT_STALE_AFTER_NS, EventHub, StalenessTracker, StreamMode,
+    SubDecision, SubPriority, SubscriptionManager, SystemChannel, TickRecorder, UpstreamCommand,
+    WsEvent, WsStatusSnapshot, reconnect_backoff,
+};
+pub use ws_server::{run_upstream_ws_bridge, serve_ws};
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -68,6 +76,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/v2/tested", get(v2::tested))
         .route("/api/v2/broker/status", get(v2::broker_status))
         .route("/api/v2/audit", get(v2::audit_entries))
+        .route("/api/v2/ws/status", get(v2::ws_status))
         .with_state(state)
 }
 
