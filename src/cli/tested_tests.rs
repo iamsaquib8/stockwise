@@ -14,6 +14,10 @@ fn test(command: &str) -> TestEntry {
 }
 
 fn text(entries: Vec<TestEntry>, all: bool, is_on: bool) -> String {
+    text_for(entries, &[], all, is_on)
+}
+
+fn text_for(entries: Vec<TestEntry>, ids: &[String], all: bool, is_on: bool) -> String {
     let saved = SavedTests {
         entries,
         unreadable: 0,
@@ -21,7 +25,7 @@ fn text(entries: Vec<TestEntry>, all: bool, is_on: bool) -> String {
     let tried = settings_tried(&saved.entries);
     let mut shown: Vec<One<'_>> = saved.entries.iter().zip(tried).collect();
     shown.reverse();
-    human(&saved, &shown, all, is_on)
+    human(&saved, &shown, ids, all, is_on)
 }
 
 #[test]
@@ -155,4 +159,31 @@ fn what_was_found_about_falls_and_luck_is_listed_when_it_is_known() {
     assert_eq!(rows["tests"][1]["max_drawdown_pct"], 8.765);
     assert_eq!(rows["tests"][1]["pbo"], 0.57);
     assert_eq!(rows["tests"][1]["settings_tried"], 2);
+}
+
+#[test]
+fn index_holding_verdict_basket_and_not_tested_are_shown() {
+    let mut lost = test("x");
+    lost.symbols = vec!["AUTO:AAPL".into(), "AUTO:MSFT".into()];
+    let results = lost.results.as_mut().unwrap();
+    results.return_pct = 4.0;
+    results.hold_pct = Some(10.0);
+    results.index = Some("^SP500TR".into());
+    results.index_pct = Some(8.5);
+    let shown = text(vec![lost.clone()], false, true);
+    let flat = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    for words in [
+        "buy and hold 10.00% (lost to holding)",
+        "S&P 500 with dividends 8.50%",
+        "Basket : one of a basket of 2",
+    ] {
+        assert!(flat.contains(words), "{words} is not in\n{shown}");
+    }
+    let rows = json(&[(&lost, 1)]);
+    assert_eq!(rows["tests"][0]["index_symbol"], "^SP500TR");
+    assert_eq!(rows["tests"][0]["index_return_pct"], 8.5);
+    assert_eq!(rows["tests"][0]["vs_holding"], "lost");
+
+    let missing = text_for(Vec::new(), &["AUTO:NVDA".into()], false, true);
+    assert_eq!(missing, "NVDA: not tested.\n");
 }

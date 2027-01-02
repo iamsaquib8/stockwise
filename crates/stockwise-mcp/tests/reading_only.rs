@@ -237,7 +237,7 @@ async fn a_finished_backtest_leaves_only_prices_and_its_line_in_the_list_of_test
     let log = TestLog::beside(&dir.0.join("paper.db"));
     for entry in log.read().unwrap().entries {
         let curves = log.curves(&entry).expect("each test keeps its curves");
-        let pct = entry.results.unwrap().return_pct;
+        let pct = entry.results.as_ref().unwrap().return_pct;
         assert_eq!(curves.strategy.return_pct, pct);
         let end = curves.strategy.pct.last().unwrap().unwrap();
         assert!((end - pct).abs() < 0.0001, "{end} {pct}");

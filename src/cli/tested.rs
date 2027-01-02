@@ -8,9 +8,9 @@ use chrono::{DateTime, SecondsFormat};
 use clap::Args;
 use serde_json::{Value, json};
 use stockwise_engine::{
-    FillModel, FillTiming, ONLY_THIS_LOG, SavedTests, TestCurves, TestEntry, TestLog, TestResults,
-    TestedAs, TestedBefore, TomlStrategySpec, different, price_limit, settings_tried, share,
-    tested_before,
+    FillModel, FillTiming, NOT_TESTED, ONLY_THIS_LOG, SavedTest, SavedTests, TestCurves, TestEntry,
+    TestLog, TestedAs, TestedBefore, TomlStrategySpec, different, price_limit, settings_tried,
+    share, tested_before,
 };
 use stockwise_types::{MarketEvent, StartingCash};
 use stockwise_venues::backup::NOT_KEPT;
@@ -153,7 +153,7 @@ pub(super) fn run(args: &TestedArgs, is_on: bool, format: OutputFormat) -> Resul
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&json(&shown))?),
         OutputFormat::Csv => print!("{}", csv(&shown)),
-        OutputFormat::Human => print!("{}", human(&saved, &shown, args.all, is_on)),
+        OutputFormat::Human => print!("{}", human(&saved, &shown, &ids, args.all, is_on)),
     }
     Ok(())
 }
@@ -165,7 +165,7 @@ fn tests_of<'a>(shown: &[One<'a>]) -> Vec<&'a TestEntry> {
     shown.iter().map(|one| one.0).collect()
 }
 
-fn human(saved: &SavedTests, shown: &[One<'_>], all: bool, is_on: bool) -> String {
+fn human(saved: &SavedTests, shown: &[One<'_>], ids: &[String], all: bool, is_on: bool) -> String {
     let mut out = String::new();
     if !is_on {
         out.push_str(
@@ -173,11 +173,15 @@ fn human(saved: &SavedTests, shown: &[One<'_>], all: bool, is_on: bool) -> Strin
         );
     }
     if shown.is_empty() {
-        out.push_str(if saved.entries.is_empty() {
+        out.push_str(&if !ids.is_empty() {
+            let names: Vec<String> = ids.iter().map(|id| short(id)).collect();
+            format!("{}: {NOT_TESTED}.\n", names.join(", "))
+        } else if saved.entries.is_empty() {
             "No backtest is saved yet. This makes and saves the first one:\n\n  \
              stockwise backtest sma-cross --symbols AAPL\n"
+                .into()
         } else {
-            "No saved backtest fits.\n"
+            "No saved backtest fits.\n".into()
         });
         return out;
     }
@@ -202,7 +206,8 @@ fn human(saved: &SavedTests, shown: &[One<'_>], all: bool, is_on: bool) -> Strin
 }
 
 fn block((test, tried): One<'_>) -> String {
-    let made = DateTime::from_timestamp(test.tested_at, 0).unwrap_or_default();
+    let summary = SavedTest::from_entry(test);
+    let made = DateTime::from_timestamp(summary.tested_at, 0).unwrap_or_default();
     let by = if test.by == "mcp" {
         ", by an AI app"
     } else {
@@ -214,11 +219,14 @@ fn block((test, tried): One<'_>) -> String {
         &format!(
             "{} UTC  {} on {symbols}{by}",
             made.format("%-d %b %Y %H:%M"),
-            test.strategy
+            summary.strategy
         ),
     );
-    out.push_str(&wrapped("  Result   : ", &result_text(test.results)));
-    if let Some(pbo) = test.results.and_then(|results| results.pbo) {
+    out.push_str(&wrapped("  Result   : ", &result_text(&summary)));
+    if let Some(note) = summary.basket_note() {
+        out.push_str(&wrapped("  Basket   : ", &note));
+    }
+    if let Some(pbo) = summary.pbo {
         let found = format!(
             "in {:.0}% of the checks, the settings that looked best did no better than average",
             pbo * 100.0
@@ -250,20 +258,27 @@ fn block((test, tried): One<'_>) -> String {
     out
 }
 
-fn result_text(results: Option<TestResults>) -> String {
-    let Some(results) = results else {
+fn result_text(summary: &SavedTest) -> String {
+    let Some(return_pct) = summary.return_pct else {
         return format!("not saved, {NOT_KEPT}. It counts as a try");
     };
-    let hold = results.hold_pct;
-    let hold = hold.map_or(String::new(), |pct| format!(", buy and hold {pct:.2}%"));
-    let fall = results.drawdown_pct;
-    let fall = fall.map_or(String::new(), |pct| format!(", largest fall {pct:.2}%"));
-    let sharpe = results.sharpe;
-    let sharpe = sharpe.map_or(String::new(), |ratio| format!(", Sharpe {ratio:.2}"));
-    format!(
-        "return {:.2}%{hold}{fall}{sharpe}, {} trades closed",
-        results.return_pct, results.trades
-    )
+    let hold = summary.hold_pct.map_or(String::new(), |pct| {
+        let how = summary
+            .vs_holding
+            .map_or(String::new(), |v| format!(" ({})", v.label()));
+        format!(", buy and hold {pct:.2}%{how}")
+    });
+    let index = summary.index.as_ref().map_or(String::new(), |idx| {
+        format!(", {} {:.2}%", idx.name, idx.return_pct)
+    });
+    let fall = summary
+        .drawdown_pct
+        .map_or(String::new(), |pct| format!(", largest fall {pct:.2}%"));
+    let sharpe = summary
+        .sharpe
+        .map_or(String::new(), |ratio| format!(", Sharpe {ratio:.2}"));
+    let trades = summary.trades.unwrap_or(0);
+    format!("return {return_pct:.2}%{hold}{index}{fall}{sharpe}, {trades} trades closed")
 }
 
 /// What orders cost and when they filled.
@@ -318,7 +333,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// The keys of a test in JSON, which are the columns in CSV.
-const KEYS: [&str; 27] = [
+const KEYS: [&str; 30] = [
     "tested_at",
     "by",
     "strategy",
@@ -346,9 +361,13 @@ const KEYS: [&str; 27] = [
     "max_drawdown_pct",
     "pbo",
     "settings_tried",
+    "index_symbol",
+    "index_return_pct",
+    "vs_holding",
 ];
 
-fn values((test, tried): One<'_>) -> [Value; 27] {
+fn values((test, tried): One<'_>) -> [Value; 30] {
+    let summary = SavedTest::from_entry(test);
     let made = DateTime::from_timestamp(test.tested_at, 0).unwrap_or_default();
     [
         json!(made.to_rfc3339_opts(SecondsFormat::Secs, true)),
@@ -373,14 +392,17 @@ fn values((test, tried): One<'_>) -> [Value; 27] {
         json!(test.dividends),
         json!(test.currency),
         json!(test.initial_cash),
-        json!(test.results.map(|r| r.return_pct)),
-        json!(test.results.and_then(|r| r.hold_pct)),
-        json!(test.results.and_then(|r| r.sharpe)),
-        json!(test.results.map(|r| r.trades)),
+        json!(summary.return_pct),
+        json!(summary.hold_pct),
+        json!(summary.sharpe),
+        json!(summary.trades),
         json!(test.command),
-        json!(test.results.and_then(|r| r.drawdown_pct)),
-        json!(test.results.and_then(|r| r.pbo)),
+        json!(summary.drawdown_pct),
+        json!(summary.pbo),
         json!(tried),
+        json!(summary.index.as_ref().map(|i| &i.symbol)),
+        json!(summary.index.as_ref().map(|i| i.return_pct)),
+        json!(summary.vs_holding),
     ]
 }
 

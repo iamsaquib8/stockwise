@@ -123,8 +123,9 @@ pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, e
 pub use strategy::{HeldOff, MissedRebalance, Strategy, StrategyContext};
 pub use test_curves::{TestCurve, TestCurves};
 pub use test_log::{
-    ONLY_THIS_LOG, SavedTests, TestCommand, TestEntry, TestLog, TestResults, TestedAs,
-    TestedBefore, different, settings_tried, share, shell_quote, tested_before,
+    NOT_TESTED, ONLY_THIS_LOG, SavedIndex, SavedTest, SavedTests, TestCommand, TestEntry, TestLog,
+    TestResults, TestedAs, TestedBefore, VsHolding, different, last_test_for,
+    last_tests_by_strategy, settings_tried, share, shell_quote, tested_before,
 };
 pub use today::{QuoteDate, StartPrice};
 pub use toml_strategy::{

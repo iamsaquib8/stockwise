@@ -3,7 +3,8 @@
 //!
 //! One JSON object per line, which is only ever added to. Deleting the file forgets the tests.
 
-use crate::benchmark::Assessment;
+use crate::benchmark::{Assessment, index_name};
+use crate::insights::HOLDING_TIE_PCT;
 use crate::replay::{ReplayConfig, ReplayResult, return_moments};
 use crate::sim::FillTiming;
 use crate::stats::deflated_sharpe;
@@ -24,6 +25,9 @@ const FORMAT: u32 = 1;
 
 /// What the count cannot know.
 pub const ONLY_THIS_LOG: &str = "Tests made elsewhere are not known.";
+
+/// What to show for a share that has no saved backtest.
+pub const NOT_TESTED: &str = "not tested";
 
 /// The options of `stockwise backtest`, to write the command that repeats a test.
 #[derive(Debug, Clone, Default)]
@@ -142,7 +146,7 @@ pub struct TestedAs<'a> {
 }
 
 /// What came of a test.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TestResults {
     pub return_pct: f64,
     /// Return of buying and holding the same symbols. `None` when that could not buy any.
@@ -158,6 +162,131 @@ pub struct TestResults {
     /// that was not checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pbo: Option<f64>,
+    /// Market index symbol over the same dates (e.g. `^SP500TR`, `^GSPC`, `^NSEI`).
+    /// `None` in older lines or when no index applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+    /// Return of the market index over the same dates.
+    /// `None` in older lines or when no index applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_pct: Option<f64>,
+}
+
+/// The market index return saved with a test.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SavedIndex {
+    /// Index symbol, such as `^SP500TR`, `^GSPC` or `^NSEI`.
+    pub symbol: String,
+    /// Plain name from [`index_name`].
+    pub name: String,
+    pub return_pct: f64,
+}
+
+/// How a test compared with buying and holding the same symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VsHolding {
+    Beat,
+    Lost,
+    Tied,
+}
+
+impl VsHolding {
+    /// Compare a strategy's return with buying and holding, using [`HOLDING_TIE_PCT`].
+    #[must_use]
+    pub fn compare(return_pct: f64, hold_pct: f64) -> Self {
+        let ahead = return_pct - hold_pct;
+        if ahead.abs() < HOLDING_TIE_PCT {
+            Self::Tied
+        } else if ahead < 0.0 {
+            Self::Lost
+        } else {
+            Self::Beat
+        }
+    }
+
+    /// Plain wording for the comparison.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Beat => "beat holding",
+            Self::Lost => "lost to holding",
+            Self::Tied => "tied holding",
+        }
+    }
+}
+
+/// A saved test reduced to the numbers shown by the desk, the dashboard and `stockwise tested`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SavedTest {
+    /// Name of the strategy.
+    pub strategy: String,
+    /// Unix time in seconds when the test was made.
+    pub tested_at: i64,
+    /// First and last day tested, `YYYY-MM-DD`.
+    pub from: String,
+    pub to: String,
+    /// Bar size, such as `1d`.
+    pub resolution: String,
+    /// Number of unique symbols in the test. More than 1 means a basket.
+    pub basket_size: usize,
+    /// `true` when the test covered several shares.
+    pub is_basket: bool,
+    /// Return of the strategy in percent. `None` when results were not kept (e.g. Massive prices).
+    pub return_pct: Option<f64>,
+    /// Return of buying and holding the same symbols. `None` when not kept or nothing was bought.
+    pub hold_pct: Option<f64>,
+    /// Whether the strategy beat, lost to, or tied holding. `None` when either return is unknown.
+    pub vs_holding: Option<VsHolding>,
+    /// Return of the market index over the same dates.
+    /// `None` in older entries, when not kept, or when no index applied.
+    pub index: Option<SavedIndex>,
+    /// The largest fall below an earlier high, when kept.
+    pub drawdown_pct: Option<f64>,
+    /// Sharpe ratio by the year, when kept and traded.
+    pub sharpe: Option<f64>,
+    /// Closed trades, when kept.
+    pub trades: Option<usize>,
+    /// Probability of overfitting from `--cpcv`, when checked and kept.
+    pub pbo: Option<f64>,
+}
+
+impl SavedTest {
+    /// Build a [`SavedTest`] view from a saved [`TestEntry`].
+    #[must_use]
+    pub fn from_entry(entry: &TestEntry) -> Self {
+        let basket_size = entry.sorted_symbols().len();
+        let results = entry.results.as_ref();
+        let return_pct = results.map(|r| r.return_pct);
+        let hold_pct = results.and_then(|r| r.hold_pct);
+        let vs_holding = return_pct
+            .zip(hold_pct)
+            .map(|(own, hold)| VsHolding::compare(own, hold));
+        Self {
+            strategy: entry.strategy.clone(),
+            tested_at: entry.tested_at,
+            from: entry.from.clone(),
+            to: entry.to.clone(),
+            resolution: entry.resolution.clone(),
+            basket_size,
+            is_basket: basket_size > 1,
+            return_pct,
+            hold_pct,
+            vs_holding,
+            index: entry.index(),
+            drawdown_pct: results.and_then(|r| r.drawdown_pct),
+            sharpe: results.and_then(|r| r.sharpe),
+            trades: results.map(|r| r.trades),
+            pbo: results.and_then(|r| r.pbo),
+        }
+    }
+
+    /// Plain note when this test covered several shares.
+    #[must_use]
+    pub fn basket_note(&self) -> Option<String> {
+        self.is_basket
+            .then(|| format!("one of a basket of {}", self.basket_size))
+    }
 }
 
 /// One finished test.
@@ -216,6 +345,7 @@ impl TestEntry {
         let (settings, settings_hash) = spec.test_settings();
         let held = &assessment.buy_and_hold;
         let bought = held.symbol.split(',').count() > held.not_bought.len();
+        let index = assessment.index.as_ref();
         Self {
             format: FORMAT,
             tested_at: tested.at,
@@ -242,6 +372,8 @@ impl TestEntry {
                 trades: result.trades,
                 drawdown_pct: Some(result.max_drawdown_pct),
                 pbo: None,
+                index: index.map(|i| i.symbol.clone()),
+                index_pct: index.map(|i| i.total_return_pct),
             }),
             command: tested.command,
             version: env!("CARGO_PKG_VERSION").into(),
@@ -263,6 +395,20 @@ impl TestEntry {
             results.pbo = pbo;
         }
         self
+    }
+
+    /// The market index and its return saved with this test.
+    /// `None` in older lines, when results were not kept, or when no index applied.
+    #[must_use]
+    pub fn index(&self) -> Option<SavedIndex> {
+        let results = self.results.as_ref()?;
+        let symbol = results.index.as_ref()?;
+        let return_pct = results.index_pct?;
+        Some(SavedIndex {
+            name: index_name(symbol).to_string(),
+            symbol: symbol.clone(),
+            return_pct,
+        })
     }
 
     /// The name of the file with its curves. It is worked out from the line, so nothing in a line can name a file.
@@ -450,6 +596,71 @@ impl TestLog {
         }
         private_fs::append(&self.path, &text)
     }
+
+    /// The newest saved test that includes `symbol` (and optionally matches `strategy`).
+    /// Does not create the log file if it is missing.
+    pub fn last_test_for(
+        &self,
+        symbol: &InstrumentId,
+        strategy: Option<&str>,
+    ) -> io::Result<Option<SavedTest>> {
+        let saved = self.read()?;
+        Ok(last_test_for(&saved.entries, symbol, strategy))
+    }
+
+    /// The newest saved test per strategy that includes `symbol`, newest first.
+    /// Does not create the log file if it is missing.
+    pub fn last_tests_by_strategy(&self, symbol: &InstrumentId) -> io::Result<Vec<SavedTest>> {
+        let saved = self.read()?;
+        Ok(last_tests_by_strategy(&saved.entries, symbol))
+    }
+}
+
+/// The newest test in `entries` that includes `symbol` (and optionally matches `strategy`).
+/// Ties in `tested_at` are broken by later position in `entries`.
+#[must_use]
+pub fn last_test_for(
+    entries: &[TestEntry],
+    symbol: &InstrumentId,
+    strategy: Option<&str>,
+) -> Option<SavedTest> {
+    let target = share(symbol);
+    let wanted = strategy.map(str::trim);
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.symbols.iter().any(|s| s == &target)
+                && wanted.is_none_or(|name| e.strategy.trim() == name)
+        })
+        .max_by_key(|(pos, e)| (e.tested_at, *pos))
+        .map(|(_, e)| SavedTest::from_entry(e))
+}
+
+/// The newest test in `entries` for each strategy that includes `symbol`, newest first.
+#[must_use]
+pub fn last_tests_by_strategy(entries: &[TestEntry], symbol: &InstrumentId) -> Vec<SavedTest> {
+    let target = share(symbol);
+    let mut latest: BTreeMap<&str, (i64, usize, &TestEntry)> = BTreeMap::new();
+    for (pos, entry) in entries.iter().enumerate() {
+        if !entry.symbols.iter().any(|s| s == &target) {
+            continue;
+        }
+        let key = entry.strategy.trim();
+        let rank = (entry.tested_at, pos);
+        match latest.get(key) {
+            Some((at, old_pos, _)) if (*at, *old_pos) > rank => {}
+            _ => {
+                latest.insert(key, (entry.tested_at, pos, entry));
+            }
+        }
+    }
+    let mut ranked: Vec<_> = latest.into_values().collect();
+    ranked.sort_by_key(|(at, pos, _)| std::cmp::Reverse((*at, *pos)));
+    ranked
+        .into_iter()
+        .map(|(_, _, e)| SavedTest::from_entry(e))
+        .collect()
 }
 
 /// Whether the file at `path` ends in the middle of a line.
@@ -539,7 +750,7 @@ fn deflated<'a>(
     ratios.extend(
         others
             .filter(|entry| minutes(entry) == scale)
-            .filter_map(|entry| Some(entry.results?.sharpe.unwrap_or(0.0) / yearly)),
+            .filter_map(|entry| Some(entry.results.as_ref()?.sharpe.unwrap_or(0.0) / yearly)),
     );
     // Without a second ratio the luckiest of several tries is not known.
     if tries > 1 && ratios.len() < 2 {
@@ -608,6 +819,8 @@ mod tests {
                 trades: 3,
                 drawdown_pct: None,
                 pbo: None,
+                index: None,
+                index_pct: None,
             }),
             command: Some("stockwise backtest quick.toml".into()),
             version: "0.9.0".into(),
@@ -876,5 +1089,129 @@ mod tests {
             "stockwise backtest 'my $(rm x)'\\''s.toml' --symbols AAPL --from 2024-01-02 \
              --to 2024-12-31 --resolution 1h --size 5% --cash 50000"
         );
+    }
+
+    #[test]
+    fn old_lines_without_index_read_with_index_unknown_and_new_lines_keep_it() {
+        let old = serde_json::json!({
+            "format": 1, "tested_at": 1_798_000_000, "by": "cli", "strategy": "sma-cross",
+            "settings": "sma_cross fast=5 slow=20", "settings_hash": "old", "size": "1",
+            "symbols": ["AUTO:AAPL"], "from": "2024-01-02", "to": "2024-12-31",
+            "resolution": "1d", "source": "yahoo", "charges": "us-zero",
+            "fill_timing": "next-open", "fill_model": {"name": "fixed"}, "dividends": true,
+            "currency": "USD", "initial_cash": "100000", "version": "0.9.0",
+            "results": {"return_pct": 5.0, "hold_pct": 9.0, "sharpe": 0.4, "trades": 2}
+        });
+        let parsed: TestEntry = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.index(), None);
+        let view = SavedTest::from_entry(&parsed);
+        assert_eq!(view.index, None);
+        assert_eq!(view.vs_holding, Some(VsHolding::Lost));
+        assert!(!view.is_basket);
+        assert_eq!(view.basket_note(), None);
+
+        let mut with_index = entry("with-index");
+        let results = with_index.results.as_mut().unwrap();
+        results.index = Some("^SP500TR".into());
+        results.index_pct = Some(14.2);
+        let json = serde_json::to_string(&with_index).unwrap();
+        let back: TestEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.index(),
+            Some(SavedIndex {
+                symbol: "^SP500TR".into(),
+                name: "S&P 500 with dividends".into(),
+                return_pct: 14.2,
+            })
+        );
+        // Without results (e.g. Massive prices), index is dropped too.
+        assert_eq!(back.without_results().index(), None);
+    }
+
+    #[test]
+    fn lookup_returns_newest_test_for_share_by_strategy_and_marks_baskets() {
+        let aapl: InstrumentId = "AAPL".parse().unwrap();
+        let msft: InstrumentId = "MSFT".parse().unwrap();
+        let nvda: InstrumentId = "NVDA".parse().unwrap();
+
+        let folder = Folder::new("lookup");
+        let log = folder.log();
+        assert_eq!(log.last_test_for(&aapl, None).unwrap(), None);
+        assert!(log.last_tests_by_strategy(&aapl).unwrap().is_empty());
+        assert!(!folder.0.exists(), "looking made a file");
+
+        let mut t1 = entry("s1");
+        t1.strategy = "sma-cross".into();
+        t1.tested_at = 100;
+        t1.symbols = vec![share(&aapl)];
+        t1.from = "2023-01-01".into();
+        t1.to = "2023-12-31".into();
+        t1.results.as_mut().unwrap().return_pct = 8.0;
+        t1.results.as_mut().unwrap().hold_pct = Some(12.0);
+        t1.results.as_mut().unwrap().index = Some("^GSPC".into());
+        t1.results.as_mut().unwrap().index_pct = Some(10.0);
+
+        let mut t2 = entry("s2");
+        t2.strategy = "sma-cross".into();
+        t2.tested_at = 200;
+        t2.symbols = vec![share(&aapl), share(&msft)];
+        t2.from = "2024-01-01".into();
+        t2.to = "2024-12-31".into();
+        t2.results.as_mut().unwrap().return_pct = 15.0;
+        t2.results.as_mut().unwrap().hold_pct = Some(10.0);
+
+        let mut t3 = entry("s3");
+        t3.strategy = "breakout".into();
+        t3.tested_at = 150;
+        t3.symbols = vec![share(&aapl)];
+        t3.results.as_mut().unwrap().return_pct = 10.0;
+        t3.results.as_mut().unwrap().hold_pct = Some(10.02);
+
+        log.add(&[t1, t2, t3]).unwrap();
+
+        // Unknown share has no test.
+        assert_eq!(log.last_test_for(&nvda, None).unwrap(), None);
+
+        // Newest across all strategies is t2 (basket of 2).
+        let newest = log.last_test_for(&aapl, None).unwrap().unwrap();
+        assert_eq!(newest.strategy, "sma-cross");
+        assert_eq!(newest.tested_at, 200);
+        assert_eq!(
+            (newest.from.as_str(), newest.to.as_str()),
+            ("2024-01-01", "2024-12-31")
+        );
+        assert!(newest.is_basket);
+        assert_eq!(newest.basket_size, 2);
+        assert_eq!(
+            newest.basket_note().as_deref(),
+            Some("one of a basket of 2")
+        );
+        assert_eq!(newest.vs_holding, Some(VsHolding::Beat));
+        assert_eq!(newest.index, None);
+
+        // Filtering by strategy returns t3 (tied holding).
+        let breakout = log.last_test_for(&aapl, Some("breakout")).unwrap().unwrap();
+        assert_eq!(breakout.tested_at, 150);
+        assert!(!breakout.is_basket);
+        assert_eq!(breakout.vs_holding, Some(VsHolding::Tied));
+
+        // By strategy list is newest first, one per strategy.
+        let by_strategy = log.last_tests_by_strategy(&aapl).unwrap();
+        assert_eq!(by_strategy.len(), 2);
+        assert_eq!(by_strategy[0].strategy, "sma-cross");
+        assert_eq!(by_strategy[1].strategy, "breakout");
+        assert_eq!(VsHolding::compare(5.0, 9.0).label(), "lost to holding");
+        assert_eq!(VsHolding::compare(12.0, 9.0).label(), "beat holding");
+        assert_eq!(VsHolding::compare(9.0, 9.02).label(), "tied holding");
+    }
+
+    #[test]
+    fn duplicate_symbols_in_one_test_do_not_make_it_a_basket() {
+        let aapl: InstrumentId = "AAPL".parse().unwrap();
+        let mut dup = entry("dup");
+        dup.symbols = vec![share(&aapl), share(&aapl)];
+        let view = SavedTest::from_entry(&dup);
+        assert!(!view.is_basket);
+        assert_eq!(view.basket_size, 1);
     }
 }

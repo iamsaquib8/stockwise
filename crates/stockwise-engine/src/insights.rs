@@ -1108,6 +1108,8 @@ fn group_digits(number: &str, indian: bool) -> String {
 
 /// Below this share of the account invested, a return says more about size than about the rules.
 const TOO_SMALL_PCT: f64 = 10.0;
+/// Difference from holding, in percentage points, within which two returns count as tied.
+pub const HOLDING_TIE_PCT: f64 = 0.05;
 /// Probability of overfitting from which a good result is called luck.
 pub const LUCK_PBO: f64 = 0.5;
 
@@ -1183,7 +1185,7 @@ pub fn judge(test: &TestFact) -> Verdict {
             little.unwrap_or_default()
         ),
         None => format!("There is nothing to compare {name} with."),
-        Some(ahead) if ahead.abs() < 0.05 => {
+        Some(ahead) if ahead.abs() < HOLDING_TIE_PCT => {
             format!("No difference: {name} did as well as holding.")
         }
         Some(ahead) if ahead < 0.0 => {
