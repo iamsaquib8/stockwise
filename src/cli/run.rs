@@ -2985,6 +2985,10 @@ impl Runner<'_> {
                 set_price(&mut prices, id, close);
             }
         }
+        let (ledger, paid) = (
+            self.broker.paper.ledger(),
+            self.broker.paper.recorded_dividends()?,
+        );
         let dir = run_days::dir_beside(self.settings.best_days.path());
         let known = RefCell::new(std::mem::take(&mut self.own_orders));
         let own = |id: &str| {
@@ -2996,7 +3000,7 @@ impl Runner<'_> {
                 own
             })
         };
-        let money = best_days::own_money(self.broker.paper.ledger(), own, &prices);
+        let money = best_days::own_money(ledger, &paid, own, &prices);
         self.own_orders = known.into_inner();
         let (money, unpriced) = money?;
         for id in unpriced {
