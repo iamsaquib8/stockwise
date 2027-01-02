@@ -226,6 +226,9 @@ fn depth_levels(
                 "{instrument} depth `{side}.quantity` is not whole"
             )));
         }
+        if qty.is_zero() {
+            continue;
+        }
         out.push(BookLevel {
             price,
             qty: Qty::new(qty),

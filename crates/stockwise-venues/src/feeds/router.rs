@@ -155,7 +155,8 @@ impl KeylessRouter {
         self
     }
 
-    /// Ask `broker` first in [`MarketFeed::fetch_quote_and_source`]. Nothing else asks it.
+    /// Ask `broker` first in [`MarketFeed::fetch_quote_and_source`] and [`MarketFeed::fetch_book`]
+    /// (for NSE and BSE shares). Nothing else asks it.
     #[must_use]
     pub fn with_broker(mut self, broker: Arc<BrokerQuotes>) -> Self {
         self.broker = Some(broker);

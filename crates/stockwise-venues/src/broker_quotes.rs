@@ -1,8 +1,10 @@
 //! Quotes from the user's own broker, with the free sources behind it. OpenAlgo is the first broker.
 //!
-//! Only [`MarketFeed::fetch_quote_and_source`](crate::MarketFeed::fetch_quote_and_source) uses them, which
-//! commands that show prices call. Orders, `run` and the desk ask the free sources as before: OpenAlgo does
-//! not say when a price was made, so nothing could tell that it is too old.
+//! Only [`MarketFeed::fetch_quote_and_source`](crate::MarketFeed::fetch_quote_and_source) and
+//! [`MarketFeed::fetch_book`](crate::MarketFeed::fetch_book) (for NSE and BSE shares) use them,
+//! which commands that show prices or depth call. Orders, `run` and the desk ask the free sources
+//! as before: OpenAlgo does not say when a price or book was made, so nothing could tell that it
+//! is too old.
 
 use crate::brokers::openalgo::{self, OpenAlgoVenue};
 use crate::instruments::exchange_and_ticker;
