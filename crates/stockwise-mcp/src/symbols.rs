@@ -26,12 +26,12 @@ const SYMBOL_TOOLS: &[&str] = &[
 pub(crate) fn tool_def() -> Tool {
     Tool::new(
         "find_symbol",
-        "Only reads: searches Yahoo Finance for symbols matching a company name or BSE numeric scrip code (e.g. 500325) and returns up to 5 candidates with symbol, name, exchange and currency. Never picks one for you; pass the exact symbol to other tools.",
+        "Only reads: searches Yahoo Finance for symbols matching a company name or ticker and returns up to 5 candidates with symbol, name, exchange and currency. Numeric BSE scrip codes are not mapped directly by Yahoo; search by company name or `.BO` ticker (e.g. RELIANCE.BO). Never picks one for you; pass the exact symbol to other tools.",
         schema_obj(
             json!({
                 "query": {
                     "type": "string",
-                    "description": "Company name, partial ticker, or 6-digit BSE numeric scrip code to search (for example: Infosys, Tata Motors, 500325, 500325.BO)."
+                    "description": "Company name or partial ticker to search (for example: Infosys, Tata Motors, RELIANCE.BO). Yahoo Finance does not map numeric BSE scrip codes directly."
                 }
             }),
             &["query"],
@@ -105,6 +105,19 @@ fn match_to_json(found: SearchMatch) -> Option<Value> {
     Some(obj)
 }
 
+fn looks_like_bse_scrip_query(query: &str) -> bool {
+    if normalize_bse_scrip(query).is_some() {
+        return true;
+    }
+    let upper = query.trim().to_ascii_uppercase();
+    let without_prefix = upper
+        .strip_prefix("BSE:")
+        .or_else(|| upper.strip_prefix("BSE_EQ:"))
+        .unwrap_or(&upper);
+    let stem = without_prefix.strip_suffix(".BO").unwrap_or(without_prefix);
+    matches!(stem.len(), 5 | 6) && stem.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub(crate) async fn tool_find_symbol(
     ctx: &McpContext,
     args: &Map<String, Value>,
@@ -143,12 +156,11 @@ pub(crate) async fn tool_find_symbol(
         .take(MAX_TOOL_MATCHES)
         .collect();
     let note = if matches.is_empty() {
-        match &bse_scrip {
-            Some(scrip_bo) => format!(
-                "No matching symbols were found on Yahoo search. For a BSE numeric scrip code, you can still try passing `{scrip_bo}` directly to get_quote or get_bars."
-            ),
-            None => "No matching symbols were found. Try another name or check the spelling."
-                .to_string(),
+        if looks_like_bse_scrip_query(query) {
+            "No matching symbols were found on Yahoo search. Yahoo Finance does not map numeric BSE scrip codes directly; search by company name or use the company's `.BO` ticker (for example: `RELIANCE.BO`)."
+                .to_string()
+        } else {
+            "No matching symbols were found. Try another name or check the spelling.".to_string()
         }
     } else {
         "Pass an exact `symbol` to other tools. This tool never picks a match for you.".to_string()

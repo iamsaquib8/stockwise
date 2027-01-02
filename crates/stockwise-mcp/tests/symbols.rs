@@ -239,9 +239,18 @@ async fn find_symbol_normalizes_bse_scrip_codes_and_tags_bse_matches() {
 
     let (empty_url, _) = local_server(|_| ("200 OK", r#"{"quotes":[]}"#.to_string())).await;
     let empty_server = StockWiseMcpServer::new(router_to(&dir, &empty_url, &empty_url, &empty_url));
-    let empty = call_ok(&empty_server, "find_symbol", json!({ "query": "543210" })).await;
-    assert_eq!(empty["count"], 0);
-    assert!(empty["note"].as_str().unwrap().contains("543210.BO"));
+    for raw in ["543210", "50032", "BSE:500325", "500325.BO"] {
+        let empty = call_ok(&empty_server, "find_symbol", json!({ "query": raw })).await;
+        assert_eq!(empty["count"], 0, "{raw}: {empty}");
+        let note = empty["note"].as_str().unwrap();
+        assert!(
+            note.contains("does not map numeric BSE scrip codes directly"),
+            "{raw}: {note}"
+        );
+        assert!(note.contains("RELIANCE.BO"), "{raw}: {note}");
+        assert!(!note.contains("get_quote"), "{raw}: {note}");
+        assert!(!note.contains("543210.BO"), "{raw}: {note}");
+    }
 }
 
 #[tokio::test]
