@@ -31,19 +31,20 @@ use crate::indicators::{
 use crate::reason::{Reasons, of_signal};
 use crate::short::Direction;
 use crate::strategies::{event_high_low_close, market_submit, next_order_id};
-use crate::strategy::{HeldOff, Strategy, StrategyContext};
+use crate::strategy::{HeldOff, Strategy, StrategyContext, saved_state};
 use larger::{Larger, Now};
 use outside::Outside;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 use stockwise_bus::EventEnvelope;
 use stockwise_bus::hours::Hours;
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, OrderIntent, Qty};
+use stockwise_types::{Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Qty};
 
 /// Longest condition, in characters.
 const MAX_CONDITION_CHARS: usize = 200;
@@ -1493,6 +1494,28 @@ struct RuleState {
     judged: Vec<Option<bool>>,
 }
 
+type CrossGaps = Vec<(usize, Option<f64>)>;
+
+/// Indicator values and signal-bar cross gaps captured when an entry order is generated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EntrySnapshot {
+    values: Vec<Option<f64>>,
+    #[serde(default)]
+    cross_gaps: CrossGaps,
+}
+
+/// Persisted `at entry` state for restart reconstruction.
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedEntries {
+    seq: u64,
+    #[serde(default)]
+    entries: Vec<(InstrumentId, Vec<Option<f64>>)>,
+    #[serde(default)]
+    entry_gaps: Vec<(InstrumentId, CrossGaps)>,
+    #[serde(default)]
+    pending: BTreeMap<String, (InstrumentId, EntrySnapshot)>,
+}
+
 impl RuleState {
     fn new(rules: &Rules) -> Self {
         let larger = rules.indicators.iter().any(|i| i.on.is_some());
@@ -1522,9 +1545,52 @@ impl RuleState {
         self.held = held;
     }
 
-    /// Keep the values of the last bar, which gave a signal to open a position.
-    fn note_entry(&mut self) {
-        self.entry.clone_from(&self.now);
+    /// Capture the raw values of the last bar and the signal-bar gaps of `crosses ... at entry`
+    /// conditions so a cross can fire on the first held bar once the order fills.
+    fn snapshot_entry(&self, rules: &Rules) -> EntrySnapshot {
+        let cross_gaps = rules
+            .conditions
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| is_at_entry_cross(rules, c))
+            .map(|(idx, c)| {
+                let gap = c
+                    .left
+                    .eval(&self.now)
+                    .zip(c.right.eval(&self.now))
+                    .map(|(l, r)| l - r);
+                (idx, gap)
+            })
+            .collect();
+        EntrySnapshot {
+            values: self.now.clone(),
+            cross_gaps,
+        }
+    }
+
+    /// Activate an entry snapshot once its opening order fills.
+    fn activate_entry(&mut self, snapshot: EntrySnapshot) {
+        self.entry = snapshot.values;
+        self.apply_gaps(&snapshot.cross_gaps);
+        self.held = true;
+    }
+
+    fn apply_gaps(&mut self, gaps: &[(usize, Option<f64>)]) {
+        for &(idx, gap) in gaps {
+            if let Some(slot) = self.gaps.get_mut(idx) {
+                *slot = gap;
+            }
+        }
+    }
+
+    fn current_entry_cross_gaps(&self, rules: &Rules) -> Vec<(usize, Option<f64>)> {
+        rules
+            .conditions
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| is_at_entry_cross(rules, c))
+            .filter_map(|(idx, _)| self.gaps.get(idx).map(|&gap| (idx, gap)))
+            .collect()
     }
 
     /// Whether each condition holds at `bar`. Always works through all of them, so no indicator or
@@ -1839,6 +1905,13 @@ pub struct Check {
     pub seen: Vec<(String, Option<f64>)>,
 }
 
+fn is_at_entry_cross(rules: &Rules, condition: &Condition) -> bool {
+    matches!(condition.compare, Compare::CrossAbove | Compare::CrossBelow)
+        && (condition.left.used().into_iter())
+            .chain(condition.right.used())
+            .any(|idx| rules.indicators.get(idx).is_some_and(|i| i.at_entry))
+}
+
 /// Long-only strategy that buys when its entry and filter conditions hold, and sells the whole
 /// position when its exit conditions hold.
 ///
@@ -1855,6 +1928,9 @@ pub struct RulesStrategy {
     seq: u64,
     reasons: Reasons,
     states: BTreeMap<InstrumentId, RuleState>,
+    /// Entry snapshots bound to the client order id that generated them, until that order fills
+    /// (activating the snapshot if it opens the position) or is cancelled/rejected.
+    pending_entries: BTreeMap<String, (InstrumentId, EntrySnapshot)>,
     /// Which conditions held on the last bar, and of which symbol it was.
     last: Option<(InstrumentId, Vec<bool>)>,
 }
@@ -1877,8 +1953,13 @@ impl RulesStrategy {
             seq: 0,
             reasons: Reasons::new(),
             states: BTreeMap::new(),
+            pending_entries: BTreeMap::new(),
             last: None,
         })
+    }
+
+    fn has_at_entry(&self) -> bool {
+        self.rules.indicators.iter().any(|i| i.at_entry)
     }
 
     /// Sell short on the entry conditions and buy back on those to exit.
@@ -1916,15 +1997,34 @@ impl Strategy for RulesStrategy {
             self.last = Some((instrument.clone(), holds.clone()));
         }
         let exit = all(&self.rules.exit);
-        let (side, qty, list) = if held > Decimal::ZERO && exit {
-            (self.direction.exit(), Qty::new(held), &self.rules.exit)
+        let (side, qty, list, entry_snapshot) = if held > Decimal::ZERO && exit {
+            (
+                self.direction.exit(),
+                Qty::new(held),
+                &self.rules.exit,
+                None,
+            )
         } else if held.is_zero() && !exit && all(&self.rules.entry) && all(&self.rules.filter) {
-            state.note_entry();
-            (self.direction.entry(), self.order_qty, &self.rules.entry)
+            let snapshot = self
+                .rules
+                .indicators
+                .iter()
+                .any(|i| i.at_entry)
+                .then(|| state.snapshot_entry(&self.rules));
+            (
+                self.direction.entry(),
+                self.order_qty,
+                &self.rules.entry,
+                snapshot,
+            )
         } else {
             return Vec::new();
         };
         let id = next_order_id(&self.name, &mut self.seq);
+        if let Some(snapshot) = entry_snapshot {
+            self.pending_entries
+                .insert(id.clone(), (instrument.clone(), snapshot));
+        }
         let orders = vec![market_submit(id, instrument, side, qty)];
         // Of the conditions of which one is enough, those that hold.
         let held = list.iter().flat_map(|any| any.clone());
@@ -1934,6 +2034,88 @@ impl Strategy for RulesStrategy {
             .collect();
         self.reasons = of_signal(&orders, self.direction, &text.join(" and "));
         orders
+    }
+
+    fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
+        match &env.payload {
+            ExecutionEvent::Cancelled { client_order_id }
+            | ExecutionEvent::Rejected {
+                client_order_id, ..
+            } => {
+                self.pending_entries.remove(client_order_id);
+            }
+            ExecutionEvent::Filled(fill) => {
+                if let Some((instrument, snapshot)) =
+                    self.pending_entries.remove(&fill.client_order_id)
+                    && instrument == fill.instrument
+                    && fill.side == self.direction.entry()
+                    && self.direction.held(ctx, &fill.instrument) == fill.fill_qty.as_decimal()
+                {
+                    let state = self
+                        .states
+                        .entry(fill.instrument.clone())
+                        .or_insert_with(|| RuleState::new(&self.rules));
+                    state.activate_entry(snapshot);
+                }
+            }
+            ExecutionEvent::Accepted { .. } => {}
+        }
+    }
+
+    fn save(&self) -> Option<JsonValue> {
+        if !self.has_at_entry() {
+            return None;
+        }
+        let entries: Vec<_> = self
+            .states
+            .iter()
+            .filter(|(_, state)| !state.entry.is_empty())
+            .map(|(inst, state)| (inst.clone(), state.entry.clone()))
+            .collect();
+        let entry_gaps: Vec<_> = self
+            .states
+            .iter()
+            .filter(|(_, state)| !state.entry.is_empty())
+            .map(|(inst, state)| (inst.clone(), state.current_entry_cross_gaps(&self.rules)))
+            .filter(|(_, gaps)| !gaps.is_empty())
+            .collect();
+        if entries.is_empty() && self.pending_entries.is_empty() {
+            return None;
+        }
+        let saved = SavedEntries {
+            seq: self.seq,
+            entries,
+            entry_gaps,
+            pending: self.pending_entries.clone(),
+        };
+        serde_json::to_value(saved).ok()
+    }
+
+    fn restore(&mut self, saved: &JsonValue) -> Result<(), EngineError> {
+        if !self.has_at_entry() {
+            return Ok(());
+        }
+        let saved: SavedEntries = saved_state(saved)?;
+        self.seq = saved.seq;
+        self.pending_entries = saved.pending;
+        for state in self.states.values_mut() {
+            state.entry.clear();
+            state.held = false;
+        }
+        for (inst, values) in saved.entries {
+            let state = self
+                .states
+                .entry(inst)
+                .or_insert_with(|| RuleState::new(&self.rules));
+            state.entry = values;
+            state.held = true;
+        }
+        for (inst, gaps) in saved.entry_gaps {
+            if let Some(state) = self.states.get_mut(&inst) {
+                state.apply_gaps(&gaps);
+            }
+        }
+        Ok(())
     }
 
     fn reasons(&self) -> Reasons {
@@ -3089,5 +3271,335 @@ mod tests {
             rank_err.contains("stoch_k(n, k), stoch_d(n, k, d)"),
             "{rank_err}"
         );
+    }
+
+    #[test]
+    fn crosses_at_entry_fires_on_first_held_bar() {
+        let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+        let make = |day: i64, high: i64, low: i64, close: i64| {
+            MarketEvent::Bar(Bar {
+                instrument: "AAPL".parse().unwrap(),
+                open_ts_ns: day * DAY,
+                close_ts_ns: day * DAY + DAY / 2,
+                open: px(close),
+                high: px(high),
+                low: px(low),
+                close: px(close),
+                volume: dec!(1_000),
+            })
+        };
+        let events = vec![
+            make(0, 100, 99, 100),
+            make(1, 100, 99, 100),
+            // Signal bar closes at 102 > highest(2) = 100.
+            make(2, 102, 100, 102),
+            // First held bar closes at 99 < 100 (cross below highest(2) at entry).
+            make(3, 102, 99, 99),
+            // Stays below 100 so a missed cross on day 3 would never fire later.
+            make(4, 99, 98, 98),
+        ];
+        let spec = TomlStrategySpec::from_toml(
+            r#"
+name = "cross"
+kind = "rules"
+order_qty = "10"
+entry = ["close > highest(2)"]
+exit = ["close crosses below highest(2) at entry"]
+"#,
+        )
+        .unwrap();
+        for timing in [FillTiming::NextOpen, FillTiming::SameClose] {
+            let mut config = cfg();
+            config.fill_timing = timing;
+            let result =
+                run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
+            let got: Vec<(i64, Side)> = result
+                .fills
+                .iter()
+                .map(|f| (f.ts_ns / DAY, f.side))
+                .collect();
+            let want = match timing {
+                FillTiming::NextOpen => vec![(3, Side::Buy), (4, Side::Sell)],
+                FillTiming::SameClose => vec![(2, Side::Buy), (3, Side::Sell)],
+            };
+            assert_eq!(got, want, "{timing:?}");
+        }
+    }
+
+    #[test]
+    fn manual_position_does_not_inherit_discarded_entry_snapshot() {
+        use crate::ledger::PortfolioLedger;
+        use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
+        use stockwise_types::Fill;
+
+        let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+        let inst: InstrumentId = "AAPL".parse().unwrap();
+        let make = |day: i64, high: i64, low: i64, close: i64| {
+            EventEnvelope::new(
+                MonotonicSeq(day as u64),
+                day * DAY,
+                EventPriority::Market,
+                MarketEvent::Bar(Bar {
+                    instrument: inst.clone(),
+                    open_ts_ns: day * DAY,
+                    close_ts_ns: day * DAY + DAY / 2,
+                    open: px(close),
+                    high: px(high),
+                    low: px(low),
+                    close: px(close),
+                    volume: dec!(1_000),
+                }),
+            )
+        };
+        let mut strat = TomlStrategySpec::from_toml(
+            r#"
+name = "level"
+kind = "rules"
+order_qty = "10"
+entry = ["close > highest(2)"]
+exit = ["close < highest(2) at entry"]
+"#,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let mut ledger = PortfolioLedger::new();
+        ledger.set_cash(Money::new(dec!(100_000), Currency::USD));
+        let prices = BTreeMap::new();
+        let clock = SimulatedClock::new(0);
+
+        for day in [make(0, 100, 99, 100), make(1, 100, 99, 100)] {
+            let ctx = StrategyContext::new(&clock, &ledger, &prices);
+            assert!(strat.on_event(&day, &ctx).is_empty());
+        }
+
+        // Signal bar emits an order whose snapshot is cancelled (as in warm-up).
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+        let intents = strat.on_event(&make(2, 102, 100, 102), &ctx);
+        assert_eq!(intents.len(), 1);
+        let cancel = EventEnvelope::new(
+            MonotonicSeq(10),
+            2 * DAY + DAY / 2,
+            EventPriority::Execution,
+            ExecutionEvent::Cancelled {
+                client_order_id: intents[0].client_order_id().to_string(),
+            },
+        );
+        strat.on_execution(&cancel, &ctx);
+
+        // A manual buy fills afterward without any matching strategy execution event.
+        ledger
+            .apply_fill(
+                &Fill {
+                    client_order_id: "cli-manual-1".into(),
+                    venue_order_id: "v-1".into(),
+                    instrument: inst.clone(),
+                    side: Side::Buy,
+                    fill_price: px(101),
+                    fill_qty: Qty::new(dec!(5)),
+                    fee: Money::new(dec!(0), Currency::USD),
+                    ts_ns: 3 * DAY,
+                },
+                Currency::USD,
+                Decimal::ONE,
+            )
+            .unwrap();
+
+        // Closing below the discarded signal's level (100) must not sell the manual position.
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+        assert!(strat.on_event(&make(3, 101, 98, 99), &ctx).is_empty());
+    }
+
+    #[test]
+    fn strategy_fill_after_manual_position_does_not_overwrite_snapshot() {
+        use crate::ledger::PortfolioLedger;
+        use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
+        use stockwise_types::Fill;
+
+        let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+        let inst: InstrumentId = "AAPL".parse().unwrap();
+        let make = |day: i64, high: i64, low: i64, close: i64| {
+            EventEnvelope::new(
+                MonotonicSeq(day as u64),
+                day * DAY,
+                EventPriority::Market,
+                MarketEvent::Bar(Bar {
+                    instrument: inst.clone(),
+                    open_ts_ns: day * DAY,
+                    close_ts_ns: day * DAY + DAY / 2,
+                    open: px(close),
+                    high: px(high),
+                    low: px(low),
+                    close: px(close),
+                    volume: dec!(1_000),
+                }),
+            )
+        };
+        let mut strat = TomlStrategySpec::from_toml(
+            r#"
+name = "level"
+kind = "rules"
+order_qty = "10"
+entry = ["close > highest(2)"]
+exit = ["close < highest(2) at entry"]
+"#,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let mut ledger = PortfolioLedger::new();
+        ledger.set_cash(Money::new(dec!(100_000), Currency::USD));
+        let prices = BTreeMap::new();
+        let clock = SimulatedClock::new(0);
+
+        for day in [make(0, 100, 99, 100), make(1, 100, 99, 100)] {
+            let ctx = StrategyContext::new(&clock, &ledger, &prices);
+            assert!(strat.on_event(&day, &ctx).is_empty());
+        }
+
+        // Strategy emits a buy order that rests open.
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+        let intents = strat.on_event(&make(2, 102, 100, 102), &ctx);
+        let order_id = intents[0].client_order_id().to_string();
+
+        // A manual buy opens 5 shares first, then the strategy order fills 10 more shares (15 != 10).
+        let manual = Fill {
+            client_order_id: "cli-manual-1".into(),
+            venue_order_id: "v-1".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            fill_price: px(101),
+            fill_qty: Qty::new(dec!(5)),
+            fee: Money::new(dec!(0), Currency::USD),
+            ts_ns: 3 * DAY,
+        };
+        let strat_fill = Fill {
+            client_order_id: order_id,
+            venue_order_id: "v-2".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            fill_price: px(101),
+            fill_qty: Qty::new(dec!(10)),
+            fee: Money::new(dec!(0), Currency::USD),
+            ts_ns: 3 * DAY + 1,
+        };
+        ledger
+            .apply_fill(&manual, Currency::USD, Decimal::ONE)
+            .unwrap();
+        ledger
+            .apply_fill(&strat_fill, Currency::USD, Decimal::ONE)
+            .unwrap();
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+        let filled = EventEnvelope::new(
+            MonotonicSeq(11),
+            3 * DAY + 1,
+            EventPriority::Execution,
+            ExecutionEvent::Filled(strat_fill),
+        );
+        strat.on_execution(&filled, &ctx);
+
+        // Because the manual fill opened the position, `at entry` remains unknown.
+        assert!(strat.on_event(&make(3, 101, 98, 99), &ctx).is_empty());
+    }
+
+    #[test]
+    fn entry_snapshot_and_cross_gap_survive_save_and_restore() {
+        use crate::ledger::PortfolioLedger;
+        use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
+        use stockwise_types::Fill;
+
+        let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+        let inst: InstrumentId = "AAPL".parse().unwrap();
+        let make = |day: i64, high: i64, low: i64, close: i64| {
+            EventEnvelope::new(
+                MonotonicSeq(day as u64),
+                day * DAY,
+                EventPriority::Market,
+                MarketEvent::Bar(Bar {
+                    instrument: inst.clone(),
+                    open_ts_ns: day * DAY,
+                    close_ts_ns: day * DAY + DAY / 2,
+                    open: px(close),
+                    high: px(high),
+                    low: px(low),
+                    close: px(close),
+                    volume: dec!(1_000),
+                }),
+            )
+        };
+        let build = || {
+            TomlStrategySpec::from_toml(
+                r#"
+name = "level"
+kind = "rules"
+order_qty = "10"
+entry = ["close > highest(2)"]
+exit = ["close crosses below highest(2) at entry"]
+"#,
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+        };
+        let mut ledger = PortfolioLedger::new();
+        ledger.set_cash(Money::new(dec!(100_000), Currency::USD));
+        let prices = BTreeMap::new();
+        let clock = SimulatedClock::new(0);
+
+        let mut first = build();
+        for day in [make(0, 100, 99, 100), make(1, 100, 99, 100)] {
+            let ctx = StrategyContext::new(&clock, &ledger, &prices);
+            assert!(first.on_event(&day, &ctx).is_empty());
+        }
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+        let intents = first.on_event(&make(2, 102, 100, 102), &ctx);
+        let order_id = intents[0].client_order_id().to_string();
+        let saved = first.save().expect("pending entry snapshot must be saved");
+
+        // Fresh restarted strategy warms up without fills, then restores saved state.
+        let mut second = build();
+        for day in [
+            make(0, 100, 99, 100),
+            make(1, 100, 99, 100),
+            make(2, 102, 100, 102),
+        ] {
+            let ctx = StrategyContext::new(&clock, &ledger, &prices);
+            let _ = second.on_event(&day, &ctx);
+        }
+        second.restore(&saved).unwrap();
+
+        // Pending order fills after restart -> activates snapshot and cross gap -> day 3 sells.
+        let fill = Fill {
+            client_order_id: order_id,
+            venue_order_id: "v-1".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            fill_price: px(102),
+            fill_qty: Qty::new(dec!(10)),
+            fee: Money::new(dec!(0), Currency::USD),
+            ts_ns: 3 * DAY,
+        };
+        ledger
+            .apply_fill(&fill, Currency::USD, Decimal::ONE)
+            .unwrap();
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+        second.on_execution(
+            &EventEnvelope::new(
+                MonotonicSeq(10),
+                3 * DAY,
+                EventPriority::Execution,
+                ExecutionEvent::Filled(fill),
+            ),
+            &ctx,
+        );
+        let exits = second.on_event(&make(3, 101, 98, 99), &ctx);
+        assert_eq!(exits.len(), 1);
+        assert!(matches!(
+            exits[0],
+            OrderIntent::Submit {
+                side: Side::Sell,
+                ..
+            }
+        ));
     }
 }

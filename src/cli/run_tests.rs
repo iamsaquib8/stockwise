@@ -3773,6 +3773,89 @@ fn run_uses_exchange_date_under_new_york_and_sydney_tz() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn warm_up_does_not_give_a_manual_position_an_entry_level() {
+    let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+    let inst: InstrumentId = AAPL.parse().unwrap();
+    let base = us_days(6);
+    let levels = [
+        (100, 99, 100),
+        (100, 99, 100),
+        (100, 99, 100),
+        // Bar 3 triggers an entry signal (102 > highest(2) = 100) during warm-up.
+        (102, 100, 102),
+        // Bar 4 is where a manual buy occurs, closing below 100.
+        (101, 98, 99),
+        // Bar 5 is the live bar after start, still below 100.
+        (99, 97, 98),
+    ];
+    let bars: Vec<Bar> = base
+        .into_iter()
+        .zip(levels)
+        .map(|(mut bar, (high, low, close))| {
+            bar.open = px(close);
+            bar.high = px(high);
+            bar.low = px(low);
+            bar.close = px(close);
+            bar
+        })
+        .collect();
+    let db = Db::new("warm-up-manual-entry");
+    let mut paper = db.open();
+    paper.begin_currency(Currency::USD).unwrap();
+    let marks = BTreeMap::from([(inst.clone(), px(101))]);
+    let manual = OrderIntent::Submit {
+        client_order_id: "cli-manual-1".into(),
+        instrument: inst.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(5)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    let placed = paper
+        .submit_for_next_price(
+            &manual,
+            px(101),
+            Currency::USD,
+            &CostModel::none(),
+            &limits(),
+            &marks,
+            bars[4].open_ts_ns,
+        )
+        .unwrap();
+    assert!(
+        matches!(placed, ExecutionEvent::Accepted { .. }),
+        "{placed:?}"
+    );
+    let tick = MarketEvent::Tick(Tick {
+        instrument: inst,
+        ts_ns: bars[4].open_ts_ns + HOUR_NS,
+        last: px(101),
+        size: Qty::new(dec!(1_000)),
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    });
+    let filled = paper
+        .on_market(&tick, &limits(), &marks, bars[4].open_ts_ns + HOUR_NS)
+        .unwrap();
+    assert_eq!(filled.len(), 1, "{filled:?}");
+    drop(paper);
+
+    let session = Session1::daily(&bars);
+    let _said = session
+        .run(
+            &db,
+            back_below_the_level(),
+            after(&bars, 4),
+            after(&bars, 5),
+        )
+        .await;
+    // Only the manual buy fill exists; no sell was emitted from the discarded warm-up signal.
+    assert_eq!(db.fills().len(), 1);
+    assert_eq!(db.fills()[0].client_order_id, "cli-manual-1");
+}
+
 #[path = "run_once_tests.rs"]
 mod once_tests;
 
