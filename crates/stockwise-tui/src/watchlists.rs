@@ -360,6 +360,10 @@ impl DeskState {
         let prev_group_name = self.active_group_state().map(|g| g.name.clone());
         let prev_symbol = self.selected_instrument();
         let on_typed = self.typed_group == Some(self.active_group);
+        let other_on_typed = self
+            .split
+            .as_ref()
+            .is_some_and(|o| self.typed_group == Some(o.group));
         let other_name = self.split.as_ref().and_then(|o| self.groups.get(o.group));
         let other_name = other_name.map(|g| g.name.clone());
 
@@ -455,7 +459,7 @@ impl DeskState {
             self.active_group = self.active_group.min(self.groups.len() - 1);
         }
         self.select(prev_symbol.as_ref());
-        self.keep_split(other_name.as_deref());
+        self.keep_split(other_name.as_deref(), other_on_typed);
     }
 }
 
