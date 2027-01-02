@@ -47,6 +47,10 @@ pub struct BacktestArgs {
     pub walkforward: bool,
     /// Cross-validate nearby settings.
     pub cpcv: bool,
+    /// Parameter grid specification for parallel sweep (`--grid`).
+    pub grid: Option<String>,
+    /// Maximum allowed PBO threshold (`--max-pbo`).
+    pub max_pbo: Option<f64>,
     /// Bootstrap runs.
     pub monte_carlo: Option<u32>,
     /// The price at which orders fill.

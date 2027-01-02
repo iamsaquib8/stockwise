@@ -353,11 +353,11 @@ fn migrate(conn: &Connection, found: i64) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn encode_currency(ccy: Currency) -> String {
+pub(crate) fn encode_currency(ccy: Currency) -> String {
     format!("{}:{}", ccy.code(), ccy.minor_scale())
 }
 
-fn decode_currency(raw: &str) -> Result<Currency, EngineError> {
+pub(crate) fn decode_currency(raw: &str) -> Result<Currency, EngineError> {
     // Not `Currency::from_str`: it refuses `GBX:2`, which an old account can hold cash in, and then
     // the account would not open.
     let stored = raw
@@ -370,7 +370,7 @@ fn decode_currency(raw: &str) -> Result<Currency, EngineError> {
     currency.map_err(EngineError::from)
 }
 
-fn decode_decimal(raw: &str, name: &'static str) -> Result<Decimal, EngineError> {
+pub(crate) fn decode_decimal(raw: &str, name: &'static str) -> Result<Decimal, EngineError> {
     Decimal::from_str(raw).map_err(|e| EngineError::InvalidParameter {
         name,
         detail: format!("invalid stored decimal {raw:?}: {e}"),
@@ -608,8 +608,8 @@ struct Loaded {
     now_ns: i64,
 }
 
-/// Every fill in the order they were made, in the shares that trade now, see [`paper_splits`].
-pub(crate) fn load_fills(conn: &Connection) -> Result<Vec<StoredFill>, EngineError> {
+/// Every fill in the order they were made, without split adjustments.
+pub(crate) fn load_raw_fills(conn: &Connection) -> Result<Vec<StoredFill>, EngineError> {
     let mut stmt = conn.prepare(
         "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns,
                 COALESCE(booked_ns, ts_ns), id
@@ -622,6 +622,12 @@ pub(crate) fn load_fills(conn: &Connection) -> Result<Vec<StoredFill>, EngineErr
         let (fill, booked_ns, id) = item?;
         fills.push((id, fill?, utc_day_index(booked_ns)));
     }
+    Ok(fills)
+}
+
+/// Every fill in the order they were made, in the shares that trade now, see [`paper_splits`].
+pub(crate) fn load_fills(conn: &Connection) -> Result<Vec<StoredFill>, EngineError> {
+    let mut fills = load_raw_fills(conn)?;
     paper_splits::in_new_shares(conn, &mut fills)?;
     Ok(fills)
 }
@@ -1305,6 +1311,14 @@ impl PaperBackplane {
         };
         backplane.reload_ledger()?;
         Ok(backplane)
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     /// Bring the copy of an account at `path` to the format of this version. It is thrown away
@@ -2537,11 +2551,11 @@ impl PaperBackplane {
         format!("paper-{}", self.fill_seq)
     }
 
-    fn reload_ledger(&mut self) -> Result<(), EngineError> {
+    pub(crate) fn reload_ledger(&mut self) -> Result<(), EngineError> {
         self.reload_ledger_at(WallClock::new().now_ns())
     }
 
-    fn reload_ledger_at(&mut self, now_ns: i64) -> Result<(), EngineError> {
+    pub(crate) fn reload_ledger_at(&mut self, now_ns: i64) -> Result<(), EngineError> {
         let day = utc_day_index(now_ns);
         // Cash and fills have to come from one snapshot, or a trade in between shows in only one.
         let tx = self.conn.transaction()?;

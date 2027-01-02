@@ -22,6 +22,15 @@ const PACE: Duration = Duration::from_millis(125);
 const PATIENCE: Duration = Duration::from_secs(3);
 /// How long the server is left alone after it has failed as a whole.
 const PAUSE: Duration = Duration::from_secs(60);
+/// Default age threshold after which a Yahoo `.NS`/`.BO` quote is considered stale and eligible
+/// for OpenAlgo fallback (3 calendar days, covering normal weekends).
+pub const STALE_QUOTE_NS: i64 = 3 * 86_400 * 1_000_000_000;
+
+/// Whether a quote timestamp is stale relative to `now_ns` for the given `max_age_ns`.
+#[must_use]
+pub fn is_stale_quote(tick: &Tick, now_ns: i64, max_age_ns: i64) -> bool {
+    tick.ts_ns <= 0 || now_ns.saturating_sub(tick.ts_ns) > max_age_ns
+}
 
 /// A quote and where it is from.
 #[derive(Debug, Clone)]

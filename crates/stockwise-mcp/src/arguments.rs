@@ -46,6 +46,7 @@ pub(crate) fn check(
             },
             Some("integer") => (!value.is_u64()).then_some("a whole number, without quotes"),
             Some("boolean") => (!value.is_boolean()).then_some("true or false, without quotes"),
+            Some("array") => (!value.is_array()).then_some("a JSON array"),
             _ => None,
         };
         if let Some(wanted) = wrong {
