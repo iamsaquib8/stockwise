@@ -128,7 +128,7 @@ In review now, so details can change:
 - A [Paper view](https://github.com/iamsaquib8/stockwise/pull/729) and a [Screens view](https://github.com/iamsaquib8/stockwise/pull/726) in the dashboard
 - [Guards for stretched and failed breakouts](https://github.com/iamsaquib8/stockwise/pull/724), as a choice
 
-Some features for Indian investors are experiments that only a [special build](docs/personal.md) has: tax lots today, and in review an [IPO tracker](https://github.com/iamsaquib8/stockwise/pull/711) and [mutual fund prices from AMFI](https://github.com/iamsaquib8/stockwise/pull/719). Longer plans are in the [roadmap](ROADMAP.md).
+Some features for Indian investors are experiments that only a special build has: [tax lots](docs/personal.md) and an [IPO tracker](docs/personal/ipo.md) today, and in review [mutual fund prices from AMFI](https://github.com/iamsaquib8/stockwise/pull/719). Longer plans are in the [roadmap](ROADMAP.md).
 
 ## What it does not do yet
 

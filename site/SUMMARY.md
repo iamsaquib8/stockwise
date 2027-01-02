@@ -25,7 +25,8 @@
 
 # Experiments
 
-- [Features of the special build](personal.md)
+- [The special build, and tax lots](personal.md)
+- [IPO tracker](personal/ipo.md)
 
 # Project
 
