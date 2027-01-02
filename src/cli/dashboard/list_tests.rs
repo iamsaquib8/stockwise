@@ -55,6 +55,8 @@ fn report_of(qty: Decimal, value: Decimal, charge: Decimal) -> Report {
         csv_estimated: 0,
         settings_list: None,
         price_notes: vec!["Made-up <note> with ₹12".into()],
+        #[cfg(feature = "personal")]
+        nav_series: Vec::new(),
         outage: false,
     }
 }

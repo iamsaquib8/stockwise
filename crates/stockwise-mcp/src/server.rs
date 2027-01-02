@@ -1309,7 +1309,8 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
     let now = stockwise_venues::http::now_ts_ns();
     let mut old = Vec::new();
     let answer = |source: &str, bars: &[Bar], note: Option<String>| {
-        json!({
+        #[allow(unused_mut)]
+        let mut body = json!({
             "symbol": instrument.to_string(),
             "resolution": resolution,
             "source": source,
@@ -1321,7 +1322,9 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             "cut": (bars.len() == limit).then(|| ranges::newest_only(limit)),
             "bars": bars.iter().map(dated_bar).collect::<Vec<_>>(),
             "disclaimer": DISCLAIMER,
-        })
+        });
+        attach_nav_metadata(&mut body, &instrument, bars, now / 1_000_000_000);
+        body
     };
     // Why the saved bars cannot be read, for when there are no others.
     let mut unread = None;
@@ -1444,7 +1447,53 @@ async fn bars_of_days(
         answer["bars"] = bars.iter().map(dated_bar).collect();
     }
     answer["note"] = json!((!notes.is_empty()).then(|| notes.join(". ")));
+    attach_nav_metadata(
+        &mut answer,
+        instrument,
+        &bars,
+        stockwise_venues::http::now_ts_ns() / 1_000_000_000,
+    );
     Ok(answer)
+}
+
+fn attach_nav_metadata(body: &mut Value, instrument: &InstrumentId, bars: &[Bar], now_s: i64) {
+    #[cfg(feature = "personal")]
+    if instrument.is_amfi_fund() {
+        let Some(map) = body.as_object_mut() else {
+            return;
+        };
+        map.insert("series_kind".into(), json!("nav_line"));
+        map.insert("nav_source".into(), json!(stockwise_venues::AMFI_ID));
+        if let Some(cov) = stockwise_venues::nav_coverage_from_bars(bars, now_s) {
+            map.insert("last_date".into(), json!(cov.last_date.to_string()));
+            map.insert("missing_weekdays".into(), json!(cov.missing_weekdays));
+            map.insert(
+                "missing_weekdays_label".into(),
+                json!(stockwise_venues::MISSING_WEEKDAYS_LABEL),
+            );
+            map.insert(
+                "trailing_lag_weekdays".into(),
+                json!(cov.trailing_lag_weekdays),
+            );
+            let nav_note = format!(
+                "daily NAV line (not OHLC candles; source: {}, last date: {}, {})",
+                stockwise_venues::AMFI_ID,
+                cov.last_date,
+                cov.format_note()
+            );
+            let existing = map
+                .get("note")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let combined = match existing {
+                Some(prev) => format!("{prev}. {nav_note}"),
+                None => nav_note,
+            };
+            map.insert("note".into(), json!(combined));
+        }
+    }
+    #[cfg(not(feature = "personal"))]
+    let _ = (body, instrument, bars, now_s);
 }
 
 async fn tool_get_orderbook(

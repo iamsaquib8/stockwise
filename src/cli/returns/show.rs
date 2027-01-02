@@ -410,6 +410,10 @@ pub(in crate::cli) fn json(report: &Report) -> Value {
         "left_out": r.left_out,
         "notes": notes(report),
     });
+    #[cfg(feature = "personal")]
+    if !report.nav_series.is_empty() {
+        out["nav_series"] = json!(report.nav_series);
+    }
     if let Some(daily) = &report.daily {
         out["days"] = daily.days.iter().map(day_json).collect();
         for (share, line) in r

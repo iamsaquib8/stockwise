@@ -52,6 +52,12 @@ impl Saved {
             self.leave_out(trade.date, plain_name(&instrument), why);
             return Ok(false);
         }
+        #[cfg(feature = "personal")]
+        let list = if instrument.is_amfi_fund() {
+            None
+        } else {
+            list
+        };
         let mut estimated = false;
         let charge = match (trade.charges, list) {
             (Some(known), _) => Charge::Known(known),
@@ -135,5 +141,29 @@ mod tests {
             assert_eq!(paid(list, "2026-12-31"), before);
             assert_eq!(paid(list, "2027-01-01"), after);
         }
+    }
+
+    #[cfg(feature = "personal")]
+    #[test]
+    fn amfi_mutual_fund_trades_skip_equity_charge_estimation() {
+        let trade = Trade {
+            id: "mf-1".into(),
+            date: "2026-12-31".parse().unwrap(),
+            time: None,
+            side: Side::Buy,
+            isin: "INF846K01EW2".into(),
+            symbol: "AMFI:120503".into(),
+            name: "Axis ELSS Tax Saver Fund Direct Growth".into(),
+            exchange: "AMFI".into(),
+            quantity: dec!(100),
+            price: dec!(105.4321),
+            value: dec!(10543.21),
+            currency: "INR".into(),
+            charges: None,
+        };
+        let mut saved = Saved::default();
+        let estimated = saved.add(&trade, Some(PriceList::Zerodha)).unwrap();
+        assert!(!estimated, "equity PriceList must be skipped for AMFI");
+        assert!(matches!(saved.trades[0].charge, Charge::Unknown));
     }
 }

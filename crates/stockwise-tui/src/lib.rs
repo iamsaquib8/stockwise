@@ -525,4 +525,58 @@ mod tests {
             }
         }
     }
+
+    #[cfg(feature = "personal")]
+    #[test]
+    fn amfi_nav_renders_as_continuous_line_without_volume_sparkline() {
+        let id: InstrumentId = "AMFI:120503".parse().unwrap();
+        let group = WatchGroupState::new("mf", vec![id.clone()]);
+        let mut state = DeskState::new(vec![group], Currency::INR, 1_000);
+        state.tab = DeskTab::Chart;
+        let navs = [
+            dec!(100.1234),
+            dec!(102.5000),
+            dec!(101.7500),
+            dec!(105.4321),
+        ];
+        state.bars = navs
+            .into_iter()
+            .enumerate()
+            .map(|(i, nav)| {
+                let px = Price::try_new(nav).unwrap();
+                Bar {
+                    instrument: id.clone(),
+                    open_ts_ns: i as i64 * 86_400 * 1_000_000_000,
+                    close_ts_ns: i as i64 * 86_400 * 1_000_000_000,
+                    open: px,
+                    high: px,
+                    low: px,
+                    close: px,
+                    volume: rust_decimal::Decimal::ZERO,
+                }
+            })
+            .collect();
+        state.bars_odd =
+            " source: amfi  last: 2026-12-31  0 missing weekdays (may include holidays) ".into();
+
+        let screen = render_text(&state, 100, 32);
+        assert!(screen.contains("Daily NAV Line (source: amfi)"), "{screen}");
+        assert!(screen.contains("last: 2026-12-31"), "{screen}");
+        assert!(
+            screen.contains("missing weekdays (may include holidays)"),
+            "{screen}"
+        );
+        assert!(screen.contains("NAV Series (no volume)"), "{screen}");
+        assert!(
+            screen.contains("no intraday OHLC or traded volume"),
+            "{screen}"
+        );
+        assert!(!screen.contains("OHLC Candles"), "{screen}");
+        assert!(
+            !screen
+                .chars()
+                .any(|c| ('\u{2581}'..='\u{2588}').contains(&c)),
+            "must not render a zero-volume sparkline:\n{screen}"
+        );
+    }
 }

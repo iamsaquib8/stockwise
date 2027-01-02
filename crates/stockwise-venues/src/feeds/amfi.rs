@@ -8,19 +8,23 @@ use crate::feeds::yahoo::SearchMatch;
 use crate::http::{DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, read_checked_body};
 use crate::traits::{MarketFeed, VenueError};
 use async_trait::async_trait;
-use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
+use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
+use std::time::Duration;
 use stockwise_types::{
     Bar, InstrumentId, OrderBookL2, Price, Qty, QuoteUnit, SessionState, Tick, folders, private_fs,
 };
+use stockwise_vault::{SegmentKind, Vault, series_key};
 use tokio::sync::{Mutex, watch};
+
+use crate::traits::History;
 
 /// Canonical venue prefix for AMFI mutual fund scheme identifiers (e.g. `AMFI:120503`).
 pub const AMFI_VENUE: &str = "AMFI";
@@ -30,6 +34,21 @@ pub const AMFI_ID: &str = "amfi";
 
 /// Official AMFI daily NAV text endpoint.
 pub const AMFI_NAV_URL: &str = "https://portal.amfiindia.com/spages/NAVAll.txt";
+
+/// Official AMFI historical NAV report endpoint (supports ≤90-day windows).
+pub const AMFI_HISTORY_URL: &str = "https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx";
+
+/// Maximum inclusive calendar days requested per AMFI history HTTP window.
+pub const MAX_HISTORY_CHUNK_DAYS: i64 = 90;
+
+/// Honest label describing weekday gaps in a daily mutual fund NAV series.
+pub const MISSING_WEEKDAYS_LABEL: &str = "missing weekdays (may include holidays)";
+
+/// Default polite delay between consecutive chunked AMFI history requests.
+const DEFAULT_HISTORY_PACE: Duration = Duration::from_millis(250);
+
+/// Earliest date queried when a caller passes an unbounded lower timestamp.
+const MIN_HISTORY_YEAR: i32 = 1995;
 
 /// Relative cache filename inside `folders::cache_dir()`.
 const CACHE_FILE: &str = "amfi-nav.json";
@@ -153,13 +172,285 @@ impl AmfiScheme {
     /// Timestamp in nanoseconds corresponding to `self.date` at ~23:00 IST (17:30 UTC).
     #[must_use]
     pub fn ts_ns(&self) -> i64 {
-        let time =
-            NaiveTime::from_hms_opt(PUBLISH_UTC_HOUR, PUBLISH_UTC_MIN, 0).unwrap_or(NaiveTime::MIN);
-        let dt = self.date.and_time(time);
-        Utc.from_utc_datetime(&dt)
-            .timestamp()
-            .saturating_mul(NS_PER_SEC)
+        nav_ts_ns(self.date)
     }
+}
+
+/// Distinguishes honest daily mutual fund NAV lines from standard OHLC candlestick bars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SeriesKind {
+    /// Standard OHLCV candlestick series.
+    OhlcCandles,
+    /// Daily Net Asset Value line (`open = high = low = close = nav`, `volume = 0`).
+    NavLine {
+        /// Data source identifier (e.g. `"amfi"`).
+        source: String,
+        /// Date of the latest NAV observation in this series.
+        last_date: NaiveDate,
+        /// Missing weekdays (`Mon..=Fri`) between first and last NAV date (may include holidays).
+        missing_weekdays: usize,
+        /// Weekdays elapsed after `last_date` through the expected latest publish window.
+        trailing_lag_weekdays: usize,
+    },
+}
+
+/// One parsed historical NAV point from AMFI `DownloadNAVHistoryReport_Po.aspx` or `NAVAll.txt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavPoint {
+    /// Numeric AMFI scheme code (e.g. `"120503"`).
+    pub scheme_code: String,
+    /// Full scheme name as published by AMFI.
+    pub scheme_name: String,
+    /// Exact daily Net Asset Value in INR.
+    pub nav: Decimal,
+    /// Date of this NAV as published by AMFI.
+    pub date: NaiveDate,
+}
+
+/// Result of parsing an AMFI historical NAV response, tracking skipped malformed or `N.A.` rows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedNavHistory {
+    /// Valid parsed NAV points.
+    pub points: Vec<NavPoint>,
+    /// Data rows skipped for malformed values (bad date, non-positive NAV, missing fields).
+    pub skipped_rows: usize,
+    /// Data rows skipped because the NAV cell was `N.A.`, `NA`, `-`, or empty.
+    pub skipped_na_rows: usize,
+}
+
+/// Coverage and weekday-gap report for a daily NAV series.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavCoverage {
+    /// First NAV date in the series.
+    pub first_date: NaiveDate,
+    /// Last NAV date in the series.
+    pub last_date: NaiveDate,
+    /// Number of unique NAV dates present.
+    pub points: usize,
+    /// Number of missing weekdays (`Mon..=Fri`) strictly between `first_date` and `last_date`.
+    pub missing_weekdays: usize,
+    /// Individual missing weekday dates between `first_date` and `last_date`.
+    pub missing_dates: Vec<NaiveDate>,
+    /// Weekdays elapsed after `last_date` through the expected latest publish date.
+    pub trailing_lag_weekdays: usize,
+}
+
+impl NavCoverage {
+    /// Concise honest summary label for CLI, TUI, and MCP notes.
+    #[must_use]
+    pub fn format_note(&self) -> String {
+        let mut msg = format!("{} {MISSING_WEEKDAYS_LABEL}", self.missing_weekdays);
+        if self.trailing_lag_weekdays > 0 {
+            let unit = if self.trailing_lag_weekdays == 1 {
+                "weekday"
+            } else {
+                "weekdays"
+            };
+            msg.push_str(&format!(
+                ", {} {unit} behind latest publish window",
+                self.trailing_lag_weekdays
+            ));
+        }
+        msg
+    }
+}
+
+/// Metadata accompanying an AMFI historical NAV fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavHistoryStats {
+    /// Where the returned bars came from (`"amfi"`, `"vault"`, or `"amfi+vault"`).
+    pub source: &'static str,
+    /// Total malformed rows skipped across fetched chunks.
+    pub skipped_rows: usize,
+    /// Total `N.A.` rows skipped across fetched chunks.
+    pub skipped_na_rows: usize,
+    /// True when a network failure fell back to cached vault history.
+    pub used_fallback: bool,
+    /// Coverage summary over the returned series.
+    pub coverage: Option<NavCoverage>,
+    /// Typed series classification (always [`SeriesKind::NavLine`] when non-empty).
+    pub series_kind: Option<SeriesKind>,
+}
+
+/// Timestamp in nanoseconds corresponding to `date` at ~23:00 IST (17:30 UTC).
+#[must_use]
+pub fn nav_ts_ns(date: NaiveDate) -> i64 {
+    let time =
+        NaiveTime::from_hms_opt(PUBLISH_UTC_HOUR, PUBLISH_UTC_MIN, 0).unwrap_or(NaiveTime::MIN);
+    let dt = date.and_time(time);
+    Utc.from_utc_datetime(&dt)
+        .timestamp()
+        .saturating_mul(NS_PER_SEC)
+}
+
+/// UTC calendar date corresponding to a NAV bar timestamp.
+#[must_use]
+pub fn nav_date_from_ts(ts_ns: i64) -> NaiveDate {
+    chrono::DateTime::from_timestamp_nanos(ts_ns).date_naive()
+}
+
+/// Convert an exact AMFI daily NAV observation into a [`Bar`] for `SegmentKind::Bars1d` storage.
+///
+/// Sets `open = high = low = close = nav`, `volume = 0`, and quote unit `"INR"`.
+pub fn nav_point_to_bar(
+    instrument: &InstrumentId,
+    date: NaiveDate,
+    nav: Decimal,
+) -> Result<Bar, VenueError> {
+    let price = Price::try_new(nav)
+        .map_err(|e| VenueError::Parse(format!("invalid AMFI NAV for `{instrument}`: {e}")))?;
+    let unit = QuoteUnit::from_feed("INR")
+        .map_err(|e| VenueError::Parse(format!("invalid INR quote unit: {e}")))?;
+    let ts_ns = nav_ts_ns(date);
+    Ok(Bar {
+        instrument: instrument.clone().with_unit(unit),
+        open_ts_ns: ts_ns,
+        close_ts_ns: ts_ns,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: Decimal::ZERO,
+    })
+}
+
+/// Split an inclusive date range `[from, to]` into contiguous chunks of at most `max_days`
+/// inclusive calendar days.
+#[must_use]
+pub fn chunk_date_ranges(
+    from: NaiveDate,
+    to: NaiveDate,
+    max_days: i64,
+) -> Vec<(NaiveDate, NaiveDate)> {
+    if from > to || max_days <= 0 {
+        return Vec::new();
+    }
+    let step = max_days - 1;
+    let mut chunks = Vec::new();
+    let mut start = from;
+    while start <= to {
+        let end = start
+            .checked_add_signed(ChronoDuration::days(step))
+            .map_or(to, |d| d.min(to));
+        chunks.push((start, end));
+        match end.succ_opt() {
+            Some(next) => start = next,
+            None => break,
+        }
+    }
+    chunks
+}
+
+/// Build an AMFI `DownloadNAVHistoryReport_Po.aspx` URL for one date window.
+///
+/// Always encodes `frmdt` and `todt` in `DD-Mon-YYYY` format; appends `mf` and `tp` only when known.
+#[must_use]
+pub fn build_history_url(
+    base_url: &str,
+    mf: Option<u32>,
+    tp: Option<u8>,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> String {
+    let mut params = Vec::with_capacity(4);
+    if let Some(mf_code) = mf {
+        params.push(format!("mf={mf_code}"));
+    }
+    if let Some(tp_code) = tp {
+        params.push(format!("tp={tp_code}"));
+    }
+    params.push(format!("frmdt={}", from.format("%d-%b-%Y")));
+    params.push(format!("todt={}", to.format("%d-%b-%Y")));
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    format!("{base_url}{sep}{}", params.join("&"))
+}
+
+/// Infer AMFI's `tp` scheme-type query parameter from a `NAVAll.txt` section header.
+#[must_use]
+pub fn category_to_tp(category: Option<&str>) -> Option<u8> {
+    let lower = category?.to_ascii_lowercase();
+    if lower.starts_with("open ended") {
+        Some(1)
+    } else if lower.starts_with("close ended") {
+        Some(2)
+    } else if lower.starts_with("interval") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Most recent weekday date whose 17:30 UTC (23:00 IST) AMFI publication window has elapsed.
+#[must_use]
+pub fn last_expected_publish_date(now: i64) -> Option<NaiveDate> {
+    last_weekday_publish_date(now)
+}
+
+/// Compute missing weekdays (`Mon..=Fri`) between the first and last NAV date in `dates`,
+/// plus trailing lag weekdays if `expected_latest` is later than the last NAV date.
+#[must_use]
+pub fn missing_weekdays(
+    dates: &[NaiveDate],
+    expected_latest: Option<NaiveDate>,
+) -> Option<NavCoverage> {
+    let present: BTreeSet<NaiveDate> = dates.iter().copied().collect();
+    let &first_date = present.first()?;
+    let &last_date = present.last()?;
+    let mut missing_dates = Vec::new();
+    let mut cursor = first_date.succ_opt();
+    while let Some(day) = cursor
+        && day < last_date
+    {
+        if !matches!(day.weekday(), Weekday::Sat | Weekday::Sun) && !present.contains(&day) {
+            missing_dates.push(day);
+        }
+        cursor = day.succ_opt();
+    }
+    let mut trailing_lag_weekdays = 0;
+    if let Some(expected) = expected_latest
+        && expected > last_date
+    {
+        let mut lag_cursor = last_date.succ_opt();
+        while let Some(day) = lag_cursor
+            && day <= expected
+        {
+            if !matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
+                trailing_lag_weekdays += 1;
+            }
+            lag_cursor = day.succ_opt();
+        }
+    }
+    Some(NavCoverage {
+        first_date,
+        last_date,
+        points: present.len(),
+        missing_weekdays: missing_dates.len(),
+        missing_dates,
+        trailing_lag_weekdays,
+    })
+}
+
+/// Compute [`NavCoverage`] from a slice of AMFI daily NAV bars as of Unix timestamp `now` (seconds).
+#[must_use]
+pub fn nav_coverage_from_bars(bars: &[Bar], now: i64) -> Option<NavCoverage> {
+    let dates: Vec<NaiveDate> = bars
+        .iter()
+        .map(|b| nav_date_from_ts(b.open_ts_ns))
+        .collect();
+    missing_weekdays(&dates, last_expected_publish_date(now))
+}
+
+/// Build honest [`SeriesKind::NavLine`] metadata from a slice of AMFI daily NAV bars.
+#[must_use]
+pub fn nav_series_kind_from_bars(bars: &[Bar], now: i64) -> Option<SeriesKind> {
+    let coverage = nav_coverage_from_bars(bars, now)?;
+    Some(SeriesKind::NavLine {
+        source: AMFI_ID.to_string(),
+        last_date: coverage.last_date,
+        missing_weekdays: coverage.missing_weekdays,
+        trailing_lag_weekdays: coverage.trailing_lag_weekdays,
+    })
 }
 
 /// Previous NAV observation kept across daily refreshes for day's change calculation.
@@ -451,20 +742,174 @@ fn clean_isin(raw: &str) -> Option<String> {
 /// Parse an AMFI NAV cell into a strictly positive [`Decimal`].
 fn parse_nav(raw: &str) -> Option<Decimal> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed == "-"
-        || trimmed.eq_ignore_ascii_case("N.A.")
-        || trimmed.eq_ignore_ascii_case("NA")
-    {
+    if is_na_cell(trimmed) {
         return None;
     }
     let value = Decimal::from_str(trimmed).ok()?;
     (value > Decimal::ZERO).then_some(value)
 }
 
+fn is_na_cell(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed == "-"
+        || trimmed.eq_ignore_ascii_case("N.A.")
+        || trimmed.eq_ignore_ascii_case("NA")
+}
+
 /// Parse an AMFI date cell (e.g. `"31-Dec-2026"`).
 fn parse_amfi_date(raw: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(raw.trim(), "%d-%b-%Y").ok()
+}
+
+/// Column positions detected from an AMFI historical report header row.
+#[derive(Debug, Clone, Copy)]
+struct HistoryColumns {
+    scheme_name: usize,
+    nav: usize,
+    date: usize,
+}
+
+impl HistoryColumns {
+    /// Historical `DownloadNAVHistoryReport_Po.aspx` 8-column layout:
+    /// `Scheme Code;Scheme Name;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Net Asset Value;Repurchase Price;Sale Price;Date`
+    const REPORT_EIGHT: Self = Self {
+        scheme_name: 1,
+        nav: 4,
+        date: 7,
+    };
+
+    /// Live `NAVAll.txt` 8-column layout:
+    /// `Scheme Code;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date`
+    const NAV_ALL_EIGHT: Self = Self {
+        scheme_name: 3,
+        nav: 6,
+        date: 7,
+    };
+
+    /// Legacy `NAVAll.txt` 6-column layout.
+    const NAV_ALL_SIX: Self = Self {
+        scheme_name: 3,
+        nav: 4,
+        date: 5,
+    };
+
+    fn from_header(cols: &[&str]) -> Option<Self> {
+        let headers: Vec<String> = cols.iter().map(|c| c.trim().to_ascii_lowercase()).collect();
+        let scheme_name = headers.iter().position(|h| h.contains("scheme name"))?;
+        let nav = headers.iter().position(|h| h.contains("net asset value"))?;
+        let date = headers.iter().position(|h| h == "date")?;
+        Some(Self {
+            scheme_name,
+            nav,
+            date,
+        })
+    }
+
+    fn infer(fields: &[&str]) -> Self {
+        if fields.len() >= 8 {
+            let third = fields.get(2).map_or("", |s| s.trim());
+            let looks_like_report = third == "-"
+                || third.is_empty()
+                || (third.len() >= 12
+                    && third[..3].eq_ignore_ascii_case("INF")
+                    && third.bytes().all(|b| b.is_ascii_alphanumeric()));
+            if looks_like_report {
+                Self::REPORT_EIGHT
+            } else {
+                Self::NAV_ALL_EIGHT
+            }
+        } else {
+            Self::NAV_ALL_SIX
+        }
+    }
+}
+
+/// Parse AMFI's semicolon-delimited historical NAV report (`DownloadNAVHistoryReport_Po.aspx`)
+/// or `NAVAll.txt` text into exact-`Decimal` [`NavPoint`] rows.
+///
+/// Counts skipped `N.A.` rows and malformed rows separately. When `filter_code` is `Some`,
+/// only rows matching that exact numeric AMFI scheme code are kept and counted.
+/// Rejects obvious HTML error pages instead of treating them as empty valid history.
+pub fn parse_nav_history(
+    text: &str,
+    filter_code: Option<&str>,
+) -> Result<ParsedNavHistory, VenueError> {
+    let trimmed = text.trim_start();
+    let lower_head: String = trimmed
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if (lower_head.starts_with("<!doctype html") || lower_head.starts_with("<html"))
+        && !text.to_ascii_lowercase().contains("scheme code;")
+    {
+        return Err(VenueError::Parse(
+            "AMFI history endpoint returned HTML instead of semicolon-delimited NAV text".into(),
+        ));
+    }
+
+    let mut out = ParsedNavHistory::default();
+    let mut layout: Option<HistoryColumns> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_matches('\r').trim();
+        if line.is_empty() || !line.contains(';') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(';').collect();
+        let Some(code_raw) = fields.first() else {
+            continue;
+        };
+        let code = code_raw.trim();
+        if code.eq_ignore_ascii_case("scheme code") {
+            layout = HistoryColumns::from_header(&fields);
+            continue;
+        }
+        if !is_valid_scheme_code(code) {
+            continue;
+        }
+        if let Some(wanted) = filter_code
+            && code != wanted
+        {
+            continue;
+        }
+
+        let cols = layout.unwrap_or_else(|| HistoryColumns::infer(&fields));
+        let (Some(&name_raw), Some(&nav_raw), Some(&date_raw)) = (
+            fields.get(cols.scheme_name),
+            fields.get(cols.nav),
+            fields.get(cols.date),
+        ) else {
+            out.skipped_rows += 1;
+            continue;
+        };
+        let nav_trimmed = nav_raw.trim();
+        if is_na_cell(nav_trimmed) {
+            out.skipped_na_rows += 1;
+            continue;
+        }
+        let Some(nav) = parse_nav(nav_trimmed) else {
+            out.skipped_rows += 1;
+            continue;
+        };
+        let Some(date) = parse_amfi_date(date_raw) else {
+            out.skipped_rows += 1;
+            continue;
+        };
+        let scheme_name = name_raw.trim();
+        if scheme_name.is_empty() {
+            out.skipped_rows += 1;
+            continue;
+        }
+        out.points.push(NavPoint {
+            scheme_code: code.to_string(),
+            scheme_name: scheme_name.to_string(),
+            nav,
+            date,
+        });
+    }
+
+    Ok(out)
 }
 
 /// Normalize an optional text cell (e.g. plan/option) from AMFI `NAVAll.txt`.
@@ -734,32 +1179,44 @@ async fn fetch_raw_from(client: &reqwest::Client, url: &str) -> Result<String, V
     read_checked_body(AMFI_ID, resp).await
 }
 
-/// Zero-key AMFI daily NAV feed with local disk caching.
+/// Zero-key AMFI daily NAV feed with local disk caching and chunked historical NAV fetching.
 #[derive(Debug, Clone)]
 pub struct AmfiFeed {
     client: reqwest::Client,
     url: String,
+    history_url: String,
+    history_pace: Duration,
     cache_path: Option<PathBuf>,
+    vault_dir: Option<PathBuf>,
+    amc_codes: BTreeMap<String, u32>,
     state: Arc<Mutex<AmfiState>>,
 }
 
 impl AmfiFeed {
-    /// Construct a feed wired to AMFI's official `NAVAll.txt` endpoint and default cache path.
+    /// Construct a feed wired to AMFI's official `NAVAll.txt` and history endpoints.
     pub fn new() -> Result<Self, VenueError> {
         Ok(Self {
             client: build_http_client(DEFAULT_TIMEOUT_SECS)?,
             url: AMFI_NAV_URL.to_string(),
+            history_url: AMFI_HISTORY_URL.to_string(),
+            history_pace: DEFAULT_HISTORY_PACE,
             cache_path: cache_path(),
+            vault_dir: Some(Vault::default_dir()),
+            amc_codes: BTreeMap::new(),
             state: Arc::new(Mutex::new(AmfiState::default())),
         })
     }
 
-    /// Construct a feed targeting a custom URL with no disk cache (for offline tests).
+    /// Construct a feed targeting a custom URL with no disk cache or vault (for offline tests).
     pub fn with_url(url: impl Into<String>) -> Result<Self, VenueError> {
         Ok(Self {
             client: build_http_client(DEFAULT_TIMEOUT_SECS)?,
             url: url.into(),
+            history_url: AMFI_HISTORY_URL.to_string(),
+            history_pace: DEFAULT_HISTORY_PACE,
             cache_path: None,
+            vault_dir: None,
+            amc_codes: BTreeMap::new(),
             state: Arc::new(Mutex::new(AmfiState::default())),
         })
     }
@@ -769,15 +1226,53 @@ impl AmfiFeed {
         Ok(Self {
             client: build_http_client(DEFAULT_TIMEOUT_SECS)?,
             url: url.into(),
+            history_url: AMFI_HISTORY_URL.to_string(),
+            history_pace: DEFAULT_HISTORY_PACE,
             cache_path: Some(cache_path),
+            vault_dir: None,
+            amc_codes: BTreeMap::new(),
             state: Arc::new(Mutex::new(AmfiState::default())),
         })
     }
 
-    /// Configured endpoint URL.
+    /// Override the historical NAV report endpoint (useful for offline tests).
+    #[must_use]
+    pub fn with_history_url(mut self, history_url: impl Into<String>) -> Self {
+        self.history_url = history_url.into();
+        self
+    }
+
+    /// Override the polite delay between consecutive chunked history requests.
+    #[must_use]
+    pub const fn with_history_pace(mut self, pace: Duration) -> Self {
+        self.history_pace = pace;
+        self
+    }
+
+    /// Persist and read AMFI daily NAV lines from the specified vault directory.
+    #[must_use]
+    pub fn with_vault_dir(mut self, vault_dir: PathBuf) -> Self {
+        self.vault_dir = Some(vault_dir);
+        self
+    }
+
+    /// Supply an explicit AMC-code map keyed by scheme code or fund house name.
+    #[must_use]
+    pub fn with_amc_codes(mut self, amc_codes: BTreeMap<String, u32>) -> Self {
+        self.amc_codes = amc_codes;
+        self
+    }
+
+    /// Configured daily `NAVAll.txt` endpoint URL.
     #[must_use]
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Configured historical NAV report endpoint URL.
+    #[must_use]
+    pub fn history_url(&self) -> &str {
+        &self.history_url
     }
 
     /// Return `true` if a catalog is already loaded in memory or present on disk.
@@ -926,6 +1421,290 @@ impl AmfiFeed {
         let catalog = self.catalog(now).await?;
         Ok(catalog.by_isin(isin).cloned())
     }
+
+    fn read_vault_bars(
+        &self,
+        instrument: &InstrumentId,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Vec<Bar> {
+        let Some(dir) = &self.vault_dir else {
+            return Vec::new();
+        };
+        let Ok(vault) = Vault::open(dir) else {
+            return Vec::new();
+        };
+        let from_ns = nav_ts_ns(from).saturating_sub(SECS_PER_DAY * NS_PER_SEC);
+        let to_ns = nav_ts_ns(to).saturating_add(SECS_PER_DAY * NS_PER_SEC);
+        let Ok(mut bars) = vault.read_bars(instrument, SegmentKind::Bars1d, from_ns, to_ns) else {
+            return Vec::new();
+        };
+        bars.retain(|b| {
+            let day = nav_date_from_ts(b.open_ts_ns);
+            day >= from && day <= to
+        });
+        bars
+    }
+
+    fn write_vault_bars(&self, instrument: &InstrumentId, bars: &[Bar]) {
+        if bars.is_empty() {
+            return;
+        }
+        let Some(dir) = &self.vault_dir else {
+            return;
+        };
+        if let Ok(vault) = Vault::open(dir)
+            && let Err(err) = vault.write_bars(instrument, SegmentKind::Bars1d, bars)
+        {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "warning: cannot save AMFI NAV history to `{}`: {err}",
+                    dir.display()
+                );
+            });
+        }
+    }
+
+    fn lookup_amc_code(&self, scheme_code: &str, fund_house: Option<&str>) -> Option<u32> {
+        self.amc_codes.get(scheme_code).copied().or_else(|| {
+            let house = fund_house?;
+            self.amc_codes.get(house).copied()
+        })
+    }
+
+    /// Fetch daily NAV bars for `instrument` over inclusive `[from_date, to_date]`,
+    /// combining cached vault `Bars1d` segments, chunked ≤90-day AMFI history requests,
+    /// and forward appends from daily `NAVAll.txt`.
+    ///
+    /// Never caches errors: if a network fetch fails and cached vault bars exist, falls back
+    /// to those cached bars and marks `stats.used_fallback = true`.
+    pub async fn fetch_nav_history_report(
+        &self,
+        instrument: &InstrumentId,
+        from_date: NaiveDate,
+        to_date: NaiveDate,
+    ) -> Result<(Vec<Bar>, NavHistoryStats), VenueError> {
+        let now = Utc::now().timestamp();
+        if from_date > to_date {
+            return Ok((
+                Vec::new(),
+                NavHistoryStats {
+                    source: AMFI_ID,
+                    skipped_rows: 0,
+                    skipped_na_rows: 0,
+                    used_fallback: false,
+                    coverage: None,
+                    series_kind: None,
+                },
+            ));
+        }
+
+        let raw_key = instrument.symbol();
+        let catalog_opt = self.catalog(now).await.ok();
+        let scheme_opt = catalog_opt.as_ref().and_then(|c| c.resolve(raw_key));
+        let scheme_code = if is_valid_scheme_code(raw_key) {
+            raw_key.to_string()
+        } else if let Some(s) = scheme_opt {
+            s.scheme_code.clone()
+        } else {
+            return Err(VenueError::NotFound(format!(
+                "AMFI scheme `{raw_key}` not found in NAVAll.txt"
+            )));
+        };
+        let canonical_id =
+            InstrumentId::try_new(AMFI_VENUE, &scheme_code).unwrap_or_else(|_| instrument.clone());
+
+        let existing = self.read_vault_bars(&canonical_id, from_date, to_date);
+        let mut by_day: BTreeMap<i64, Bar> = existing
+            .iter()
+            .map(|b| (series_key(SegmentKind::Bars1d, b.open_ts_ns), b.clone()))
+            .collect();
+        let existing_dates: Vec<NaiveDate> = existing
+            .iter()
+            .map(|b| nav_date_from_ts(b.open_ts_ns))
+            .collect();
+        let first_vault = existing_dates.iter().copied().min();
+        let last_vault = existing_dates.iter().copied().max();
+
+        let expected_latest = last_weekday_publish_date(now);
+        let effective_to = expected_latest.map_or(to_date, |exp| to_date.min(exp));
+        let effective_to = effective_to.max(from_date);
+
+        let mut missing_spans: Vec<(NaiveDate, NaiveDate)> = Vec::new();
+        match (first_vault, last_vault) {
+            (Some(fv), Some(lv)) => {
+                if from_date < fv
+                    && let Some(prev) = fv.pred_opt()
+                {
+                    missing_spans.push((from_date, prev.min(to_date)));
+                }
+                if lv < effective_to
+                    && let Some(next) = lv.succ_opt()
+                {
+                    missing_spans.push((next, effective_to));
+                }
+            }
+            _ => {
+                missing_spans.push((from_date, to_date));
+            }
+        }
+
+        // Forward-append today's point from NAVAll.txt when available and inside range.
+        let mut appended_from_catalog: Vec<Bar> = Vec::new();
+        if let Some(scheme) = scheme_opt
+            && scheme.date >= from_date
+            && scheme.date <= to_date
+            && let Ok(bar) = nav_point_to_bar(&canonical_id, scheme.date, scheme.nav)
+        {
+            let key = series_key(SegmentKind::Bars1d, bar.open_ts_ns);
+            by_day.entry(key).or_insert_with(|| {
+                appended_from_catalog.push(bar.clone());
+                bar
+            });
+        }
+
+        // Drop a trailing 1-day span already filled by the forward append from NAVAll.txt.
+        missing_spans.retain(|(start, end)| {
+            if start > end {
+                return false;
+            }
+            if let Some(scheme) = scheme_opt
+                && *start == *end
+                && scheme.date == *start
+            {
+                return false;
+            }
+            if start == end
+                && by_day.contains_key(&series_key(SegmentKind::Bars1d, nav_ts_ns(*start)))
+            {
+                return false;
+            }
+            true
+        });
+
+        let mut chunks = Vec::new();
+        for (start, end) in missing_spans {
+            chunks.extend(chunk_date_ranges(start, end, MAX_HISTORY_CHUNK_DAYS));
+        }
+
+        let mf = self.lookup_amc_code(
+            &scheme_code,
+            scheme_opt.and_then(|s| s.fund_house.as_deref()),
+        );
+        let tp = category_to_tp(scheme_opt.and_then(|s| s.category.as_deref()));
+
+        let mut skipped_rows = 0;
+        let mut skipped_na_rows = 0;
+        let mut fetched_bars: Vec<Bar> = Vec::new();
+        let mut fetch_err: Option<VenueError> = None;
+
+        for (idx, (chunk_start, chunk_end)) in chunks.iter().enumerate() {
+            if idx > 0 && !self.history_pace.is_zero() {
+                tokio::time::sleep(self.history_pace).await;
+            }
+            let url = build_history_url(&self.history_url, mf, tp, *chunk_start, *chunk_end);
+            match fetch_raw_from(&self.client, &url).await {
+                Ok(body) => match parse_nav_history(&body, Some(&scheme_code)) {
+                    Ok(parsed) => {
+                        skipped_rows += parsed.skipped_rows;
+                        skipped_na_rows += parsed.skipped_na_rows;
+                        for pt in parsed.points {
+                            if pt.date < from_date || pt.date > to_date {
+                                continue;
+                            }
+                            match nav_point_to_bar(&canonical_id, pt.date, pt.nav) {
+                                Ok(bar) => fetched_bars.push(bar),
+                                Err(_) => skipped_rows += 1,
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        fetch_err = Some(err);
+                        break;
+                    }
+                },
+                Err(err) => {
+                    fetch_err = Some(err);
+                    break;
+                }
+            }
+        }
+
+        let (used_fallback, source) = match fetch_err {
+            Some(err) => {
+                if by_day.is_empty() {
+                    return Err(err);
+                }
+                // Only persist valid NAVAll.txt forward-appends, never failed chunk data.
+                self.write_vault_bars(&canonical_id, &appended_from_catalog);
+                (true, "vault")
+            }
+            None => {
+                let mut to_store = appended_from_catalog.clone();
+                to_store.extend(fetched_bars.iter().cloned());
+                for bar in fetched_bars {
+                    by_day.insert(series_key(SegmentKind::Bars1d, bar.open_ts_ns), bar);
+                }
+                let had_existing = !existing.is_empty();
+                let had_network = !chunks.is_empty() || !appended_from_catalog.is_empty();
+                self.write_vault_bars(&canonical_id, &to_store);
+                let src = match (had_existing, had_network) {
+                    (true, false) => "vault",
+                    (true, true) => "amfi+vault",
+                    _ => AMFI_ID,
+                };
+                (false, src)
+            }
+        };
+
+        let mut bars: Vec<Bar> = by_day.into_values().collect();
+        bars.sort_by_key(|b| b.open_ts_ns);
+        // Re-stamp requested instrument if caller passed canonical/matching id.
+        if instrument != &canonical_id
+            && let Ok(unit) = QuoteUnit::from_feed("INR")
+        {
+            for b in &mut bars {
+                b.instrument = instrument.clone().with_unit(unit);
+            }
+        }
+        let coverage = nav_coverage_from_bars(&bars, now);
+        let series_kind = nav_series_kind_from_bars(&bars, now);
+        Ok((
+            bars,
+            NavHistoryStats {
+                source,
+                skipped_rows,
+                skipped_na_rows,
+                used_fallback,
+                coverage,
+                series_kind,
+            },
+        ))
+    }
+}
+
+fn ensure_daily_resolution(instrument: &InstrumentId, resolution: &str) -> Result<(), VenueError> {
+    if resolution.trim().eq_ignore_ascii_case("1d") {
+        Ok(())
+    } else {
+        Err(VenueError::Unsupported(format!(
+            "`{instrument}` is an AMFI mutual fund (daily NAV only); `{resolution}` bars are not supported"
+        )))
+    }
+}
+
+fn clamp_ns_to_date(ts_ns: i64, fallback: NaiveDate) -> NaiveDate {
+    let min_date = NaiveDate::from_ymd_opt(MIN_HISTORY_YEAR, 1, 1).unwrap_or(fallback);
+    let max_date = Utc::now().date_naive();
+    if ts_ns == i64::MIN {
+        return min_date;
+    }
+    if ts_ns == i64::MAX {
+        return max_date;
+    }
+    let dt = chrono::DateTime::from_timestamp_nanos(ts_ns).date_naive();
+    dt.clamp(min_date, max_date)
 }
 
 #[async_trait]
@@ -973,12 +1752,58 @@ impl MarketFeed for AmfiFeed {
     async fn fetch_bars(
         &self,
         instrument: &InstrumentId,
-        _resolution: &str,
-        _limit: usize,
+        resolution: &str,
+        limit: usize,
     ) -> Result<Vec<Bar>, VenueError> {
-        Err(VenueError::Unsupported(format!(
-            "`{instrument}` is an AMFI mutual fund (daily NAV only); historical bars are not supported"
-        )))
+        ensure_daily_resolution(instrument, resolution)?;
+        let today = Utc::now().date_naive();
+        let lookback_days = (limit.max(1) as i64).saturating_mul(2).max(120);
+        let from_date = today
+            .checked_sub_signed(ChronoDuration::days(lookback_days))
+            .unwrap_or(today);
+        let (mut bars, _) = self
+            .fetch_nav_history_report(instrument, from_date, today)
+            .await?;
+        if bars.len() > limit {
+            bars = bars.split_off(bars.len() - limit);
+        }
+        Ok(bars)
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        ensure_daily_resolution(instrument, resolution)?;
+        let today = Utc::now().date_naive();
+        let from_date = clamp_ns_to_date(from_ns, today);
+        let to_date = clamp_ns_to_date(to_ns, today);
+        if from_date > to_date {
+            return Ok(Vec::new());
+        }
+        let (bars, _) = self
+            .fetch_nav_history_report(instrument, from_date, to_date)
+            .await?;
+        Ok(bars)
+    }
+
+    async fn fetch_history(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<History, VenueError> {
+        let bars = self
+            .fetch_bars_between(instrument, resolution, from_ns, to_ns)
+            .await?;
+        Ok(History {
+            bars,
+            ..History::default()
+        })
     }
 
     async fn fetch_book(
@@ -1324,7 +2149,7 @@ Nippon India Mutual Fund\r\n\
         let tick_isin = feed.fetch_quote(&by_isin).await.expect("quote by isin");
         assert_eq!(tick_isin.last.as_decimal(), dec!(172.9045));
 
-        let bars_err = feed.fetch_bars(&by_code, "1d", 10).await.unwrap_err();
+        let bars_err = feed.fetch_bars(&by_code, "1m", 10).await.unwrap_err();
         assert!(matches!(bars_err, VenueError::Unsupported(_)));
 
         let book_err = feed.fetch_book(&by_code, 5).await.unwrap_err();
@@ -1466,6 +2291,232 @@ Nippon India Mutual Fund\r\n\
         let cat = feed.catalog(now).await.expect("warm catalog");
         assert_eq!(cat.schemes.len(), 5);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_date_ranges_caps_each_window_at_90_inclusive_days() {
+        let from = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let to = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let chunks = chunk_date_ranges(from, to, MAX_HISTORY_CHUNK_DAYS);
+        assert_eq!(chunks.len(), 5);
+        assert_eq!(chunks[0].0, from);
+        assert_eq!(chunks.last().unwrap().1, to);
+        for (i, (s, e)) in chunks.iter().enumerate() {
+            let inclusive_days = (*e - *s).num_days() + 1;
+            assert!((1..=90).contains(&inclusive_days), "{s}..={e}");
+            if i > 0 {
+                assert_eq!(chunks[i - 1].1.succ_opt(), Some(*s));
+            }
+        }
+        assert!(chunk_date_ranges(to, from, 90).is_empty());
+        assert_eq!(chunk_date_ranges(from, from, 90), vec![(from, from)]);
+    }
+
+    #[test]
+    fn parse_nav_history_handles_report_layout_na_malformed_and_html() {
+        const REPORT: &str = "\
+Scheme Code;Scheme Name;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Net Asset Value;Repurchase Price;Sale Price;Date\r\n\
+\r\n\
+Open Ended Schemes ( Equity Scheme - ELSS )\r\n\
+Axis Mutual Fund\r\n\
+120503;Axis ELSS Tax Saver Fund - Direct Plan - Growth;INF846K01EW2;-;105.4321;105.4321;105.4321;01-Jan-2026\r\n\
+120503;Axis ELSS Tax Saver Fund - Direct Plan - Growth;INF846K01EW2;-;N.A.;-;-;02-Jan-2026\r\n\
+120503;Axis ELSS Tax Saver Fund - Direct Plan - Growth;INF846K01EW2;-;bad-num;-;-;03-Jan-2026\r\n\
+120503;Axis ELSS Tax Saver Fund - Direct Plan - Growth;INF846K01EW2;-;0.0000;-;-;04-Jan-2026\r\n\
+120503;Axis ELSS Tax Saver Fund - Direct Plan - Growth;INF846K01EW2;-;106.1005;-;-;bad-date\r\n\
+120503;Axis ELSS Tax Saver Fund - Direct Plan - Growth;INF846K01EW2;-;106.9876;-;-;05-Jan-2026\r\n\
+120716;UTI Nifty 50 Index Fund;INF789F01XA0;-;172.9045;-;-;05-Jan-2026\r\n";
+
+        let parsed = parse_nav_history(REPORT, Some("120503")).expect("parse ok");
+        assert_eq!(parsed.points.len(), 2);
+        assert_eq!(parsed.points[0].nav, dec!(105.4321));
+        assert_eq!(
+            parsed.points[0].date,
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+        );
+        assert_eq!(parsed.points[1].nav, dec!(106.9876));
+        assert_eq!(parsed.skipped_na_rows, 1);
+        assert_eq!(parsed.skipped_rows, 3);
+
+        let all = parse_nav_history(REPORT, None).expect("parse all");
+        assert_eq!(all.points.len(), 3);
+
+        let html = "<!DOCTYPE html><html><body>503 Service Unavailable</body></html>";
+        assert!(matches!(
+            parse_nav_history(html, Some("120503")),
+            Err(VenueError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn missing_weekdays_excludes_weekends_and_tracks_trailing_lag() {
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        // Thu 1 Oct, Fri 2 Oct, (Sat 3, Sun 4 ignored), (Mon 5 missing), Tue 6 Oct
+        let dates = vec![d(10, 1), d(10, 2), d(10, 6)];
+        // Expected latest Thu 8 Oct -> trailing Wed 7, Thu 8 = 2 weekdays
+        let cov = missing_weekdays(&dates, Some(d(10, 8))).expect("coverage");
+        assert_eq!(cov.first_date, d(10, 1));
+        assert_eq!(cov.last_date, d(10, 6));
+        assert_eq!(cov.points, 3);
+        assert_eq!(cov.missing_weekdays, 1);
+        assert_eq!(cov.missing_dates, vec![d(10, 5)]);
+        assert_eq!(cov.trailing_lag_weekdays, 2);
+        let note = cov.format_note();
+        assert!(note.contains(MISSING_WEEKDAYS_LABEL), "{note}");
+        assert!(note.contains("2 weekdays behind"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn history_fetch_chunks_persists_vault_appends_daily_and_falls_back_offline() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!("stockwise-amfi-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let vault_dir = dir.join("vault");
+        let cache = dir.join("amfi-nav.json");
+
+        let history_hits = Arc::new(AtomicUsize::new(0));
+        let seen_queries = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let fail_history = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let hits_srv = Arc::clone(&history_hits);
+        let queries_srv = Arc::clone(&seen_queries);
+        let fail_srv = Arc::clone(&fail_history);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                let (status, body) = if path.starts_with("/NAVAll.txt") {
+                    let daily = "\
+Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date\r\n\
+Open Ended Schemes(Equity Scheme - ELSS)\r\n\
+Axis Mutual Fund\r\n\
+120503;INF846K01EW2;-;Axis ELSS Tax Saver Fund;Direct Plan;Growth Option;110.2575;01-Jan-2027\r\n";
+                    ("200 OK", daily.to_string())
+                } else if fail_srv.load(Ordering::SeqCst) {
+                    ("503 Service Unavailable", "down".to_string())
+                } else {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    queries_srv.lock().unwrap().push(path.to_string());
+                    let body = if path.contains("frmdt=01-Sep-2026") {
+                        "\
+Scheme Code;Scheme Name;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Net Asset Value;Repurchase Price;Sale Price;Date\r\n\
+120503;Axis ELSS Tax Saver Fund;INF846K01EW2;-;101.1234;-;-;01-Sep-2026\r\n\
+120503;Axis ELSS Tax Saver Fund;INF846K01EW2;-;N.A.;-;-;02-Sep-2026\r\n\
+120503;Axis ELSS Tax Saver Fund;INF846K01EW2;-;102.5678;-;-;03-Sep-2026\r\n"
+                    } else {
+                        "\
+Scheme Code;Scheme Name;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Net Asset Value;Repurchase Price;Sale Price;Date\r\n\
+120503;Axis ELSS Tax Saver Fund;INF846K01EW2;-;108.9999;-;-;31-Dec-2026\r\n"
+                    };
+                    ("200 OK", body.to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let mut amc_codes = BTreeMap::new();
+        amc_codes.insert("Axis Mutual Fund".to_string(), 53_u32);
+
+        let feed = AmfiFeed::with_cache(format!("http://{addr}/NAVAll.txt"), cache.clone())
+            .expect("feed")
+            .with_history_url(format!("http://{addr}/DownloadNAVHistoryReport_Po.aspx"))
+            .with_history_pace(Duration::ZERO)
+            .with_vault_dir(vault_dir.clone())
+            .with_amc_codes(amc_codes);
+
+        let id: InstrumentId = "AMFI:120503".parse().expect("id");
+        let from = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        let to = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+
+        let (bars, stats) = feed
+            .fetch_nav_history_report(&id, from, to)
+            .await
+            .expect("history fetch");
+        assert_eq!(
+            history_hits.load(Ordering::SeqCst),
+            2,
+            "must chunk >90 days into 2 requests"
+        );
+        let queries = seen_queries.lock().unwrap().clone();
+        assert!(queries[0].contains("mf=53"), "{queries:?}");
+        assert!(queries[0].contains("tp=1"), "{queries:?}");
+        assert!(queries[0].contains("frmdt=01-Sep-2026"), "{queries:?}");
+        assert_eq!(stats.skipped_na_rows, 1);
+        assert!(!stats.used_fallback);
+        assert_eq!(bars.len(), 4);
+        assert_eq!(bars[0].close.as_decimal(), dec!(101.1234));
+        assert_eq!(bars[0].open, bars[0].close);
+        assert_eq!(bars[0].high, bars[0].close);
+        assert_eq!(bars[0].low, bars[0].close);
+        assert_eq!(bars[0].volume, Decimal::ZERO);
+        // Forward-appended from NAVAll.txt!
+        assert_eq!(bars[3].close.as_decimal(), dec!(110.2575));
+        assert!(matches!(
+            stats.series_kind,
+            Some(SeriesKind::NavLine { .. })
+        ));
+
+        // Verify exact 4-dp Decimal round-trip directly from Vault (SCHEMA_VERSION = 1, Bars1d).
+        let vault = Vault::open(&vault_dir).expect("open vault");
+        let stored = vault
+            .read_bars(&id, SegmentKind::Bars1d, i64::MIN, i64::MAX)
+            .expect("read vault bars");
+        assert_eq!(stored.len(), 4);
+        assert_eq!(stored[0].close.as_decimal(), dec!(101.1234));
+        assert_eq!(stored[1].close.as_decimal(), dec!(102.5678));
+        assert_eq!(stored[2].close.as_decimal(), dec!(108.9999));
+        assert_eq!(stored[3].close.as_decimal(), dec!(110.2575));
+        assert!(stored.iter().all(|b| b.volume == Decimal::ZERO));
+
+        // When history endpoint fails, cached vault bars are returned with used_fallback = true.
+        fail_history.store(true, Ordering::SeqCst);
+        let wider_from = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+        let (fallback_bars, fb_stats) = feed
+            .fetch_nav_history_report(&id, wider_from, to)
+            .await
+            .expect("fallback ok");
+        assert!(fb_stats.used_fallback);
+        assert_eq!(fb_stats.source, "vault");
+        assert_eq!(fallback_bars.len(), 4);
+
+        // Errors are never cached: requesting a fresh scheme with no vault data returns Err.
+        let missing_id: InstrumentId = "AMFI:999999".parse().expect("id");
+        assert!(
+            feed.fetch_nav_history_report(&missing_id, from, to)
+                .await
+                .is_err()
+        );
+
+        // Order refusal remains intact even with vault history present!
+        let book_err =
+            crate::ensure_bookable(&id, stockwise_types::Side::Buy, Qty::new(dec!(1)), &[])
+                .unwrap_err();
+        assert!(matches!(book_err, VenueError::Unsupported(_)));
+        assert!(matches!(
+            feed.fetch_book(&id, 5).await,
+            Err(VenueError::Unsupported(_))
+        ));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
