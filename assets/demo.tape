@@ -54,7 +54,7 @@ Sleep 4s
 # Live coins and the order book.
 Type "1"
 Sleep 300ms
-Tab
+Type "]"
 Sleep 4s
 Type "3"
 Sleep 4s

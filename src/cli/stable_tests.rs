@@ -105,6 +105,8 @@ const EXCLUDED_COMMANDS: &[&str] = &[
     "order queue approve",
     "order queue reject",
     "watchlist ls",
+    "watchlist show",
+    "watchlist note",
     "watchlist create",
     "watchlist add",
     "watchlist remove",

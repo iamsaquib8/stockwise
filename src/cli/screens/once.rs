@@ -148,13 +148,12 @@ impl Screened {
                 .unwrap_or_default()
         };
         let vault = Vault::open(&self.vault).ok();
-        let usual = |id: &InstrumentId| {
+        let saved = |id: &InstrumentId| {
             let from_ns = made_at_ns - TURNOVER_DAYS * DAY_NS;
             let bars = vault
                 .as_ref()?
-                .read_bars(id, SegmentKind::Bars1d, from_ns, made_at_ns)
-                .ok()?;
-            usual_turnover(&bars)
+                .read_bars(id, SegmentKind::Bars1d, from_ns, made_at_ns);
+            bars.ok()
         };
         let mut rows: Vec<SavedRow> = (choice.rows.iter())
             .map(|row| {
@@ -174,7 +173,8 @@ impl Screened {
                     close: row.close.map(|close| close.as_decimal()),
                     // `run` says so itself, but not for each bar.
                     official_close: None,
-                    days_to_sell: usual(id).and_then(|usual| days_to_sell(amount, usual)),
+                    days_to_sell: saved(id)
+                        .and_then(|bars| days_to_sell(amount, usual_turnover(&bars)?)),
                     source: route_venue(id).into(),
                     change: match (one.status.is_held(), row.held) {
                         (true, false) => Some(Change::New),
@@ -183,6 +183,8 @@ impl Screened {
                     },
                     figures: sourced(&self.spec, id, bar.map_or(&[], std::slice::from_ref)),
                     parts: saved_parts(one),
+                    // Only `screen check` loads the bars that it needs.
+                    extension_atr: None,
                 }
             })
             .collect();

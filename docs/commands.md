@@ -71,22 +71,46 @@ quotes once instead.
 
 | Key | Action |
 |---|---|
-| `1` … `5` | Watchlist, chart, order book, paper execution, [approval queue](paper.md#semi-auto-approval-queue-run---propose) |
-| `[` `]` | Previous or next tab |
-| `Tab` / `Shift+Tab` | Next or previous watch group |
+| `1` … `5` | The desk, the chart, the order book and the paper account on the whole screen, [approval queue](paper.md#semi-auto-approval-queue-run---propose) |
+| `←` `→` | Previous or next tab |
+| `[` `]` | Previous or next list |
+| `Tab` / `Shift+Tab` | Next or previous [pane](#panes) |
+| `H` `J` `K` `L` | The pane on the left, below, above, on the right |
+| `z` | The pane with the focus on the whole screen, or all panes again. `Esc` goes back too |
 | `j` `k`, arrows | Move |
 | `/` | [Find a share](#find-a-share) by typing |
-| `w` | Manage [watchlists](#watchlist) (`c` create, `a` add symbol, `r` rename, `d` delete group, `x` remove symbol, `<`/`>` move) |
+| `w` | Manage [watchlists](#watchlist) (`c` create, `a` add symbol, `r` rename, `d` delete group, `x` remove symbol, `n` note, `<`/`>` move) |
+| `d` | Take the selected symbol out of its watchlist, after a question |
+| `n` | Write a [note](#notes-on-symbols) on the selected symbol |
 | `W` | [Two lists side by side](#two-lists-side-by-side), or one again |
-| `H` `L` | With two lists: go to the left or the right one |
-| `Enter` | Chart for the selected symbol |
+| `Enter` | The chart of the selected symbol on the whole screen |
 | `s` | Change sort order |
 | `o` | Paper order ticket (`Esc` closes it). Needs a live price |
-| `m` | On the chart: [mark your buys and sells](#buys-and-sells-on-the-chart), or not |
+| `m` | While the chart is shown: [mark your buys and sells](#buys-and-sells-on-the-chart), or not |
 | `a` | Switch between your holdings (typed `[[lots]]` and [imported](#holdings) ones) and the paper account; they are never added together |
 | `!` | Halt or allow new trades (the kill switch) |
 | `r` | Refresh now |
 | `q`, `Ctrl+C` | Quit |
+
+### Panes
+
+With at least 100 columns and 24 rows the desk shows several panes, all for the symbol under the cursor of the list:
+
+| Pane | What is in it |
+|---|---|
+| List | Totals and your [watchlists](#watchlist) |
+| Chart | Daily candles, averages and [your trades](#buys-and-sells-on-the-chart) |
+| Signal | Your [note](#notes-on-symbols), what your rules said in the last 7 days, and its place in the newest [screen](#screen) |
+| Book | The best prices on both sides. Free share feeds have none; Binance and Coinbase pairs do |
+| Paper & risk | What the paper account holds, orders that wait, its cash and your limits |
+
+- **From 120 columns** all five are shown. From 100 to 119 there is one below the chart: the last one that you went to.
+- **Smaller windows** show one pane at a time, and `Tab` goes to the next.
+- **`j` and `k` move the list** whatever pane has the focus, and `o` opens a paper ticket for that symbol. `a` and `d` belong to the
+  pane with the focus.
+- Only what is on the screen is asked for. A bright border and a `>` mark the focus.
+
+*Changed since 0.9.0:* `Tab` changed the list and `[` `]` the tab. Lists are `[` `]` now, and tabs are `1` to `5` or the arrows.
 
 ### Buys and sells on the chart
 
@@ -108,15 +132,15 @@ It only reads: neither the paper account nor your files change.
 
 `W` puts the next list beside the one on screen, such as India on the left and coins on the right.
 
-- **`H` and `L`** go to the left and the right list. The one with the focus has a bright border and a `>`. Each keeps its own
-  symbol, order (`s`) and group (`Tab`), and both get live prices.
+- **`Tab` goes from one to the other.** Beside the chart they stand one above the other (`K` and `J`); `z` puts them side by side
+  on the whole screen (`H` and `L`). Each keeps its own symbol, order (`s`) and list (`[` `]`), and both get live prices.
 - **Everything else follows the list with the focus:** the summary on top, the chart, the order book and the order ticket.
-- **Below 100 columns** there is no room for two, so the desk shows the one with the focus and names the other in its title.
+- **Below 100 columns** the desk shows the one with the focus and names the other in its title.
 - **`W` again** shows one list, the one with the focus. The desk does not remember two lists when you close it.
 
 ### Lists that fill themselves
 
-After your own lists the desk has up to four more. `Tab` reaches them, and each is there only while it has something in it (an empty one stays visible with `(nothing now)` while it is shown in either pane).
+After your own lists the desk has up to four more. `]` reaches them, and each is there only while it has something in it (an empty one stays visible with `(nothing now)` while it is shown in either pane).
 
 | List | What is in it |
 |---|---|
@@ -189,6 +213,8 @@ Both need a setting.
 
 ```bash
 stockwise watchlist ls
+stockwise watchlist show core
+stockwise watchlist note TCS.NS "wait for the results on 12 January"
 stockwise watchlist create bse-smallcaps SHILCTECH.BO NETWEB.BO
 stockwise watchlist add bse-smallcaps SHILCTECH.BO,NETWEB.BO
 stockwise watchlist remove bse-smallcaps NETWEB.BO
@@ -205,12 +231,24 @@ changes automatically. All subcommands support `--json` and `--csv`.
 | Subcommand | Action |
 |---|---|
 | `ls` | List the watchlists and their symbols |
+| `show <NAME>` | One watchlist, with your notes |
+| `note [SYMBOL] [TEXT]` | Write a [note](#notes-on-symbols) on a symbol. Without a text it shows the note, without a symbol all notes. `--clear` forgets one |
 | `create <NAME> [SYMBOLS...]` | Start a watchlist after the others (spaces or commas between symbols) |
 | `add <NAME> <SYMBOLS...>` | Add symbols to the end of a watchlist (spaces or commas between symbols) |
 | `remove <NAME> <SYMBOLS...>` | Take symbols out of a watchlist (spaces or commas between symbols) |
 | `delete <NAME>` | Delete a watchlist (`stockwise.toml` is unchanged) |
 | `rename <NAME> <NEW_NAME>` | Give a watchlist another name |
 | `move <NAME> <PLACE>` | Put a watchlist in another place on the desk (from `1` for the first group) |
+
+### Notes on symbols
+
+Write down why you watch a share, or the price you wait for: one line of up to 200 characters. On the desk `n` opens it for the
+selected symbol, and an empty line forgets it. It is shown below the list while the symbol is selected.
+
+- **A note belongs to the symbol,** not to a list. It stays when you remove the symbol from a list or delete the list.
+- **Notes are in `watchlists.json`** on your computer. StockWise gives them to no AI app: the watchlist tools leave them out. An AI
+  app that may read your files or run commands can still see them.
+- **An older StockWise** refuses a file with notes, and says so, because it would lose them. Without notes it can read the file.
 
 ## Alerts
 
@@ -892,10 +930,18 @@ answer that the log has. `waits_days` says how many more days a rule with `wait_
 conditions on another symbol that keep the rule from buying, and `would_buy_otherwise` says whether nothing else does;
 both are `null` when there is none. `blocked_reason` records the explicit refusal reason when `avoid_earnings_days`
 suppressed an entry (such as `blocked: earnings in 2 trading days (2026-01-29)`), and `earnings_badge` holds the
-upcoming earnings countdown (such as `E: 3d`) when an earnings date is within the display horizon. `--csv` prints one row for each share, with the same
+upcoming earnings countdown (such as `E: 3d`) when an earnings date is within the display horizon. `extension_atr` is
+[how far the price has run](#how-far-a-price-has-run). `--csv` prints one row for each share, with the same
 names as columns. The exit code is 1 when no share has an answer.
 
 [How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.
+
+### How far a price has run
+
+An ENTER also says `extension: 2.3 ATR above 50-day`. That is the distance of the last close from the average of 50 days, counted in
+`atr(14)`, the average range of a day. A high number means that the price has already risen a lot without a rest, whatever your
+rule says about it. It is a measure, and no forecast: some shares go on rising from there. `screen check` shows it beside each symbol that is chosen,
+and the page of a share in the [dashboard](#dashboard) beside a saved ENTER. It is missing with fewer than 50 days of prices.
 
 ### Saved signals
 
@@ -1128,6 +1174,7 @@ add keys and values.
 | `day`, `close`, `source` | The last finished day, its close as text, and where the price is from |
 | `official_close` | `false` when that close, or the last one of a symbol that the rule looks at, was not official yet, so that it could still change. `null` when it is not known |
 | `days_to_sell` | See above. `null` when the turnover is not known |
+| `extension_atr` | [How far the price has run](#how-far-a-price-has-run), below zero when it is under its 50-day average. Left out when it is not known, and in the screens of `run --once` |
 | `parts` | With a [score](backtesting.md#a-score-of-several-values): each part's `name` and the `place` of the symbol in it, from 0 to 100. Left out without one |
 | `figures` | The [company figures](backtesting.md#rules-on-company-figures) that the rule looks at, each with `name`, `value`, `source`, `period_end` and `published`. Left out when there are none |
 

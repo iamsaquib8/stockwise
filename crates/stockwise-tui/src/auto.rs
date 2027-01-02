@@ -255,6 +255,22 @@ impl DeskState {
         true
     }
 
+    /// What saved signals and the newest screen say about `id`, each with its day.
+    pub(crate) fn said_about(&self, id: &InstrumentId) -> Vec<String> {
+        let of = |rows: &Reasons| {
+            rows.iter()
+                .find(|(known, _)| known == id)
+                .map(|(_, why)| why.clone())
+        };
+        let screen = self.answers.screen.as_ref();
+        let screen = screen.and_then(|(_, rows)| of(rows));
+        let screen = screen.map(|why| format!("In the newest screen: {why}"));
+        of(&self.answers.signals)
+            .into_iter()
+            .chain(screen)
+            .collect()
+    }
+
     pub(crate) fn key_of(&self, index: usize) -> Option<GroupKey> {
         let group = self.groups.get(index)?;
         let role = if let Some(kind) = group.kind() {
@@ -501,6 +517,7 @@ mod tests {
             change: None,
             figures: Vec::new(),
             parts: Vec::new(),
+            extension_atr: None,
         };
         SavedScreen {
             format: 1,

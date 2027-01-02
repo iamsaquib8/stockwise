@@ -66,7 +66,7 @@ unchanged, with a message to update** (except `tested.jsonl`, which leaves out l
 | `tested.jsonl` | `format` in each line | Left out |
 | `alerts.db` | SQLite's `user_version` | No alert was checked yet |
 | `paper.db` | SQLite's `user_version`, already higher than 1 | [Converted after a copy is saved](paper.md#going-back-to-an-older-version) |
-| `watchlists.json` | `format_version` in the JSON object | Read as format 1 |
+| `watchlists.json` | `format_version` in the JSON object: 2 with [notes](commands.md#notes-on-symbols), 1 without | Read as format 1 |
 | `holdings/*.json`, `holdings/*-trades.json`, `paused.json`, `best-days.json` | `format` in the JSON object | Refused as unreadable |
 
 The output does not carry its number. Many commands print a list or one line for each event, where a number has
