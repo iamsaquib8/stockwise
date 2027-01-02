@@ -111,7 +111,7 @@ pub(crate) fn three(log: &TestLog) -> [TestEntry; 3] {
         make(
             log,
             &cross("quick", 3, 8, whole),
-            &[tcs.clone()],
+            std::slice::from_ref(&tcs),
             index(),
             true,
             AT,

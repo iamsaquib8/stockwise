@@ -151,7 +151,8 @@ fn open_lead(shelf: &Shelf) -> String {
         [(a, _), (b, _)] => {
             let (one, other) = (&a.entry, &b.entry);
             let (mut mine, mut theirs) = (one.symbols.clone(), other.symbols.clone());
-            (mine.sort(), theirs.sort());
+            mine.sort();
+            theirs.sort();
             let differ = match (
                 mine != theirs,
                 (&one.from, &one.to) != (&other.from, &other.to),
