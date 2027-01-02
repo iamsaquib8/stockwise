@@ -21,13 +21,15 @@ const LIMITS: &str =
 pub(super) enum Place {
     Today,
     Holdings,
+    Screens,
     /// One of the holdings.
     Share,
 }
 
-const PLACES: [(Place, &str, &str); 2] = [
+const PLACES: [(Place, &str, &str); 3] = [
     (Place::Today, "./", "Today"),
     (Place::Holdings, "holdings", "Holdings"),
+    (Place::Screens, "screens", "Screens"),
 ];
 
 /// The first page.
@@ -82,7 +84,7 @@ pub(super) fn shell(place: Place, from: &str, view: &View, content: &str) -> Str
          <dialog id=\"finder\" aria-label=\"Find\"><input type=\"search\" aria-label=\"Find a share or a view\" \
          placeholder=\"A share or a view\"><ul>{found}</ul><p hidden>Nothing fits.</p></dialog>\n\
          <dialog id=\"keys\" aria-label=\"Keys\"><h2>Keys</h2><dl class=\"facts\">\
-         <dt><kbd>1</kbd> <kbd>2</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
+         <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
          <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>move down and up, <kbd>Enter</kbd> opens</dd>\
          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>shorter or longer period of a share</dd>\
          <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>read a chart that has the focus</dd>\
@@ -136,12 +138,19 @@ pub(super) fn content(view: &View) -> String {
     if let Some(held) = &view.broker {
         out += &broker(held);
     }
+    if let Some(risk) = &view.risk {
+        out += &risk_html(risk);
+    }
     out += &paper(view);
     if !view.upcoming_dividends.is_empty() {
         out += &upcoming_dividends_html(&view.upcoming_dividends);
     }
     if let Some(tested) = &view.test {
         out += &strategy(tested);
+    }
+    #[cfg(feature = "personal")]
+    {
+        out += &ipo_radar();
     }
     out += &next(view.state, &view.next);
     out
@@ -161,6 +170,87 @@ fn upcoming_dividends_html(upcoming: &[super::facts::UpcomingExDate]) -> String 
     }
     out.push_str("</ul></section>");
     out
+}
+
+#[cfg(feature = "personal")]
+fn ipo_radar() -> String {
+    let entries = crate::cli::ipo::post_listing_radar_entries();
+    render_ipo_radar(&entries)
+}
+
+#[cfg(feature = "personal")]
+fn render_ipo_radar(entries: &[stockwise_personal::ipo::PostListingEntry]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut rows = String::new();
+    for entry in entries.iter().take(10) {
+        render_ipo_row(&mut rows, entry);
+    }
+    let mut alert_rows = String::new();
+    for entry in entries.iter().skip(10) {
+        if entry
+            .lockin
+            .as_ref()
+            .is_some_and(|l| l.alert.is_actionable())
+        {
+            render_ipo_row(&mut alert_rows, entry);
+        }
+    }
+    let alerts_block = if alert_rows.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<h3>Actionable Anchor Lock-In Alerts (Earlier Listings)</h3>\
+             <table><thead><tr><th>Symbol</th><th>Listed</th><th>Issue</th><th>Open</th><th>Current</th><th>Anchor Lock-In</th></tr></thead>\
+             <tbody>{alert_rows}</tbody></table>"
+        )
+    };
+    format!(
+        "<section class=\"band\"><div class=\"wrap\"><h2>Recent IPOs &amp; Anchor Lock-In Radar</h2>\
+         <p class=\"quiet\">Factual tracking only — not investment advice or apply/avoid recommendations.</p>\
+         <table><thead><tr><th>Symbol</th><th>Listed</th><th>Issue</th><th>Open</th><th>Current</th><th>Anchor Lock-In</th></tr></thead>\
+         <tbody>{rows}</tbody></table>{alerts_block}</div></section>"
+    )
+}
+
+#[cfg(feature = "personal")]
+fn render_ipo_row(rows: &mut String, entry: &stockwise_personal::ipo::PostListingEntry) {
+    let label = entry.symbol.as_deref().unwrap_or(&entry.id);
+    let issue = entry
+        .issue_price
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let open = entry
+        .listing_open_price
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let current = entry
+        .current_price
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let lockin = entry
+        .lockin
+        .as_ref()
+        .map(|l| {
+            format!(
+                "30d: {} / 90d: {} ({})",
+                l.day30_expiry,
+                l.day90_expiry,
+                l.alert.label()
+            )
+        })
+        .unwrap_or_else(|| "no anchor lock-in".to_string());
+    let _ = write!(
+        rows,
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+        esc(label),
+        esc(&entry.listing_date.to_string()),
+        esc(&issue),
+        esc(&open),
+        esc(&current),
+        esc(&lockin),
+    );
 }
 
 fn market_text(market: &Market) -> String {
@@ -271,6 +361,59 @@ pub(super) fn signed(amount: Decimal, text: &str) -> String {
         "up" => format!("<i class=\"up\">▲</i> +{text}"),
         _ => text.to_string(),
     }
+}
+
+fn risk_html(risk: &stockwise_engine::risk_radar::RiskReport) -> String {
+    if risk.by_currency.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<section class=\"wrap risk\"><h2>Sector exposure &amp; risk</h2>");
+    for section in &risk.by_currency {
+        let bench = section.benchmark.as_deref().unwrap_or("none");
+        let beta = section
+            .portfolio_beta
+            .map_or_else(|| "n/a".into(), |b| format!("{b:.2}"));
+        let corr = section
+            .portfolio_correlation
+            .map_or_else(|| "n/a".into(), |c| format!("{c:.2}"));
+        let _ = write!(
+            out,
+            "<div class=\"risk-currency\"><h3>{} ({} holdings)</h3>\
+             <p class=\"small\">Top-5: {:.2}% · Benchmark: {} · Beta: {} · Corr: {}</p>\
+             <ul class=\"sectors\">",
+            esc(&section.currency.to_string()),
+            section.holding_count,
+            section.top5_pct,
+            esc(bench),
+            esc(&beta),
+            esc(&corr)
+        );
+        for s in &section.sectors {
+            let width = s.weight_pct.to_f64().unwrap_or(0.0).clamp(0.0, 100.0);
+            let cls = if s.breached { "fill near" } else { "fill" };
+            let flag = if s.breached { " (cap breached)" } else { "" };
+            let _ = write!(
+                out,
+                "<li><div class=\"sector-label\"><span>{}{}</span><span>{:.1}%</span></div>\
+                 <svg viewBox=\"0 0 100 8\" preserveAspectRatio=\"none\" aria-hidden=\"true\">\
+                 <rect class=\"{cls}\" x=\"0\" y=\"0\" width=\"{width:.1}\" height=\"8\"/></svg></li>",
+                esc(&s.sector),
+                flag,
+                s.weight_pct
+            );
+        }
+        out += "</ul>";
+        if !section.top_contributors.is_empty() {
+            let _ = write!(
+                out,
+                "<p class=\"small\">Top risk contributors (weight × beta): {}.</p>",
+                esc(&section.top_contributors.join(", "))
+            );
+        }
+        out += "</div>";
+    }
+    out += "</section>";
+    out
 }
 
 fn attention(view: &View) -> String {

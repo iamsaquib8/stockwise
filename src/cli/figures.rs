@@ -29,7 +29,7 @@ const DIVIDENDS: &str = "dividend_yield";
 /// An answer of today is not asked for again.
 const FRESH_NS: i64 = 12 * 3_600 * 1_000_000_000;
 /// Raised when a file of the cache would be read wrongly.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// Where figures come from.
 pub(super) struct Sources<'a> {
@@ -512,6 +512,7 @@ fn add(known: &mut ShareFigures, company: &Kept) {
             (Item::RevenueGrowth, report.revenue_growth),
             (Item::EarningsGrowth, report.earnings_growth),
             (Item::Roe, by_equity(report.net_income)),
+            (Item::Roce, report.roce),
             (Item::DebtToEquity, by_equity(report.debt)),
             (Item::NetIncome, report.net_income),
             (Item::Equity, report.equity),

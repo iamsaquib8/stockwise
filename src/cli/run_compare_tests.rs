@@ -584,6 +584,72 @@ async fn a_strategy_in_several_accounts_needs_the_name_of_one() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+#[test]
+fn compare_applies_loaded_company_figures_to_strategy_rules() {
+    use chrono::NaiveDate;
+    use std::sync::Arc;
+    use stockwise_engine::{Figures, Item, Origin, ShareFigures};
+
+    let rule_text = r#"
+name = "roce_check"
+kind = "rules"
+order_qty = "1"
+entry = ["roce > 0.20"]
+exit = ["roce < 0.10"]
+"#;
+
+    let day_bars = bars([100, 101, 102, 103, 104]);
+    let spec: TomlStrategySpec = toml::from_str(rule_text).unwrap();
+    let risk = WorkspaceConfig::default().risk;
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let spec = spec.with_symbols(std::slice::from_ref(&id));
+    let start_settings = Settings::of(
+        day_bars[0].open_ts_ns - 1,
+        "roce_check",
+        Some(rule_text.to_string()),
+        None,
+        &spec,
+        "1d",
+        risk,
+    );
+    let stopped = Line::Stop {
+        at_ns: day_bars[4].close_ts_ns,
+    };
+    let chosen = Chosen {
+        starts: vec![past(start_settings, vec![stopped])],
+        notes: Vec::new(),
+        pauses: Vec::new(),
+    };
+    let acct = account(&[]);
+
+    // Without loaded figures, compare refuses the rule clearly.
+    let err = compare(&chosen, &acct, prices(day_bars.clone()), Currency::USD)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("roce"), "{err}");
+
+    // With empty figures, entry never triggers.
+    let mut empty_loaded = prices(day_bars.clone());
+    empty_loaded.figures = Some(Figures::default());
+    let without = compare(&chosen, &acct, empty_loaded, Currency::USD).unwrap();
+    assert_eq!(without.markets[0].only_backtest.len(), 0);
+
+    // With roce > 0.20 published well before bar 0, entry triggers in backtest.
+    let mut share = ShareFigures::without_dividends();
+    let origin = Arc::new(Origin {
+        source: "SEC EDGAR".into(),
+        period_end: NaiveDate::from_ymd_opt(2025, 12, 31),
+        published: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+    });
+    share.add(Item::Roce, Some(dec!(0.25)), &origin);
+    let mut figures = Figures::default();
+    figures.insert(id, share);
+    let mut loaded = prices(day_bars);
+    loaded.figures = Some(figures);
+    let with_figs = compare(&chosen, &acct, loaded, Currency::USD).unwrap();
+    assert_eq!(with_figs.markets[0].only_backtest.len(), 1);
+}
+
 /// A dividend that the paper account booked for `qty` shares on day `day`.
 fn booked(days: &[Bar], day: usize, qty: Decimal, amount: Decimal) -> PaperDividendRecord {
     PaperDividendRecord {

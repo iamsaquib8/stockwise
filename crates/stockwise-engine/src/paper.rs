@@ -2320,7 +2320,9 @@ impl PaperBackplane {
         Ok((events, sim))
     }
 
-    fn order_status(&self, client_order_id: &str) -> Result<Option<String>, EngineError> {
+    /// Current persisted status of an order (`open`, `accepted`, `filled`, `cancelled`, `rejected`),
+    /// or `None` if no order with `client_order_id` exists in this account.
+    pub fn order_status(&self, client_order_id: &str) -> Result<Option<String>, EngineError> {
         status_of(&self.conn, client_order_id)
     }
 

@@ -281,6 +281,11 @@ impl TomlStrategySpec {
             ("exit_after_bars", self.exit_after_bars.is_some()),
             ("wait_after_exit", self.wait_after_exit.is_some()),
             ("max_positions", self.max_positions.is_some()),
+            ("avoid_earnings_days", self.avoid_earnings_days.is_some()),
+            (
+                "exit_before_earnings_days",
+                self.exit_before_earnings_days.is_some(),
+            ),
         ];
         match unused.iter().find(|(_, set)| *set) {
             Some((name, _)) => invalid(format!(

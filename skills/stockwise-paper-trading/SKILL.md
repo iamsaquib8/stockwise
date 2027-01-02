@@ -11,7 +11,7 @@ broker is involved. For the user's Alpaca practice account see "Alpaca Practice 
 
 ## MCP Tools
 
-- Only read: `get_paper_fills`, `preview_order`
+- Only read: `get_paper_fills`, `list_proposed_orders`, `preview_order`
 - Change local data: `get_paper_positions`, `place_paper_order`, `cancel_paper_order`
 
 `preview_order` runs the same checks as `place_paper_order` on a copy of the

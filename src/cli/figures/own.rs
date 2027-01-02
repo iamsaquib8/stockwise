@@ -22,17 +22,24 @@ use stockwise_types::{InstrumentId, private_fs};
 
 const FORMAT: u32 = 1;
 /// The columns with figures, as the rules call them.
-const FIGURES: [&str; 7] = [
+const FIGURES: [&str; 8] = [
     "revenue_growth",
     "earnings_growth",
     "roe",
+    "roce",
     "debt_to_equity",
     "market_cap",
     "earnings_yield",
     "book_yield",
 ];
 /// Those that are parts of one, where a service can write 18 for 18%. A `debt_to_equity` of 2 is usual, so it is not here.
-const PARTS: [&str; 4] = ["revenue_growth", "earnings_growth", "roe", "earnings_yield"];
+const PARTS: [&str; 5] = [
+    "revenue_growth",
+    "earnings_growth",
+    "roe",
+    "roce",
+    "earnings_yield",
+];
 const SYMBOL: &str = "symbol";
 const PUBLISHED: &str = "published";
 const PERIOD_END: &str = "period_end";
@@ -144,6 +151,18 @@ impl Own {
             let _ = std::fs::remove_file(&new);
         }
         saved.with_context(|| format!("cannot save `{}`", path.display()))
+    }
+
+    /// Open the user's company figures file for read-only inspection (e.g. IPO peer matching).
+    #[cfg(feature = "personal")]
+    pub(in crate::cli) fn load_all() -> Result<Self> {
+        Self::open(&path())
+    }
+
+    /// Read-only view of all shares loaded in `figures.json`.
+    #[cfg(feature = "personal")]
+    pub(in crate::cli) fn shares(&self) -> &BTreeMap<InstrumentId, Share> {
+        &self.shares
     }
 
     pub(super) fn of(&self, id: &InstrumentId) -> Option<&Share> {

@@ -3,6 +3,7 @@
 //! A backtest applies it in [`crate::run_replay`], and `run` with the pause of a strategy. Both look at the
 //! money of the strategy when a bar has closed for all of its symbols, and both use [`BestDay`].
 
+use crate::earnings::EarningsBlock;
 use crate::error::EngineError;
 use crate::reason::Reasons;
 use crate::rebalance::BasketChoice;
@@ -223,6 +224,14 @@ impl Strategy for LossLimited {
 
     fn held_off(&self, instrument: &InstrumentId) -> Option<HeldOff> {
         self.inner.held_off(instrument)
+    }
+
+    fn blocked_reason(&self, instrument: &InstrumentId) -> Option<String> {
+        self.inner.blocked_reason(instrument)
+    }
+
+    fn earnings_blocks(&self) -> Vec<EarningsBlock> {
+        self.inner.earnings_blocks()
     }
 
     fn left_out(&self) -> Vec<String> {

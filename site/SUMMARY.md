@@ -1,29 +1,37 @@
 # Summary
 
-[Introduction](index.md)
+[StockWise](index.md)
 
 # Start here
 
 - [Install](install.md)
 - [Quickstart](quickstart.md)
+- [Troubleshooting](troubleshooting.md)
+
+# Guides
+
+- [Test a strategy](backtesting.md)
+- [Trade on paper](paper.md)
+- [What your shares earned](returns.md)
+- [Ask your AI app](ai.md)
+- [Brokers and practice orders](brokers.md)
 
 # Reference
 
 - [Commands](commands.md)
-- [Strategies and backtesting](backtesting.md)
-- [Paper trading and risk limits](paper.md)
-- [What your shares earned](returns.md)
-- [Data and vault](data.md)
-- [MCP and AI hosts](ai.md)
-- [Brokers](brokers.md)
-- [Methodology](methodology.md)
-- [Troubleshooting](troubleshooting.md)
+- [Prices and saved data](data.md)
+- [How the numbers are made](methodology.md)
+- [What stays stable (proposed)](stability.md)
+
+# Experiments
+
+- [The special build, and tax lots](personal.md)
+- [IPO tracker](personal/ipo.md)
 
 # Project
 
-- [Roadmap](roadmap.md)
-- [Stability (proposed)](stability.md)
 - [Changelog](changelog.md)
+- [Roadmap](roadmap.md)
 - [Contributing](contributing.md)
 - [Architecture](architecture.md)
 - [Disclaimer](disclaimer.md)

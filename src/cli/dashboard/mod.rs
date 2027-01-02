@@ -6,6 +6,8 @@ mod limits;
 mod list;
 mod list_page;
 mod page;
+mod screens;
+mod screens_page;
 mod server;
 mod share;
 mod share_page;
@@ -79,6 +81,7 @@ struct App {
     /// Where daily prices are saved. Only read, and not made when it is not there.
     vault: PathBuf,
     signals: PathBuf,
+    screens_db: PathBuf,
     /// Folder with imported trades, or why it cannot be found.
     trades: Result<PathBuf, String>,
     past: AskPast,
@@ -133,6 +136,7 @@ impl App {
             paper: paper::db_path(),
             vault: stockwise_vault::Vault::default_dir(),
             signals: super::signals::log_path(),
+            screens_db: super::screens::log_path(),
             trades: holdings::folder().map_err(|err| format!("{err:#}")),
             past: Arc::new(|id, now| {
                 Box::pin(async move {
@@ -186,6 +190,14 @@ impl App {
     fn knows(&self, number: usize) -> bool {
         let numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
         (1..=numbers.len()).contains(&number)
+    }
+
+    async fn saved_screens(&self) -> screens::SavedScreens {
+        let path = self.screens_db.clone();
+        match tokio::task::spawn_blocking(move || screens::load(&path)).await {
+            Ok(loaded) => loaded,
+            Err(err) => screens::SavedScreens::Error(err.to_string()),
+        }
     }
 
     /// The page of a share in `view`, from what is known. What is not known yet is asked for behind it.
@@ -370,6 +382,8 @@ impl App {
             paper: limits::account(&self.paper, &last.cfg, &last.rows, (self.now)()),
             also: limits::wanted(&self.paper),
             loading,
+            vault: Some(&self.vault),
+            holdings_dir: self.trades.as_deref().ok(),
             now: (self.now)(),
         });
         let mut numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,6 +410,56 @@ impl App {
                 age: String::new(),
                 detail: said.clone(),
             }));
+        let queue_path = stockwise_engine::proposal_queue::path_beside(&self.paper);
+        if let Ok(Some(queue)) = stockwise_engine::ProposalQueue::open_read_only(&queue_path) {
+            let now_ns = (self.now)().saturating_mul(NS_PER_SEC);
+            if let Ok(pending) =
+                queue.list_read_only(Some(stockwise_engine::ProposalStatus::Pending), now_ns)
+            {
+                for p in pending {
+                    let fee_detail = format!(
+                        "{} fees={} {} (brokerage={}, stt={}, exchange={}, sebi={}, gst={}, stamp={}, dp={}) | risk: {} | review with `stockwise order queue list`",
+                        p.cost_model,
+                        p.fees,
+                        p.currency.code(),
+                        p.charges.brokerage,
+                        p.charges.stt,
+                        p.charges.exchange,
+                        p.charges.sebi,
+                        p.charges.gst,
+                        p.charges.stamp,
+                        p.charges.dp,
+                        p.risk_verdict.summary(),
+                    );
+                    view.attention.push(Insight {
+                        id: format!("proposal:{}", p.id),
+                        kind: Kind::Look,
+                        fact: format!(
+                            "Pending proposal {}: {} {} {} @ {} {} ({})",
+                            p.id,
+                            p.side_str(),
+                            p.qty,
+                            p.instrument,
+                            p.reference_price,
+                            p.currency.code(),
+                            p.strategy,
+                        ),
+                        compare: p.breakeven_price.map_or_else(String::new, |b| {
+                            format!("break-even {b} {}", p.currency.code())
+                        }),
+                        age: String::new(),
+                        detail: fee_detail,
+                    });
+                }
+            }
+        }
+        #[cfg(feature = "personal")]
+        if let Ok(folder) = &self.trades {
+            let today = holdings::trades::india((self.now)().saturating_mul(NS_PER_SEC));
+            if let Some(note) = holdings::tax::fy_close_note(folder, today) {
+                view.source_notes.push(note);
+            }
+        }
         view
     }
 }

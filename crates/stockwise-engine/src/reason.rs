@@ -22,6 +22,8 @@ pub enum ReasonKind {
     TakeProfit,
     /// It was held for the chosen number of bars.
     Bars,
+    /// An upcoming earnings date triggered `exit_before_earnings_days`.
+    EarningsExit,
     /// The weights of a basket.
     Rebalance,
     /// The broker closed a short position that had too little money behind it.
@@ -43,6 +45,7 @@ impl ReasonKind {
             Self::StopLoss => "stop loss",
             Self::TakeProfit => "take profit",
             Self::Bars => "number of bars",
+            Self::EarningsExit => "before earnings",
             Self::Rebalance => "rebalance",
             Self::Forced => "forced purchase",
             Self::NotKnown => "not known",
