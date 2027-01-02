@@ -184,7 +184,7 @@ percent of what the shares cost.
 - **`--from` and `--to`** go by the last day of a trade, because that is when it earned something, and by the first
   day of one that is still open. Days are those at the exchange.
 - **Each currency has its own total.** They are never added together.
-- **Dividends are not in it**, because the paper account does not book them.
+- **Dividends are not in it.** The paper account books them as cash, and not as a part of a trade.
 - **It only reads.** It asks for no price, fills no waiting order and changes nothing, also while `run` is on. An account
   of an older version is shown without converting it.
 
@@ -544,6 +544,10 @@ What is decided when the wait is over:
 - **Rules with `max_positions`:** when the wait was shorter than an hour, only shares that you hold are decided on, so
   sales go on. The others wait, because the missing share could be the one to buy. If you hold the missing share, it
   takes its place anyway, and all others are decided on.
+- **Rules with `avoid_earnings_days` or `exit_before_earnings_days`:** `run` loads the local corporate-event cache
+  and TOML/CSV overrides from your StockWise folders, suppresses new entries within `N` trading days of a known
+  earnings date (recording `blocked: earnings in N trading days (YYYY-MM-DD)`), and optionally closes open
+  positions within `M` trading days.
 - **Rules that look at another share or an index,** whose price is missing: when the wait was shorter than an hour,
   nothing is decided. The price of the day before is not used instead.
 - **After an hour or more,** and in the last three minutes before an open, it does what a `run` that stays on does:
@@ -614,7 +618,7 @@ stockwise run my-growth.toml --file my-list.txt --account growth --once
 
 It needs `--once`, as do rules on [dividends](backtesting.md#rules-on-dividends) and [company figures](backtesting.md#rules-on-company-figures): a `run` that stays on would
 not hear of a new figure. `screen = true` changes no backtest. A backtest knows the price that was late on paper, so the two can choose differently on such a day, and
-[`compare`](#compare-run-with-its-backtest) shows it. `compare` does not work for rules on dividends and company figures yet. Paper money only: nothing here sends an order to
+[`compare`](#compare-run-with-its-backtest) shows it, including for rules on dividends and company figures. Paper money only: nothing here sends an order to
 a broker.
 
 #### Is it still running?
@@ -766,8 +770,8 @@ buys nothing and still sells. The limit can also be in the [strategy file](backt
 number counts. There is no limit unless you set one.
 
 - **Each strategy has its own money here:** what the account had before its first trade, with what its own trades have
-  made since, open positions at their price. Another strategy or an order of yours does not count. Ex-date cash
-  dividends are credited into paper accounts using the same rule as `backtest` (shares held over the prior close).
+  made since, open positions at their price. Another strategy or an order of yours does not count. A dividend counts
+  for the shares that the strategy held itself before the ex-date. When others held that share too, each gets its part.
 - **It is looked at when a bar has closed** for all of its symbols. Purchases that wait then are cancelled. With several
   symbols on bars shorter than a day, or coins, one can fill before the last symbol has its close.
 - **You get one message**, on the screen and at the targets under `notify`.
@@ -804,7 +808,8 @@ the paper account.
   difference. An order that filled on only one side because a share was locked at its price limit has that as its
   reason. The strategy file and the risk limits are those of the last start; a limit that you changed while
   `run` was on is not known.
-- **The return** counts only what `run` traded itself. Both begin with what the account was worth at the first
+- **The return** counts only what `run` traded itself, with the dividends that the account booked for those shares. When
+  the account also had shares of others then, each gets its part. Both begin with what the account was worth at the first
   start, holdings at cost. Trades by hand or by another strategy change what `run` can do, and are counted
   in a note.
 - **Splits** are no difference: trades from before one are shown in new shares, and a note names it. A strategy
@@ -861,3 +866,37 @@ The values above are the defaults. A refused order says why, and `order` exits w
   a halt from the file.
 
 Risk limits reduce mistakes. They do not prevent losses.
+
+## Semi-auto approval queue (`run --propose`)
+
+Pass `--propose` to `stockwise run` (or `stockwise run --once --propose`) to stage strategy decisions
+in a persistent local SQLite queue (`approval_queue.db` beside `paper.db`) instead of filling them
+automatically:
+
+```bash
+stockwise run sma-cross --symbols INFY.NS --once --propose
+stockwise order queue list
+stockwise order queue approve prop-1
+stockwise order queue reject prop-1
+```
+
+- Filter the list with `--status` (`pending`, `approved`, `rejected`, or `expired`), and add a note when
+  rejecting with `--reason`.
+
+- Each proposal records the strategy, symbol, side, exact `Decimal` quantity, reference price,
+  estimated itemized broker charges (Groww / Zerodha / US / UK), break-even price, pre-trade
+  risk-gate verdict, signal rationale, and expiry timestamp (24 hours by default).
+- Duplicate identical pending proposals are suppressed until the existing one is approved, rejected,
+  or expires. When the strategy asks again on a later bar with another quantity or price, the new
+  proposal replaces the earlier one, so that one signal is not bought twice.
+- While an approved order waits for its price, the strategy proposes no second one like it.
+- An approved order counts as the strategy's own, in `max_drawdown_pct`, `compare` and `report`. One
+  that the paper account first refused and you approved again is not in `compare`.
+- An approved order fills whole at the fixed slippage, like one you type yourself. The orders that `run`
+  sends by itself also pay for their size when it is large next to the traded volume.
+- `order queue approve` asks for the current prices of your other holdings before it buys, as
+  `order buy` does.
+- Proposals rejected by the risk gate cannot be approved.
+- Pending proposals appear in the `Queue` tab (`5`) of `stockwise tui` (with `[a]` approve and `[x]`
+  reject confirmation prompts), as read-only attention cards in `stockwise dashboard`, and through the
+  read-only MCP tool `list_proposed_orders`. MCP never approves or confirms broker orders.

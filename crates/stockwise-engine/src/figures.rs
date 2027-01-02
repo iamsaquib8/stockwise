@@ -32,6 +32,7 @@ pub(crate) const NAMES: &[&str] = &[
     "revenue_growth",
     "earnings_growth",
     "roe",
+    "roce",
     "debt_to_equity",
     MARKET_CAP,
     EARNINGS_YIELD,
@@ -50,6 +51,8 @@ pub enum Item {
     EarningsGrowth,
     /// Net income of the last four quarters, as a part of the equity.
     Roe,
+    /// Operating income of the last four quarters, as a part of capital employed (assets minus current liabilities).
+    Roce,
     DebtToEquity,
     /// Amounts of the whole company.
     MarketCap,
@@ -70,6 +73,7 @@ impl Item {
             "revenue_growth" => Self::RevenueGrowth,
             "earnings_growth" => Self::EarningsGrowth,
             "roe" => Self::Roe,
+            "roce" => Self::Roce,
             "debt_to_equity" => Self::DebtToEquity,
             MARKET_CAP => Self::MarketCap,
             EARNINGS_YIELD => Self::EarningsYield,

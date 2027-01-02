@@ -18,6 +18,8 @@ mod folder;
 mod grid;
 pub mod history;
 mod holdings;
+#[cfg(feature = "personal")]
+mod ipo;
 mod kite_order;
 mod last_test;
 mod listed;
@@ -26,11 +28,13 @@ mod openalgo;
 mod orders;
 mod output;
 mod own;
+mod own_dividends;
 mod paper;
 mod paper_trades;
 mod pause;
 mod portfolio;
 mod practice_order;
+mod queue;
 mod quotes;
 mod real_for_ai;
 mod record;
@@ -380,6 +384,13 @@ pub enum Command {
         #[arg(long, requires = "portfolio")]
         paper: bool,
     },
+    /// Experimental IPO analysis & post-listing anchor lock-in tracker (`--features personal`).
+    #[cfg(feature = "personal")]
+    #[command(after_help = "Example: stockwise ipo list")]
+    Ipo {
+        #[command(subcommand)]
+        action: ipo::IpoCommand,
+    },
     /// Open a private page in your browser: what changed today, why, and what needs attention.
     ///
     /// Only this computer can open the page, and it only reads. `--json` prints the same once.
@@ -404,6 +415,9 @@ pub enum Command {
         /// Save the page without opening the browser.
         #[arg(long)]
         no_open: bool,
+        /// With `--json`: also what each paper strategy and its index were worth on each day.
+        #[arg(long)]
+        daily: bool,
     },
     /// Print one short line of prices for a terminal status bar.
     #[command(after_help = "Example: stockwise statusbar --format tmux")]
@@ -541,7 +555,7 @@ pub enum Command {
         strategy: Option<String>,
         /// Trade nothing. Show whether each paper strategy is still alive, or only the one named.
         #[arg(long, conflicts_with_all = [
-            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "wait", "headless",
+            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "wait", "propose", "headless",
         ])]
         status: bool,
         /// Trade with paper money (the default).
@@ -573,6 +587,10 @@ pub enum Command {
         /// `10m`. Default: `1h`. Exit code 3 then says that some shares were decided on and others had no price.
         #[arg(long, value_name = "DURATION", requires = "once", value_parser = run::parse_wait)]
         wait: Option<std::time::Duration>,
+        /// Stage proposed orders in the local approval queue (`stockwise order queue`) with
+        /// estimated broker charges and risk-gate verdicts instead of filling automatically.
+        #[arg(long, conflicts_with = "live")]
+        propose: bool,
         /// Deprecated: has no effect and will be removed.
         #[arg(long)]
         headless: bool,
@@ -915,6 +933,13 @@ pub enum OrderCommand {
     /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
     #[command(after_help = "Example: stockwise order check")]
     Check,
+    /// Inspect, approve, or reject staged proposals from `stockwise run --propose`.
+    #[command(after_help = "Example: stockwise order queue list --status pending")]
+    Queue {
+        /// Queue operation.
+        #[command(subcommand)]
+        action: queue::QueueCommand,
+    },
     /// Send an order that an AI app prepared to your Alpaca practice account (no real money).
     ///
     /// Shows the order and your account, then asks you to type a code. Without an ID it lists the
@@ -1241,6 +1266,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             statusbar::run_statusbar(&cfg, &effective_symbols, *bar, *pct_only, format).await
         }
         Some(Command::Holdings { action }) => holdings::run(action, &cfg, format).await,
+        #[cfg(feature = "personal")]
+        Some(Command::Ipo { action }) => ipo::run(action, format),
         Some(Command::Vault { action }) => runtime::run_vault(action, format).await,
         Some(Command::Backtest {
             strategy,
@@ -1339,6 +1366,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             live,
             once,
             wait,
+            propose,
             ..
         }) => {
             let strategy = strategy.as_deref().unwrap_or_default();
@@ -1371,6 +1399,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     size.as_deref(),
                     resolution,
                     run::Wait::of(*once, *wait),
+                    *propose,
                     format,
                 )
                 .await;
@@ -1481,6 +1510,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             OrderCommand::Account { action } => account::run(action, &cfg, format),
             OrderCommand::Check => kite_order::run(&cfg, format).await,
+            OrderCommand::Queue { action } => queue::execute(&cfg, action, format).await,
             OrderCommand::Confirm { id } => {
                 practice_order::run(&cfg, cli.config.as_deref(), id.as_deref(), format).await
             }
@@ -1498,9 +1528,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 runtime::run_venue_test(venue, cli.config.as_deref(), format).await
             }
         },
-        Some(Command::Report { month, no_open }) => {
-            monthly::run(month.as_deref(), !no_open, &cfg, format).await
-        }
+        Some(Command::Report {
+            month,
+            no_open,
+            daily,
+        }) => monthly::run(month.as_deref(), !no_open, *daily, &cfg, format).await,
         Some(Command::Dashboard { port, no_open }) => {
             dashboard::run(cli.config.as_deref(), cfg, *port, !no_open, format).await
         }

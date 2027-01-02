@@ -500,3 +500,16 @@ fn empty_known_past_does_not_draw_trades_against_saved_bars() {
         story.missing
     );
 }
+
+#[test]
+fn a_hidden_gain_on_a_share_has_no_arrow() {
+    let page = |gain| {
+        let mut view = view();
+        view.shares[1].held.as_mut().unwrap().gain = Some(gain);
+        let story = story(TCS, &view.shares, sources(), day("2026-12-22")).unwrap();
+        share_page::share(&view, &story)
+    };
+    let (up, down) = (page(dec!(500)), page(dec!(-500)));
+    assert!(text(&up).contains("+₹500") && text(&down).contains("−₹500"));
+    assert_eq!(hidden_text(&up), hidden_text(&down));
+}

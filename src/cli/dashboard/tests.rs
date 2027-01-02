@@ -36,9 +36,11 @@ fn app(settings: PathBuf, asked: Arc<AtomicUsize>) -> App {
         paper: PathBuf::from("/nonexistent/paper.db"),
         vault: PathBuf::from("/nonexistent/vault"),
         signals: PathBuf::from("/nonexistent/signals.db"),
+        screens_db: PathBuf::from("/nonexistent/screens.db"),
         trades: Ok(PathBuf::from("/nonexistent/holdings")),
         past: Arc::new(|id, now| Box::pin(async move { Ok(share::tests::past(&id, now)) })),
         earn: Arc::new(|_, _, _| Box::pin(async { anyhow::bail!("not asked in this test") })),
+        study: Arc::new(|_, _, _, _| Box::pin(async { anyhow::bail!("not asked in this test") })),
         now: || NOW,
         ..App::new(Some(settings), config())
     }
@@ -275,6 +277,96 @@ async fn a_feed_that_stops_leaves_the_last_prices_marked_as_old() {
     );
 }
 
+/// Puts a made-up sale that the risk gate refused, and a purchase of a coin, in the queue beside `paper`.
+pub(super) fn save_proposals(paper: &Path, now: i64) {
+    use rust_decimal_macros::dec;
+    use stockwise_engine::{Charges, NewProposal, ProposalQueue, RiskRejectReason, RiskVerdict};
+    use stockwise_types::{Currency, OrderType, Side};
+    let path = stockwise_engine::proposal_queue::path_beside(paper);
+    let mut queue = ProposalQueue::open(&path).unwrap();
+    let too_large = RiskRejectReason::OrderNotionalExceeded {
+        notional: dec!(52412.35),
+        limit: dec!(45123),
+    };
+    let sale = NewProposal {
+        strategy: "trend".into(),
+        instrument: "KAVPAINT.NS".parse().unwrap(),
+        side: Side::Sell,
+        qty: dec!(37),
+        reference_price: dec!(1416.55),
+        currency: Currency::INR,
+        order_type: OrderType::Market,
+        cost_model: "groww".into(),
+        charges: Charges {
+            brokerage: dec!(21.01),
+            stt: dec!(52.02),
+            exchange: dec!(1.53),
+            sebi: dec!(0.0524),
+            gst: dec!(3.95),
+            stamp: dec!(7.86),
+            dp: dec!(15.34),
+        },
+        fees: dec!(101.76),
+        exit_fees: dec!(81.11),
+        breakeven_price: Some(dec!(1411.6076)),
+        risk_verdict: RiskVerdict::Rejected {
+            reason: too_large.to_string(),
+        },
+        rationale: "made up".into(),
+        created_ns: now * NS_PER_SEC,
+        expires_ns: (now + 86_400) * NS_PER_SEC,
+    };
+    let coin = NewProposal {
+        instrument: "BINANCE:SOLUSDT".parse().unwrap(),
+        side: Side::Buy,
+        qty: dec!(2.75),
+        reference_price: dec!(143.25),
+        currency: Currency::try_new("USDT", 8).unwrap(),
+        cost_model: "crypto".into(),
+        charges: Charges {
+            brokerage: dec!(0.3938),
+            ..Charges::default()
+        },
+        fees: dec!(0.3938),
+        exit_fees: dec!(0.3938),
+        breakeven_price: Some(dec!(143.5364)),
+        risk_verdict: RiskVerdict::Allowed,
+        ..sale.clone()
+    };
+    for proposal in [sale, coin] {
+        queue.stage(proposal).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_proposal_hides_everything_but_its_market_price() {
+    let dir = folder("proposals");
+    let paper = dir.join("paper.db");
+    save_proposals(&paper, NOW);
+    let app = App {
+        paper,
+        ..app(settings(&dir), Arc::default())
+    };
+    let html = page::content(&app.current().await);
+    let (shown, hidden) = (page::tests::text(&html), page::tests::hidden_text(&html));
+    // Parts of numbers, so that it does not matter how they are grouped and rounded.
+    let own = [
+        // The sale: shares, break-even, charges, and the order value and its limit in the verdict.
+        " 37 ", "411.6", "101.76", "21.01", "52.02", "1.53", "0.0524", "3.95", "7.86", "15.34",
+        "412.35", "123", // The coin: units, break-even, charges.
+        " 2.75 ", "143.5", "0.3938",
+    ];
+    for number in own {
+        assert!(shown.contains(number), "{number} is not shown: {shown}");
+    }
+    let readable: Vec<&str> = own.into_iter().filter(|n| hidden.contains(n)).collect();
+    assert!(readable.is_empty(), "still readable: {readable:?}");
+    for price in ["@ 1416.55 INR", "@ 143.25 USDT"] {
+        assert!(hidden.contains(price), "{price}: {hidden}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn every_run_has_its_own_key() {
     let (one, two) = (new_key().unwrap(), new_key().unwrap());
@@ -450,30 +542,170 @@ const PRIVATE: [&str; 8] = [
 async fn every_view_opens_and_has_the_same_protection() {
     let server = start("views").await;
     for path in PRIVATE {
-        let (status, answer) = server.get(path, &[]).await;
-        assert_eq!(status, 200, "{path}");
-        assert!(answer.contains("TCS.NS"), "{path}: {answer}");
-        let head = answer.split("\r\n\r\n").next().unwrap().to_lowercase();
-        assert!(head.contains("content-security-policy: default-src 'none';"));
-        assert!(head.contains("cache-control: no-store"), "{path}");
+        ensure_protected(&server, path, "TCS.NS").await;
+    }
+}
 
-        let wrong = format!("/k/{}{path}", KEY.replace('0', "1"));
-        for hidden in [wrong, path.to_string()] {
-            let (status, answer) = server.send("GET", &hidden, &[]).await;
-            assert_eq!(status, 404, "{hidden}");
-            assert!(!answer.contains("TCS"), "{hidden}");
+/// `path` answers with `word` in it, and only to somebody with the key on this computer.
+async fn ensure_protected(server: &Server, path: &str, word: &str) {
+    let (status, answer) = server.get(path, &[]).await;
+    assert_eq!(status, 200, "{path}");
+    assert!(answer.contains(word), "{path}: {answer}");
+    let head = answer.split("\r\n\r\n").next().unwrap().to_lowercase();
+    assert!(head.contains("content-security-policy: default-src 'none';"));
+    assert!(head.contains("cache-control: no-store"), "{path}");
+
+    let wrong = format!("/k/{}{path}", KEY.replace('0', "1"));
+    for hidden in [wrong, path.to_string()] {
+        let (status, answer) = server.send("GET", &hidden, &[]).await;
+        assert_eq!(status, 404, "{hidden}");
+        assert!(!answer.contains(word), "{hidden}");
+    }
+    for method in ["POST", "PUT", "DELETE", "OPTIONS", "HEAD"] {
+        let path = format!("/k/{KEY}{path}");
+        assert_eq!(server.send(method, &path, &[]).await.0, 405, "{path}");
+    }
+    let host = server.get(path, &["Host: evil.example"]).await;
+    assert_eq!(host.0, 403, "{path}");
+    for site in ["cross-site", "same-site"] {
+        let site = format!("Sec-Fetch-Site: {site}");
+        assert_eq!(server.get(path, &[&site]).await.0, 403, "{path} {site}");
+    }
+}
+
+/// An app whose paper account has one strategy, `cross`. The prices fail as long as `fails` says so.
+fn with_strategy(tag: &str, asked: &Arc<AtomicUsize>, now: fn() -> i64) -> (PathBuf, App) {
+    use strategies::tests::{CROSS, Shop, account};
+    let dir = account(tag, &[(CROSS, &["TCS.NS"], 20)], 160);
+    let counted = Arc::clone(asked);
+    let app = App {
+        paper: dir.join("paper.db"),
+        vault: dir.join("vault"),
+        study: Arc::new(move |cfg, account, vault, now| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                strategies::study(&Shop, &cfg, &account, &vault, now * NS_PER_SEC).await
+            })
+        }),
+        now,
+        ..app(settings(&dir), Arc::default())
+    };
+    (dir, app)
+}
+
+const STUDY_NOW: i64 = strategies::tests::END / NS_PER_SEC;
+
+#[tokio::test]
+async fn paper_strategies_have_the_same_protection_and_change_no_file() {
+    use crate::cli::run_compare::tests::contents;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (dir, app) = with_strategy("served", &asked, || STUDY_NOW);
+    let listener = server::listen(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let routes = router(Arc::new(app), KEY.into(), port);
+    tokio::spawn(async move { axum::serve(listener, routes).await });
+    let server = Server {
+        port,
+        asked: Arc::clone(&asked),
+    };
+    let before = contents(&dir);
+    for path in [
+        "/paper",
+        "/content/paper",
+        "/paper?n=1",
+        "/content/paper?n=1",
+    ] {
+        ensure_protected(&server, path, ">cross").await;
+        let tab = [
+            "Sec-Fetch-Site: cross-site",
+            "Sec-Fetch-Mode: navigate",
+            "Sec-Fetch-Dest: document",
+        ];
+        assert_eq!(server.get(path, &tab).await.0, 403, "{path}");
+    }
+    for _ in 0..100 {
+        let (_, page) = server.get("/content/paper?n=1", &[]).await;
+        if !page.contains("data-waiting") {
+            assert!(page.contains("Both made"), "{page}");
+            break;
         }
-        for method in ["POST", "PUT", "DELETE", "OPTIONS", "HEAD"] {
-            let path = format!("/k/{KEY}{path}");
-            assert_eq!(server.send(method, &path, &[]).await.0, 405, "{path}");
-        }
-        let host = server.get(path, &["Host: evil.example"]).await;
-        assert_eq!(host.0, 403, "{path}");
-        for site in ["cross-site", "same-site"] {
-            let site = format!("Sec-Fetch-Site: {site}");
-            assert_eq!(server.get(path, &[&site]).await.0, 403, "{path} {site}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "ten requests ask once");
+    assert_eq!(contents(&dir), before);
+    for question in [
+        "?",
+        "?n=",
+        "?n=0",
+        "?n=2",
+        "?n=cross",
+        "?n=1&n=1",
+        "?x=1",
+        "?n=../paper.db",
+    ] {
+        for path in ["/paper", "/content/paper"] {
+            let (status, answer) = server.get(&format!("{path}{question}"), &[]).await;
+            assert_eq!(status, 404, "{path}{question}");
+            assert!(!answer.contains(">cross"), "{path}{question}");
         }
     }
+    // An address never has a name in it.
+    let (_, page) = server.get("/paper", &[]).await;
+    for address in page.split("href=\"").skip(1) {
+        assert!(!address.split('"').next().unwrap().contains("cross"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn strategies_are_worked_out_again_after_a_start_and_a_lost_one_is_told() {
+    static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(STUDY_NOW);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (dir, app) = with_strategy("again", &asked, || CLOCK.load(Ordering::SeqCst));
+    let app = Arc::new(app);
+    let see = async || {
+        let desk = app.desk().await;
+        app.studied(&desk).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let desk = app.desk().await;
+        (
+            desk.as_ref().as_ref().unwrap().clone(),
+            app.studied(&desk).await,
+        )
+    };
+    let (desk, (studied, _)) = see().await;
+    assert!(matches!(studied, Later::Known(_)));
+    assert_eq!(desk.strategies[0].number, 1);
+    CLOCK.fetch_add(600, Ordering::SeqCst);
+    see().await;
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "nothing happened meanwhile"
+    );
+    // Another start of the same strategy.
+    let history = dir.join("run-history");
+    let first = std::fs::read_dir(&history)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let text = std::fs::read_to_string(first.path()).unwrap();
+    let start = text.lines().next().unwrap();
+    std::fs::write(history.join("9-9.jsonl"), format!("{start}\n")).unwrap();
+    CLOCK.fetch_add(DESK_SECS, Ordering::SeqCst);
+    let (desk, _) = see().await;
+    assert_eq!(desk.strategies[0].starts, 2);
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    // The account was removed.
+    std::fs::remove_dir_all(&history).unwrap();
+    std::fs::remove_file(dir.join("paper.db")).unwrap();
+    CLOCK.fetch_add(DESK_SECS, Ordering::SeqCst);
+    let (desk, _) = see().await;
+    assert!(desk.strategies.is_empty());
+    assert!(app.knows_strategy(1) && !app.knows_strategy(2));
+    assert!(strategies_page::gone(&app.current().await).contains("no longer in your"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Only the forwarding file opens a tab from outside, and it opens the first page.

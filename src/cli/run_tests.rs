@@ -8,7 +8,9 @@ use stockwise_engine::{
     CostModel, FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy,
     run_replay, run_replay_after,
 };
-use stockwise_types::{OrderType, RiskLimits, SessionState, Split, SplitRatio, TimeInForce};
+use stockwise_types::{
+    Dividend, OrderType, RiskLimits, SessionState, Split, SplitRatio, TimeInForce,
+};
 use stockwise_venues::ReconnectPolicy;
 use stockwise_venues::risk::ReadLimits;
 
@@ -89,6 +91,8 @@ struct Venue {
     post_market: bool,
     /// Happens while the venue is asked for a history.
     meanwhile: Option<Meanwhile>,
+    /// Listed from the open of the ex-date on.
+    dividends: Vec<Dividend>,
 }
 
 type Meanwhile = Arc<dyn Fn() + Send + Sync>;
@@ -259,6 +263,26 @@ impl MarketFeed for Venue {
             .chain(minutes)
             .map(|b| as_of(&shown(b), self.split.as_ref(), now))
             .collect())
+    }
+
+    fn has_dividends(&self, _: &InstrumentId) -> bool {
+        !self.dividends.is_empty()
+    }
+
+    async fn fetch_history_between(
+        &self,
+        id: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+        let bars = self
+            .fetch_bars_between(id, resolution, from_ns, to_ns)
+            .await?;
+        let listed = from_ns..=to_ns.min(self.clock.now_ns());
+        let paid = self.dividends.iter();
+        let paid = paid.filter(|d| d.instrument == *id && listed.contains(&d.ex_ns));
+        Ok((bars, paid.cloned().collect()))
     }
 
     async fn fetch_history(
@@ -564,9 +588,13 @@ struct Session1 {
     post_market: bool,
     /// Happens while the venue is asked for a history.
     meanwhile: Option<Meanwhile>,
+    /// Listed from the open of the ex-date on.
+    dividends: Vec<Dividend>,
     charges: PriceList,
     /// User-added holidays and special sessions for tests.
     holidays: ExtraDays,
+    /// Ask in the approval queue, in an account without cash if the value says so.
+    propose: Option<bool>,
     /// What `compare` would find.
     kept: std::cell::RefCell<Vec<Line>>,
 }
@@ -612,8 +640,10 @@ impl Session1 {
             quotes_take: None,
             post_market: false,
             meanwhile: None,
+            dividends: Vec::new(),
             charges: PriceList::default(),
             holidays: ExtraDays::default(),
+            propose: None,
             kept: Default::default(),
         }
     }
@@ -679,6 +709,7 @@ impl Session1 {
             quotes_take: self.quotes_take,
             post_market: self.post_market,
             meanwhile: self.meanwhile.clone(),
+            dividends: self.dividends.clone(),
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -708,9 +739,11 @@ impl Session1 {
             *bars = self.built(std::mem::take(bars), from_ns);
         }
         let mut account = db.open();
-        account
-            .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
-            .unwrap();
+        if self.propose != Some(true) {
+            account
+                .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
+                .unwrap();
+        }
         let folder = db.0.join("run-days");
         let days = if self.once {
             Days::claim(&folder, strategy.name(), &symbols).unwrap()
@@ -760,6 +793,10 @@ impl Session1 {
             once,
             charges: self.charges,
             basket: self.basket,
+            propose_queue: self
+                .propose
+                .map(|_| stockwise_engine::proposal_queue::path_beside(&db.0.join("paper.db"))),
+            starting_cash: StartingCash::default(),
             screen: self.screen.as_ref().map(|(spec, listed)| {
                 let cash = stockwise_types::StartingCash::default();
                 let vault = db.0.join("no-vault");
@@ -2948,6 +2985,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         quotes_take: None,
         post_market: false,
         meanwhile: None,
+        dividends: Vec::new(),
     };
     // In the prices of old shares, before a split and before the smallest reverse split there is.
     let before = |new: i64, old: i64, bar: &Bar| {
@@ -3760,6 +3798,218 @@ fn run_uses_exchange_date_under_new_york_and_sydney_tz() {
     }
 }
 
+#[tokio::test]
+async fn propose_does_not_mutate_paper_db_anchors_expiry_and_avoids_refused_wording() {
+    let db = Db::new("propose-no-mutate");
+    let paper_path = db.0.join("paper.db");
+    let qpath = stockwise_engine::proposal_queue::path_beside(&paper_path);
+    let paper = PaperBackplane::open(&paper_path).unwrap();
+    assert!(paper.ledger().cash.is_empty());
+
+    let risk = fixed(limits());
+    let mut broker = RunBroker::new(
+        paper,
+        risk,
+        Currency::USD,
+        "run-1".into(),
+        ("sma-cross", db.pauses()),
+        false,
+    );
+    broker.propose_queue = Some(qpath.clone());
+    broker.trading = true;
+    let aapl = inst("AAPL");
+    let price = Price::try_new(dec!(180)).unwrap();
+    broker.prices.insert(aapl.clone(), price);
+
+    // Friday close, staged on Sunday (48h later) — expiry must be anchored to staged_at_ns.
+    let fri_close = at("2026-12-18T21:00:00Z");
+    let sun_now = at("2026-12-20T21:00:00Z");
+    broker.staged_at_ns = Some(sun_now);
+
+    let intent = OrderIntent::Submit {
+        client_order_id: "ord-1".into(),
+        instrument: aapl,
+        side: Side::Buy,
+        qty: Qty::new(dec!(2)),
+        order_type: stockwise_types::OrderType::Market,
+        tif: stockwise_types::TimeInForce::Day,
+    };
+    let event = broker.place(&intent, fri_close).unwrap();
+
+    // paper.db must not have been seeded with cash or orders.
+    assert!(broker.paper.ledger().cash.is_empty());
+    assert!(broker.paper.open_orders().unwrap().is_empty());
+
+    // Proposal created/expires anchored to sun_now, not fri_close.
+    let ro = stockwise_engine::ProposalQueue::open_read_only(&qpath)
+        .unwrap()
+        .unwrap();
+    let items = ro.list_read_only(None, sun_now).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].status, stockwise_engine::ProposalStatus::Pending);
+    assert_eq!(items[0].created_ns, sun_now);
+    assert_eq!(
+        items[0].expires_ns,
+        sun_now + stockwise_engine::DEFAULT_TTL_NS
+    );
+
+    // Decision and run-status formatting must not describe staged proposals as refused.
+    let line = describe(&(intent, Some(event.clone()), None), false);
+    assert!(line.contains("staged for approval as prop-1"), "{line}");
+    assert!(!line.contains("refused"), "{line}");
+
+    let runs_dir = db.0.join("runs");
+    let status = RunFile::start(&runs_dir, "sma-cross", vec!["AAPL".into()], "1d").unwrap();
+    let own_event = with_id(&event, "run-1-ord-1");
+    Report::Execution(&own_event).save(&status, &["run-1".into()]);
+    let saved = std::fs::read_to_string(
+        std::fs::read_dir(&runs_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    assert!(saved.contains("staged for approval as prop-1"), "{saved}");
+    assert!(!saved.contains("an order was refused"), "{saved}");
+}
+
+#[tokio::test]
+async fn propose_propagates_storage_errors_instead_of_swallowing_as_rejected() {
+    let db = Db::new("propose-storage-err");
+    let paper_path = db.0.join("paper.db");
+    // Point the queue path at a directory so SQLite open fails.
+    let bad_qpath = db.0.join("not-a-file");
+    std::fs::create_dir_all(&bad_qpath).unwrap();
+    let paper = PaperBackplane::open(&paper_path).unwrap();
+    let mut broker = RunBroker::new(
+        paper,
+        fixed(limits()),
+        Currency::USD,
+        "run-1".into(),
+        ("sma-cross", db.pauses()),
+        false,
+    );
+    broker.propose_queue = Some(bad_qpath);
+    broker.trading = true;
+    let aapl = inst("AAPL");
+    broker
+        .prices
+        .insert(aapl.clone(), Price::try_new(dec!(180)).unwrap());
+    let intent = OrderIntent::Submit {
+        client_order_id: "ord-1".into(),
+        instrument: aapl,
+        side: Side::Buy,
+        qty: Qty::new(dec!(1)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+
+    let err = broker
+        .submit(&intent, at("2026-12-18T21:00:00Z"))
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Sqlite(_) | EngineError::Io { .. }),
+        "expected storage error, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn propose_checks_working_orders_and_uses_staging_cash_without_mutating_paper_db() {
+    let db = Db::new("propose-working-and-cash");
+    let paper_path = db.0.join("paper.db");
+    let qpath = stockwise_engine::proposal_queue::path_beside(&paper_path);
+    let paper = PaperBackplane::open(&paper_path).unwrap();
+    let infy = inst("INFY.NS");
+    let px_infy = Price::try_new(dec!(1500)).unwrap();
+
+    // Verify staging cash view gives starting cash for missing INR without writing to paper.db.
+    let risk = fixed(RiskLimits {
+        max_order_notional: dec!(1_000_000),
+        max_position_weight_pct: dec!(20),
+        max_daily_loss: dec!(50_000),
+        kill_switch_armed: false,
+    });
+    let mut broker = RunBroker::new(
+        paper,
+        risk,
+        Currency::INR,
+        "run-1".into(),
+        ("sma-cross", db.pauses()),
+        false,
+    );
+    broker.propose_queue = Some(qpath.clone());
+    broker.staging_cash = StartingCash::default();
+    broker.trading = true;
+    broker.prices.insert(infy.clone(), px_infy);
+    let now_ns = at("2026-12-18T10:00:00Z");
+    broker.staged_at_ns = Some(now_ns);
+
+    // 10 shares @ 1500 = 15,000 INR = 15% of default 100,000 INR -> allowed (would fail at 0 equity).
+    let first_intent = OrderIntent::Submit {
+        client_order_id: "ord-1".into(),
+        instrument: infy.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    broker.submit(&first_intent, now_ns).unwrap();
+    assert!(broker.paper.ledger().cash.is_empty());
+
+    let ro = stockwise_engine::ProposalQueue::open_read_only(&qpath)
+        .unwrap()
+        .unwrap();
+    let p1 = ro.get_read_only("prop-1", now_ns + 1).unwrap().unwrap();
+    assert_eq!(p1.risk_verdict, stockwise_engine::RiskVerdict::Allowed);
+
+    // Now seed INR cash + a working buy order of 10 INFY.NS in paper.db; staging another 10
+    // reaches 30% > 20% limit and must be flagged as rejected via check_order_with_working.
+    broker.paper.begin_currency(Currency::INR).unwrap();
+    let resting = OrderIntent::Submit {
+        client_order_id: "working-1".into(),
+        instrument: infy.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Limit {
+            price: Price::try_new(dec!(1400)).unwrap(),
+        },
+        tif: TimeInForce::Gtc,
+    };
+    let mut marks = BTreeMap::new();
+    marks.insert(infy.clone(), px_infy);
+    broker
+        .paper
+        .execute_order_with_marks(
+            &resting,
+            px_infy,
+            Currency::INR,
+            &CostModel::none(),
+            &broker.risk.gate(),
+            &marks,
+        )
+        .unwrap();
+    let second_intent = OrderIntent::Submit {
+        client_order_id: "ord-2".into(),
+        instrument: infy,
+        side: Side::Buy,
+        qty: Qty::new(dec!(11)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    broker.submit(&second_intent, now_ns + 2).unwrap();
+    let p2 = ro.get_read_only("prop-2", now_ns + 3).unwrap().unwrap();
+    assert!(
+        matches!(
+            p2.risk_verdict,
+            stockwise_engine::RiskVerdict::Rejected { .. }
+        ),
+        "expected working order to trigger weight limit rejection, got {:?}",
+        p2.risk_verdict
+    );
+}
+
 #[path = "run_once_tests.rs"]
 mod once_tests;
 
@@ -3768,3 +4018,6 @@ mod renamed_meanwhile;
 
 #[path = "run_loop_compare_tests.rs"]
 mod compared;
+
+#[path = "run_propose_tests.rs"]
+mod propose_tests;

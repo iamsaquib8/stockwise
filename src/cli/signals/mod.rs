@@ -36,8 +36,8 @@ use stockwise_bus::holidays::{
 use stockwise_bus::hours::session_ns;
 use stockwise_engine::benchmark::market_index;
 use stockwise_engine::{
-    Answer, DEFAULT_ORDER_QTY, LogEntry, PriceList, Saved, ShareSignal, SignalLog, StrategyKind,
-    TomlStrategySpec, resolve_strategy_spec, test_share,
+    Answer, DEFAULT_ORDER_QTY, EarningsCalendar, LogEntry, PriceList, Saved, ShareSignal,
+    SignalLog, StrategyKind, TomlStrategySpec, resolve_strategy_spec, test_share,
 };
 use stockwise_types::{Bar, InstrumentId, Qty};
 use stockwise_vault::Vault;
@@ -417,6 +417,11 @@ fn rule(strategy: &str) -> Result<TomlStrategySpec> {
         );
     }
     let spec = spec.with_size("100%").with_context(failed)?;
+    let (cal, cal_warnings) = EarningsCalendar::load_default_checked();
+    for warning in cal_warnings {
+        eprintln!("warning: {warning}");
+    }
+    let spec = spec.with_earnings(std::sync::Arc::new(cal));
     spec.check_symbols()
         .and_then(|()| spec.reference_symbols())
         .and_then(|_| spec.clone().with_references(Vec::new()).build())

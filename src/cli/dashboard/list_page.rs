@@ -3,7 +3,7 @@
 use super::chart::{Line as Drawn, Scale, as_table, frame, key};
 use super::facts::{Share, View};
 use super::list::{By, Earned, LINES, Later, Line, Listed, lines, weights, worth};
-use super::page::{esc, hidden, markets, signed, told};
+use super::page::{self, esc, hidden, markets, signed, told, without_numbers};
 use super::share::{Step, shown, step_for, thin};
 use super::share_page::{DASH, long};
 use crate::cli::returns::{Report, show};
@@ -93,33 +93,11 @@ fn headline(count: usize, report: Option<&Report>) -> (String, String) {
     (title, detail)
 }
 
-/// The arrow goes away with the amount: next to the price it tells whether the cost was higher.
+/// [`page::change`], or what is said instead.
 fn change(amount: Option<Decimal>, currency: Option<Currency>, missing: &str) -> String {
-    amount.zip(currency).map_or_else(
-        || missing.to_string(),
-        |(amount, currency)| {
-            let text = signed(amount, &esc(&money(amount.abs(), currency)));
-            format!("<span class=\"m\"><i>{text}</i></span>")
-        },
-    )
-}
-
-/// `raw` with every number hidden except days and percents, because a reason can name numbers of shares.
-fn without_numbers(raw: &str) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
-        let (before, from) = rest.split_at(at);
-        out += &esc(before);
-        let part_of_number = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | ':');
-        let end = from.find(|c| !part_of_number(c)).unwrap_or(from.len());
-        let number = from[..end].trim_end_matches(['.', ',', '-', ':']);
-        rest = &from[number.len()..];
-        let in_name = before.ends_with(|c: char| c.is_alphanumeric());
-        let stays = in_name || rest.starts_with('%') || number.parse::<NaiveDate>().is_ok();
-        out += &if stays { esc(number) } else { hidden(number) };
-    }
-    out + &esc(rest)
+    amount
+        .zip(currency)
+        .map_or_else(|| missing.into(), |(a, c)| page::change(a, c))
 }
 
 pub(super) fn day(share: &Share) -> String {
@@ -230,10 +208,16 @@ fn row(line: &Line<'_>, limit: u32, not_measured: &str) -> String {
     } else {
         String::new()
     };
+    let earnings = share
+        .earnings_badge
+        .as_deref()
+        .map_or_else(String::new, |b| {
+            format!(" <span class=\"earn\">{}</span>", esc(b))
+        });
     let value = own.value.zip(share.currency);
     let inr = Some(Currency::INR);
     format!(
-        "<tr><td><a href=\"share?n={}\">{}</a></td><td>{}{over}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+        "<tr><td><a href=\"share?n={}\">{}</a>{earnings}</td><td>{}{over}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
         share.number,
         esc(&share.symbol),
         own.part.map_or_else(|| DASH.into(), |p| share_text(p, 1)),

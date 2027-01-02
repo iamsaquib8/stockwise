@@ -10,6 +10,7 @@ pub mod frames;
 pub mod history;
 pub mod http;
 pub mod instruments;
+pub mod look;
 pub mod references;
 pub mod risk;
 pub mod secrets;

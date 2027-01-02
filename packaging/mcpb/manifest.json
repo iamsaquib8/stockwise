@@ -96,6 +96,10 @@
       "description": "Only reads: returns saved fills from the paper ledger, optionally for one order_id. Waiting orders are checked by get_paper_positions, not here."
     },
     {
+      "name": "list_proposed_orders",
+      "description": "Only reads: lists order proposals staged by `stockwise run --propose` with their estimated broker charges, break-even price, and risk-gate verdict. AI apps cannot approve, reject, or confirm proposals; human confirmation is terminal-only."
+    },
+    {
       "name": "preview_order",
       "description": "Only reads: runs the order on a throw-away copy of the paper ledger and reports the verdict place_paper_order would give. Nothing is saved."
     },

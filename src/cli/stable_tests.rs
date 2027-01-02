@@ -11,7 +11,7 @@ const STABLE: &[(&str, &str)] = &[
     ("tui", "--size="),
     ("watch", "--stream --alert= --notify= --portfolio --paper"),
     ("dashboard", "--port= --no-open"),
-    ("report", "--month= --no-open"),
+    ("report", "--month= --no-open --daily"),
     ("statusbar", "--format= --pct-only --portfolio --paper"),
     (
         "holdings import",
@@ -84,12 +84,26 @@ const STABLE: &[(&str, &str)] = &[
 const EXCLUDED_COMMANDS: &[&str] = &[
     "order confirm",
     "holdings rebalance",
+    "holdings risk",
+    #[cfg(feature = "personal")]
+    "holdings tax",
     "holdings income",
+    #[cfg(feature = "personal")]
+    "ipo list",
+    #[cfg(feature = "personal")]
+    "ipo show",
+    #[cfg(feature = "personal")]
+    "ipo analyze",
+    #[cfg(feature = "personal")]
+    "ipo import",
     "screen check",
     "screen list",
     "screen score",
     "screen figures import",
     "screen figures list",
+    "order queue list",
+    "order queue approve",
+    "order queue reject",
     "watchlist ls",
     "watchlist create",
     "watchlist add",
@@ -103,7 +117,7 @@ const EXCLUDED_COMMANDS: &[&str] = &[
 const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     ("vault pull", "--source= --market="),
     ("backtest", "--source= --grid= --max-pbo="),
-    ("run", "--live --yes-live --headless"),
+    ("run", "--live --yes-live --headless --propose"),
 ];
 
 /// The options of every command.

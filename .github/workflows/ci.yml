@@ -65,10 +65,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
+          cargo test --locked -p stockwise-personal
           cargo test --locked --features personal -p stockwise-venues --lib -- amfi
           cargo test --locked --features personal -p stockwise-mcp --test listing --test symbols
           cargo test --locked --features personal -p stockwise --bin stockwise -- cli::holdings cli::portfolio::amfi_tests
-          cargo test --locked --features personal -p stockwise --test amfi_personal
+          cargo test --locked --features personal -p stockwise --test amfi_personal --test ipo_personal
       # Colours switch on when output is a terminal (Nix builds run tests
       # under a pty); make sure no test depends on plain output.
       - name: Test with colours forced

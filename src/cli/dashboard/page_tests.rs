@@ -128,6 +128,7 @@ fn a_calm_day_says_that_nothing_is_needed() {
 #[test]
 fn three_lines_show_and_the_rest_are_one_step_away() {
     let mut view = ordinary();
+    view.attention.truncate(3);
     let again = view.attention.clone();
     view.attention.extend(again);
     let html = content(&view);
@@ -250,6 +251,22 @@ fn sample_paper() -> Paper {
     }
 }
 
+/// Next to a price the arrow of a gain tells whether the cost was higher.
+#[test]
+fn a_hidden_gain_has_no_arrow_and_no_sign() {
+    let mut view = ordinary();
+    let of = |gain: i64| {
+        let mut paper = sample_paper();
+        paper.positions[0].gain = Some((gain.into(), "$200.00".into()));
+        view.paper = Account::Open(Box::new(paper));
+        content(&view)
+    };
+    let mut of = of;
+    let (up, down) = (of(200), of(-200));
+    assert_ne!(up, down);
+    assert_eq!(hidden_text(&up), hidden_text(&down));
+}
+
 #[test]
 fn paper_money_is_marked_and_kept_apart() {
     let mut view = ordinary();
@@ -330,6 +347,7 @@ fn amounts_are_found_in_sentences() {
         ("10 shares × −$6.13 = −$61.25, or", "• shares × −• = −•, or"),
         ("1 share at AUD 1,200.50. Next", "• share at •. Next"),
         ("0.5 units", "• units"),
+        ("USDT 0.39 and FDUSD 12", "• and •"),
         (
             "sma(10) in 2026, 4.33%, Nifty 50",
             "sma(10) in 2026, 4.33%, Nifty 50",
@@ -360,4 +378,52 @@ fn the_first_page_leads_to_each_share_by_number() {
         2,
         "{html}"
     );
+}
+
+#[cfg(feature = "personal")]
+#[test]
+fn ipo_radar_shows_actionable_lockin_alerts_beyond_recent_ten() {
+    use chrono::NaiveDate;
+    use stockwise_personal::ipo::{LockInAlert, LockInSchedule, Market, PostListingEntry};
+    use stockwise_types::Currency;
+
+    let listing_date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let entry = |id: &str, alert: LockInAlert| PostListingEntry {
+        id: id.to_string(),
+        name: id.to_string(),
+        symbol: Some(id.to_string()),
+        market: Market::NseMainboard,
+        currency: Currency::INR,
+        listing_date,
+        issue_price: None,
+        listing_open_price: None,
+        current_price: None,
+        listing_gain_pct: None,
+        current_vs_issue_pct: None,
+        lockin: Some(LockInSchedule {
+            basis_date: listing_date,
+            allotment_date: None,
+            listing_date: Some(listing_date),
+            allotment_date_estimated: true,
+            day30_expiry: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            day90_expiry: NaiveDate::from_ymd_opt(2027, 3, 1).unwrap(),
+            day30_days_remaining: 2,
+            day90_days_remaining: 62,
+            alert,
+        }),
+        in_guardrail_window: alert.is_actionable(),
+    };
+    let mut entries: Vec<_> = (0..11)
+        .map(|i| entry(&format!("NEW{i}"), LockInAlert::Scheduled))
+        .collect();
+    entries.push(entry("OLDER-ALERT", LockInAlert::Upcoming30d { days: 2 }));
+    entries.push(entry("OLDER-DONE", LockInAlert::Completed));
+
+    let html = render_ipo_radar(&entries);
+    assert!(html.contains("NEW0"));
+    assert!(html.contains("NEW9"));
+    assert!(!html.contains("NEW10"));
+    assert!(html.contains("Actionable Anchor Lock-In Alerts (Earlier Listings)"));
+    assert!(html.contains("OLDER-ALERT"));
+    assert!(!html.contains("OLDER-DONE"));
 }

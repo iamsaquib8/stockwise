@@ -8,7 +8,7 @@
 [book]
 title = "StockWise"
 authors = ["iamsaquib8"]
-description = "Local trading engine for crypto, US and Indian markets: quotes, vault, backtests, paper trading and an MCP server."
+description = "Watch, backtest and paper-trade US and Indian shares in your terminal. Every idea is set against doing nothing."
 language = "en"
 src = "../target/site-src"
 
@@ -23,6 +23,12 @@ git-repository-icon = "fab-github"
 theme = "../target/site-theme"
 default-theme = "light"
 preferred-dark-theme = "navy"
+additional-css = ["theme.css"]
+no-section-label = true
 
 [output.html.search]
 enable = true
+
+# Old entries name commands that are gone, and they filled the results.
+[output.html.search.chapter]
+"changelog.md" = { enable = false }

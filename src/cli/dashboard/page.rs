@@ -21,13 +21,19 @@ const LIMITS: &str =
 pub(super) enum Place {
     Today,
     Holdings,
+    Screens,
     /// One of the holdings.
     Share,
+    Paper,
+    /// One of the paper strategies.
+    Strategy,
 }
 
-const PLACES: [(Place, &str, &str); 2] = [
+const PLACES: [(Place, &str, &str); 4] = [
     (Place::Today, "./", "Today"),
     (Place::Holdings, "holdings", "Holdings"),
+    (Place::Screens, "screens", "Screens"),
+    (Place::Paper, "paper", "Paper"),
 ];
 
 /// The first page.
@@ -40,7 +46,9 @@ pub(super) fn shell(place: Place, from: &str, view: &View, content: &str) -> Str
     let mut nav = String::new();
     for (i, (each, address, name)) in PLACES.iter().enumerate() {
         let here = match (each, place) {
-            (Place::Holdings, Place::Share) => " aria-current=\"true\"",
+            (Place::Holdings, Place::Share) | (Place::Paper, Place::Strategy) => {
+                " aria-current=\"true\""
+            }
             _ if *each == place => " aria-current=\"page\"",
             _ => "",
         };
@@ -82,13 +90,13 @@ pub(super) fn shell(place: Place, from: &str, view: &View, content: &str) -> Str
          <dialog id=\"finder\" aria-label=\"Find\"><input type=\"search\" aria-label=\"Find a share or a view\" \
          placeholder=\"A share or a view\"><ul>{found}</ul><p hidden>Nothing fits.</p></dialog>\n\
          <dialog id=\"keys\" aria-label=\"Keys\"><h2>Keys</h2><dl class=\"facts\">\
-         <dt><kbd>1</kbd> <kbd>2</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
+         <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
          <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>move down and up, <kbd>Enter</kbd> opens</dd>\
          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>shorter or longer period of a share</dd>\
          <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>read a chart that has the focus</dd>\
          <dt><kbd>h</kbd></dt><dd>hide your amounts, to show the screen to others</dd>\
          <dt><kbd>t</kbd></dt><dd>light or dark</dd><dt><kbd>r</kbd></dt><dd>refresh</dd>\
-         <dt><kbd>Esc</kbd></dt><dd>close this, or from a share back to Holdings</dd></dl>\
+         <dt><kbd>Esc</kbd></dt><dd>close this, or go back from a share or a strategy</dd></dl>\
          <button type=\"button\" class=\"copy\">Close</button></dialog>\n</body>\n</html>\n",
         esc(from),
     )
@@ -136,12 +144,19 @@ pub(super) fn content(view: &View) -> String {
     if let Some(held) = &view.broker {
         out += &broker(held);
     }
+    if let Some(risk) = &view.risk {
+        out += &risk_html(risk);
+    }
     out += &paper(view);
     if !view.upcoming_dividends.is_empty() {
         out += &upcoming_dividends_html(&view.upcoming_dividends);
     }
     if let Some(tested) = &view.test {
         out += &strategy(tested);
+    }
+    #[cfg(feature = "personal")]
+    {
+        out += &ipo_radar();
     }
     out += &next(view.state, &view.next);
     out
@@ -161,6 +176,87 @@ fn upcoming_dividends_html(upcoming: &[super::facts::UpcomingExDate]) -> String 
     }
     out.push_str("</ul></section>");
     out
+}
+
+#[cfg(feature = "personal")]
+fn ipo_radar() -> String {
+    let entries = crate::cli::ipo::post_listing_radar_entries();
+    render_ipo_radar(&entries)
+}
+
+#[cfg(feature = "personal")]
+fn render_ipo_radar(entries: &[stockwise_personal::ipo::PostListingEntry]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut rows = String::new();
+    for entry in entries.iter().take(10) {
+        render_ipo_row(&mut rows, entry);
+    }
+    let mut alert_rows = String::new();
+    for entry in entries.iter().skip(10) {
+        if entry
+            .lockin
+            .as_ref()
+            .is_some_and(|l| l.alert.is_actionable())
+        {
+            render_ipo_row(&mut alert_rows, entry);
+        }
+    }
+    let alerts_block = if alert_rows.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<h3>Actionable Anchor Lock-In Alerts (Earlier Listings)</h3>\
+             <table><thead><tr><th>Symbol</th><th>Listed</th><th>Issue</th><th>Open</th><th>Current</th><th>Anchor Lock-In</th></tr></thead>\
+             <tbody>{alert_rows}</tbody></table>"
+        )
+    };
+    format!(
+        "<section class=\"band\"><div class=\"wrap\"><h2>Recent IPOs &amp; Anchor Lock-In Radar</h2>\
+         <p class=\"quiet\">Factual tracking only — not investment advice or apply/avoid recommendations.</p>\
+         <table><thead><tr><th>Symbol</th><th>Listed</th><th>Issue</th><th>Open</th><th>Current</th><th>Anchor Lock-In</th></tr></thead>\
+         <tbody>{rows}</tbody></table>{alerts_block}</div></section>"
+    )
+}
+
+#[cfg(feature = "personal")]
+fn render_ipo_row(rows: &mut String, entry: &stockwise_personal::ipo::PostListingEntry) {
+    let label = entry.symbol.as_deref().unwrap_or(&entry.id);
+    let issue = entry
+        .issue_price
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let open = entry
+        .listing_open_price
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let current = entry
+        .current_price
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let lockin = entry
+        .lockin
+        .as_ref()
+        .map(|l| {
+            format!(
+                "30d: {} / 90d: {} ({})",
+                l.day30_expiry,
+                l.day90_expiry,
+                l.alert.label()
+            )
+        })
+        .unwrap_or_else(|| "no anchor lock-in".to_string());
+    let _ = write!(
+        rows,
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+        esc(label),
+        esc(&entry.listing_date.to_string()),
+        esc(&issue),
+        esc(&open),
+        esc(&current),
+        esc(&lockin),
+    );
 }
 
 fn market_text(market: &Market) -> String {
@@ -271,6 +367,59 @@ pub(super) fn signed(amount: Decimal, text: &str) -> String {
         "up" => format!("<i class=\"up\">▲</i> +{text}"),
         _ => text.to_string(),
     }
+}
+
+fn risk_html(risk: &stockwise_engine::risk_radar::RiskReport) -> String {
+    if risk.by_currency.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<section class=\"wrap risk\"><h2>Sector exposure &amp; risk</h2>");
+    for section in &risk.by_currency {
+        let bench = section.benchmark.as_deref().unwrap_or("none");
+        let beta = section
+            .portfolio_beta
+            .map_or_else(|| "n/a".into(), |b| format!("{b:.2}"));
+        let corr = section
+            .portfolio_correlation
+            .map_or_else(|| "n/a".into(), |c| format!("{c:.2}"));
+        let _ = write!(
+            out,
+            "<div class=\"risk-currency\"><h3>{} ({} holdings)</h3>\
+             <p class=\"small\">Top-5: {:.2}% · Benchmark: {} · Beta: {} · Corr: {}</p>\
+             <ul class=\"sectors\">",
+            esc(&section.currency.to_string()),
+            section.holding_count,
+            section.top5_pct,
+            esc(bench),
+            esc(&beta),
+            esc(&corr)
+        );
+        for s in &section.sectors {
+            let width = s.weight_pct.to_f64().unwrap_or(0.0).clamp(0.0, 100.0);
+            let cls = if s.breached { "fill near" } else { "fill" };
+            let flag = if s.breached { " (cap breached)" } else { "" };
+            let _ = write!(
+                out,
+                "<li><div class=\"sector-label\"><span>{}{}</span><span>{:.1}%</span></div>\
+                 <svg viewBox=\"0 0 100 8\" preserveAspectRatio=\"none\" aria-hidden=\"true\">\
+                 <rect class=\"{cls}\" x=\"0\" y=\"0\" width=\"{width:.1}\" height=\"8\"/></svg></li>",
+                esc(&s.sector),
+                flag,
+                s.weight_pct
+            );
+        }
+        out += "</ul>";
+        if !section.top_contributors.is_empty() {
+            let _ = write!(
+                out,
+                "<p class=\"small\">Top risk contributors (weight × beta): {}.</p>",
+                esc(&section.top_contributors.join(", "))
+            );
+        }
+        out += "</div>";
+    }
+    out += "</section>";
+    out
 }
 
 fn attention(view: &View) -> String {
@@ -453,7 +602,10 @@ fn paper_open(paper: &Paper) -> String {
             held.value
                 .as_deref()
                 .map_or_else(|| "waiting".into(), hidden),
-            gain.map_or_else(String::new, |(amount, text)| signed(*amount, &hidden(text)))
+            gain.map_or_else(String::new, |(amount, text)| {
+                let text = signed(*amount, &esc(text));
+                format!("<span class=\"m\"><i>{text}</i></span>")
+            })
         );
     }
     let _ = write!(
@@ -652,6 +804,31 @@ pub(super) fn hidden(text: &str) -> String {
     format!("<span class=\"m\"><i>{}</i></span>", esc(text))
 }
 
+/// A gain or a loss, which the reader can hide. Its arrow goes away too: next to a price it tells whether the cost
+/// was higher.
+pub(super) fn change(amount: Decimal, currency: Currency) -> String {
+    let text = signed(amount, &esc(&money(amount.abs(), currency)));
+    format!("<span class=\"m\"><i>{text}</i></span>")
+}
+
+/// `raw` with every number hidden except days and percents, because a reason can name numbers of shares.
+pub(super) fn without_numbers(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
+        let (before, from) = rest.split_at(at);
+        out += &esc(before);
+        let part_of_number = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | ':');
+        let end = from.find(|c| !part_of_number(c)).unwrap_or(from.len());
+        let number = from[..end].trim_end_matches(['.', ',', '-', ':']);
+        rest = &from[number.len()..];
+        let in_name = before.ends_with(|c: char| c.is_alphanumeric());
+        let stays = in_name || rest.starts_with('%') || number.parse::<NaiveDate>().is_ok();
+        out += &if stays { esc(number) } else { hidden(number) };
+    }
+    out + &esc(rest)
+}
+
 /// The length of an amount such as `₹5,096` or `AUD 12`, or of the number in `10 shares`, at the start of `text`.
 fn own_number(text: &str, before: Option<char>) -> usize {
     let digits = |text: &str| -> usize {
@@ -663,11 +840,13 @@ fn own_number(text: &str, before: Option<char>) -> usize {
         return 0;
     }
     let sign = text.chars().next().filter(|c| "₹$€£".contains(*c));
-    let code = matches!(text.as_bytes(), [a, b, c, b' ', ..] if [a, b, c].iter().all(|b| b.is_ascii_uppercase()));
-    let name = match (sign, code) {
-        (Some(sign), _) => sign.len_utf8(),
-        (None, true) => 4,
-        (None, false) => 0,
+    let stablecoins = ["USDT", "USDC", "BUSD", "FDUSD"];
+    let code = text.find(' ').map_or("", |end| &text[..end]);
+    let is_code = code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase());
+    let name = match sign {
+        Some(sign) => sign.len_utf8(),
+        None if is_code || stablecoins.contains(&code) => code.len() + 1,
+        None => 0,
     };
     let number = digits(&text[name..]);
     let after = &text[name + number..];

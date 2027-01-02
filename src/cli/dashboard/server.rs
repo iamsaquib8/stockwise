@@ -4,8 +4,9 @@
 //! other websites are refused, and nothing here can change anything.
 
 use super::list::Listed;
+use super::screens::ScreenAsk;
 use super::share::Asked;
-use super::{App, list_page, page, share_page};
+use super::{App, list_page, page, screens_page, share_page, strategies, strategies_page};
 use crate::cli::error::bail_invalid;
 use anyhow::{Context, Result};
 use axum::Router;
@@ -137,7 +138,9 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
     let nothing = || StatusCode::NOT_FOUND.into_response();
     // Only these pages are asked something. It is read into numbers and known words here.
     let query = request.uri.query();
-    let (mut asked, mut listed) = (Asked::default(), Listed::default());
+    let (mut asked, mut listed, mut screen_ask) =
+        (Asked::default(), Listed::default(), ScreenAsk::default());
+    let mut strategy = None;
     let understood = match rest {
         "/share" | "/content/share" => query
             .and_then(Asked::parse)
@@ -145,6 +148,15 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
             .is_some(),
         "/holdings" | "/content/holdings" => {
             query.is_none_or(|query| Listed::parse(query).map(|read| listed = read).is_some())
+        }
+        "/screens" | "/content/screens" => query.is_none_or(|query| {
+            ScreenAsk::parse(query)
+                .map(|read| screen_ask = read)
+                .is_some()
+        }),
+        "/paper" | "/content/paper" => {
+            strategy = query.and_then(strategies::parse);
+            query.is_none() || strategy.is_some()
         }
         _ => query.is_none(),
     };
@@ -169,6 +181,22 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
                 html(list)
             }
         }
+        "/screens" | "/content/screens" => {
+            let whole = rest == "/screens";
+            let view = if whole {
+                Arc::clone(app).at_once().await
+            } else {
+                app.current().await
+            };
+            let saved = app.saved_screens().await;
+            let body = screens_page::screens(&view, &saved, screen_ask);
+            if whole {
+                let from = format!("content/{}", screen_ask.address());
+                html(page::shell(page::Place::Screens, &from, &view, &body))
+            } else {
+                html(body)
+            }
+        }
         "/share" | "/content/share" => {
             let whole = rest == "/share";
             let view = if whole {
@@ -187,6 +215,51 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
                 html(page::shell(page::Place::Share, &from, &view, &share))
             } else {
                 html(share)
+            }
+        }
+        "/paper" | "/content/paper" => {
+            let whole = rest == "/paper";
+            let view = if whole {
+                Arc::clone(app).at_once().await
+            } else {
+                app.current().await
+            };
+            let desk = app.desk().await;
+            let (studied, older) = app.studied(&desk).await;
+            let seen = strategies_page::Seen {
+                view: &view,
+                desk: &desk,
+                studied: &studied,
+                older: older.as_deref(),
+                today: app.today(),
+            };
+            let all = desk
+                .as_ref()
+                .as_ref()
+                .map_or(&[][..], |desk| &desk.strategies);
+            let (place, from, content) = match strategy {
+                None => (
+                    page::Place::Paper,
+                    "content/paper".into(),
+                    strategies_page::list(&seen),
+                ),
+                Some(number) => {
+                    let content = match all.iter().find(|kept| kept.number == number) {
+                        Some(kept) => strategies_page::one(&seen, kept),
+                        None if app.knows_strategy(number) => strategies_page::gone(&view),
+                        None => return nothing(),
+                    };
+                    (
+                        page::Place::Strategy,
+                        format!("content/paper?n={number}"),
+                        content,
+                    )
+                }
+            };
+            if whole {
+                html(page::shell(place, &from, &view, &content))
+            } else {
+                html(content)
             }
         }
         "/app.css" => typed("text/css; charset=utf-8", CSS.into()),

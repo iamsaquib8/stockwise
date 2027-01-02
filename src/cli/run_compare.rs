@@ -6,10 +6,11 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
+use crate::cli::own_dividends::{own_part, paid_since};
 use crate::cli::pause::{PAUSED, Pause, Pauses};
 use crate::cli::report::short;
 use crate::cli::run_log::{self, Past, Seen};
-use crate::cli::{OutputFormat, account, bhavcopy, csv_escape, history, paper, runtime};
+use crate::cli::{OutputFormat, account, bhavcopy, csv_escape, figures, history, paper, runtime};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
 use rust_decimal::Decimal;
@@ -34,6 +35,7 @@ use stockwise_types::{
 use stockwise_vault::Vault;
 use stockwise_venues::frames::{self, LATE_MINUTE_NS};
 use stockwise_venues::history::{Reporter, day_of, saved_dividends, session_date};
+use stockwise_venues::look::{self, Looked};
 use stockwise_venues::{KeylessRouter, MarketFeed, TimeFrame, waiting};
 
 /// Below this many trades on either side the output says that they prove nothing.
@@ -71,44 +73,44 @@ pub(super) struct Comparison {
     resolution: String,
     symbols: Vec<String>,
     /// First and last bar compared: the day, with the time in UTC for minutes.
-    from: String,
-    to: String,
+    pub(super) from: String,
+    pub(super) to: String,
     /// How often `run` was started in that time.
-    starts: usize,
+    pub(super) starts: usize,
     /// Bars that ended in that time, and on how many of them `run` could trade.
-    bars: usize,
-    bars_traded: usize,
+    pub(super) bars: usize,
+    pub(super) bars_traded: usize,
     /// One result for each currency, because each has its own cash.
-    markets: Vec<Market>,
-    notes: Vec<String>,
+    pub(super) markets: Vec<Market>,
+    pub(super) notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Market {
-    symbols: Vec<String>,
-    currency: Currency,
+    pub(super) symbols: Vec<String>,
+    pub(super) currency: Currency,
     /// What both begin with.
     initial_cash: Decimal,
-    run: Outcome,
-    backtest: Outcome,
+    pub(super) run: Outcome,
+    pub(super) backtest: Outcome,
     /// Trades that both made.
-    in_both: usize,
+    pub(super) in_both: usize,
     /// Those of them with another quantity.
-    different_quantity: usize,
-    only_run: Vec<Trade>,
-    only_backtest: Vec<Trade>,
+    pub(super) different_quantity: usize,
+    pub(super) only_run: Vec<Trade>,
+    pub(super) only_backtest: Vec<Trade>,
     /// Whether there are enough trades to conclude anything.
     enough_trades: bool,
     /// Set when there are not.
-    too_few_trades: Option<String>,
+    pub(super) too_few_trades: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-struct Outcome {
-    return_pct: f64,
+pub(super) struct Outcome {
+    pub(super) return_pct: f64,
     final_value: Decimal,
-    trades: usize,
-    charges: Decimal,
+    pub(super) trades: usize,
+    pub(super) charges: Decimal,
     average_prices: Vec<AveragePrice>,
 }
 
@@ -122,21 +124,21 @@ struct AveragePrice {
 
 /// An order that filled.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-struct Trade {
-    symbol: String,
-    side: Side,
+pub(super) struct Trade {
+    pub(super) symbol: String,
+    pub(super) side: Side,
     /// The bar the strategy decided on.
-    signal: String,
+    pub(super) signal: String,
     signal_open_ns: i64,
     filled_ns: i64,
-    qty: Decimal,
+    pub(super) qty: Decimal,
     /// Average of its fills.
-    price: Decimal,
+    pub(super) price: Decimal,
     charges: Decimal,
     /// Why the other one did not make it. `None` when that is not known.
-    reason: Option<String>,
+    pub(super) reason: Option<String>,
     /// What the strategy sent the order for. `None` when it was not noted.
-    signal_reason: Option<String>,
+    pub(super) signal_reason: Option<String>,
     #[serde(skip)]
     instrument: InstrumentId,
     #[serde(skip)]
@@ -227,6 +229,27 @@ impl Account {
         Ok(account)
     }
 
+    /// What the orders in `own` got of the dividends from `from_ns` up to `until_ns` of their share.
+    fn paid_to(
+        &self,
+        own: &BTreeSet<&str>,
+        currency: Currency,
+        from_ns: i64,
+        until_ns: impl Fn(&InstrumentId) -> i64,
+    ) -> Result<Decimal> {
+        let in_time = |d: &&PaperDividendRecord| {
+            d.currency == currency && (from_ns..=until_ns(&d.instrument)).contains(&d.ex_ns)
+        };
+        let mut sum = Decimal::ZERO;
+        for paid in self.paper_dividends.iter().filter(in_time) {
+            let part = own_part(paid, &self.ledger.fills, |id| own.contains(id))?;
+            sum = sum
+                .checked_add(part)
+                .context("the dividends of the paper account are too large")?;
+        }
+        Ok(sum)
+    }
+
     /// Units of `id` held once the prices of `ts_ns` were in.
     fn held(&self, id: &InstrumentId, ts_ns: i64) -> Decimal {
         held(&self.ledger.fills, id, ts_ns)
@@ -266,28 +289,110 @@ async fn comparison(
     args: &Args,
     report: &dyn Reporter,
 ) -> Result<Comparison> {
-    let path = paper::db_path();
+    let feed = KeylessRouter::new()?;
+    let vault = Vault::open(&paper::vault_dir())?;
+    let prices = PriceSource {
+        feed: &feed,
+        vault: &vault,
+        saves: true,
+    };
+    let mut comparison = comparison_in(cfg, args, &paper::db_path(), prices, report).await?;
+    comparison.account = account::label();
+    Ok(comparison)
+}
+
+/// The comparison of the strategy `name` in the account at `path`, as `compare` makes it, for a page that only reads:
+/// prices that are not in the vault at `vault` are asked for and not saved. Also what there is to say about the prices.
+pub(super) async fn look(
+    cfg: &WorkspaceConfig,
+    name: &str,
+    path: &Path,
+    vault: &Path,
+    feed: &dyn MarketFeed,
+) -> Result<(Comparison, Vec<String>)> {
+    if !vault.join("catalog.db").exists() {
+        bail!("no prices are saved yet");
+    }
+    let args = Args {
+        strategy: name.into(),
+        name_only: true,
+        ..Args::default()
+    };
+    let prices = PriceSource {
+        feed,
+        vault: &Vault::open(vault)?,
+        saves: false,
+    };
+    let notes = Notes::default();
+    let comparison = comparison_in(cfg, &args, path, prices, &notes).await?;
+    Ok((comparison, notes.take()))
+}
+
+/// Where the prices are from.
+#[derive(Clone, Copy)]
+struct PriceSource<'a> {
+    feed: &'a dyn MarketFeed,
+    vault: &'a Vault,
+    /// Whether those that were missing are saved.
+    saves: bool,
+}
+
+async fn comparison_in(
+    cfg: &WorkspaceConfig,
+    args: &Args,
+    path: &Path,
+    prices: PriceSource<'_>,
+    report: &dyn Reporter,
+) -> Result<Comparison> {
     // The history first: `run` writes to it only after the account has the fill, so the account has every
     // trade in it.
-    let starts = run_log::read_all(&run_log::dir_beside(&path))?;
+    let starts = run_log::read_all(&run_log::dir_beside(path))?;
     let account = Account {
         starting_cash: cfg.starting_cash.clone(),
-        ..Account::read(&path)?
+        ..Account::read(path)?
     };
     let mut chosen = choose(starts, args, &account)?;
     chosen.notes.extend(charges_note(&chosen, cfg.charges));
-    match Pauses::beside(&path).of(&chosen.last().settings.name) {
+    match Pauses::beside(path).of(&chosen.last().settings.name) {
         Ok(pauses) => chosen.pauses = pauses,
         Err(why) => chosen.notes.push(format!(
             "It is not known when the strategy was paused, so a trade can be missing without a reason: {why:#}"
         )),
     }
-    let feed = KeylessRouter::new()?;
-    let vault = Vault::open(&paper::vault_dir())?;
-    let loaded = load(&feed, &vault, &chosen, report).await?;
-    let mut comparison = compare(&chosen, &account, loaded, cfg.currency)?;
-    comparison.account = account::label();
-    Ok(comparison)
+    let spec = chosen.last().settings.spec()?;
+    let own = if spec.figure_names()?.is_empty() {
+        None
+    } else if prices.saves {
+        let ids = chosen.last().settings.ids()?;
+        let own = figures::Own::needed_by([&spec])?;
+        figures::check(&spec, &ids, cfg.sec_contact.as_deref(), &own)?;
+        Some(own)
+    } else {
+        // Their source has to be asked, and its answers are kept in files.
+        bail!(
+            "its rules look at dividends or figures of the company, which this page does not load"
+        );
+    };
+    let mut loaded = load(prices, &chosen, report).await?;
+    if let Some(own) = own {
+        let frame = chosen.frame()?;
+        let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
+        let sources = figures::Sources {
+            feed: prices.feed,
+            edgar: edgar.as_ref(),
+            own: &own,
+            cache: figures::cache(),
+            now_ns: history::now_ns(),
+        };
+        let shares = loaded
+            .prices
+            .iter()
+            .map(|p| (&p.id, p.bars.as_slice(), prices.vault));
+        let (known, about) = figures::load(spec, frame.base(), shares, &sources).await?;
+        loaded.figures = known.figures.as_deref().cloned();
+        loaded.notes.extend(about.warnings());
+    }
+    compare(&chosen, &account, loaded, cfg.currency)
 }
 
 /// The comparison for the AI server, as `--json` prints it, with the messages about prices in it.
@@ -558,6 +663,8 @@ pub(super) struct Loaded {
     pub(super) references: Vec<Bar>,
     /// Splits since `run` first started.
     pub(super) splits: Vec<Split>,
+    /// Company figures and dividends loaded for strategies that look at them.
+    pub(super) figures: Option<stockwise_engine::Figures>,
     pub(super) notes: Vec<String>,
 }
 
@@ -619,8 +726,7 @@ fn late_ns(frame: TimeFrame) -> i64 {
 }
 
 async fn load(
-    feed: &dyn MarketFeed,
-    vault: &Vault,
+    PriceSource { feed, vault, saves }: PriceSource<'_>,
     chosen: &Chosen,
     report: &dyn Reporter,
 ) -> Result<Loaded> {
@@ -629,9 +735,18 @@ async fn load(
     let more_ns = if frame.is_built() { frame.span_ns() } else { 0 };
     let end_ns = chosen.end_ns(frame).saturating_add(more_ns);
     // All of them, as `run` does: some averages depend on where they begin.
-    let bars_of = async |id: &InstrumentId| -> Result<Vec<Bar>> {
+    let bars_of = async |id: &InstrumentId| -> Result<Looked> {
         bhavcopy::refuse_raw(id)?;
-        frames::load(feed, vault, id, frame, (None, Some(end_ns)), 0, report).await
+        if !saves {
+            return look::look(feed, vault, id, frame, end_ns, report).await;
+        }
+        let bars = frames::load(feed, vault, id, frame, (None, Some(end_ns)), 0, report).await?;
+        let (dividends, complete) = saved_dividends(vault, id, frame.base(), &bars)?;
+        Ok(Looked {
+            bars,
+            dividends,
+            complete,
+        })
     };
     let mut out = Loaded::default();
     for id in chosen.last().settings.spec()?.reference_symbols()? {
@@ -640,14 +755,17 @@ async fn load(
             let name = short(&id.to_string());
             format!("no prices for {name}, which the rules look at")
         })?;
-        out.references.extend(bars);
+        out.references.extend(bars.bars);
     }
     for mut id in chosen.last().settings.ids()? {
-        let bars = bars_of(&id).await?;
+        let Looked {
+            bars,
+            dividends,
+            complete,
+        } = bars_of(&id).await?;
         if let Some(unit) = bars.first().and_then(|b| b.instrument.unit()) {
             id = id.with_unit(unit);
         }
-        let (dividends, complete) = saved_dividends(vault, &id, frame.base(), &bars)?;
         if !id.is_crypto_pair() {
             let from_ns = chosen.start_ns();
             match feed.fetch_history(&id, "1d", from_ns, history::now_ns()).await {
@@ -1182,11 +1300,15 @@ pub(super) fn compare(
         prices,
         references,
         splits,
+        figures,
         notes: found,
     } = loaded;
     let account = &account.in_new_shares(&splits)?;
     let (settings, frame) = (&chosen.last().settings, chosen.frame()?);
-    let spec = settings.spec()?.with_references(references);
+    let mut spec = settings.spec()?.with_references(references);
+    if let Some(figures) = figures {
+        spec = spec.with_figures(figures);
+    }
     let start_ns = chosen.start_ns();
     let end_ns = chosen.end_ns(frame);
     let compared = |b: &&Bar| {
@@ -1348,15 +1470,20 @@ impl Test<'_> {
             return Ok(None);
         }
 
-        let initial = Money::new(
-            worth_before(
-                &self.account.ledger,
-                &self.account.starting_cash,
-                currency,
-                self.start_ns,
-            )?,
+        // The cash of the account has the dividends since then in it.
+        let worth = worth_before(
+            &self.account.ledger,
+            &self.account.starting_cash,
             currency,
-        );
+            self.start_ns,
+        )?
+        .checked_sub(paid_since(
+            &self.account.paper_dividends,
+            currency,
+            self.start_ns,
+        )?)
+        .context("the dividends of the paper account are too large")?;
+        let initial = Money::new(worth.round_dp(currency.minor_scale()), currency);
         if initial.amount <= Decimal::ZERO {
             bail_invalid!(
                 "the paper account had no money in {} when `run` started, so a backtest cannot begin with the same",
@@ -1399,7 +1526,14 @@ impl Test<'_> {
 
         let last: BTreeMap<InstrumentId, &Bar> =
             tested.iter().map(|b| (b.instrument.clone(), b)).collect();
-        let until_ns = |id: &InstrumentId| last.get(id).map_or(i64::MIN, |b| b.close_ts_ns);
+        let until_ns = |id: &InstrumentId| {
+            let bar = last.get(id).or_else(|| {
+                let mut same = last.iter();
+                let same = same.find(|(one, _)| one.canonical() == id.canonical());
+                same.map(|(_, bar)| bar)
+            });
+            bar.map_or(i64::MIN, |b| b.close_ts_ns)
+        };
         let side = Pair {
             frame: self.frame,
             basket: self.spec.kind == StrategyKind::Rebalance,
@@ -1417,14 +1551,18 @@ impl Test<'_> {
         let by_test = trades(&noted.asked, &backtest.fills, self.frame, until_ns)?;
         let (only_run, only_backtest, in_both, different_quantity) = side.split(&by_run, &by_test);
 
-        let own: BTreeSet<&str> = by_run.iter().map(|t| t.decision.id.as_str()).collect();
+        let own_ids: BTreeSet<&str> = by_run.iter().map(|t| t.decision.id.as_str()).collect();
         let own: Vec<Fill> = (ledger.fills.iter())
-            .filter(|f| own.contains(f.client_order_id.as_str()))
+            .filter(|f| own_ids.contains(f.client_order_id.as_str()))
             .filter(|f| f.ts_ns <= until_ns(&f.instrument))
             .cloned()
             .collect();
         let closes = last.iter().map(|(id, b)| (id.clone(), b.close)).collect();
         let (value, foreign) = run_value(&own, initial, &closes)?;
+        let paid = (self.account).paid_to(&own_ids, currency, self.start_ns, until_ns)?;
+        let value = value
+            .checked_add(paid)
+            .context("the dividends of the paper account are too large")?;
         for (id, qty) in foreign {
             notes.push(format!(
                 "`run` also sold {} {} that it had not bought itself. They are not in its return.",
@@ -1442,36 +1580,22 @@ impl Test<'_> {
                 ));
             }
         }
-        if !backtest.total_dividends.is_zero() {
-            let scoped_ids: BTreeSet<InstrumentId> =
-                ids.iter().map(InstrumentId::canonical).collect();
-            let paper_div = self
-                .account
-                .paper_dividends
-                .iter()
-                .filter(|d| {
-                    d.currency == currency
-                        && d.ex_ns >= self.start_ns
-                        && d.ex_ns <= end_ns
-                        && scoped_ids.contains(&d.instrument.canonical())
-                })
-                .try_fold(Decimal::ZERO, |sum, d| sum.checked_add(d.cash))
-                .context("overflow summing paper dividends")?;
-            if paper_div.is_zero() {
-                notes.push(format!(
-                    "The return of the backtest includes {} {} of dividends. None were recorded in the paper account for this period.",
-                    display_money(backtest.total_dividends, currency),
-                    currency.code()
-                ));
+        let tested = backtest.total_dividends;
+        if !paid.is_zero() || !tested.is_zero() {
+            let text = |amount| format!("{} {}", display_money(amount, currency), currency.code());
+            notes.push(if paid.is_zero() {
+                format!(
+                    "The return of the backtest includes {} of dividends. The paper account booked none for the \
+                     shares of `run` in this time.",
+                    text(tested)
+                )
             } else {
-                notes.push(format!(
-                    "Dividends: backtest included {} {}, paper account recorded {} {}.",
-                    display_money(backtest.total_dividends, currency),
-                    currency.code(),
-                    display_money(paper_div, currency),
-                    currency.code()
-                ));
-            }
+                format!(
+                    "The returns include dividends: {} for `run` and {} for the backtest.",
+                    text(paid),
+                    text(tested)
+                )
+            });
         }
         if !backtest.volume.cut.is_empty() {
             notes.push(format!(
@@ -1643,13 +1767,13 @@ fn market_text(m: &Market, named: bool) -> String {
     };
     row("", ["RUN", "BACKTEST", "DIFFERENCE"].map(String::from));
     let (a, b) = (&m.run, &m.backtest);
-    let gap = a.return_pct - b.return_pct;
+    let gap = apart(a.return_pct, b.return_pct);
     row(
         "Return",
         [
             format!("{}%", points(a.return_pct)),
             format!("{}%", points(b.return_pct)),
-            format!("{}{}", if gap >= 0.005 { "+" } else { "" }, points(gap)),
+            format!("{}{gap:.2}", if gap > Decimal::ZERO { "+" } else { "" }),
         ],
     );
     let gap = a.trades as i64 - b.trades as i64;
@@ -1734,6 +1858,16 @@ fn price(price: Decimal) -> String {
     format!("{price:.*}", digits(price))
 }
 
+/// `value` as it is printed, with two digits.
+pub(super) fn printed(value: f64) -> Decimal {
+    points(value).parse().unwrap_or_default()
+}
+
+/// How many points `a` is above `b`, for a reader who sees both with two digits.
+pub(super) fn apart(a: f64, b: f64) -> Decimal {
+    printed(a) - printed(b)
+}
+
 /// Percent points, without a minus sign when they round to nothing.
 fn points(value: f64) -> String {
     let text = format!("{value:.2}");
@@ -1751,4 +1885,4 @@ fn signed(amount: Decimal, text: &impl Fn(Decimal) -> String) -> String {
 
 #[cfg(test)]
 #[path = "run_compare_tests.rs"]
-mod tests;
+pub(super) mod tests;

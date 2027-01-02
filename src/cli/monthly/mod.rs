@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use stockwise_engine::PriceList;
 use stockwise_engine::benchmark::display_money;
-use stockwise_engine::returns::Returns;
-use stockwise_engine::verdict::Verdict;
+use stockwise_engine::returns::{DayValue, Returns};
+use stockwise_engine::verdict::{Judged, Verdict};
 use stockwise_types::{Currency, private_fs};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
 
@@ -60,6 +60,19 @@ pub(super) struct Part {
     pub(super) unsure: Vec<String>,
     pub(super) about: Vec<String>,
     pub(super) json: Value,
+    /// The numbers behind a paper strategy. `None` for real shares, and when there are none.
+    pub(super) measured: Option<Measured>,
+}
+
+/// What a paper strategy did with its own money, next to an index.
+#[derive(Debug, Clone)]
+pub(super) struct Measured {
+    pub(super) returns: Returns,
+    pub(super) days: Vec<DayValue>,
+    pub(super) currency: Currency,
+    pub(super) verdict: Judged,
+    /// Market days since it began on which it was on, and off. `None` when that is not known.
+    pub(super) on_and_off: Option<(usize, usize)>,
 }
 
 pub(super) struct Report {
@@ -117,7 +130,18 @@ impl Part {
             why: String::new(),
             unsure: Vec::new(),
             about: Vec::new(),
+            measured: None,
         }
+    }
+
+    /// Whether it is about the paper strategy `name`, in any currency.
+    pub(super) fn is_of(&self, name: &str) -> bool {
+        let rest = self.title.strip_prefix(name);
+        let code = |rest: &str| {
+            let code = rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')'));
+            code.is_some_and(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()))
+        };
+        self.kind == Kind::Paper && rest.is_some_and(|rest| rest.is_empty() || code(rest))
     }
 }
 
@@ -269,8 +293,26 @@ async fn real_part(
         unsure,
         about: show::about(&report),
         json,
+        measured: None,
     };
     Ok((part, report.outage))
+}
+
+/// The names of the strategies that `run` started in the paper account at `account`, without those of an account that
+/// was removed.
+pub(super) fn paper_names(account: &Path) -> Result<std::collections::BTreeSet<String>> {
+    Ok(paper_side::read(account)?.runs.names())
+}
+
+/// Each strategy in the paper account at `account` up to now, as `report` has them for the month that is not over.
+/// Also whether something is missing that may be there the next time.
+pub(super) async fn strategies(
+    feed: &dyn MarketFeed,
+    account: &Path,
+    now_ns: i64,
+) -> Result<(Vec<Part>, bool)> {
+    let month = watch::day_of(now_ns).with_day(1).context("no such month")?;
+    paper_side::parts(feed, &paper_side::read(account)?, month, None, now_ns).await
 }
 
 /// Add the parts of one side. When its prices cannot be had now, a part without numbers says so, and `down` keeps
@@ -383,13 +425,20 @@ impl Report {
     }
 }
 
-fn json(report: &Report) -> Value {
+fn json(report: &Report, daily: bool) -> Value {
     let of = |kind| report.parts.iter().filter(move |p| p.kind == kind);
+    let paper = |part: &Part| {
+        let mut json = part.json.clone();
+        if let Some(measured) = part.measured.as_ref().filter(|_| daily) {
+            json["days"] = measured.days.iter().map(show::day_json).collect();
+        }
+        json
+    };
     json!({
         "month": report.month.format("%Y-%m").to_string(),
         "over": report.over,
         "real": of(Kind::Real).next().map(|p| &p.json),
-        "paper": of(Kind::Paper).map(|p| &p.json).collect::<Vec<_>>(),
+        "paper": of(Kind::Paper).map(paper).collect::<Vec<_>>(),
         "about": report.about(),
     })
 }
@@ -415,11 +464,15 @@ fn save(report: &Report, folder: &Path, only: Option<&str>) -> Result<Saved> {
 pub(super) async fn run(
     typed: Option<&str>,
     open: bool,
+    daily: bool,
     cfg: &WorkspaceConfig,
     format: OutputFormat,
 ) -> Result<()> {
     if format == OutputFormat::Csv {
         bail_invalid!("`report` has no CSV output; use `--json`");
+    }
+    if daily && format != OutputFormat::Json {
+        bail_invalid!("`--daily` has a place in the JSON output only; add `--json`");
     }
     let now_ns = history::now_ns();
     let month = month(typed, watch::day_of(now_ns))?;
@@ -433,7 +486,7 @@ pub(super) async fn run(
     let folder = holdings::folder()?;
     let report = build(&feed, &folder, &papers, month, now_ns, charges).await?;
     if format == OutputFormat::Json {
-        println!("{}", serde_json::to_string_pretty(&json(&report))?);
+        println!("{}", serde_json::to_string_pretty(&json(&report, daily))?);
         return Ok(());
     }
     print!("{}", text::text(&report));

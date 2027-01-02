@@ -118,6 +118,15 @@ kbd{font:inherit;border:1px solid var(--line);border-radius:3px;padding:0 6px;co
 .hide [data-by-amount] tbody{display:none}
 .hide .m::after{content:"•••••";letter-spacing:.08em}
 
+.risk{padding-block:6px 34px}
+.risk h2{font-size:21px;line-height:1.25;font-weight:650;margin-bottom:12px}
+.risk-currency{margin-bottom:20px}
+.risk-currency h3{font-size:17px;font-weight:600;margin-bottom:4px}
+.sectors{max-width:640px;margin:10px 0}
+.sectors li{margin-bottom:10px}
+.sector-label{display:flex;justify-content:space-between;font-size:14px;margin-bottom:3px}
+.sectors svg{display:block;width:100%;height:8px;background:var(--raise);outline:1px solid var(--line)}
+
 .top>div{display:flex;flex-wrap:wrap;gap:0 22px;align-items:center;border-bottom:1px solid var(--band-line)}
 .top b{font-size:16px}
 nav{display:flex;margin-right:auto}
@@ -144,6 +153,7 @@ nav a[aria-current]{color:var(--band-ink);font-weight:650;border-color:var(--ban
 .shares td:last-child,.shares th:last-child{white-space:nowrap}
 .shares .sums{text-align:left}
 .over{font-size:13px;font-weight:650;color:var(--alert)}
+.earn{font-size:12px;font-weight:600;color:var(--alert)}
 .filter,.slide{display:inline-flex;gap:8px;align-items:center;font-size:15px}
 .filter input{min-height:38px;width:150px;padding:0 10px;border:1px solid var(--line);border-radius:5px;background:var(--page);color:var(--ink);font:inherit}
 .slide input{width:min(240px,46vw);accent-color:var(--s0)}
@@ -160,9 +170,14 @@ nav a[aria-current]{color:var(--band-ink);font-weight:650;border-color:var(--ban
 .scroll th:first-child,.scroll td:first-child{padding-left:0}
 .shares a,.words a{font-weight:600;text-decoration:none}
 .shares a:hover,.words a:hover{text-decoration:underline;text-underline-offset:3px}
+.strategies{min-width:820px}
+.trades{min-width:900px}
+.narrow{max-width:620px;margin-block:8px 12px}
+.narrow td+td{white-space:nowrap;padding-left:12px}
+.piece h3{font-size:16px;font-weight:600;margin-top:16px}
 .links{display:flex;flex-wrap:wrap;gap:8px 22px}
 .words td,.words th{text-align:left;vertical-align:top;padding-right:16px}
-.words a{font-weight:400}.words a[aria-current]{font-weight:650}
+.words a{font-weight:400}.trades a{font-weight:600}.words a[aria-current]{font-weight:650}
 .words small{display:block;color:var(--soft);font-size:13px}
 .say{white-space:nowrap}
 .facts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 20px;margin:0 0 12px;font-size:16px}

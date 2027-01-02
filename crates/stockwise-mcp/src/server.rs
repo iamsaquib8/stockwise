@@ -67,7 +67,7 @@ operations for educational and research purposes only. Not financial advice, not
 recommendation, and not a SEBI-registered investment advisory or research analyst service. \
 No price targets or forecasts.";
 
-/// Canonical names of all 25 MCP tools exposed by [`StockWiseMcpServer`].
+/// Canonical names of all 26 MCP tools exposed by [`StockWiseMcpServer`].
 pub const TOOL_NAMES: &[&str] = &[
     "get_quote",
     "get_bars",
@@ -86,6 +86,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "get_saved_signals",
     "get_paper_positions",
     "get_paper_fills",
+    "list_proposed_orders",
     "preview_order",
     "place_paper_order",
     "cancel_paper_order",
@@ -160,10 +161,11 @@ pub struct StockWiseMcpServer {
 }
 
 /// The tools that work on the paper account.
-const PAPER_TOOLS: [&str; 6] = [
+const PAPER_TOOLS: [&str; 7] = [
     "compare_paper_run",
     "get_paper_positions",
     "get_paper_fills",
+    "list_proposed_orders",
     "preview_order",
     "place_paper_order",
     "cancel_paper_order",
@@ -497,6 +499,9 @@ impl StockWiseMcpServer {
                 .await
                 .map_err(DispatchError::Tool),
             "get_paper_fills" => tool_get_paper_fills(&self.ctx, args).map_err(DispatchError::Tool),
+            "list_proposed_orders" => {
+                tool_list_proposed_orders(&self.ctx, args).map_err(DispatchError::Tool)
+            }
             "preview_order" => tool_preview_order(&self.ctx, args)
                 .await
                 .map_err(DispatchError::Tool),
@@ -1030,6 +1035,21 @@ pub fn all_tools() -> Vec<Tool> {
                 json!({
                     "order_id": { "type": "string", "description": "Optional exact client_order_id filter." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum fills to return. Default: 50." }
+                }),
+                &[],
+            ),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "list_proposed_orders",
+            "Only reads: lists order proposals staged by `stockwise run --propose` with their estimated broker charges, break-even price, and risk-gate verdict. AI apps cannot approve, reject, or confirm proposals; human confirmation is terminal-only.",
+            schema_obj(
+                json!({
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "approving", "approved", "rejected", "expired"],
+                        "description": "Optional status filter."
+                    }
                 }),
                 &[],
             ),
@@ -2522,6 +2542,36 @@ fn with_notes<T: serde::Serialize>(
     Ok(rows)
 }
 
+fn tool_list_proposed_orders(
+    ctx: &McpContext,
+    args: &Map<String, Value>,
+) -> Result<Value, ToolError> {
+    let status = match optional_str(args, "status") {
+        Some(raw) => Some(
+            raw.parse::<stockwise_engine::ProposalStatus>()
+                .map_err(|e| ToolError::invalid(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let path = stockwise_engine::proposal_queue::path_beside(&ctx.paper_db_path);
+    let now_ns = stockwise_bus::WallClock::new().now_ns();
+    let proposals = match stockwise_engine::ProposalQueue::open_read_only(&path)
+        .map_err(|e| ToolError::new("internal", format!("failed to read approval queue: {e}")))?
+    {
+        Some(queue) => queue.list_read_only(status, now_ns).map_err(|e| {
+            ToolError::new("internal", format!("failed to query approval queue: {e}"))
+        })?,
+        None => Vec::new(),
+    };
+    Ok(json!({
+        "paper_only": true,
+        "read_only": true,
+        "approval_required_in_terminal": true,
+        "proposals": proposals,
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
 fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
     let order_id = optional_str(args, "order_id");
     let limit = optional_usize(args, "limit", 50, 1, 500)?;
@@ -3161,10 +3211,10 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exact_twenty_five_tools_with_valid_schemas() {
-        assert_eq!(TOOL_NAMES.len(), 25);
+    fn exposes_exact_twenty_six_tools_with_valid_schemas() {
+        assert_eq!(TOOL_NAMES.len(), 26);
         let tools = all_tools();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 26);
 
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(names.as_slice(), TOOL_NAMES);
@@ -3808,5 +3858,76 @@ mod tests {
                 "unexpected error for `{tool}`: {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn list_proposed_orders_is_strictly_read_only_and_exposes_no_approve_tool() {
+        let dir = TempDir::new("proposals-ro");
+        let ctx = test_ctx(&dir);
+        let qpath = stockwise_engine::proposal_queue::path_beside(&ctx.paper_db_path);
+        let server = StockWiseMcpServer::new(ctx);
+
+        // Read-only metadata check: tool must be annotated read_only_hint = true, and no
+        // approve/confirm tool exists anywhere on the server.
+        let tools = all_tools();
+        let tool = tools
+            .iter()
+            .find(|t| t.name == "list_proposed_orders")
+            .expect("list_proposed_orders tool");
+        assert_eq!(
+            tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true)
+        );
+        for t in &tools {
+            assert!(
+                !t.name.contains("approve") && !t.name.contains("confirm"),
+                "unsafe MCP tool exposed: {}",
+                t.name
+            );
+        }
+
+        // Calling with no DB present must not create approval_queue.db.
+        let empty = server
+            .dispatch_tool("list_proposed_orders", &args(json!({})))
+            .await
+            .unwrap();
+        assert!(!qpath.exists(), "list_proposed_orders must not create db");
+        assert_eq!(empty["read_only"], true);
+        assert_eq!(empty["approval_required_in_terminal"], true);
+        assert_eq!(empty["proposals"], json!([]));
+
+        // Seed a proposal and confirm it is returned without mutating status.
+        let now_ns = stockwise_bus::WallClock::new().now_ns();
+        let mut queue = stockwise_engine::ProposalQueue::open(&qpath).unwrap();
+        queue
+            .stage(stockwise_engine::NewProposal {
+                strategy: "sma-cross".into(),
+                instrument: "AAPL".parse().unwrap(),
+                side: Side::Buy,
+                qty: rust_decimal_macros::dec!(2),
+                reference_price: rust_decimal_macros::dec!(180),
+                currency: Currency::USD,
+                order_type: stockwise_types::OrderType::Market,
+                cost_model: "us-zero".into(),
+                charges: stockwise_engine::Charges::default(),
+                fees: rust_decimal_macros::dec!(0),
+                exit_fees: rust_decimal_macros::dec!(0),
+                breakeven_price: Some(rust_decimal_macros::dec!(180)),
+                risk_verdict: stockwise_engine::RiskVerdict::Allowed,
+                rationale: "signal".into(),
+                created_ns: now_ns,
+                expires_ns: now_ns + stockwise_engine::DEFAULT_TTL_NS,
+            })
+            .unwrap();
+        let listed = server
+            .dispatch_tool(
+                "list_proposed_orders",
+                &args(json!({ "status": "pending" })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed["proposals"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["proposals"][0]["id"], "prop-1");
+        assert_eq!(listed["proposals"][0]["status"], "pending");
     }
 }

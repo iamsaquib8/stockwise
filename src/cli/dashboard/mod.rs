@@ -6,9 +6,13 @@ mod limits;
 mod list;
 mod list_page;
 mod page;
+mod screens;
+mod screens_page;
 mod server;
 mod share;
 mod share_page;
+mod strategies;
+mod strategies_page;
 
 pub(super) use server::open_file;
 
@@ -21,15 +25,17 @@ use super::{OutputFormat, account, holdings, last_test, load_config, paper};
 use anyhow::Result;
 use facts::{Sources, View, view, wanted};
 use list::{Earned, Later};
+use rust_decimal::Decimal;
 use share::{Asked, Past, Story};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use stockwise_engine::PriceList;
-use stockwise_engine::insights::{Insight, Kind};
-use stockwise_types::InstrumentId;
+use stockwise_engine::insights::{Insight, Kind, price, units};
+use stockwise_engine::{PriceList, Proposal};
+use stockwise_types::{Currency, InstrumentId};
 use stockwise_venues::{History, KeylessRouter, MarketFeed, VenueError, YahooFeed};
+use strategies::{Desk, Studied};
 use tokio::sync::Mutex;
 
 pub(super) const DEFAULT_PORT: u16 = 8788;
@@ -42,6 +48,8 @@ const NS_PER_SEC: i64 = 1_000_000_000;
 /// How long the price source may take for the older prices of a share, and for those of all traded shares.
 const PAST_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 const EARNED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
+/// The files of `run` are read again after this long. There is one for each start.
+const DESK_SECS: i64 = 20;
 /// The broker is asked for the holdings at most this often.
 const HELD_SECS: i64 = 60;
 
@@ -57,6 +65,11 @@ type AskPast = Arc<dyn Fn(InstrumentId, i64) -> AskingPast + Send + Sync>;
 type AskingEarned = Pin<Box<dyn Future<Output = Result<Report>> + Send>>;
 /// Works out what the trades in this folder earned, with the price list of the settings.
 type AskEarned = Arc<dyn Fn(PathBuf, PriceList, i64) -> AskingEarned + Send + Sync>;
+type Studying = Pin<Box<dyn Future<Output = Result<Studied>> + Send>>;
+/// Works out the strategies of the paper account at the first path, with the prices saved at the second one.
+type Study = Arc<dyn Fn(WorkspaceConfig, PathBuf, PathBuf, i64) -> Studying + Send + Sync>;
+/// The paper strategies, or why they cannot be read.
+type ReadDesk = Arc<Result<Desk, String>>;
 type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
 
 #[derive(Default)]
@@ -79,6 +92,7 @@ struct App {
     /// Where daily prices are saved. Only read, and not made when it is not there.
     vault: PathBuf,
     signals: PathBuf,
+    screens_db: PathBuf,
     /// Folder with imported trades, or why it cannot be found.
     trades: Result<PathBuf, String>,
     past: AskPast,
@@ -86,6 +100,13 @@ struct App {
     pasts: Mutex<Pasts>,
     earn: AskEarned,
     earned: Mutex<Answer<Report>>,
+    study: Study,
+    /// With the state of the account that the newest request was for.
+    studied: Mutex<(Answer<Studied>, String)>,
+    /// The paper strategies, and when they were read.
+    desk: Mutex<Option<(i64, ReadDesk)>>,
+    /// The paper strategies in the order in which this run first saw them. Addresses have the number, never the name.
+    strategies: std::sync::Mutex<Vec<String>>,
     /// The shares in the order in which this run first saw them. Addresses have the number, never the name.
     numbers: std::sync::Mutex<Vec<InstrumentId>>,
     now: fn() -> i64,
@@ -133,6 +154,7 @@ impl App {
             paper: paper::db_path(),
             vault: stockwise_vault::Vault::default_dir(),
             signals: super::signals::log_path(),
+            screens_db: super::screens::log_path(),
             trades: holdings::folder().map_err(|err| format!("{err:#}")),
             past: Arc::new(|id, now| {
                 Box::pin(async move {
@@ -153,6 +175,17 @@ impl App {
                 })
             }),
             earned: Mutex::new(Answer::default()),
+            study: Arc::new(|cfg, account, vault, now| {
+                Box::pin(async move {
+                    let feed = KeylessRouter::new()?;
+                    let now_ns = now * NS_PER_SEC;
+                    let study = strategies::study(&feed, &cfg, &account, &vault, now_ns);
+                    tokio::time::timeout(EARNED_PATIENCE, study).await?
+                })
+            }),
+            studied: Mutex::default(),
+            desk: Mutex::new(None),
+            strategies: std::sync::Mutex::new(Vec::new()),
             numbers: std::sync::Mutex::new(Vec::new()),
             now: || chrono::Utc::now().timestamp(),
             last: Mutex::new(Last {
@@ -186,6 +219,14 @@ impl App {
     fn knows(&self, number: usize) -> bool {
         let numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
         (1..=numbers.len()).contains(&number)
+    }
+
+    async fn saved_screens(&self) -> screens::SavedScreens {
+        let path = self.screens_db.clone();
+        match tokio::task::spawn_blocking(move || screens::load(&path)).await {
+            Ok(loaded) => loaded,
+            Err(err) => screens::SavedScreens::Error(err.to_string()),
+        }
     }
 
     /// The page of a share in `view`, from what is known. What is not known yet is asked for behind it.
@@ -274,6 +315,78 @@ impl App {
                 let charges = app.last.lock().await.cfg.charges;
                 let answer = (app.earn)(folder, charges, now).await;
                 app.earned.lock().await.settle(answer, now, turn);
+            });
+        }
+        told
+    }
+
+    /// The paper strategies as they are on the disk, or why they cannot be read.
+    async fn desk(&self) -> ReadDesk {
+        let now = (self.now)();
+        let mut kept = self.desk.lock().await;
+        if let Some((at, desk)) = &*kept
+            && (0..DESK_SECS).contains(&(now - at))
+        {
+            return Arc::clone(desk);
+        }
+        let account = self.paper.clone();
+        let read = move || strategies::desk(&account, now.saturating_mul(NS_PER_SEC));
+        let read = tokio::task::spawn_blocking(read).await;
+        let mut desk = read.map_or_else(
+            |err| Err(err.to_string()),
+            |read| read.map_err(|err| format!("{err:#}")),
+        );
+        if let Ok(desk) = &mut desk {
+            let mut names = self.strategies.lock().unwrap_or_else(|e| e.into_inner());
+            for one in &mut desk.strategies {
+                let at = names.iter().position(|name| *name == one.name);
+                one.number = 1 + at.unwrap_or_else(|| {
+                    names.push(one.name.clone());
+                    names.len() - 1
+                });
+            }
+        }
+        let desk = Arc::new(desk);
+        *kept = Some((now, Arc::clone(&desk)));
+        desk
+    }
+
+    fn today(&self) -> chrono::NaiveDate {
+        let now = chrono::DateTime::from_timestamp((self.now)(), 0);
+        now.unwrap_or_default().date_naive()
+    }
+
+    /// Whether this run gave `number` to a strategy, which may be gone since.
+    fn knows_strategy(&self, number: usize) -> bool {
+        let names = self.strategies.lock().unwrap_or_else(|e| e.into_inner());
+        (1..=names.len()).contains(&number)
+    }
+
+    /// What the strategies of `desk` did, from what is known, and why it is from before. It is worked out behind the
+    /// page, again after an hour and after each start and trade.
+    async fn studied(
+        self: &Arc<Self>,
+        desk: &Result<Desk, String>,
+    ) -> (Later<Studied>, Option<String>) {
+        let state = match desk {
+            Ok(desk) if !desk.strategies.is_empty() => desk.state(),
+            _ => return (Later::Failed("there is no strategy".into()), None),
+        };
+        let now = (self.now)();
+        let mut studied = self.studied.lock().await;
+        let (answer, of) = &mut *studied;
+        let told = (answer.known.clone(), answer.refresh_error.clone());
+        let changed = *of != state && !(0..PAST_RETRY_SECS).contains(&(now - answer.asked_at));
+        if changed || answer.is_due(now, EARNED_PATIENCE) {
+            let turn = answer.latest_turn + 1;
+            answer.start(now, turn);
+            *of = state;
+            let app = Arc::clone(self);
+            tokio::spawn(async move {
+                let cfg = app.last.lock().await.cfg.clone();
+                let (account, vault) = (app.paper.clone(), app.vault.clone());
+                let found = (app.study)(cfg, account, vault, now).await;
+                app.studied.lock().await.0.settle(found, now, turn);
             });
         }
         told
@@ -370,6 +483,8 @@ impl App {
             paper: limits::account(&self.paper, &last.cfg, &last.rows, (self.now)()),
             also: limits::wanted(&self.paper),
             loading,
+            vault: Some(&self.vault),
+            holdings_dir: self.trades.as_deref().ok(),
             now: (self.now)(),
         });
         let mut numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,8 +511,76 @@ impl App {
                 age: String::new(),
                 detail: said.clone(),
             }));
+        let queue_path = stockwise_engine::proposal_queue::path_beside(&self.paper);
+        if let Ok(Some(queue)) = stockwise_engine::ProposalQueue::open_read_only(&queue_path) {
+            let now_ns = (self.now)().saturating_mul(NS_PER_SEC);
+            if let Ok(pending) =
+                queue.list_read_only(Some(stockwise_engine::ProposalStatus::Pending), now_ns)
+            {
+                view.attention.extend(pending.iter().map(proposal));
+            }
+        }
+        #[cfg(feature = "personal")]
+        if let Ok(folder) = &self.trades {
+            let today = holdings::trades::india((self.now)().saturating_mul(NS_PER_SEC));
+            if let Some(note) = holdings::tax::fy_close_note(folder, today) {
+                view.source_notes.push(note);
+            }
+        }
         view
     }
+}
+
+/// An order that waits for the user. Only the market price has its currency behind it: [`page::told`] marks the other
+/// numbers, so that the reader can hide them. The break-even is one of them, because it tells the charges.
+fn proposal(p: &Proposal) -> Insight {
+    let code = p.currency.code();
+    let amount = |amount| price(amount, p.currency);
+    let c = &p.charges;
+    Insight {
+        id: format!("proposal:{}", p.id),
+        kind: Kind::Look,
+        fact: format!(
+            "Pending proposal {}: {} {} of {} @ {} {code} ({})",
+            p.id,
+            p.side_str(),
+            units(p.qty, p.instrument.is_crypto_pair()),
+            p.instrument,
+            p.reference_price,
+            p.strategy,
+        ),
+        compare: p
+            .breakeven_price
+            .map_or_else(String::new, |b| format!("break-even {}", amount(b))),
+        age: String::new(),
+        detail: format!(
+            "{} fees {} (brokerage {}, stt {}, exchange {}, sebi {}, gst {}, stamp {}, dp {}) | risk: {} | review with `stockwise order queue list`",
+            p.cost_model,
+            amount(p.fees),
+            amount(c.brokerage),
+            amount(c.stt),
+            amount(c.exchange),
+            amount(c.sebi),
+            amount(c.gst),
+            amount(c.stamp),
+            amount(c.dp),
+            with_currency(&p.risk_verdict.summary(), p.currency),
+        ),
+    }
+}
+
+/// The reason of the risk gate with its bare numbers, which are amounts, written as amounts.
+fn with_currency(reason: &str, currency: Currency) -> String {
+    let words = reason.split(' ').map(|word| {
+        word.parse::<Decimal>().map_or_else(
+            |_| word.to_string(),
+            |amount| {
+                let sign = if amount.is_sign_negative() { "−" } else { "" };
+                format!("{sign}{}", price(amount, currency))
+            },
+        )
+    });
+    words.collect::<Vec<_>>().join(" ")
 }
 
 /// An answer that arrives behind the page, and the requests for it.
@@ -521,5 +704,7 @@ pub(super) async fn run(
 
 #[cfg(test)]
 mod made_up;
+#[cfg(test)]
+mod practice;
 #[cfg(test)]
 mod tests;

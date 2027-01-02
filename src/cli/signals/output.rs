@@ -211,6 +211,12 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     if let Some(why) = no_buy(signal) {
         out.push_str(&line("No buy", &why));
     }
+    if let Some(blocked) = &signal.blocked_reason {
+        out.push_str(&line("Blocked", blocked));
+    }
+    if let Some(badge) = &signal.earnings_badge {
+        out.push_str(&line("Earnings", badge));
+    }
     for warning in warnings(signal) {
         out.push_str(&line("Note", &warning));
     }
@@ -592,7 +598,7 @@ pub(super) fn json(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Value
 
 /// The keys of a share in JSON, which are the columns in CSV. Without an answer only the first three
 /// have a value, the share is not counted, and there are no warnings.
-fn fields(row: &Row) -> [(&'static str, Value); 28] {
+fn fields(row: &Row) -> [(&'static str, Value); 30] {
     let tested = row.tested();
     let signal = tested.ok();
     let of = |value: &dyn Fn(&ShareSignal) -> Value| signal.map_or(Value::Null, value);
@@ -676,6 +682,8 @@ fn fields(row: &Row) -> [(&'static str, Value); 28] {
             "would_buy_otherwise",
             of(&|s| json!(s.held_off.as_ref().map(|why| why.only))),
         ),
+        ("blocked_reason", of(&|s| json!(s.blocked_reason))),
+        ("earnings_badge", of(&|s| json!(s.earnings_badge))),
     ]
 }
 

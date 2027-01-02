@@ -1,0 +1,107 @@
+/* The colours and the typeface of `stockwise dashboard`, for the light and the dark (navy) theme of mdBook. */
+
+:root {
+    --content-max-width: 780px;
+    --sw-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --sw-idea: #257de0;
+    --sw-hold: #d9541a;
+    --sw-index: #747789;
+    --sw-ink: #1b1c26;
+    --sw-go: #1b64be;
+    --sw-go-ink: #fff;
+}
+
+html.light {
+    --bg: #fff;
+    --fg: #2b2d3a;
+    --sidebar-bg: #f2f3f7;
+    --sidebar-fg: #3c3f50;
+    --sidebar-active: #1b64be;
+    --sidebar-header-border-color: #1b64be;
+    --sidebar-spacer: #d9dbe4;
+    --links: #1b64be;
+    --quote-bg: #f2f3f7;
+    --quote-border: #d9dbe4;
+    --table-border-color: #d9dbe4;
+    --table-header-bg: #e7e9f0;
+    --table-alternate-bg: #f8f8fb;
+}
+
+html.navy {
+    --bg: #15161f;
+    --fg: #ccd0e0;
+    --sidebar-bg: #1e1f2b;
+    --sidebar-fg: #c6cadb;
+    --sidebar-active: #8be9fd;
+    --sidebar-header-border-color: #8be9fd;
+    --sidebar-spacer: #343749;
+    --links: #7cc4f5;
+    --icons: #a5a9bf;
+    --icons-hover: #eceef6;
+    --quote-bg: #1e1f2b;
+    --quote-border: #343749;
+    --table-border-color: #343749;
+    --table-header-bg: #2a2c3c;
+    --table-alternate-bg: #1a1b26;
+}
+
+html.navy, html.coal, html.ayu {
+    --sw-idea: #4a9be8;
+    --sw-hold: #f2774f;
+    --sw-index: #8d91a8;
+    --sw-ink: #eceef6;
+    --sw-go: #8be9fd;
+    --sw-go-ink: #15161f;
+}
+
+html.navy .hljs { background: #1e1f2b; }
+html.light .hljs { background: #f2f3f7; }
+html.navy :not(pre) > code.hljs { color: #dfe2ee; }
+html.navy a > code.hljs, html.light a > code.hljs { color: var(--links); }
+
+body, .content { font-family: var(--sw-font); }
+.content h1, .content h2, .content h3, .content h4 { color: var(--sw-ink); font-weight: 680; letter-spacing: -0.012em; }
+.content h1 a.header, .content h2 a.header, .content h3 a.header, .content h4 a.header, .content a.header:link, .content a.header:visited { color: var(--sw-ink); }
+.content img { border-radius: 6px; }
+.content a:focus-visible, .sidebar a:focus-visible { outline: 2px solid var(--links); outline-offset: 2px; }
+.menu-title { font-weight: 680; }
+
+/* Wide tables scroll by themselves, so that a phone does not scroll the whole page. */
+.content .table-wrapper { overflow-x: auto; }
+
+.docs-version-banner {
+    background: var(--quote-bg);
+    border-radius: 6px;
+    padding: 0.5em 1em;
+    margin: 0.5em 0 2em;
+    font-size: 0.9em;
+}
+
+/* The landing page */
+.content main:has(.sw-hero) { max-width: 1000px; }
+.sw-hero { display: grid; grid-template-columns: 1fr; gap: 2rem; margin: 2rem 0 3rem; }
+.sw-hero h1 { font-size: clamp(3.4rem, 6vw, 5.2rem); line-height: 1.06; letter-spacing: -0.03em; font-weight: 750; margin: 0 0 2rem; text-wrap: balance; }
+.sw-hero p { font-size: 1.15em; margin: 0 0 1.6rem; }
+.sw-hero figure { margin: 0; }
+.sw-hero figcaption { font-size: 0.85em; opacity: 0.85; margin-top: 0.8rem; }
+.sw-go { display: inline-block; background: var(--sw-go); color: var(--sw-go-ink) !important; font-weight: 650; padding: 0.55em 1.1em; border-radius: 6px; margin-inline-end: 1em; }
+.sw-go:hover { text-decoration: none; filter: brightness(1.1); }
+@media (min-width: 1000px) {
+    .sw-hero { grid-template-columns: 5fr 6fr; gap: 3rem; align-items: center; }
+}
+
+.sw-chart { display: block; width: 100%; height: auto; }
+.sw-chart path { fill: none; stroke-width: 3.5; stroke-linejoin: round; }
+.sw-chart path.sw-index { stroke-width: 2; }
+.sw-chart path.sw-idea { stroke: var(--sw-idea); }
+.sw-chart path.sw-hold { stroke: var(--sw-hold); }
+.sw-chart path.sw-index { stroke: var(--sw-index); }
+.sw-chart text { font: 700 26px var(--sw-font); }
+.sw-chart text.sw-idea { fill: var(--sw-idea); }
+.sw-chart text.sw-hold { fill: var(--sw-hold); }
+.sw-chart text.sw-index { fill: var(--sw-index); }
+.sw-chart text.sw-name { font-weight: 400; font-size: 22px; fill: var(--fg); }
+
+.sw-tasks ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 0 2.5rem; }
+.sw-tasks li { margin: 0; padding: 1.2rem 0; border-top: 1px solid var(--table-border-color); }
+.sw-tasks li a { font-size: 1.1em; }

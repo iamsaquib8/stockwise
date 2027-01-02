@@ -165,7 +165,7 @@ async fn real_and_paper_money_stand_apart_and_are_never_added() {
     let report = made("apart", &real(), facts(), "2026-11-01").await;
     let kinds: Vec<_> = report.parts.iter().map(|p| p.kind).collect();
     assert_eq!(kinds, [Kind::Real, Kind::Paper, Kind::Paper, Kind::Paper]);
-    let out = json(&report);
+    let out = json(&report, false);
     assert_eq!(out["month"], "2026-11");
     assert_eq!(out["real"]["profit"], "500.00");
     assert_eq!(out["paper"].as_array().unwrap().len(), 3);
@@ -1101,4 +1101,36 @@ async fn one_share_in_two_accounts_counts_in_both() {
     let report = show(&[(Some(&usual), &own), (Some(&trend), &broken)]).await;
     assert_eq!(report.parts[2].title, "Paper strategies, account trend");
     assert!(report.outage);
+}
+
+/// `--daily` adds the days and changes nothing else.
+#[tokio::test]
+async fn the_days_end_with_the_profit_of_the_whole_time() {
+    let report = made("daily", &real(), facts(), "2026-11-01").await;
+    let (plain, mut daily) = (json(&report, false), json(&report, true));
+    assert!(plain["paper"][0].get("days").is_none());
+    for part in daily["paper"].as_array_mut().unwrap() {
+        let days = part.as_object_mut().unwrap().remove("days").unwrap();
+        let (first, last) = (&days[0], days.as_array().unwrap().last().unwrap());
+        assert_eq!(first["day"], part["from"]);
+        assert_eq!(last["day"], part["to"]);
+        let number = |value: &Value| value.as_str().unwrap().parse::<Decimal>().unwrap();
+        let money = number(&part["set_aside"]);
+        for (value, growth, profit) in [
+            ("value", "growth_pct", &part["profit"]),
+            ("index_value", "index_growth_pct", &part["index"]["profit"]),
+        ] {
+            let profit = number(profit);
+            assert!(
+                (number(&last[value]) - money - profit).abs() <= dec!(0.01),
+                "{last}"
+            );
+            let pct = (profit / money * dec!(100)).round_dp(2);
+            assert!(
+                (number(&last[growth]) - pct).abs() <= dec!(0.01),
+                "{last} {pct}"
+            );
+        }
+    }
+    assert_eq!(daily, plain);
 }

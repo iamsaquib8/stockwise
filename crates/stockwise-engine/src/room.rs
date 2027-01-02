@@ -1,5 +1,6 @@
 //! At most a chosen number of positions at once (`max_positions`), which wraps any [`Strategy`].
 
+use crate::earnings::EarningsBlock;
 use crate::error::EngineError;
 use crate::reason::{Reason, Reasons};
 use crate::rules::Screen;
@@ -230,6 +231,14 @@ impl Strategy for RoomStrategy {
 
     fn held_off(&self, instrument: &InstrumentId) -> Option<HeldOff> {
         self.inner.held_off(instrument)
+    }
+
+    fn blocked_reason(&self, instrument: &InstrumentId) -> Option<String> {
+        self.inner.blocked_reason(instrument)
+    }
+
+    fn earnings_blocks(&self) -> Vec<EarningsBlock> {
+        self.inner.earnings_blocks()
     }
 
     fn warnings(&self) -> Vec<String> {

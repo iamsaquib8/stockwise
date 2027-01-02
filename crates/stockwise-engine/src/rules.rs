@@ -73,6 +73,8 @@ const NAMES: &[(&str, &str)] = &[
     ("avg_volume", "(n)"),
     ("turnover", "(n)"),
     ("return", "(n)"),
+    ("sharpe", "(n)"),
+    ("sortino", "(n)"),
     ("macd", "(fast, slow, signal)"),
     ("macd_signal", "(fast, slow, signal)"),
     ("macd_hist", "(fast, slow, signal)"),
@@ -245,6 +247,12 @@ impl Indicator {
                 "a window of `{name}` must be a whole number from 1 to {MAX_WINDOW}, got {w}"
             ));
         }
+        if matches!(name, "sharpe" | "sortino")
+            && let [n] = windows
+            && *n < 2.0
+        {
+            return Err(format!("`{name}` needs at least 2 bars, got {n}"));
+        }
         if usage == "(fast, slow, signal)"
             && let [fast, slow, _] = windows
             && fast >= slow
@@ -272,7 +280,7 @@ impl Indicator {
             (name, []) if figures::is_figure(name) => {
                 figures::bars_for(name, base, symbols).unwrap_or_default()
             }
-            ("rsi" | "highest" | "lowest" | "return", [n]) => n + 1,
+            ("rsi" | "highest" | "lowest" | "return" | "sharpe" | "sortino", [n]) => n + 1,
             ("stoch_k", [n, k]) => n + k - 1,
             ("stoch_d", [n, k, d]) => n + k + d - 2,
             (_, [n]) => *n,
@@ -305,6 +313,8 @@ impl Indicator {
             "avg_volume",
             "rsi",
             "return",
+            "sharpe",
+            "sortino",
             "stoch_k",
             "stoch_d",
         ];
@@ -395,6 +405,13 @@ enum RunningKind {
     Extreme(PriorExtremeState),
     /// The last closes, and over how many bars the return is taken.
     Return(VecDeque<f64>, usize),
+    /// Previous close, rolling bar returns, window length, and whether downside deviation is used (Sortino).
+    RiskAdjusted {
+        prev: Option<f64>,
+        returns: VecDeque<f64>,
+        window: usize,
+        sortino: bool,
+    },
     Macd(MacdState),
     Bands(BollingerState),
     Stochastic(StochasticState),
@@ -410,6 +427,12 @@ impl Running {
             ("highest", [n]) => RunningKind::Extreme(PriorExtremeState::highest(*n)),
             ("lowest", [n]) => RunningKind::Extreme(PriorExtremeState::lowest(*n)),
             ("return", [n]) => RunningKind::Return(VecDeque::new(), *n),
+            ("sharpe" | "sortino", [n]) => RunningKind::RiskAdjusted {
+                prev: None,
+                returns: VecDeque::with_capacity(*n),
+                window: *n,
+                sortino: indicator.name == "sortino",
+            },
             ("stoch_k", [n, k]) => RunningKind::Stochastic(StochasticState::new(*n, *k, 1)),
             ("stoch_d", [n, k, d]) => RunningKind::Stochastic(StochasticState::new(*n, *k, *d)),
             (_, [n]) => RunningKind::Bands(BollingerState::new(*n, indicator.width.unwrap_or(2.0))),
@@ -458,6 +481,53 @@ impl Running {
                     return None;
                 }
                 closes.pop_front().map(|then| input / then - 1.0)
+            }
+            RunningKind::RiskAdjusted {
+                prev,
+                returns,
+                window,
+                sortino,
+            } => {
+                let last = *prev;
+                *prev = (input.is_finite() && input > 0.0).then_some(input);
+                let prev = last?;
+                if !input.is_finite() || input <= 0.0 {
+                    returns.clear();
+                    return None;
+                }
+                if returns.len() == *window {
+                    returns.pop_front();
+                }
+                returns.push_back(input / prev - 1.0);
+                if returns.len() < *window || *window < 2 {
+                    return None;
+                }
+                let n = returns.len() as f64;
+                let mean = returns.iter().sum::<f64>() / n;
+                let risk = if *sortino {
+                    let sum_sq: f64 = returns
+                        .iter()
+                        .map(|r| {
+                            let d = r.min(0.0);
+                            d * d
+                        })
+                        .sum();
+                    (sum_sq / n).sqrt()
+                } else {
+                    let var =
+                        returns.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / (n - 1.0);
+                    var.sqrt()
+                };
+                let floor = if *sortino {
+                    0.0
+                } else {
+                    1e-12 * mean.abs().max(1.0)
+                };
+                if !risk.is_finite() || risk <= floor {
+                    return None;
+                }
+                let ratio = mean / risk;
+                ratio.is_finite().then_some(ratio)
             }
             RunningKind::Macd(s) => s.update(input).map(|m| match name {
                 "macd" => m.macd,
@@ -3006,5 +3076,88 @@ mod tests {
             rank_err.contains("stoch_k(n, k), stoch_d(n, k, d)"),
             "{rank_err}"
         );
+    }
+
+    #[test]
+    fn sharpe_and_sortino_compute_rolling_risk_adjusted_returns() {
+        let sharpe_ind = Indicator::new("sharpe", &[3.0]).unwrap();
+        let sortino_ind = Indicator::new("sortino", &[3.0]).unwrap();
+        assert_eq!(sharpe_ind.warmup(BarSize::DAY, &[]), 4);
+        assert_eq!(sortino_ind.warmup(BarSize::DAY, &[]), 4);
+        assert_eq!(sharpe_ind.money(), 0);
+        assert_eq!(sortino_ind.money(), 0);
+        assert!(Indicator::new("sharpe", &[1.0]).is_err());
+        assert!(Indicator::new("sortino", &[1.0]).is_err());
+
+        let mut sharpe = Running::new(&sharpe_ind);
+        let mut sortino = Running::new(&sortino_ind);
+        // Returns: +10%, -10%, +20% (after 4 closes).
+        let closes = [100.0, 110.0, 99.0, 118.8];
+        let mut last_s = None;
+        let mut last_d = None;
+        for close in closes {
+            let sample = Sample {
+                open_ns: 0,
+                end_ns: 0,
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: Some(1.0),
+            };
+            last_s = sharpe.update("sharpe", &sample);
+            last_d = sortino.update("sortino", &sample);
+        }
+        let rs = [0.1_f64, -0.1, 0.2];
+        let mean = rs.iter().sum::<f64>() / 3.0;
+        let std = (rs.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / 2.0).sqrt();
+        let down = (rs.iter().map(|r| r.min(0.0).powi(2)).sum::<f64>() / 3.0).sqrt();
+        assert!((last_s.unwrap() - mean / std).abs() < 1e-12);
+        assert!((last_d.unwrap() - mean / down).abs() < 1e-12);
+
+        // Flat prices yield None (zero volatility / downside deviation).
+        let mut flat_s = Running::new(&sharpe_ind);
+        let mut flat_d = Running::new(&sortino_ind);
+        for _ in 0..4 {
+            let sample = Sample {
+                open_ns: 0,
+                end_ns: 0,
+                open: 50.0,
+                high: 50.0,
+                low: 50.0,
+                close: 50.0,
+                volume: Some(1.0),
+            };
+            assert_eq!(flat_s.update("sharpe", &sample), None);
+            assert_eq!(flat_d.update("sortino", &sample), None);
+        }
+
+        // Constant non-zero compounding returns (+10% each bar) also yield None
+        // despite floating-point rounding in the sample deviation.
+        let mut const_s = Running::new(&sharpe_ind);
+        let mut const_d = Running::new(&sortino_ind);
+        for close in [100.0, 110.0, 121.0, 133.1] {
+            let sample = Sample {
+                open_ns: 0,
+                end_ns: 0,
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: Some(1.0),
+            };
+            assert_eq!(const_s.update("sharpe", &sample), None);
+            assert_eq!(const_d.update("sortino", &sample), None);
+        }
+    }
+
+    #[test]
+    fn rank_by_supports_relative_strength_vs_benchmark_and_risk_adjusted_slope() {
+        let (parsed, found) = parse_rank("sharpe(63) + (return(126) - return(126) of ^NSEI)")
+            .map_err(|e| e.message)
+            .unwrap();
+        assert_eq!(found.len(), 3);
+        let text = format!("{parsed:?}");
+        assert!(!text.is_empty());
     }
 }
