@@ -527,6 +527,8 @@ pub struct DeskState {
     pub risk_limits: Option<RiskLimits>,
     /// Short status/feedback message displayed in the header and execution panel.
     pub status_line: String,
+    /// Persistent startup/radar note shown alongside `status_line` without being overwritten by transient updates.
+    pub persistent_note: Option<String>,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
     pub last_updated: Option<String>,
     /// Rows for paper positions in symbols that no group lists, so that they are priced too.
@@ -615,6 +617,7 @@ impl DeskState {
             settings_halt: None,
             risk_limits: None,
             status_line: String::new(),
+            persistent_note: None,
             last_updated: None,
             unlisted: Vec::new(),
             account: None,

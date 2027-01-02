@@ -151,53 +151,82 @@ pub(super) fn content(view: &View) -> String {
 #[cfg(feature = "personal")]
 fn ipo_radar() -> String {
     let entries = crate::cli::ipo::post_listing_radar_entries();
+    render_ipo_radar(&entries)
+}
+
+#[cfg(feature = "personal")]
+fn render_ipo_radar(entries: &[stockwise_personal::ipo::PostListingEntry]) -> String {
     if entries.is_empty() {
         return String::new();
     }
     let mut rows = String::new();
     for entry in entries.iter().take(10) {
-        let label = entry.symbol.as_deref().unwrap_or(&entry.id);
-        let issue = entry
-            .issue_price
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let open = entry
-            .listing_open_price
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let current = entry
-            .current_price
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let lockin = entry
+        render_ipo_row(&mut rows, entry);
+    }
+    let mut alert_rows = String::new();
+    for entry in entries.iter().skip(10) {
+        if entry
             .lockin
             .as_ref()
-            .map(|l| {
-                format!(
-                    "30d: {} / 90d: {} ({})",
-                    l.day30_expiry,
-                    l.day90_expiry,
-                    l.alert.label()
-                )
-            })
-            .unwrap_or_else(|| "no anchor lock-in".to_string());
-        let _ = write!(
-            rows,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(label),
-            esc(&entry.listing_date.to_string()),
-            esc(&issue),
-            esc(&open),
-            esc(&current),
-            esc(&lockin),
-        );
+            .is_some_and(|l| l.alert.is_actionable())
+        {
+            render_ipo_row(&mut alert_rows, entry);
+        }
     }
+    let alerts_block = if alert_rows.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<h3>Actionable Anchor Lock-In Alerts (Earlier Listings)</h3>\
+             <table><thead><tr><th>Symbol</th><th>Listed</th><th>Issue</th><th>Open</th><th>Current</th><th>Anchor Lock-In</th></tr></thead>\
+             <tbody>{alert_rows}</tbody></table>"
+        )
+    };
     format!(
         "<section class=\"band\"><div class=\"wrap\"><h2>Recent IPOs &amp; Anchor Lock-In Radar</h2>\
          <p class=\"quiet\">Factual tracking only — not investment advice or apply/avoid recommendations.</p>\
          <table><thead><tr><th>Symbol</th><th>Listed</th><th>Issue</th><th>Open</th><th>Current</th><th>Anchor Lock-In</th></tr></thead>\
-         <tbody>{rows}</tbody></table></div></section>"
+         <tbody>{rows}</tbody></table>{alerts_block}</div></section>"
     )
+}
+
+#[cfg(feature = "personal")]
+fn render_ipo_row(rows: &mut String, entry: &stockwise_personal::ipo::PostListingEntry) {
+    let label = entry.symbol.as_deref().unwrap_or(&entry.id);
+    let issue = entry
+        .issue_price
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let open = entry
+        .listing_open_price
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let current = entry
+        .current_price
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let lockin = entry
+        .lockin
+        .as_ref()
+        .map(|l| {
+            format!(
+                "30d: {} / 90d: {} ({})",
+                l.day30_expiry,
+                l.day90_expiry,
+                l.alert.label()
+            )
+        })
+        .unwrap_or_else(|| "no anchor lock-in".to_string());
+    let _ = write!(
+        rows,
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+        esc(label),
+        esc(&entry.listing_date.to_string()),
+        esc(&issue),
+        esc(&open),
+        esc(&current),
+        esc(&lockin),
+    );
 }
 
 fn market_text(market: &Market) -> String {

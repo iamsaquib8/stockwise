@@ -1035,11 +1035,7 @@ pub async fn run_tui(
     }
     #[cfg(feature = "personal")]
     if let Some(alert) = super::ipo::tui_lockin_summary() {
-        if state.status_line.is_empty() {
-            state.status_line = alert;
-        } else {
-            state.status_line = format!("{} | {alert}", state.status_line);
-        }
+        state.persistent_note = Some(alert);
     }
     add_trades(&mut state);
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;

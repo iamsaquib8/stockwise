@@ -34,7 +34,10 @@ Storage I/O errors preserve their underlying `io` / `not_found` codes.
 
 `stockwise ipo show <id> --csv` outputs a single row using the same column
 schema as `stockwise ipo list --csv`:
-`id,name,market,status,currency,open_date,close_date,listing_date,price_band_low,price_band_high,lot_size,min_retail_investment,fresh_issue_pct,ofs_pct,qib_sub,nii_sub,retail_sub,total_sub,lockin_30d,lockin_90d`.
+`id,name,market,status,currency,open_date,close_date,listing_date,price_band_low,price_band_high,lot_size,min_retail_investment,fresh_issue_pct,ofs_pct,qib_sub,nii_sub,retail_sub,total_sub,lockin_30d,lockin_90d,in_guardrail_window`.
+
+`stockwise ipo analyze <id> --csv` outputs:
+`id,name,market,band_low_pe,band_high_pe,band_low_pb,band_high_pb,peer_count,peer_median_pe,pe_premium_pct_high,fresh_issue_pct,ofs_pct,in_guardrail_window`.
 
 For Indian SME boards (post-July 2025 SEBI rule), minimum retail investment
 reflects 2 lots. For anchor lock-in schedules, 30-day and 90-day expiries count

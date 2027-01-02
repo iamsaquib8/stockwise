@@ -361,3 +361,51 @@ fn the_first_page_leads_to_each_share_by_number() {
         "{html}"
     );
 }
+
+#[cfg(feature = "personal")]
+#[test]
+fn ipo_radar_shows_actionable_lockin_alerts_beyond_recent_ten() {
+    use chrono::NaiveDate;
+    use stockwise_personal::ipo::{LockInAlert, LockInSchedule, Market, PostListingEntry};
+    use stockwise_types::Currency;
+
+    let listing_date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let entry = |id: &str, alert: LockInAlert| PostListingEntry {
+        id: id.to_string(),
+        name: id.to_string(),
+        symbol: Some(id.to_string()),
+        market: Market::NseMainboard,
+        currency: Currency::INR,
+        listing_date,
+        issue_price: None,
+        listing_open_price: None,
+        current_price: None,
+        listing_gain_pct: None,
+        current_vs_issue_pct: None,
+        lockin: Some(LockInSchedule {
+            basis_date: listing_date,
+            allotment_date: None,
+            listing_date: Some(listing_date),
+            allotment_date_estimated: true,
+            day30_expiry: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            day90_expiry: NaiveDate::from_ymd_opt(2027, 3, 1).unwrap(),
+            day30_days_remaining: 2,
+            day90_days_remaining: 62,
+            alert,
+        }),
+        in_guardrail_window: alert.is_actionable(),
+    };
+    let mut entries: Vec<_> = (0..11)
+        .map(|i| entry(&format!("NEW{i}"), LockInAlert::Scheduled))
+        .collect();
+    entries.push(entry("OLDER-ALERT", LockInAlert::Upcoming30d { days: 2 }));
+    entries.push(entry("OLDER-DONE", LockInAlert::Completed));
+
+    let html = render_ipo_radar(&entries);
+    assert!(html.contains("NEW0"));
+    assert!(html.contains("NEW9"));
+    assert!(!html.contains("NEW10"));
+    assert!(html.contains("Actionable Anchor Lock-In Alerts (Earlier Listings)"));
+    assert!(html.contains("OLDER-ALERT"));
+    assert!(!html.contains("OLDER-DONE"));
+}

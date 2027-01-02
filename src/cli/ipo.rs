@@ -119,14 +119,18 @@ pub(super) fn run(action: &IpoCommand, format: OutputFormat) -> Result<()> {
             };
             let peers = load_peers(rec, peer)?;
             let mut report = ipo::analyze(rec, peers, day);
-            if let (Some(days), Some(sched)) = (*avoid_lockin_days, &report.lockin)
-                && sched.in_guardrail_window(days, day)
+            let in_guardrail_window = match (*avoid_lockin_days, &report.lockin) {
+                (Some(days), Some(sched)) => sched.in_guardrail_window(days, day),
+                _ => false,
+            };
+            if let Some(days) = *avoid_lockin_days
+                && in_guardrail_window
             {
                 report.facts.push(format!(
                     "Guardrail notice: an anchor lock-in expiry falls within the next {days} day(s)."
                 ));
             }
-            emit_analysis(&report, format)
+            emit_analysis(&report, in_guardrail_window, format)
         }
         IpoCommand::Import {
             path: input,
@@ -175,12 +179,15 @@ fn run_import(
         Err(e) => bail_invalid!("{e}"),
     };
     let count = records.len();
+    // Serialize concurrent `ipo import` runs from before loading through the atomic rename.
+    let _lock = lock_store(store_path)?;
     let mut store = load_store(store_path)?;
     let (added, updated) = match store.upsert_many(records) {
         Ok(counts) => counts,
         Err(e) => bail_invalid!("{e}"),
     };
     store.save(store_path)?;
+    drop(_lock);
 
     match out_format {
         OutputFormat::Json => {
@@ -237,7 +244,9 @@ fn load_peers(rec: &IpoRecord, cli_peers: &[String]) -> Result<Vec<PeerFundament
     let ipo_sym = rec.symbol.as_deref().map(str::to_ascii_uppercase);
     let mut out = Vec::new();
     for (id, share) in shares {
-        let Some(latest) = share.entries.iter().rev().find(|e| !e.fund) else {
+        // Inspect the latest entry first; if it is marked `fund`, skip the share rather than
+        // falling back to older company figures.
+        let Some(latest) = share.entries.last().filter(|e| !e.fund) else {
             continue;
         };
         if let Some(self_sym) = ipo_sym.as_deref()
@@ -262,6 +271,29 @@ fn load_peers(rec: &IpoRecord, cli_peers: &[String]) -> Result<Vec<PeerFundament
     }
     out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     Ok(out)
+}
+
+/// Acquire an exclusive advisory lock on `<store_path>.lock` (never deleted).
+fn lock_store(store_path: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = store_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        stockwise_types::private_fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create `{}`", parent.display()))?;
+    }
+    let mut lock_os = store_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts
+        .open(&lock_path)
+        .with_context(|| format!("cannot open lock file `{}`", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("cannot lock `{}`", lock_path.display()))?;
+    Ok(file)
 }
 
 /// Match a `figures.json` instrument id against a requested ticker without silently crossing exchanges.
@@ -332,12 +364,16 @@ fn emit_list(
         }
         OutputFormat::Csv => {
             println!(
-                "id,name,market,status,currency,open_date,close_date,listing_date,price_band_low,price_band_high,lot_size,min_retail_investment,fresh_issue_pct,ofs_pct,qib_sub,nii_sub,retail_sub,total_sub,lockin_30d,lockin_90d"
+                "id,name,market,status,currency,open_date,close_date,listing_date,price_band_low,price_band_high,lot_size,min_retail_investment,fresh_issue_pct,ofs_pct,qib_sub,nii_sub,retail_sub,total_sub,lockin_30d,lockin_90d,in_guardrail_window"
             );
             for r in records {
                 let lockin = r.lockin_schedule(day);
+                let in_window = match (avoid_lockin_days, &lockin) {
+                    (Some(d), Some(s)) => s.in_guardrail_window(d, day),
+                    _ => false,
+                };
                 println!(
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                     csv_escape(&r.id),
                     csv_escape(&r.name),
                     r.market,
@@ -376,6 +412,7 @@ fn emit_list(
                         .as_ref()
                         .map(|l| l.day90_expiry.to_string())
                         .unwrap_or_default(),
+                    in_window,
                 );
             }
         }
@@ -560,18 +597,22 @@ fn emit_show(rec: &IpoRecord, day: NaiveDate, format: OutputFormat) -> Result<()
     Ok(())
 }
 
-fn emit_analysis(report: &IpoAnalysis, format: OutputFormat) -> Result<()> {
+fn emit_analysis(
+    report: &IpoAnalysis,
+    in_guardrail_window: bool,
+    format: OutputFormat,
+) -> Result<()> {
     match format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(report)?);
         }
         OutputFormat::Csv => {
             println!(
-                "id,name,market,band_low_pe,band_high_pe,band_low_pb,band_high_pb,peer_count,peer_median_pe,pe_premium_pct_high,fresh_issue_pct,ofs_pct"
+                "id,name,market,band_low_pe,band_high_pe,band_low_pb,band_high_pb,peer_count,peer_median_pe,pe_premium_pct_high,fresh_issue_pct,ofs_pct,in_guardrail_window"
             );
             let cmp = report.peer_comparison.as_ref();
             println!(
-                "{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 csv_escape(&report.id),
                 csv_escape(&report.name),
                 report.market,
@@ -614,6 +655,7 @@ fn emit_analysis(report: &IpoAnalysis, format: OutputFormat) -> Result<()> {
                     .ofs_pct
                     .map(|v| format!("{v:.2}"))
                     .unwrap_or_default(),
+                in_guardrail_window,
             );
         }
         OutputFormat::Human => {
