@@ -60,6 +60,8 @@ PRAGMA user_version = 1;
 pub enum ProposalStatus {
     /// Waiting for human approval or rejection.
     Pending,
+    /// Claimed by an in-flight approval before submission to the paper account.
+    Approving,
     /// Approved by a human and submitted to the paper account (or staged for practice).
     Approved,
     /// Explicitly dismissed by a human.
@@ -74,6 +76,7 @@ impl ProposalStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Approving => "approving",
             Self::Approved => "approved",
             Self::Rejected => "rejected",
             Self::Expired => "expired",
@@ -93,11 +96,12 @@ impl FromStr for ProposalStatus {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "pending" => Ok(Self::Pending),
+            "approving" => Ok(Self::Approving),
             "approved" => Ok(Self::Approved),
             "rejected" => Ok(Self::Rejected),
             "expired" => Ok(Self::Expired),
             other => Err(format!(
-                "unknown proposal status `{other}` (expected pending, approved, rejected, or expired)"
+                "unknown proposal status `{other}` (expected pending, approving, approved, rejected, or expired)"
             )),
         }
     }
@@ -498,6 +502,138 @@ impl ProposalQueue {
         Ok(proposal)
     }
 
+    /// Atomically claim a pending, unexpired, risk-allowed proposal by transitioning it to
+    /// `approving` inside an `IMMEDIATE` transaction before submitting it to the paper account.
+    ///
+    /// Call [`Self::finish_approval`] after submission succeeds, or [`Self::abort_approval`] if
+    /// submission fails or is rejected without creating an order.
+    pub fn begin_approval(&mut self, id: &str, now_ns: i64) -> Result<Proposal, EngineError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE proposals
+             SET status = 'expired',
+                 decided_ns = ?1,
+                 decision_reason = 'expired before human approval'
+             WHERE status = 'pending' AND expires_ns <= ?1",
+            params![now_ns],
+        )?;
+        let Some(mut p) = tx
+            .query_row(
+                "SELECT id, strategy, instrument, side, qty, reference_price, currency,
+                        order_type_json, cost_model, charges_json, fees, exit_fees,
+                        breakeven_price, risk_verdict_json, rationale, status,
+                        created_ns, expires_ns, decided_ns, decision_reason, execution_order_id
+                 FROM proposals
+                 WHERE id = ?1",
+                params![id],
+                row_to_proposal,
+            )
+            .optional()?
+        else {
+            return Err(EngineError::OrderNotFound(id.to_string()));
+        };
+        if p.status != ProposalStatus::Pending {
+            return Err(EngineError::InvalidParameter {
+                name: "proposal",
+                detail: format!("proposal `{id}` is already {}", p.status),
+            });
+        }
+        if let RiskVerdict::Rejected { reason } = &p.risk_verdict {
+            return Err(EngineError::InvalidParameter {
+                name: "proposal",
+                detail: format!(
+                    "proposal `{id}` was rejected by the risk gate ({reason}) and cannot be approved"
+                ),
+            });
+        }
+        let changed = tx.execute(
+            "UPDATE proposals
+             SET status = 'approving',
+                 decided_ns = ?1
+             WHERE id = ?2 AND status = 'pending'",
+            params![now_ns, id],
+        )?;
+        if changed != 1 {
+            return Err(EngineError::InvalidParameter {
+                name: "proposal",
+                detail: format!("proposal `{id}` could not be claimed for approval"),
+            });
+        }
+        tx.commit()?;
+        p.status = ProposalStatus::Approving;
+        p.decided_ns = Some(now_ns);
+        Ok(p)
+    }
+
+    /// Finalize an `approving` proposal as `approved` once the paper order has been submitted.
+    pub fn finish_approval(
+        &mut self,
+        id: &str,
+        now_ns: i64,
+        execution_order_id: Option<String>,
+    ) -> Result<Proposal, EngineError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut p) = tx
+            .query_row(
+                "SELECT id, strategy, instrument, side, qty, reference_price, currency,
+                        order_type_json, cost_model, charges_json, fees, exit_fees,
+                        breakeven_price, risk_verdict_json, rationale, status,
+                        created_ns, expires_ns, decided_ns, decision_reason, execution_order_id
+                 FROM proposals
+                 WHERE id = ?1",
+                params![id],
+                row_to_proposal,
+            )
+            .optional()?
+        else {
+            return Err(EngineError::OrderNotFound(id.to_string()));
+        };
+        if p.status != ProposalStatus::Approving {
+            return Err(EngineError::InvalidParameter {
+                name: "proposal",
+                detail: format!("proposal `{id}` is {}, not approving", p.status),
+            });
+        }
+        tx.execute(
+            "UPDATE proposals
+             SET status = 'approved',
+                 decided_ns = ?1,
+                 decision_reason = NULL,
+                 execution_order_id = ?2
+             WHERE id = ?3 AND status = 'approving'",
+            params![now_ns, &execution_order_id, id],
+        )?;
+        tx.commit()?;
+        p.status = ProposalStatus::Approved;
+        p.decided_ns = Some(now_ns);
+        p.decision_reason = None;
+        p.execution_order_id = execution_order_id;
+        Ok(p)
+    }
+
+    /// Revert an `approving` proposal back to `pending` when submission failed or was rejected
+    /// before creating an order, recording the optional failure reason for inspection.
+    pub fn abort_approval(&mut self, id: &str, reason: Option<String>) -> Result<(), EngineError> {
+        let reason_text = reason.filter(|r| !r.trim().is_empty());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE proposals
+             SET status = 'pending',
+                 decided_ns = NULL,
+                 decision_reason = ?1
+             WHERE id = ?2 AND status = 'approving'",
+            params![&reason_text, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Mark a pending, unexpired, risk-allowed proposal as `approved`.
     pub fn approve(
         &mut self,
@@ -838,6 +974,57 @@ mod tests {
         assert_eq!(items[0].charges.exchange, dec!(0.4455));
         assert_eq!(items[0].charges.gst, dec!(0.08289));
         assert_eq!(items[0].breakeven_price, Some(dec!(1504.88)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn begin_approval_blocks_concurrent_double_approval_and_supports_abort_and_finish() {
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-queue-race-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(QUEUE_FILE);
+
+        let mut q1 = ProposalQueue::open(&path).unwrap();
+        let mut q2 = ProposalQueue::open(&path).unwrap();
+        let StageOutcome::Staged(p) = q1.stage(sample(1_000, 10_000)).unwrap() else {
+            panic!("expected staged");
+        };
+
+        let claimed = q1.begin_approval(&p.id, 2_000).unwrap();
+        assert_eq!(claimed.status, ProposalStatus::Approving);
+
+        // Second connection cannot claim or approve the same proposal while in flight.
+        let err = q2.begin_approval(&p.id, 2_001).unwrap_err();
+        assert!(err.to_string().contains("approving"), "{err}");
+        let err = q2
+            .approve(&p.id, 2_002, Some("ord-dup".into()))
+            .unwrap_err();
+        assert!(err.to_string().contains("approving"), "{err}");
+
+        // Aborting returns it to pending with the failure reason preserved.
+        q1.abort_approval(&p.id, Some("insufficient cash".into()))
+            .unwrap();
+        let reverted = q2.get_read_only(&p.id, 2_003).unwrap().unwrap();
+        assert_eq!(reverted.status, ProposalStatus::Pending);
+        assert_eq!(
+            reverted.decision_reason.as_deref(),
+            Some("insufficient cash")
+        );
+
+        // Retry claims and finishes cleanly, clearing the earlier abort reason.
+        let reclaimed = q2.begin_approval(&p.id, 2_100).unwrap();
+        assert_eq!(reclaimed.status, ProposalStatus::Approving);
+        let finished = q2
+            .finish_approval(&p.id, 2_101, Some("queue-prop-1".into()))
+            .unwrap();
+        assert_eq!(finished.status, ProposalStatus::Approved);
+        assert_eq!(finished.execution_order_id.as_deref(), Some("queue-prop-1"));
+        assert!(finished.decision_reason.is_none());
+
+        // Cannot re-claim after approval.
+        let err = q1.begin_approval(&p.id, 2_200).unwrap_err();
+        assert!(err.to_string().contains("approved"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

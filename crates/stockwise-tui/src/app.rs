@@ -3,6 +3,7 @@
 use crate::marks::ChartTrade;
 use crate::search::SearchLine;
 use crate::totals::{FxRates, Totals, comparable_values};
+use crate::watchlists::{WatchlistAction, WatchlistPrompt};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -92,7 +93,7 @@ impl Account {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerGroup {
     /// Where it is among the groups.
-    index: usize,
+    pub(crate) index: usize,
     /// How many of each share.
     held: BTreeMap<InstrumentId, Decimal>,
 }
@@ -507,6 +508,8 @@ pub enum DeskCommand {
     ApproveProposal(String),
     /// Reject (dismiss) a pending bot proposal.
     RejectProposal(String),
+    /// Save a change to the shared `watchlists.json`.
+    Watchlist(WatchlistAction),
 }
 
 /// Action awaiting confirmation in the TUI approval-queue prompt.
@@ -624,6 +627,8 @@ pub struct DeskState {
     pub selected_proposal: usize,
     /// Active approve/reject confirmation prompt in the Queue tab.
     pub proposal_prompt: Option<ProposalPrompt>,
+    /// The in-TUI watchlist manager bar, while it is open.
+    pub watchlist_prompt: Option<WatchlistPrompt>,
     /// Signal for the runner event loop to exit cleanly.
     pub should_quit: bool,
 }
@@ -681,6 +686,7 @@ impl DeskState {
             proposals: Vec::new(),
             selected_proposal: 0,
             proposal_prompt: None,
+            watchlist_prompt: None,
             should_quit: false,
         }
     }
@@ -1205,7 +1211,6 @@ impl DeskState {
         ))
     }
 
-    /// Close the order ticket modal without submitting.
     /// Open a confirmation prompt for approving or rejecting the selected proposal.
     pub fn open_proposal_prompt(&mut self, action: ProposalAction) {
         let Some(p) = self.proposals.get(self.selected_proposal) else {
@@ -1245,6 +1250,7 @@ impl DeskState {
         });
     }
 
+    /// Close the order ticket modal without submitting.
     pub fn close_order_ticket(&mut self) {
         self.order_ticket = None;
     }
@@ -1283,6 +1289,9 @@ impl DeskState {
         self.looking_for = None;
         if self.search.is_some() {
             return self.handle_search_key(key);
+        }
+        if self.watchlist_prompt.is_some() {
+            return self.handle_watchlist_key(key);
         }
         // What was said about the last key does not belong to this one.
         self.status_line.clear();
@@ -1391,6 +1400,10 @@ impl DeskState {
             }
             KeyCode::Char('/') => {
                 self.open_search();
+                None
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                self.open_watchlist_manager();
                 None
             }
             KeyCode::Char('!') => {

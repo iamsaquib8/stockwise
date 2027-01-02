@@ -86,6 +86,13 @@ const EXCLUDED_COMMANDS: &[&str] = &[
     "order queue list",
     "order queue approve",
     "order queue reject",
+    "watchlist ls",
+    "watchlist create",
+    "watchlist add",
+    "watchlist remove",
+    "watchlist delete",
+    "watchlist rename",
+    "watchlist move",
 ];
 
 /// Options on stable commands that are intentionally excluded (experimental, deprecated, or hidden).

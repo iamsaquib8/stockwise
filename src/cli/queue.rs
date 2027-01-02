@@ -8,7 +8,7 @@ use clap::Subcommand;
 use std::path::PathBuf;
 use std::str::FromStr;
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{EngineError, Proposal, ProposalQueue, ProposalStatus, RiskVerdict};
+use stockwise_engine::{EngineError, Proposal, ProposalQueue, ProposalStatus};
 use stockwise_types::{ExecutionEvent, OrderIntent, Price, Qty, TimeInForce};
 
 /// Subcommands under `stockwise order queue`.
@@ -17,7 +17,7 @@ pub enum QueueCommand {
     /// List pending, approved, rejected, and expired order proposals.
     #[command(after_help = "Example: stockwise order queue list --status pending")]
     List {
-        /// Filter by status: `pending`, `approved`, `rejected`, or `expired`.
+        /// Filter by status: `pending`, `approving`, `approved`, `rejected`, or `expired`.
         #[arg(long)]
         status: Option<String>,
     },
@@ -133,26 +133,32 @@ fn approve(
     now_ns: i64,
     format: OutputFormat,
 ) -> Result<()> {
+    approve_at(cfg, path, &paper::db_path(), id, now_ns, format)
+}
+
+fn approve_at(
+    cfg: &WorkspaceConfig,
+    path: &std::path::Path,
+    paper_db: &std::path::Path,
+    id: &str,
+    now_ns: i64,
+    format: OutputFormat,
+) -> Result<()> {
     let mut queue = ProposalQueue::open(path)
         .with_context(|| format!("failed to open approval queue at {}", path.display()))?;
-    let Some(proposal) = queue
-        .get_read_only(id, now_ns)
-        .context("failed to read proposal")?
-    else {
-        bail_invalid!("proposal `{id}` not found");
-    };
-    if proposal.status != ProposalStatus::Pending {
-        bail_rejected!("proposal `{id}` is already {}", proposal.status);
-    }
-    if let RiskVerdict::Rejected { reason } = &proposal.risk_verdict {
-        bail_rejected!(
-            "proposal `{id}` was rejected by the risk gate ({reason}) and cannot be approved"
-        );
-    }
+    let proposal = queue
+        .begin_approval(id, now_ns)
+        .map_err(|e| map_queue_error(e, id))?;
 
-    let ref_price = Price::try_new(proposal.reference_price)
-        .with_context(|| format!("invalid reference price {}", proposal.reference_price))?;
-    let client_order_id = format!("queue-{id}-{now_ns}");
+    let ref_price = match Price::try_new(proposal.reference_price) {
+        Ok(price) => price,
+        Err(e) => {
+            let _ = queue.abort_approval(id, Some(format!("invalid reference price: {e}")));
+            return Err(e)
+                .with_context(|| format!("invalid reference price {}", proposal.reference_price));
+        }
+    };
+    let client_order_id = format!("queue-{id}");
     let intent = OrderIntent::Submit {
         client_order_id: client_order_id.clone(),
         instrument: proposal.instrument.clone(),
@@ -162,31 +168,44 @@ fn approve(
         tif: TimeInForce::Day,
     };
 
-    let mut account = paper::open_account(cfg)?;
-    let positions = account.positions()?;
-    let mut marks = std::collections::BTreeMap::new();
-    marks.insert(proposal.instrument.clone(), ref_price);
-    if paper::only_reduces(
-        &account,
-        &proposal.instrument,
-        proposal.side,
-        Qty::new(proposal.qty),
-    )? {
-        paper::mark_at_cost(&positions, proposal.currency, &mut marks);
-    } else {
-        account.begin_currency(proposal.currency)?;
-    }
+    let submit_res = (|| -> Result<ExecutionEvent> {
+        let mut account = paper::open_account_at(paper_db, cfg)?;
+        let positions = account.positions()?;
+        let mut marks = std::collections::BTreeMap::new();
+        marks.insert(proposal.instrument.clone(), ref_price);
+        if paper::only_reduces(
+            &account,
+            &proposal.instrument,
+            proposal.side,
+            Qty::new(proposal.qty),
+        )? {
+            paper::mark_at_cost(&positions, proposal.currency, &mut marks);
+        } else {
+            account.begin_currency(proposal.currency)?;
+        }
 
-    let costs = cfg.charges.for_instrument(&proposal.instrument).at(now_ns);
-    let event = account.submit_for_next_price(
-        &intent,
-        ref_price,
-        proposal.currency,
-        &costs,
-        &cfg.risk,
-        &marks,
-        now_ns,
-    )?;
+        let costs = cfg.charges.for_instrument(&proposal.instrument).at(now_ns);
+        account.set_allow_short(false);
+        let res = account.submit_for_next_price(
+            &intent,
+            ref_price,
+            proposal.currency,
+            &costs,
+            &cfg.risk,
+            &marks,
+            now_ns,
+        );
+        account.set_allow_short(true);
+        Ok(res?)
+    })();
+
+    let event = match submit_res {
+        Ok(ev) => ev,
+        Err(e) => {
+            let _ = queue.abort_approval(id, Some(format!("{e:#}")));
+            return Err(e);
+        }
+    };
 
     let (exec_id, rejected_reason) = match &event {
         ExecutionEvent::Accepted {
@@ -197,11 +216,12 @@ fn approve(
         ExecutionEvent::Cancelled { .. } => (None, Some("order was cancelled".into())),
     };
     if let Some(reason) = rejected_reason {
+        let _ = queue.abort_approval(id, Some(format!("paper account rejected: {reason}")));
         bail_rejected!("paper account rejected proposal `{id}`: {reason}");
     }
 
     let approved = queue
-        .approve(id, now_ns, exec_id)
+        .finish_approval(id, now_ns, exec_id)
         .map_err(|e| map_queue_error(e, id))?;
 
     match format {
@@ -331,4 +351,81 @@ fn format_proposal_line(p: &Proposal) -> String {
         p.rationale,
         reason,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use stockwise_engine::{Charges, NewProposal, RiskVerdict, StageOutcome};
+    use stockwise_types::{Currency, OrderType, Side};
+
+    fn sell_proposal(now_ns: i64) -> NewProposal {
+        NewProposal {
+            strategy: "sma-cross".into(),
+            instrument: "AAPL".parse().unwrap(),
+            side: Side::Sell,
+            qty: dec!(5),
+            reference_price: dec!(180),
+            currency: Currency::USD,
+            order_type: OrderType::Market,
+            cost_model: "us-zero".into(),
+            charges: Charges {
+                brokerage: dec!(0),
+                stt: dec!(0),
+                exchange: dec!(0),
+                sebi: dec!(0),
+                gst: dec!(0),
+                stamp: dec!(0),
+                dp: dec!(0),
+            },
+            fees: dec!(0),
+            exit_fees: dec!(0),
+            breakeven_price: Some(dec!(180)),
+            risk_verdict: RiskVerdict::Allowed,
+            rationale: "exit signal".into(),
+            created_ns: now_ns,
+            expires_ns: now_ns + stockwise_engine::DEFAULT_TTL_NS,
+        }
+    }
+
+    #[test]
+    fn approve_rejects_short_sell_and_reverts_to_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-cli-queue-short-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = WorkspaceConfig::default();
+        let paper_db = dir.join("paper.db");
+        let qpath = stockwise_engine::proposal_queue::path_beside(&paper_db);
+        let now_ns = WallClock::new().now_ns();
+
+        let mut queue = ProposalQueue::open(&qpath).unwrap();
+        let StageOutcome::Staged(p) = queue.stage(sell_proposal(now_ns)).unwrap() else {
+            panic!("expected staged");
+        };
+        drop(queue);
+
+        let err = approve_at(
+            &cfg,
+            &qpath,
+            &paper_db,
+            &p.id,
+            now_ns + 1,
+            OutputFormat::Human,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("rejected"), "{msg}");
+
+        let ro = ProposalQueue::open_read_only(&qpath).unwrap().unwrap();
+        let stored = ro.get_read_only(&p.id, now_ns + 2).unwrap().unwrap();
+        assert_eq!(stored.status, ProposalStatus::Pending);
+        assert!(stored.execution_order_id.is_none());
+        assert!(stored.decision_reason.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

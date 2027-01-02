@@ -783,6 +783,7 @@ pub async fn run_desk(
     mut risk: LiveRisk,
     paper_db_path: PathBuf,
     starting_cash: StartingCash,
+    watchlists: Option<crate::watchlists::WatchlistSource>,
 ) -> Result<()> {
     let mut paper = PaperBackplane::open(&paper_db_path)?;
     paper.set_starting_cash(starting_cash);
@@ -800,6 +801,9 @@ pub async fn run_desk(
 
     read_limits(&mut state, &mut risk);
     let mut limits_read = Instant::now();
+    let mut watchlists_stamp = watchlists
+        .as_ref()
+        .and_then(|src| stockwise_types::watchlists::changed_at(&src.path));
 
     // `ratatui::init` would panic without a terminal.
     let _guard = RestoreGuard;
@@ -850,6 +854,16 @@ pub async fn run_desk(
         }
         if limits_read.elapsed() >= LIMITS_REFRESH {
             dirty |= read_limits(&mut state, &mut risk);
+            if let Some(src) = &watchlists {
+                let stamp = stockwise_types::watchlists::changed_at(&src.path);
+                if stamp != watchlists_stamp {
+                    watchlists_stamp = stamp;
+                    if reload_watchlists(&mut state, src) {
+                        feeds.restart();
+                        dirty = true;
+                    }
+                }
+            }
             limits_read = Instant::now();
         }
         let warnings = notice::take_warnings();
@@ -911,6 +925,20 @@ pub async fn run_desk(
                 Some(DeskCommand::RejectProposal(id)) => {
                     reject_proposal(&mut state, &paper_db_path, &id);
                 }
+                Some(DeskCommand::Watchlist(action)) => {
+                    if let Some(src) = &watchlists {
+                        let outcome = apply_watchlist_action(&mut state, src, action);
+                        if outcome.saved {
+                            watchlists_stamp = stockwise_types::watchlists::changed_at(&src.path);
+                        }
+                        if outcome.modified {
+                            feeds.restart();
+                        }
+                    } else {
+                        state.status_line =
+                            "Watchlist editing is unavailable for this desk session".into();
+                    }
+                }
                 Some(DeskCommand::KillSwitchToggled(true)) => {
                     let message = "kill switch turned on at the desk: paper orders are refused";
                     notice::send(Notice::new(Kind::KillSwitch, "desk", message));
@@ -926,6 +954,114 @@ pub async fn run_desk(
     }
 
     Ok(())
+}
+
+fn reload_watchlists(state: &mut DeskState, src: &crate::watchlists::WatchlistSource) -> bool {
+    match stockwise_types::watchlists::SavedWatchlists::load(&src.path) {
+        Ok(saved) => {
+            state.apply_watchlists(saved.merged(&src.settings));
+            state.status_line = "Watchlists reloaded".into();
+            true
+        }
+        Err(err) => {
+            state.status_line = format!("Could not reload watchlists: {err}");
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WatchlistOutcome {
+    /// Whether `watchlists.json` was written (so the poll stamp should advance).
+    saved: bool,
+    /// Whether watchlists actually changed (so feeds should restart).
+    modified: bool,
+}
+
+fn apply_watchlist_action(
+    state: &mut DeskState,
+    src: &crate::watchlists::WatchlistSource,
+    action: crate::watchlists::WatchlistAction,
+) -> WatchlistOutcome {
+    use crate::watchlists::{WatchlistAction, shown};
+    use stockwise_types::watchlists::{SavedWatchlists, change};
+
+    let result: Result<(String, bool), stockwise_types::watchlists::WatchlistError> =
+        change(&src.path, |saved| match action {
+            WatchlistAction::Create { name } => {
+                saved.create(&src.settings, &name, Vec::new())?;
+                Ok((format!("Created watchlist `{name}`"), true))
+            }
+            WatchlistAction::Rename { from, to } => {
+                let old = saved.rename(&src.settings, &from, &to)?;
+                Ok((format!("Renamed `{old}` to `{to}`"), true))
+            }
+            WatchlistAction::Delete { name } => {
+                let removed = saved.delete(&src.settings, &name)?;
+                Ok((
+                    format!(
+                        "Deleted watchlist `{}` ({} symbols)",
+                        removed.name,
+                        removed.symbols.len()
+                    ),
+                    true,
+                ))
+            }
+            WatchlistAction::Shift { name, by } => {
+                let place = saved.shift(&src.settings, &name, by)?;
+                Ok((format!("Moved `{name}` to group {}", place + 1), true))
+            }
+            WatchlistAction::AddSymbol { name, symbol } => {
+                let (saved_name, changed) =
+                    saved.add(&src.settings, &name, std::slice::from_ref(&symbol))?;
+                if changed.done.is_empty() {
+                    Ok((
+                        format!("`{}` is already in `{saved_name}`", shown(&symbol)),
+                        false,
+                    ))
+                } else {
+                    Ok((
+                        format!("Added `{}` to `{saved_name}`", shown(&symbol)),
+                        true,
+                    ))
+                }
+            }
+            WatchlistAction::RemoveSymbol { name, symbol } => {
+                let (saved_name, changed) =
+                    saved.remove(&src.settings, &name, std::slice::from_ref(&symbol))?;
+                if changed.done.is_empty() {
+                    Ok((
+                        format!("`{}` was not in `{saved_name}`", shown(&symbol)),
+                        false,
+                    ))
+                } else {
+                    Ok((
+                        format!("Removed `{}` from `{saved_name}`", shown(&symbol)),
+                        true,
+                    ))
+                }
+            }
+        });
+
+    match result {
+        Ok((msg, modified)) => {
+            if modified && let Ok(saved) = SavedWatchlists::load(&src.path) {
+                state.apply_watchlists(saved.merged(&src.settings));
+            }
+            state.status_line = msg;
+            WatchlistOutcome {
+                saved: true,
+                modified,
+            }
+        }
+        Err(err) => {
+            state.status_line = format!("Watchlist unchanged: {err}");
+            WatchlistOutcome {
+                saved: false,
+                modified: false,
+            }
+        }
+    }
 }
 
 fn sync_paper_state(state: &mut DeskState, paper: &mut PaperBackplane) -> Result<()> {
@@ -980,6 +1116,18 @@ fn sync_proposals(state: &mut DeskState, paper_db_path: &std::path::Path) {
     }
 }
 
+fn mark_at_cost(
+    positions: &[stockwise_types::Position],
+    currency: stockwise_types::Currency,
+    marks: &mut BTreeMap<InstrumentId, Price>,
+) {
+    for p in positions.iter().filter(|p| p.currency == currency) {
+        if let Some(cost) = waiting::average_cost(p) {
+            marks.entry(p.instrument.clone()).or_insert(cost);
+        }
+    }
+}
+
 fn approve_proposal(
     state: &mut DeskState,
     paper: &mut PaperBackplane,
@@ -996,45 +1144,72 @@ fn approve_proposal(
             return;
         }
     };
-    let proposal = match queue.get_read_only(id, now_ns) {
-        Ok(Some(p)) => p,
-        Ok(None) => {
+    let proposal = match queue.begin_approval(id, now_ns) {
+        Ok(p) => p,
+        Err(stockwise_engine::EngineError::OrderNotFound(_)) => {
             state.status_line = format!("Proposal {id} not found");
+            sync_proposals(state, paper_db_path);
+            return;
+        }
+        Err(stockwise_engine::EngineError::InvalidParameter { detail, .. }) => {
+            state.status_line = detail;
+            sync_proposals(state, paper_db_path);
             return;
         }
         Err(e) => {
-            state.status_line = format!("Could not read proposal {id}: {e}");
+            state.status_line = format!("Could not claim proposal {id}: {e}");
             return;
         }
     };
-    if proposal.status != stockwise_engine::ProposalStatus::Pending {
-        state.status_line = format!("{id} is already {}", proposal.status);
-        sync_proposals(state, paper_db_path);
-        return;
-    }
-    if !proposal.risk_verdict.is_allowed() {
-        state.status_line = format!(
-            "{id} cannot be approved: risk gate {}",
-            proposal.risk_verdict.summary()
-        );
-        return;
-    }
     let Ok(ref_price) = Price::try_new(proposal.reference_price) else {
-        state.status_line = format!("{id} has invalid reference price");
+        let msg = format!("{id} has invalid reference price");
+        let _ = queue.abort_approval(id, Some(msg.clone()));
+        state.status_line = msg;
+        sync_proposals(state, paper_db_path);
         return;
     };
     let intent = OrderIntent::Submit {
-        client_order_id: format!("queue-{id}-{now_ns}"),
+        client_order_id: format!("queue-{id}"),
         instrument: proposal.instrument.clone(),
         side: proposal.side,
         qty: Qty::new(proposal.qty),
         order_type: proposal.order_type,
         tif: TimeInForce::Day,
     };
+    let positions = match paper.positions() {
+        Ok(pos) => pos,
+        Err(e) => {
+            let msg = format!("Paper account error: {e}");
+            let _ = queue.abort_approval(id, Some(msg.clone()));
+            state.status_line = msg;
+            sync_proposals(state, paper_db_path);
+            return;
+        }
+    };
     let mut marks = BTreeMap::new();
     marks.insert(proposal.instrument.clone(), ref_price);
-    if let Err(e) = paper.begin_currency(proposal.currency) {
-        state.status_line = format!("Paper account error: {e}");
+    let reduces = match stockwise_venues::risk::only_reduces(
+        paper,
+        &proposal.instrument,
+        proposal.side,
+        Qty::new(proposal.qty),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("Paper account error: {e}");
+            let _ = queue.abort_approval(id, Some(msg.clone()));
+            state.status_line = msg;
+            sync_proposals(state, paper_db_path);
+            return;
+        }
+    };
+    if reduces {
+        mark_at_cost(&positions, proposal.currency, &mut marks);
+    } else if let Err(e) = paper.begin_currency(proposal.currency) {
+        let msg = format!("Paper account error: {e}");
+        let _ = queue.abort_approval(id, Some(msg.clone()));
+        state.status_line = msg;
+        sync_proposals(state, paper_db_path);
         return;
     }
     risk.refresh();
@@ -1043,7 +1218,8 @@ fn approve_proposal(
         .charges
         .for_instrument(&proposal.instrument)
         .at(now_ns);
-    let event = match paper.submit_for_next_price(
+    paper.set_allow_short(false);
+    let submitted = paper.submit_for_next_price(
         &intent,
         ref_price,
         proposal.currency,
@@ -1051,10 +1227,15 @@ fn approve_proposal(
         &limits,
         &marks,
         now_ns,
-    ) {
+    );
+    paper.set_allow_short(true);
+    let event = match submitted {
         Ok(ev) => ev,
         Err(e) => {
-            state.status_line = format!("Could not submit {id}: {e}");
+            let msg = format!("Could not submit {id}: {e}");
+            let _ = queue.abort_approval(id, Some(msg.clone()));
+            state.status_line = msg;
+            sync_proposals(state, paper_db_path);
             return;
         }
     };
@@ -1064,15 +1245,21 @@ fn approve_proposal(
         } => Some(client_order_id.clone()),
         ExecutionEvent::Filled(fill) => Some(fill.client_order_id.clone()),
         ExecutionEvent::Rejected { reason, .. } => {
-            state.status_line = format!("Paper account rejected {id}: {reason}");
+            let msg = format!("Paper account rejected {id}: {reason}");
+            let _ = queue.abort_approval(id, Some(msg.clone()));
+            state.status_line = msg;
+            sync_proposals(state, paper_db_path);
             return;
         }
         ExecutionEvent::Cancelled { .. } => {
-            state.status_line = format!("Proposal {id} was cancelled");
+            let msg = format!("Proposal {id} was cancelled");
+            let _ = queue.abort_approval(id, Some(msg.clone()));
+            state.status_line = msg;
+            sync_proposals(state, paper_db_path);
             return;
         }
     };
-    match queue.approve(id, now_ns, exec_id.clone()) {
+    match queue.finish_approval(id, now_ns, exec_id.clone()) {
         Ok(_) => {
             state.status_line = format!(
                 "Approved {id} -> paper order {}",
@@ -2868,5 +3055,74 @@ mod tests {
             let want = if split { (1, 0) } else { (0, 1) };
             assert_eq!((filled, open), want, "{}", state.status_line);
         }
+    }
+
+    #[test]
+    fn approve_proposal_rejects_short_sell_and_does_not_double_approve() {
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-tui-queue-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paper_db = dir.join("paper.db");
+        let qpath = stockwise_engine::proposal_queue::path_beside(&paper_db);
+        let now_ns = WallClock::new().now_ns();
+
+        let mut queue = stockwise_engine::ProposalQueue::open(&qpath).unwrap();
+        let stockwise_engine::StageOutcome::Staged(p) = queue
+            .stage(stockwise_engine::NewProposal {
+                strategy: "sma-cross".into(),
+                instrument: "AAPL".parse().unwrap(),
+                side: Side::Sell,
+                qty: dec!(5),
+                reference_price: dec!(180),
+                currency: stockwise_types::Currency::USD,
+                order_type: OrderType::Market,
+                cost_model: "us-zero".into(),
+                charges: stockwise_engine::Charges::default(),
+                fees: dec!(0),
+                exit_fees: dec!(0),
+                breakeven_price: Some(dec!(180)),
+                risk_verdict: stockwise_engine::RiskVerdict::Allowed,
+                rationale: "exit signal".into(),
+                created_ns: now_ns,
+                expires_ns: now_ns + stockwise_engine::DEFAULT_TTL_NS,
+            })
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
+        let mut paper = PaperBackplane::open(&paper_db).unwrap();
+        let limits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        };
+        let mut risk = LiveRisk::new(limits, Arc::new(move || Ok(limits)));
+
+        approve_proposal(&mut state, &mut paper, &mut risk, &paper_db, &p.id);
+        assert!(
+            state.status_line.contains("rejected"),
+            "{}",
+            state.status_line
+        );
+        assert!(paper.open_orders().unwrap().is_empty());
+        // Reverted to pending with reason recorded.
+        let stored = queue.get_read_only(&p.id, now_ns + 1).unwrap().unwrap();
+        assert_eq!(stored.status, stockwise_engine::ProposalStatus::Pending);
+        assert!(stored.decision_reason.is_some());
+
+        // Claiming in-flight prevents a second approval from submitting.
+        queue.begin_approval(&p.id, now_ns + 2).unwrap();
+        approve_proposal(&mut state, &mut paper, &mut risk, &paper_db, &p.id);
+        assert!(
+            state.status_line.contains("approving"),
+            "{}",
+            state.status_line
+        );
+        assert!(paper.open_orders().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

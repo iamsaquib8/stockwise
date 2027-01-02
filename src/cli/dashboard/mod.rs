@@ -404,13 +404,14 @@ impl App {
             {
                 for p in pending {
                     let fee_detail = format!(
-                        "{} fees={} {} (brokerage={}, stt={}, exchange={}, gst={}, stamp={}, dp={}) | risk: {} | review with `stockwise order queue list`",
+                        "{} fees={} {} (brokerage={}, stt={}, exchange={}, sebi={}, gst={}, stamp={}, dp={}) | risk: {} | review with `stockwise order queue list`",
                         p.cost_model,
                         p.fees,
                         p.currency.code(),
                         p.charges.brokerage,
                         p.charges.stt,
                         p.charges.exchange,
+                        p.charges.sebi,
                         p.charges.gst,
                         p.charges.stamp,
                         p.charges.dp,

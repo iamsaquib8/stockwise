@@ -3761,6 +3761,83 @@ fn run_uses_exchange_date_under_new_york_and_sydney_tz() {
     }
 }
 
+#[tokio::test]
+async fn propose_does_not_mutate_paper_db_anchors_expiry_and_avoids_refused_wording() {
+    let db = Db::new("propose-no-mutate");
+    let paper_path = db.0.join("paper.db");
+    let qpath = stockwise_engine::proposal_queue::path_beside(&paper_path);
+    let paper = PaperBackplane::open(&paper_path).unwrap();
+    assert!(paper.ledger().cash.is_empty());
+
+    let risk = fixed(limits());
+    let mut broker = RunBroker::new(
+        paper,
+        risk,
+        Currency::USD,
+        "run-1".into(),
+        ("sma-cross", db.pauses()),
+        false,
+    );
+    broker.propose_queue = Some(qpath.clone());
+    broker.trading = true;
+    let aapl = inst("AAPL");
+    let price = Price::try_new(dec!(180)).unwrap();
+    broker.prices.insert(aapl.clone(), price);
+
+    // Friday close, staged on Sunday (48h later) — expiry must be anchored to staged_at_ns.
+    let fri_close = at("2026-12-18T21:00:00Z");
+    let sun_now = at("2026-12-20T21:00:00Z");
+    broker.staged_at_ns = Some(sun_now);
+
+    let intent = OrderIntent::Submit {
+        client_order_id: "ord-1".into(),
+        instrument: aapl,
+        side: Side::Buy,
+        qty: Qty::new(dec!(2)),
+        order_type: stockwise_types::OrderType::Market,
+        tif: stockwise_types::TimeInForce::Day,
+    };
+    let event = broker.place(&intent, fri_close).unwrap();
+
+    // paper.db must not have been seeded with cash or orders.
+    assert!(broker.paper.ledger().cash.is_empty());
+    assert!(broker.paper.open_orders().unwrap().is_empty());
+
+    // Proposal created/expires anchored to sun_now, not fri_close.
+    let ro = stockwise_engine::ProposalQueue::open_read_only(&qpath)
+        .unwrap()
+        .unwrap();
+    let items = ro.list_read_only(None, sun_now).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].status, stockwise_engine::ProposalStatus::Pending);
+    assert_eq!(items[0].created_ns, sun_now);
+    assert_eq!(
+        items[0].expires_ns,
+        sun_now + stockwise_engine::DEFAULT_TTL_NS
+    );
+
+    // Decision and run-status formatting must not describe staged proposals as refused.
+    let line = describe(&(intent, Some(event.clone()), None), false);
+    assert!(line.contains("staged for approval as prop-1"), "{line}");
+    assert!(!line.contains("refused"), "{line}");
+
+    let runs_dir = db.0.join("runs");
+    let status = RunFile::start(&runs_dir, "sma-cross", vec!["AAPL".into()], "1d").unwrap();
+    let own_event = with_id(&event, "run-1-ord-1");
+    Report::Execution(&own_event).save(&status, &["run-1".into()]);
+    let saved = std::fs::read_to_string(
+        std::fs::read_dir(&runs_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    assert!(saved.contains("staged for approval as prop-1"), "{saved}");
+    assert!(!saved.contains("an order was refused"), "{saved}");
+}
+
 #[path = "run_once_tests.rs"]
 mod once_tests;
 

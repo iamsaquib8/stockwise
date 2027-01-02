@@ -713,6 +713,12 @@ struct Decided {
     trade: bool,
 }
 
+/// Whether a `Rejected` event carries an informational approval-queue note instead of a refusal.
+fn is_proposal_note(reason: &str) -> bool {
+    reason.starts_with("staged for approval as ")
+        || reason.starts_with("duplicate pending proposal ")
+}
+
 impl Report<'_> {
     /// `own` has each [`order_prefix`] of this run. The paper account also reports manual orders and those
     /// of other runs, which are not this strategy's.
@@ -734,7 +740,11 @@ impl Report<'_> {
                 ExecutionEvent::Accepted { .. } => "an order waits for its price".into(),
                 ExecutionEvent::Cancelled { .. } => "an order was cancelled".into(),
                 ExecutionEvent::Rejected { reason, .. } => {
-                    format!("an order was refused: {reason}")
+                    if is_proposal_note(reason) {
+                        reason.clone()
+                    } else {
+                        format!("an order was refused: {reason}")
+                    }
                 }
             }),
         }
@@ -1087,6 +1097,9 @@ struct RunBroker {
     no_money: PortfolioLedger,
     /// When set (`--propose`), stage orders in this approval queue instead of submitting them.
     propose_queue: Option<std::path::PathBuf>,
+    /// Clock reading captured just before strategy callbacks so staged proposals anchor expiry
+    /// to wall time (or the deterministic test clock) instead of a stale bar close.
+    staged_at_ns: Option<i64>,
 }
 
 /// The instrument of each waiting order.
@@ -1189,6 +1202,7 @@ impl RunBroker {
             unsized_orders: BTreeSet::new(),
             no_money: PortfolioLedger::default(),
             propose_queue: None,
+            staged_at_ns: None,
         }
     }
 
@@ -1569,7 +1583,7 @@ impl RunBroker {
                     bail!("{why}");
                 } else if let Some(why) = unknown {
                     bail!(why);
-                } else {
+                } else if self.propose_queue.is_none() {
                     self.paper.begin_currency(currency)?;
                 }
                 let mut intent = renamed(intent, format!("{}-{client_order_id}", self.prefix));
@@ -1658,6 +1672,7 @@ impl RunBroker {
         };
         let mut queue = stockwise_engine::ProposalQueue::open(queue_path)?;
         let rationale = format!("{} signal on finished bar", self.name);
+        let anchor_ns = decided_ns.max(self.staged_at_ns.unwrap_or(decided_ns));
         let outcome = queue.stage(stockwise_engine::NewProposal {
             strategy: self.name.clone(),
             instrument: instrument.clone(),
@@ -1673,8 +1688,8 @@ impl RunBroker {
             breakeven_price: estimate.breakeven_price,
             risk_verdict,
             rationale,
-            created_ns: decided_ns,
-            expires_ns: decided_ns.saturating_add(stockwise_engine::DEFAULT_TTL_NS),
+            created_ns: anchor_ns,
+            expires_ns: anchor_ns.saturating_add(stockwise_engine::DEFAULT_TTL_NS),
         })?;
         let (proposal, duplicate) = match outcome {
             stockwise_engine::StageOutcome::Staged(p) => (p, false),
@@ -2196,6 +2211,7 @@ fn describe((intent, answer, _): &Signal, named: bool) -> String {
         Some(ExecutionEvent::Accepted { .. }) => "waits for the next price".to_string(),
         Some(ExecutionEvent::Filled(fill)) => format!("filled at {}", fill.fill_price),
         Some(ExecutionEvent::Cancelled { .. }) => "cancelled".to_string(),
+        Some(ExecutionEvent::Rejected { reason, .. }) if is_proposal_note(reason) => reason.clone(),
         Some(ExecutionEvent::Rejected { reason, .. }) => format!("refused: {reason}"),
     };
     format!("{what}, {outcome}")
@@ -2268,9 +2284,11 @@ impl Runner<'_> {
 
     async fn start(&mut self, history: Vec<Bar>) -> Result<()> {
         // A strategy may size its first order by the cash in its symbol's currency.
-        for id in &self.settings.symbols {
-            let currency = id.infer_currency(self.settings.fallback);
-            self.broker.paper.begin_currency(currency)?;
+        if self.broker.propose_queue.is_none() {
+            for id in &self.settings.symbols {
+                let currency = id.infer_currency(self.settings.fallback);
+                self.broker.paper.begin_currency(currency)?;
+            }
         }
         self.catch_up().await?;
         if !self.settings.current && self.saved_before_a_split(&history)? {
@@ -3255,6 +3273,7 @@ impl Runner<'_> {
         self.broker.after_session = !frame.is_intraday()
             && (is_long(&bar) || bar.close_ts_ns - bar.open_ts_ns < 23 * HOUR_NS);
         let event = MarketEvent::Bar(bar.clone());
+        self.broker.staged_at_ns = Some(self.clock.now_ns());
         let done = step(
             self.strategy.as_mut(),
             &mut self.broker,
@@ -3306,6 +3325,7 @@ impl Runner<'_> {
         self.broker.trading = true;
         self.broker.after_session = !self.settings.frame.is_intraday();
         let (strategy, broker) = (self.strategy.as_mut(), &mut self.broker);
+        broker.staged_at_ns = Some(self.clock.now_ns());
         if let Err(e) = end_bars(strategy, broker, now_ns, self.clock, &mut self.seq) {
             self.note(format!("warning: the paper account is not available: {e}"));
         }

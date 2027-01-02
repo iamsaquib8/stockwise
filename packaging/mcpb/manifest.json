@@ -96,6 +96,10 @@
       "description": "Only reads: returns saved fills from the paper ledger, optionally for one order_id. Waiting orders are checked by get_paper_positions, not here."
     },
     {
+      "name": "list_proposed_orders",
+      "description": "Only reads: lists order proposals staged by `stockwise run --propose` with their estimated broker charges, break-even price, and risk-gate verdict. AI apps cannot approve, reject, or confirm proposals; human confirmation is terminal-only."
+    },
+    {
       "name": "preview_order",
       "description": "Only reads: runs the order on a throw-away copy of the paper ledger and reports the verdict place_paper_order would give. Nothing is saved."
     },
@@ -106,6 +110,26 @@
     {
       "name": "cancel_paper_order",
       "description": "Changes local data: cancels a waiting PAPER order, after first checking whether it already filled."
+    },
+    {
+      "name": "list_watchlists",
+      "description": "Only reads: returns all watchlist names and their symbols (from watchlists.json merged with [[groups]] in stockwise.toml). Works with --read-only."
+    },
+    {
+      "name": "create_watchlist",
+      "description": "Changes local data: creates a new named watchlist in watchlists.json, optionally with initial symbols. Validates symbols first; does not modify stockwise.toml."
+    },
+    {
+      "name": "add_to_watchlist",
+      "description": "Changes local data: validates and adds symbols to the end of an existing watchlist in watchlists.json. Returns clear per-symbol errors if any symbol is unrecognized and leaves the watchlist unchanged."
+    },
+    {
+      "name": "remove_from_watchlist",
+      "description": "Changes local data: removes symbols from an existing watchlist in watchlists.json."
+    },
+    {
+      "name": "delete_watchlist",
+      "description": "Changes local data: deletes a watchlist from watchlists.json. Does not modify stockwise.toml."
     }
   ],
   "tools_generated": false,
