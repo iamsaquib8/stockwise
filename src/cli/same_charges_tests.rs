@@ -698,6 +698,7 @@ async fn a_stop_order_waits_and_fills_at_the_real_price() {
         assert!(format!("{err:#}").contains("intraday"), "{err:#}");
     }
     let shown = send(Side::Sell, "950", None, true).await.unwrap().unwrap();
+    let shown = shown.preview;
     assert_eq!((shown.stop.as_deref(), shown.limit), (Some("950"), None));
     // At the stop, with 5 basis points of slippage.
     assert_eq!(shown.costs.unwrap().fill_price, dec!(949.525));
@@ -733,6 +734,50 @@ async fn a_stop_order_waits_and_fills_at_the_real_price() {
         (Side::Sell, px(dec!(899.55)))
     );
     assert!(open().is_empty());
+}
+
+/// What `order ... --limit 100 --dry-run` shows for one share of a new account.
+#[tokio::test]
+async fn a_dry_run_says_what_it_would_do() {
+    let desk = Desk::new("dry-run-text", "").await;
+    let dry_run = async |side, symbol| {
+        let terms = paper::Terms {
+            limit: Some("100"),
+            ..Default::default()
+        };
+        paper::order_at(
+            desk.feed.clone(),
+            desk.file("none.db"),
+            &desk.cfg,
+            side,
+            symbol,
+            "1",
+            terms,
+            true,
+            false,
+            OutputFormat::Human,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let bought = dry_run(Side::Buy, "AAPL").await;
+    let text = crate::cli::order_preview_text(&bought.preview);
+    assert!(
+        text.starts_with("[validated] BUY 1 AUTO:AAPL @ 100\n"),
+        "{text}"
+    );
+    // No internal label.
+    assert!(!text.to_lowercase().contains("phase"), "{text}");
+    assert!(bought.notes.is_empty(), "{:?}", bought.notes);
+
+    // Nothing is held.
+    let sold = dry_run(Side::Sell, "TSLA").await;
+    let [note] = &sold.notes[..] else {
+        panic!("{:?}", sold.notes);
+    };
+    assert!(note.contains("would open a short position"), "{note}");
+    assert!(!desk.file("none.db").exists());
 }
 
 /// A note that is too long is refused before anything is asked for or bought.

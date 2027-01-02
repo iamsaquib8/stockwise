@@ -1860,28 +1860,29 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
                 csv_escape(preview.stop.as_deref().unwrap_or(""))
             );
         }
-        OutputFormat::Human => {
-            println!(
-                "[{}] {} {} {}{}{}",
-                preview.status,
-                preview.side.to_ascii_uppercase(),
-                preview.qty,
-                preview.symbol,
-                preview
-                    .limit
-                    .as_deref()
-                    .map(|l| format!(" @ {l}"))
-                    .unwrap_or_default(),
-                (preview.stop.as_deref())
-                    .map(|stop| format!(", once the price is at {stop}"))
-                    .unwrap_or_default()
-            );
-            if let Some(c) = &preview.costs {
-                print!("{}", format_costs(&preview.side, c));
-            }
-        }
+        OutputFormat::Human => print!("{}", order_preview_text(preview)),
     }
     Ok(())
+}
+
+/// What a dry run shows a person.
+fn order_preview_text(preview: &OrderPreview) -> String {
+    let limit = preview.limit.as_deref().map(|l| format!(" @ {l}"));
+    let stop = preview.stop.as_deref();
+    let stop = stop.map(|stop| format!(", once the price is at {stop}"));
+    let costs = preview.costs.as_ref();
+    format!(
+        "[{}] {} {} {}{}{}\n{}",
+        preview.status,
+        preview.side.to_ascii_uppercase(),
+        preview.qty,
+        preview.symbol,
+        limit.unwrap_or_default(),
+        stop.unwrap_or_default(),
+        costs
+            .map(|c| format_costs(&preview.side, c))
+            .unwrap_or_default()
+    )
 }
 
 /// Human-readable cost block for an order preview; zero charge lines are left out.

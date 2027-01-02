@@ -147,6 +147,18 @@ async fn watch_close(
     }
 }
 
+/// Settings whose sockets all go to this computer, where nobody listens.
+#[cfg(test)]
+pub(crate) fn no_sockets() -> LiveConfig {
+    let nobody = || "ws://127.0.0.1:1".to_string();
+    LiveConfig {
+        yahoo_url: nobody(),
+        binance_url: nobody(),
+        coinbase_url: nobody(),
+        ..LiveConfig::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +201,17 @@ mod tests {
         (url, calls)
     }
 
+    /// A socket that opens and never says a word, so the quotes are polled and no stream is down.
+    async fn quiet_socket() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _open = listener;
+            std::future::pending::<()>().await;
+        });
+        url
+    }
+
     async fn desk(groups: &[&[&str]]) -> (DeskState, DeskFeeds, Calls) {
         let (url, calls) = yahoo().await;
         let router = KeylessRouter::from_feeds(
@@ -198,9 +221,8 @@ mod tests {
         );
         let config = LiveConfig {
             poll_interval: Duration::ZERO,
-            binance_url: "ws://127.0.0.1:1".into(),
-            coinbase_url: "ws://127.0.0.1:1".into(),
-            ..LiveConfig::default()
+            yahoo_url: quiet_socket().await,
+            ..no_sockets()
         };
         let groups = groups.iter().map(|symbols| {
             let ids = symbols.iter().map(|s| s.parse().unwrap()).collect();
@@ -265,7 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dead_socket_and_a_failing_symbol_are_visible() {
-        // No socket can be opened here. Coinbase still answers polls, Binance nothing.
+        // Only the socket of Yahoo can be opened here. Coinbase still answers polls, Binance nothing.
         let (mut state, mut feeds, _) =
             desk(&[&["BINANCE:BTCUSDT", "COINBASE:BTC-USD", "AAPL"]]).await;
         pump_until(&mut state, &mut feeds, |s| {
