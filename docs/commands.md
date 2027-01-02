@@ -840,7 +840,10 @@ about the test, such as cut orders or why your rule never traded. `saved` is `ne
 had an answer for that day, or `null`, and then `not_saved` says why unless there was no answer. `saved_signal` is the
 answer that the log has. `waits_days` says how many more days a rule with `wait_after_exit` waits after a sale. `no_buy_because` lists the
 conditions on another symbol that keep the rule from buying, and `would_buy_otherwise` says whether nothing else does;
-both are `null` when there is none. `extension_atr` is [how far the price has run](#how-far-a-price-has-run). `--csv` prints one row for each share, with the same
+both are `null` when there is none. `blocked_reason` records the explicit refusal reason when `avoid_earnings_days`
+suppressed an entry (such as `blocked: earnings in 2 trading days (2026-01-29)`), and `earnings_badge` holds the
+upcoming earnings countdown (such as `E: 3d`) when an earnings date is within the display horizon. `extension_atr` is
+[how far the price has run](#how-far-a-price-has-run). `--csv` prints one row for each share, with the same
 names as columns. The exit code is 1 when no share has an answer.
 
 [How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.
@@ -1342,7 +1345,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `figures.json` (company figures of yours), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `figures.json` (company figures of yours), `watchlists.json` (your watchlists), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `best-days.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.

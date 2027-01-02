@@ -935,12 +935,47 @@ fn test_strategy(
 ) -> Result<BacktestOutput> {
     let alone = args.others.is_empty();
     let replay_cfg = &spec.config(replay_cfg)?;
+    let mut cal_warnings = Vec::new();
+    let owned_spec;
+    let spec = if spec.has_earnings_guardrail() && spec.earnings.is_none() {
+        let (cal, warnings) = stockwise_engine::EarningsCalendar::load_default_checked();
+        cal_warnings.extend(warnings);
+        let missing = cal.missing_symbols(spec.symbols.iter());
+        if !missing.is_empty() {
+            let names: Vec<String> = missing.iter().map(ToString::to_string).collect();
+            let setting = match (spec.avoid_earnings_days, spec.exit_before_earnings_days) {
+                (Some(_), Some(_)) => "avoid_earnings_days and exit_before_earnings_days",
+                (Some(_), None) => "avoid_earnings_days",
+                (None, Some(_)) => "exit_before_earnings_days",
+                (None, None) => "earnings guardrails",
+            };
+            cal_warnings.push(format!(
+                "earnings dates unavailable for {}; {setting} did not guard them",
+                names.join(", ")
+            ));
+        }
+        owned_spec = spec.clone().with_earnings(std::sync::Arc::new(cal));
+        &owned_spec
+    } else {
+        spec
+    };
     let mut strat = spec
         .build_warm(earlier, replay_cfg.initial_cash)
         .with_context(|| format!("failed to load strategy `{name}`"))?;
     let result = run_replay_after(strat.as_mut(), earlier, events, replay_cfg)
         .with_context(|| format!("backtest replay failed for `{name}`"))?;
-    let warnings = [strat.warnings(), strat.left_out()].concat();
+    let earnings_details: Vec<String> = strat
+        .earnings_blocks()
+        .into_iter()
+        .map(|b| format!("{} on {}: {}", b.instrument, b.date, b.reason))
+        .collect();
+    let warnings = [
+        cal_warnings,
+        strat.warnings(),
+        strat.left_out(),
+        earnings_details,
+    ]
+    .concat();
     for warning in &warnings {
         if alone {
             eprintln!("warning: {warning}");
@@ -1229,7 +1264,8 @@ pub(super) fn desk_state(
     let group = |name: &str, ids| stockwise_tui::WatchGroupState::new(name, ids);
     let ids = parse_ids(&default_symbols_or_fallback(symbols))?;
     let configured = cfg.all_watch_symbols();
-    let mut groups = if configured.is_empty() || ids != configured {
+    let typed = configured.is_empty() || ids != configured;
+    let mut groups = if typed {
         vec![group("watch", ids)]
     } else {
         cfg.groups
@@ -1255,7 +1291,9 @@ pub(super) fn desk_state(
     state.risk_limits = Some(cfg.risk);
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
+    state.typed_group = typed.then_some(0);
     state.holidays = cfg.holidays.clone();
+    state.earnings = std::sync::Arc::new(stockwise_engine::EarningsCalendar::load_default());
     Ok(state)
 }
 
@@ -1479,6 +1517,40 @@ mod tests {
 
         let typed = desk_state(&cfg, &["TCS.NS".to_string()]).unwrap();
         assert_eq!(typed.groups[0].symbols[0].symbol(), "TCS.NS");
+    }
+
+    #[test]
+    fn symbols_typed_for_the_desk_stay_when_the_watchlists_change() {
+        use stockwise_types::watchlists::Watchlist;
+        let text = "[[groups]]\nname = 'india'\nwatch = ['RELIANCE.NS']\n";
+        let cfg = WorkspaceConfig::load_from_str(text).unwrap();
+        let lists = || {
+            let of = |s: &str| vec![s.parse().unwrap()];
+            // A saved list may have the name that the desk gives to typed symbols.
+            vec![
+                Watchlist::new("india", of("RELIANCE.NS")),
+                Watchlist::new("watch", of("MSFT")),
+            ]
+        };
+        let names = |state: &stockwise_tui::DeskState| -> Vec<String> {
+            state.groups.iter().map(|g| g.name.clone()).collect()
+        };
+        let mut state = desk_state(&cfg, &["TCS.NS".to_string()]).unwrap();
+        for _ in 0..2 {
+            state.apply_watchlists(lists());
+            assert_eq!(names(&state), ["watch", "india", "watch"]);
+            assert_eq!(state.groups[0].symbols[0].symbol(), "TCS.NS");
+            assert_eq!(state.active_group, 0);
+        }
+        // The list that is on screen stays there, not the typed symbols of the same name.
+        state.active_group = 2;
+        state.apply_watchlists(lists());
+        assert_eq!(state.active_group, 2);
+
+        // Without typed symbols the groups are the lists.
+        let mut state = desk_state(&cfg, &["RELIANCE.NS".to_string()]).unwrap();
+        state.apply_watchlists(lists());
+        assert_eq!(names(&state), ["india", "watch"]);
     }
 
     #[test]

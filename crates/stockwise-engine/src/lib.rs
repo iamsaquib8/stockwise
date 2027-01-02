@@ -9,6 +9,7 @@ pub mod calendar;
 pub mod comparison;
 pub mod costs;
 pub mod dividends;
+pub mod earnings;
 pub mod error;
 pub mod exits;
 mod extension;
@@ -65,6 +66,10 @@ pub use breakdown::{Breakdown, breakdown};
 pub use comparison::{Candidate, Choice, Highest, Together, compare_candidates};
 pub use costs::{Brokerage, Charges, CostEstimate, CostModel, Least, PriceList, SmallSale};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
+pub use earnings::{
+    CACHE_FILE_NAME, CorporateEvent, CorporateEventKind, DEFAULT_BADGE_DAYS, EarningsBlock,
+    EarningsCalendar, OVERRIDE_FILE_NAMES, blocked_message, trading_days_between,
+};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
 pub use extension::{EXTENSION_ATR, EXTENSION_AVERAGE, extension, extension_text};

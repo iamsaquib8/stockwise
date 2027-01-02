@@ -10,7 +10,10 @@ use rust_decimal_macros::dec;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use stockwise_engine::{LONGEST_NOTE, OpenOrder, OrderSize, QuoteDate, StartPrice};
+use std::sync::Arc;
+use stockwise_engine::{
+    DEFAULT_BADGE_DAYS, EarningsCalendar, LONGEST_NOTE, OpenOrder, OrderSize, QuoteDate, StartPrice,
+};
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, Qty, RiskLimits,
     SessionState, Side, Split, SplitRatio, Tick,
@@ -565,6 +568,9 @@ pub struct DeskState {
     pub show_paper: bool,
     /// The group made for declared symbols that no other group lists.
     pub holdings_group: Option<usize>,
+    /// The group with the symbols that the user typed for this desk, or the examples of a new user. It is
+    /// no saved watchlist.
+    pub typed_group: Option<usize>,
     /// The group with the holdings that the user's broker reports.
     pub(crate) broker: Option<BrokerGroup>,
     /// Most recent persisted paper fills (newest first).
@@ -589,6 +595,8 @@ pub struct DeskState {
     pub fx: FxRates,
     /// User-added holidays and special sessions from `stockwise.toml`.
     pub holidays: stockwise_bus::holidays::ExtraDays,
+    /// Cached / locally overridden corporate-event calendar for earnings badges.
+    pub earnings: Arc<EarningsCalendar>,
     /// Wall-clock time of this frame, from which ages are measured.
     pub now_ns: i64,
     /// The line to find a share, while it is open. Then every letter goes into it.
@@ -638,6 +646,7 @@ impl DeskState {
             declared_positions: Vec::new(),
             show_paper: false,
             holdings_group: None,
+            typed_group: None,
             broker: None,
             recent_fills: Vec::new(),
             paper_trades: Vec::new(),
@@ -650,6 +659,7 @@ impl DeskState {
             order_sizes: BTreeMap::new(),
             fx: FxRates::default(),
             holidays: stockwise_bus::holidays::ExtraDays::default(),
+            earnings: Arc::new(EarningsCalendar::default()),
             now_ns: 0,
             search: None,
             last_search: String::new(),
@@ -1103,6 +1113,13 @@ impl DeskState {
             .filter(|row| !row.is_current())
             .map(|row| row.instrument.clone())
             .collect()
+    }
+
+    /// Upcoming earnings badge (such as `"E: 3d"`) for `instrument`, if within the display horizon.
+    #[must_use]
+    pub fn earnings_badge(&self, instrument: &InstrumentId) -> Option<String> {
+        let date = stockwise_bus::holidays::exchange_date(instrument, self.now_ns);
+        self.earnings.badge(instrument, date, DEFAULT_BADGE_DAYS)
     }
 
     /// Who halts trading: the key `!`, the settings file or both. `None` while it is allowed.

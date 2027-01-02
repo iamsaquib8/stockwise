@@ -93,6 +93,7 @@ pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[Instrument
         max_drawdown_pct: None,
         // What is known of the companies changes each day, and what left the list is no setting.
         figures: None,
+        earnings: None,
         leaving: Vec::new(),
         ..spec.clone()
     };
@@ -156,6 +157,9 @@ const SINCE_0_9_0: &[&str] = &[
     "figures",
     "score",
     "screen",
+    "avoid_earnings_days",
+    "exit_before_earnings_days",
+    "earnings",
     "grid",
 ];
 

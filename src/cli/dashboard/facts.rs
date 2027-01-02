@@ -111,6 +111,8 @@ pub(super) struct Share {
     pub id: InstrumentId,
     /// As in `stockwise.toml`.
     pub symbol: String,
+    /// Upcoming earnings badge such as `"E: 3d"`, if an event is known within the horizon.
+    pub earnings_badge: Option<String>,
     pub currency: Option<Currency>,
     /// `None` when only the paper account has it.
     pub held: Option<Own>,
@@ -253,6 +255,7 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         })
         .collect();
 
+    let earnings = stockwise_engine::EarningsCalendar::load_default();
     let held = positions.iter().filter(|p| !p.lots.is_empty());
     let held = facts.iter().zip(&report.holdings).zip(held);
     let mut shares: Vec<Share> = held
@@ -264,12 +267,24 @@ pub(super) fn view(from: &Sources<'_>) -> View {
                 part: held.pct_of_total,
                 cost: fact.cost,
             }),
-            ..share(&position.instrument, held.currency, rows, from.now)
+            ..share(
+                &position.instrument,
+                held.currency,
+                rows,
+                from.now,
+                &earnings,
+            )
         })
         .collect();
     for id in &from.also {
         if shares.iter().all(|s| s.id != *id) {
-            shares.push(share(id, id.quote_currency().ok(), rows, from.now));
+            shares.push(share(
+                id,
+                id.quote_currency().ok(),
+                rows,
+                from.now,
+                &earnings,
+            ));
         }
     }
 
@@ -380,7 +395,13 @@ fn groups(shares: &[Share], cfg: &WorkspaceConfig) -> Vec<(String, Vec<Instrumen
 }
 
 /// The price of `id` and how it moved.
-fn share(id: &InstrumentId, currency: Option<Currency>, rows: &[Row], now: i64) -> Share {
+fn share(
+    id: &InstrumentId,
+    currency: Option<Currency>,
+    rows: &[Row],
+    now: i64,
+    earnings: &stockwise_engine::EarningsCalendar,
+) -> Share {
     let symbol = short(&id.to_string());
     let name = id.to_string();
     let row = rows.iter().find(|r| r.id == name);
@@ -388,6 +409,7 @@ fn share(id: &InstrumentId, currency: Option<Currency>, rows: &[Row], now: i64) 
     let day_pct = row.and_then(|r| change_pct(r.last?, r.prev?));
     let made = row.and_then(|r| r.ts_ns);
     let today = local_date(id, now * NS_PER_SEC);
+    let earnings_badge = earnings.badge(id, today, stockwise_engine::DEFAULT_BADGE_DAYS);
     Share {
         number: 0,
         currency,
@@ -403,6 +425,7 @@ fn share(id: &InstrumentId, currency: Option<Currency>, rows: &[Row], now: i64) 
             .map(|ts_ns| (now - ts_ns / NS_PER_SEC).max(0)),
         id: id.clone(),
         symbol,
+        earnings_badge,
     }
 }
 

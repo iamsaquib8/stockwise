@@ -113,9 +113,10 @@ impl DeskState {
         self.watchlist_prompt = Some(WatchlistPrompt::menu());
     }
 
-    /// Index of the active group if it is a user-managed watchlist (not `holdings`, broker, or `Looked up`).
+    /// Index of the active group if it is a user-managed watchlist (not typed symbols, `holdings`, broker, or `Looked up`).
     fn is_special_group(&self, index: usize) -> bool {
-        self.holdings_group == Some(index)
+        self.typed_group == Some(index)
+            || self.holdings_group == Some(index)
             || self.found_group == Some(index)
             || self.broker.as_ref().is_some_and(|b| b.index == index)
     }
@@ -354,10 +355,11 @@ impl DeskState {
     }
 
     /// Replace user-managed watchlist groups with `lists` while preserving live quotes and special groups
-    /// (`holdings`, broker, `Looked up`).
+    /// (typed symbols, `holdings`, broker, `Looked up`).
     pub fn apply_watchlists(&mut self, lists: Vec<Watchlist>) {
         let prev_group_name = self.active_group_state().map(|g| g.name.clone());
         let prev_symbol = self.selected_instrument();
+        let on_typed = self.typed_group == Some(self.active_group);
 
         // Snapshot existing rows by instrument so live quotes are kept on reload.
         let mut live_rows: BTreeMap<InstrumentId, WatchRow> = BTreeMap::new();
@@ -379,18 +381,19 @@ impl DeskState {
             .and_then(|b| self.groups.get(b.index).cloned());
         let found_group = self.found_group.and_then(|i| self.groups.get(i).cloned());
 
-        let mut groups: Vec<WatchGroupState> = lists
-            .into_iter()
-            .map(|list| {
-                let mut g = WatchGroupState::new(list.name, list.symbols);
-                for row in &mut g.rows {
-                    if let Some(existing) = live_rows.get(&row.instrument) {
-                        *row = existing.clone();
-                    }
+        // Before the lists, where the desk began with it.
+        let typed_group = self.typed_group.and_then(|i| self.groups.get(i).cloned());
+        self.typed_group = typed_group.is_some().then_some(0);
+        let mut groups: Vec<WatchGroupState> = typed_group.into_iter().collect();
+        groups.extend(lists.into_iter().map(|list| {
+            let mut g = WatchGroupState::new(list.name, list.symbols);
+            for row in &mut g.rows {
+                if let Some(existing) = live_rows.get(&row.instrument) {
+                    *row = existing.clone();
                 }
-                g
-            })
-            .collect();
+            }
+            g
+        }));
 
         // Re-append holdings group only for declared positions no longer listed in any watchlist.
         let unlisted: Vec<InstrumentId> = self
@@ -437,9 +440,11 @@ impl DeskState {
         self.groups = groups;
         self.sync_positions();
 
-        // Restore active group by name, falling back to clamped index.
+        // Restore active group by name, falling back to clamped index. A list can have the name of the typed group.
+        let lists_from = usize::from(self.typed_group.is_some() && !on_typed);
         if let Some(name) = prev_group_name
-            && let Some(idx) = self.groups.iter().position(|g| g.name == name)
+            && let Some(idx) =
+                (lists_from..self.groups.len()).find(|&i| self.groups[i].name == name)
         {
             self.active_group = idx;
         } else if self.groups.is_empty() {
@@ -606,5 +611,28 @@ mod tests {
             state.groups[0].rows[0].last,
             Some(Price::try_new(dec!(200)).unwrap())
         );
+    }
+
+    #[test]
+    fn typed_symbols_are_no_watchlist_to_change() {
+        let typed = WatchGroupState::new("watch", vec![id("TCS.NS")]);
+        let mut state = DeskState::new(vec![typed], Currency::INR, 1000);
+        state.typed_group = Some(0);
+        let press = |state: &mut DeskState, keys: &str| {
+            for key in keys.chars() {
+                state.handle_key(KeyEvent::from(KeyCode::Char(key)));
+            }
+        };
+        press(&mut state, "wa");
+        assert_eq!(state.watchlist_prompt, None);
+        let said = &state.status_line;
+        assert!(said.contains("Create a watchlist first"), "{said}");
+        press(&mut state, "wd");
+        assert_eq!(state.watchlist_prompt, None);
+
+        state.apply_watchlists(vec![Watchlist::new("ai", Vec::new())]);
+        press(&mut state, "wa");
+        let label = state.watchlist_prompt.as_ref().unwrap().label();
+        assert!(label.contains("`ai`"), "{label}");
     }
 }

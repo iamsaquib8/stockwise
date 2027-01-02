@@ -144,6 +144,7 @@ nav a[aria-current]{color:var(--band-ink);font-weight:650;border-color:var(--ban
 .shares td:last-child,.shares th:last-child{white-space:nowrap}
 .shares .sums{text-align:left}
 .over{font-size:13px;font-weight:650;color:var(--alert)}
+.earn{font-size:12px;font-weight:600;color:var(--alert)}
 .filter,.slide{display:inline-flex;gap:8px;align-items:center;font-size:15px}
 .filter input{min-height:38px;width:150px;padding:0 10px;border:1px solid var(--line);border-radius:5px;background:var(--page);color:var(--ink);font:inherit}
 .slide input{width:min(240px,46vw);accent-color:var(--s0)}

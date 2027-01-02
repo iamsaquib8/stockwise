@@ -235,7 +235,15 @@ pub(super) async fn paper(
         .try_for_each(|id| history::ensure_frame(frame, id))?;
     let build = |spec: &stockwise_engine::TomlStrategySpec| {
         // The bars follow, those of the past included.
-        let built = spec.clone().with_references(Vec::new()).build();
+        let mut s = spec.clone().with_references(Vec::new());
+        if s.has_earnings_guardrail() && s.earnings.is_none() {
+            let (cal, warnings) = stockwise_engine::EarningsCalendar::load_default_checked();
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            s = s.with_earnings(std::sync::Arc::new(cal));
+        }
+        let built = s.build();
         built.with_context(|| format!("failed to load strategy `{strategy_spec}`"))
     };
     let knows_companies = !spec.figure_names()?.is_empty();
@@ -1852,6 +1860,8 @@ struct Runner<'a> {
     own_orders: BTreeMap<String, bool>,
     /// What [`Strategy::left_out`] said last.
     kept_back: Vec<String>,
+    /// Number of [`Strategy::earnings_blocks`] entries already logged.
+    seen_earnings_blocks: usize,
     /// Set while a strategy with `max_positions` waits for the bars of all its shares.
     choosing: Option<Choosing>,
     report: &'a mut dyn FnMut(Report<'_>),
@@ -1944,6 +1954,7 @@ async fn run(
         unvalued: None,
         own_orders: BTreeMap::new(),
         kept_back: Vec::new(),
+        seen_earnings_blocks: 0,
         choosing: None,
         report,
     };
@@ -2126,6 +2137,19 @@ impl Runner<'_> {
         let new = self.kept_back.iter().filter(|text| !before.contains(text));
         for text in new.cloned().collect::<Vec<_>>() {
             self.note(format!("note: {text}"));
+        }
+        let blocks = self.strategy.earnings_blocks();
+        if blocks.len() < self.seen_earnings_blocks {
+            self.seen_earnings_blocks = 0;
+        }
+        if blocks.len() > self.seen_earnings_blocks {
+            for block in &blocks[self.seen_earnings_blocks..] {
+                self.note(format!(
+                    "note: {} on {}: {}",
+                    block.instrument, block.date, block.reason
+                ));
+            }
+            self.seen_earnings_blocks = blocks.len();
         }
     }
 
@@ -2411,6 +2435,7 @@ impl Runner<'_> {
         }
         // Those of the past are no news.
         self.kept_back = self.strategy.left_out();
+        self.seen_earnings_blocks = self.strategy.earnings_blocks().len();
         self.note_warnings();
         let open = self.broker.paper.open_orders()?;
         for (id, asked_ns) in broker.exits {
@@ -3289,7 +3314,23 @@ impl Runner<'_> {
             }
         }
         let said = if signals.is_empty() {
-            "no signal".to_string()
+            let blocks = self.strategy.earnings_blocks();
+            let start = if blocks.len() < self.seen_earnings_blocks {
+                0
+            } else {
+                self.seen_earnings_blocks
+            };
+            let just_blocked = blocks[start..]
+                .iter()
+                .rev()
+                .find(|b| b.instrument.canonical() == bar.instrument.canonical());
+            if let Some(block) = just_blocked {
+                self.strategy
+                    .blocked_reason(&bar.instrument)
+                    .unwrap_or_else(|| block.reason.clone())
+            } else {
+                "no signal".to_string()
+            }
         } else {
             let named = self.settings.basket;
             let texts: Vec<_> = signals.iter().map(|s| describe(s, named)).collect();
