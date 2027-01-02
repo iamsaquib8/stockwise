@@ -779,3 +779,27 @@ async fn a_look_refuses_saved_prices_that_no_longer_fit() {
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The source has minutes for four weeks only. Without them the numbers would be others than those of `compare`.
+#[tokio::test]
+async fn a_look_does_not_go_on_without_old_minutes() {
+    let dir = std::env::temp_dir().join(format!("sw-look-minutes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Vault::open(&dir).unwrap();
+    let feed = Shelf {
+        bars: Vec::new(),
+        dividends: Vec::new(),
+        asked: std::sync::Mutex::new(0),
+    };
+    let (id, to) = ("AAPL".parse().unwrap(), MONDAY + DAY);
+    let hours = TimeFrame::parse("1h").unwrap();
+    let seen = look::look(&feed, &store, &id, hours, to, &history::Terminal).await;
+    let why = seen.unwrap_err().to_string();
+    assert!(
+        why.contains("more than four weeks ago are not saved"),
+        "{why}"
+    );
+    assert_eq!(*feed.asked.lock().unwrap(), 0);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

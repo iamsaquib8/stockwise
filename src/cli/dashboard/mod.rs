@@ -65,6 +65,8 @@ type AskEarned = Arc<dyn Fn(PathBuf, PriceList, i64) -> AskingEarned + Send + Sy
 type Studying = Pin<Box<dyn Future<Output = Result<Studied>> + Send>>;
 /// Works out the strategies of the paper account at the first path, with the prices saved at the second one.
 type Study = Arc<dyn Fn(WorkspaceConfig, PathBuf, PathBuf, i64) -> Studying + Send + Sync>;
+/// The paper strategies, or why they cannot be read.
+type ReadDesk = Arc<Result<Desk, String>>;
 type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
 
 #[derive(Default)]
@@ -98,7 +100,7 @@ struct App {
     /// With the state of the account that the newest request was for.
     studied: Mutex<(Answer<Studied>, String)>,
     /// The paper strategies, and when they were read.
-    desk: Mutex<Option<(i64, Arc<Result<Desk, String>>)>>,
+    desk: Mutex<Option<(i64, ReadDesk)>>,
     /// The paper strategies in the order in which this run first saw them. Addresses have the number, never the name.
     strategies: std::sync::Mutex<Vec<String>>,
     /// The shares in the order in which this run first saw them. Addresses have the number, never the name.
@@ -306,7 +308,7 @@ impl App {
     }
 
     /// The paper strategies as they are on the disk, or why they cannot be read.
-    async fn desk(&self) -> Arc<Result<Desk, String>> {
+    async fn desk(&self) -> ReadDesk {
         let now = (self.now)();
         let mut kept = self.desk.lock().await;
         if let Some((at, desk)) = &*kept

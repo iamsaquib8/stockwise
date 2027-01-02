@@ -406,7 +406,7 @@ pub(crate) fn both(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
 }
 
 /// Venues with dividends serve minute bars for about this long.
-const RECENT_MINUTES_NS: i64 = 29 * DAY_NS;
+pub(crate) const RECENT_MINUTES_NS: i64 = 29 * DAY_NS;
 
 /// Last nanosecond of the stretch to request from `start` on. Daily history fits a year in few
 /// requests, minutes do not. Where only dividends are left to find, one request does for a year.

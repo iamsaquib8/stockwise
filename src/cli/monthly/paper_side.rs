@@ -438,7 +438,7 @@ fn part(
         "Paper trades are simulated. A paper strategy is judged on its own money from its first day: the most that its \
          trades had in at one time. The index gets the same money that day and keeps it."
             .to_string(),
-        "Dividends are added to paper results here. The paper account itself does not book them.".to_string(),
+        "Dividends are added to paper results here, by the prices and not by what the paper account booked.".to_string(),
     ];
     if let Some(((symbol, name), _)) = index {
         about.push(if symbol == FUND {

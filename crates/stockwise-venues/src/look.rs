@@ -4,8 +4,9 @@
 use crate::MarketFeed;
 use crate::frames::{Known, TimeFrame};
 use crate::history::{
-    DAY_NS, Note, Reporter, both, far_apart, fetch_page, has_ended, leave_out_idle, missing,
-    months_before, now_ns, overlap_ns, page_end, rescaled, settled_dividends,
+    DAY_NS, Note, RECENT_MINUTES_NS, Reporter, both, far_apart, fetch_page, has_ended,
+    leave_out_idle, missing, months_before, now_ns, overlap_ns, page_end, rescaled,
+    settled_dividends,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::collections::BTreeMap;
@@ -90,6 +91,11 @@ pub async fn look(
             ensure!(
                 pages <= MOST_PAGES,
                 "too many prices of {id} are not saved yet"
+            );
+            // The source no longer has those, and may still have the dividends of these days.
+            ensure!(
+                kind != SegmentKind::Bars1m || !pays || stop >= now_ns() - RECENT_MINUTES_NS,
+                "minute prices or dividends of {id} from more than four weeks ago are not saved yet"
             );
             let mut page = match fetch_page(feed, id, kind, from, stop, report).await {
                 Ok(page) => page,
