@@ -102,7 +102,7 @@ fn rounded(value: f64) -> Decimal {
     Decimal::from_f64(value).unwrap_or_default().round_dp(2)
 }
 
-fn plain(value: f64) -> String {
+pub(super) fn plain(value: f64) -> String {
     let sign = match rounded(value) {
         v if v.is_zero() => "",
         v if v.is_sign_negative() => "−",

@@ -11,7 +11,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::path::PathBuf;
 use std::sync::Arc;
-use stockwise_types::{Bar, Price, Tick};
+use stockwise_engine::PaperBackplane;
+use stockwise_types::{Bar, Currency, Dividend, Price, Tick};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::{History, VenueError};
 
@@ -49,6 +50,17 @@ pub(crate) fn bars(symbol: &str, count: i64) -> Vec<Bar> {
         .collect()
 }
 
+/// The one share that pays a dividend, and when it does.
+const PAYS: &str = "ITC.NS";
+
+fn dividend() -> Dividend {
+    Dividend {
+        instrument: PAYS.parse().unwrap(),
+        ex_ns: FIRST + 84 * DAY_NS,
+        amount: dec!(2.5),
+    }
+}
+
 /// Has every symbol except those with `GONE` in it.
 pub(crate) struct Shop;
 
@@ -56,6 +68,9 @@ pub(crate) struct Shop;
 impl MarketFeed for Shop {
     fn id(&self) -> &str {
         "shop"
+    }
+    fn has_dividends(&self, id: &InstrumentId) -> bool {
+        id.symbol() == PAYS
     }
     async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
         Err(VenueError::NotFound(id.to_string()))
@@ -80,8 +95,11 @@ impl MarketFeed for Shop {
         }
         let mut bars = bars(id.symbol(), DAYS);
         bars.retain(|b| (from..=to).contains(&b.open_ts_ns));
+        let mut dividends = vec![dividend()];
+        dividends.retain(|d| d.instrument == *id && (from..=to).contains(&d.ex_ns));
         Ok(History {
             bars,
+            dividends,
             ..History::default()
         })
     }
@@ -463,5 +481,66 @@ fn a_start_or_a_trade_changes_the_state() {
     let pick = &desk.strategies[2];
     let start = pick.start.as_ref().unwrap();
     assert!(start.basket && start.screen && !start.on_now && !start.once);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Buys on the first evening and keeps the share.
+const KEEP: &str = "name = \"keep\"\nkind = \"rules\"\norder_qty = \"30\"\nentry = [\"close > 1\"]\nexit = [\"close < 1\"]\n";
+
+/// A dividend that the account booked is in the return of `run` as `compare` prints it, and in that of `report`. The page
+/// shows the same two numbers.
+#[tokio::test]
+async fn a_booked_dividend_is_in_the_numbers_of_the_page() {
+    let dir = account("paid", &[(KEEP, &[PAYS], 20)], DAYS);
+    let drift = |studied: &Studied| {
+        let (comparison, _) = studied.drifts["keep"].as_ref().unwrap();
+        serde_json::to_value(comparison).unwrap()
+    };
+    let value = |json: &serde_json::Value, of: &str| -> Decimal {
+        let text = json["markets"][0][of]["final_value"].as_str().unwrap();
+        text.parse().unwrap()
+    };
+    let before = drift(&studied(&dir).await);
+    let mut paper = PaperBackplane::open(&dir.join("paper.db")).unwrap();
+    let booked_ns = dividend().ex_ns + 1;
+    let booked = paper.credit_dividend(&dividend(), Currency::INR, booked_ns);
+    assert_eq!(booked.unwrap().unwrap().cash, dec!(75));
+    drop(paper);
+
+    let studied = studied(&dir).await;
+    let after = drift(&studied);
+    assert_eq!(
+        after["markets"][0]["initial_cash"],
+        before["markets"][0]["initial_cash"]
+    );
+    assert_eq!(value(&after, "run"), value(&before, "run") + dec!(75));
+    // The backtest made the same trade and got the same dividend. Its order costs a little more for its size.
+    let apart = value(&after, "run") - value(&after, "backtest");
+    assert!((dec!(0)..dec!(1)).contains(&apart), "{apart}");
+    let measured = studied.parts[0].measured.clone().unwrap();
+    assert_eq!(measured.returns.dividends, dec!(75));
+    let growth = measured.days.last().unwrap().growth;
+
+    let page = text(&pages(&numbered(&dir), known(studied))[1]);
+    let pct = |of: &str| {
+        let pct = after["markets"][0][of]["return_pct"].as_f64();
+        strategies_page::plain(pct.unwrap())
+    };
+    let both = format!(
+        "On paper {}, in the backtest {}.",
+        pct("run"),
+        pct("backtest")
+    );
+    assert!(page.contains(&both), "{both}: {page}");
+    let own = strategies_page::plain((growth - 1.0) * 100.0);
+    assert!(page.contains(own.trim_start_matches('−')), "{own}: {page}");
+    assert!(
+        page.contains("<td>Dividends in it</td><td>₹75</td>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("The returns include dividends: 75.00 INR for <code>run</code> and 75.00 INR for the backtest."),
+        "{page}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
