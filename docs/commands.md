@@ -1334,7 +1334,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `figures.json` (company figures of yours), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `figures.json` (company figures of yours), `watchlists.json` (your watchlists), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `best-days.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
