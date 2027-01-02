@@ -694,7 +694,6 @@ enum Ended {
     },
 }
 
-/// Put before the ids of all orders of the run whose bars were loaded at `loaded_ns`.
 /// The newest time up to `now_ns` from which on a dividend of `id` can be new: the start of the day in UTC, the open, when
 /// the price falls by it, and the close, before anybody looks at what the strategy has lost. Where the hours are not
 /// known, every four hours.
@@ -715,6 +714,7 @@ fn dividends_due_ns(id: &InstrumentId, now_ns: i64) -> i64 {
     past.unwrap_or(i64::MIN).max(today * DAY_NS)
 }
 
+/// Put before the ids of all orders of the run whose bars were loaded at `loaded_ns`.
 fn order_prefix(loaded_ns: i64) -> String {
     format!("run-{loaded_ns}")
 }
