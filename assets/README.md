@@ -50,4 +50,5 @@ done
 ```
 
 The other pictures here (`tui.svg`, `markets.svg`, `history.svg`, `backtest.svg`, `sim-card.svg`,
-`web-dashboard.png`) show version 0.8.2 and are not used in the README.
+`web-dashboard.png`, `banner.svg`) show version 0.8.2 and are not used in the README. Keep `banner.svg`: the page of
+0.8.2 on crates.io loads it from here.
