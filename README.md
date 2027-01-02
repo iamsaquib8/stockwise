@@ -13,9 +13,9 @@ StockWise is one Rust program on your computer, with no account and no API key. 
 
 **[Documentation](https://iamsaquib8.github.io/stockwise/)** · [Install](#install) · [First five minutes](#your-first-five-minutes) · [Coming next](#coming-next) · [Limits](#what-it-does-not-do-yet)
 
-![The StockWise desk with live US and Indian share prices, a candle chart, then a backtest compared with buy and hold and the S&P 500](assets/demo.gif)
+![A tour of the StockWise desk: prices of US and Indian shares, a search for a share, its candle chart with buys and sells marked, a live order book, and a paper order and its fill. Then a backtest that lost to buy and hold and to the S&P 500.](assets/demo.gif)
 
-*Recorded on 28 December 2026 with live prices and made-up holdings. Waiting for downloads is cut.*
+*Version 0.9.0 on Saturday, 2 January 2027. The share markets were closed, so the moving prices are those of coins. Holdings and trades are made up, and waiting for downloads is cut.*
 
 ## Install
 

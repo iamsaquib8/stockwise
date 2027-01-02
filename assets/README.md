@@ -19,11 +19,11 @@ To re-render the PNG after editing the SVG (needs Google Chrome):
 ## Pictures in the README
 
 `demo.gif` is recorded by `demo.tape` with [VHS](https://github.com/charmbracelet/vhs), using live
-prices and the sample holdings in `demo.toml`. Record it while a market is open:
+prices, the made-up holdings in `demo.toml` and the made-up trades in `demo-trades.csv`. Use the released version,
+because the README shows what people can install. Share prices only move while a market is open:
 
 ```bash
 brew install vhs
-cargo build --release
 vhs assets/demo.tape
 ```
 

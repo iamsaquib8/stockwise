@@ -41,9 +41,9 @@ Windows, Linux packages and Docker are under [Install](install.md).
 
 ## What it looks like
 
-![The StockWise desk with live prices, a candle chart, then a backtest compared with buy and hold and the S&P 500](assets/demo.gif)
+![A tour of the StockWise desk: prices of US and Indian shares, a search for a share, its candle chart with buys and sells marked, a live order book, and a paper order and its fill. Then a backtest that lost to buy and hold and to the S&P 500.](assets/demo.gif)
 
-The live desk, then a backtest in the terminal. The holdings are made up.
+The desk of version 0.9.0, then a backtest, recorded on a Saturday: only coins had moving prices. Holdings and trades are made up.
 
 ![The StockWise dashboard: the day's change with one bar for each holding, a list of what needs attention, and the paper account's limits](assets/dashboard.gif)
 
