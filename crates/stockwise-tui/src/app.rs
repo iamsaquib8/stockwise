@@ -568,6 +568,8 @@ pub struct DeskState {
     pub persistent_note: Option<String>,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
     pub last_updated: Option<String>,
+    /// What the user wrote about each symbol.
+    pub(crate) notes: BTreeMap<InstrumentId, String>,
     /// What saved signals and screens say, for the lists made of them.
     pub(crate) answers: Answers,
     /// The name of the paper account, when there are several.
@@ -672,6 +674,7 @@ impl DeskState {
             status_line: String::new(),
             persistent_note: None,
             last_updated: None,
+            notes: BTreeMap::new(),
             answers: Answers::default(),
             account: None,
             changed_units: BTreeMap::new(),
@@ -1458,6 +1461,14 @@ impl DeskState {
             }
             KeyCode::Char('w') => {
                 self.open_watchlist_manager();
+                None
+            }
+            KeyCode::Char('d') if self.tab == DeskTab::Watchlist => {
+                self.ask_to_remove();
+                None
+            }
+            KeyCode::Char('n') if matches!(self.tab, DeskTab::Watchlist | DeskTab::Chart) => {
+                self.open_note();
                 None
             }
             KeyCode::Char('W') => {

@@ -70,6 +70,7 @@ Wide, from 120 columns:
 | `W` | As `w` | Two lists side by side, or one | |
 | `d` | Nothing | Take the symbol out of its list, after a question | |
 | `s`, `S` | Sort | Sort | |
+| `n` | Nothing | A note on the symbol | |
 | `b` | Nothing | Paper ticket to buy | |
 | `o` | Paper ticket | Same. `Tab`, arrows and the side as today | |
 | `a` | Holdings or paper; on the chart whose trades; on Queue approve | Same, by the pane with the focus | |

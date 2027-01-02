@@ -174,7 +174,17 @@ fn draw_search(frame: &mut Frame<'_>, area: Rect, search: &SearchLine, state: &D
 }
 
 fn draw_watchlist_prompt(frame: &mut Frame<'_>, area: Rect, prompt: &WatchlistPrompt) {
-    let text = truncate(&format!(" {}", prompt.label()), usize::from(area.width));
+    let label = format!(" {}", prompt.label());
+    let width = usize::from(area.width);
+    let too_long = label.chars().count().saturating_sub(width);
+    let text = if prompt.input.is_empty() || too_long == 0 {
+        truncate(&label, width)
+    } else {
+        // The end is where the user types, so the start of what was typed goes.
+        let (head, _) = label.split_at(label.len() - prompt.input.len() - '█'.len_utf8());
+        let typed: String = prompt.input.chars().skip(too_long + 1).collect();
+        format!("{head}…{typed}█")
+    };
     let line = Paragraph::new(text).style(Style::default().fg(ACCENT));
     frame.render_widget(line, area);
 }
@@ -189,14 +199,14 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         &[" 1-5 Tabs m Marks a Paper/Own j/k / Find w Lists o Order ! Halt r Load q Quit"]
     } else if state.split.is_some() && state.tab == DeskTab::Watchlist {
         &[
-            " 1-5 Tabs  H/L Left/Right List  Tab Group  W One List  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Halt  r Refresh  q Quit",
+            " 1-5 Tabs  H/L Left/Right List  Tab Group  W One List  a Account  j/k Move  / Find  w Lists  d Remove  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
             " 1-5 Tabs H/L Side Tab Grp W One a Acct / Find w List s Sort o Order ! Halt q Quit",
             " 1-5 Tabs H/L Side Tab Grp W One / Find w List s Sort o Order ! Halt q Quit",
         ]
     } else {
         &[
-            " 1-5 Tabs  Tab Group  W Two Lists  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)",
-            " 1-5 Tabs  Tab Group  W Two Lists  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Halt  r Refresh  q Quit",
+            " 1-5 Tabs  Tab Group  W Two Lists  a Account  j/k Move  / Find  w Lists  d Remove  n Note  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)",
+            " 1-5 Tabs  Tab Group  W Two Lists  a Account  j/k Move  / Find  w Lists  d Remove  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
             " 1-5 Tabs Tab Grp W Two a Acct / Find w List s Sort o Order ! Halt r Load q Quit",
         ]
     };
@@ -420,6 +430,13 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, state: &DeskState, list: &ListPa
         if let Some(why) = list.group.and_then(|g| g.why(&row.instrument)) {
             detail = format!("{why} · {detail}");
         }
+        if let Some(note) = state.notes.get(&row.instrument) {
+            detail = if row.error.is_some() || row.stale {
+                format!("{detail} · Note: {note}")
+            } else {
+                format!("Note: {note} · {detail}")
+            };
+        }
         format!(" {} ", truncate(&detail, max))
     });
     let border = if list.focused { ACCENT } else { BORDER_MUTED };
@@ -438,7 +455,8 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, state: &DeskState, list: &ListPa
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(border))
                 .title(format!("{} ", truncate(&title, max)))
-                .title_bottom(detail),
+                // In the colour of the border it could hardly be read.
+                .title_bottom(Line::styled(detail, Style::default().fg(TEXT_MUTED))),
         )
         .row_highlight_style(cursor)
         .highlight_symbol(mark);

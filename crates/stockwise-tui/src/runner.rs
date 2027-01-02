@@ -789,6 +789,14 @@ pub async fn run_desk(
     logs: crate::auto::SavedLogs,
 ) -> Result<()> {
     let mut logs_seen = LogsSeen::default();
+    // The command told already when the file cannot be read.
+    let saved = watchlists.as_ref().map(|src| {
+        let path = &src.path;
+        stockwise_types::watchlists::SavedWatchlists::load(path)
+    });
+    if let Some(Ok(saved)) = saved {
+        state.notes = saved.notes;
+    }
     refresh_logs(&mut state, &logs, &mut logs_seen, now_ns());
     let mut paper = PaperBackplane::open(&paper_db_path)?;
     paper.set_starting_cash(starting_cash);
@@ -1049,6 +1057,7 @@ fn reload_watchlists(state: &mut DeskState, src: &crate::watchlists::WatchlistSo
     match stockwise_types::watchlists::SavedWatchlists::load(&src.path) {
         Ok(saved) => {
             state.apply_watchlists(saved.merged(&src.settings));
+            state.notes = saved.notes;
             state.status_line = "Watchlists reloaded".into();
             true
         }
@@ -1100,6 +1109,17 @@ fn apply_watchlist_action(
                 let place = saved.shift(&src.settings, &name, by)?;
                 Ok((format!("Moved `{name}` to group {}", place + 1), true))
             }
+            // No list changes, so the feeds can stay.
+            WatchlistAction::SetNote { symbol, text } => {
+                let before = saved.set_note(&symbol, &text)?;
+                let name = shown(&symbol);
+                let said = match (text.trim().is_empty(), before) {
+                    (false, _) => format!("Saved your note on {name}"),
+                    (true, Some(_)) => format!("Forgot your note on {name}"),
+                    (true, None) => format!("No note on {name}"),
+                };
+                Ok((said, false))
+            }
             WatchlistAction::AddSymbol { name, symbol } => {
                 let (saved_name, changed) =
                     saved.add(&src.settings, &name, std::slice::from_ref(&symbol))?;
@@ -1134,8 +1154,11 @@ fn apply_watchlist_action(
 
     match result {
         Ok((msg, modified)) => {
-            if modified && let Ok(saved) = SavedWatchlists::load(&src.path) {
-                state.apply_watchlists(saved.merged(&src.settings));
+            if let Ok(saved) = SavedWatchlists::load(&src.path) {
+                if modified {
+                    state.apply_watchlists(saved.merged(&src.settings));
+                }
+                state.notes = saved.notes;
             }
             state.status_line = msg;
             WatchlistOutcome {

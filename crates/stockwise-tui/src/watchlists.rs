@@ -4,7 +4,7 @@ use crate::app::{DeskCommand, DeskState, WatchGroupState};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use stockwise_types::InstrumentId;
-use stockwise_types::watchlists::{MOST_NAME_CHARS, Watchlist};
+use stockwise_types::watchlists::{MOST_NAME_CHARS, MOST_NOTE_CHARS, Watchlist};
 
 /// Maximum symbol input length in the watchlist prompt.
 const MOST_SYMBOL_CHARS: usize = 40;
@@ -33,6 +33,8 @@ pub enum WatchlistAction {
     AddSymbol { name: String, symbol: InstrumentId },
     /// Remove a symbol from an existing watchlist group.
     RemoveSymbol { name: String, symbol: InstrumentId },
+    /// Write a note about a symbol, or forget it when the text is empty.
+    SetNote { symbol: InstrumentId, text: String },
 }
 
 /// Active mode of the in-TUI watchlist manager bar.
@@ -50,6 +52,8 @@ pub enum WatchlistMode {
     ConfirmDelete { name: String },
     /// Confirming removal of `symbol` from `name`.
     ConfirmRemove { name: String, symbol: InstrumentId },
+    /// Typing a note about `symbol`.
+    Note { symbol: InstrumentId },
 }
 
 /// State of the in-TUI watchlist manager bar.
@@ -76,7 +80,7 @@ impl WatchlistPrompt {
     pub fn label(&self) -> String {
         match &self.mode {
             WatchlistMode::Menu => {
-                "Watchlists: [c] Create  [a] Add symbol  [r] Rename  [d] Delete group  [x] Remove symbol  [</>] Move  [Esc] Close".into()
+                "Watchlists: [c] Create  [a] Add symbol  [r] Rename  [d] Delete group  [x] Remove symbol  [n] Note  [</>] Move  [Esc] Close".into()
             }
             WatchlistMode::CreateName => format!("New watchlist name: {}█", self.input),
             WatchlistMode::RenameName { from } => {
@@ -84,6 +88,9 @@ impl WatchlistPrompt {
             }
             WatchlistMode::AddSymbol { target } => {
                 format!("Add symbol to `{target}`: {}█", self.input)
+            }
+            WatchlistMode::Note { symbol } => {
+                format!("Note on {}: {}█", shown(symbol), self.input)
             }
             WatchlistMode::ConfirmDelete { name } => {
                 format!("Delete watchlist `{name}`? [y/Enter] Yes  [n/Esc] Cancel")
@@ -110,6 +117,34 @@ impl DeskState {
     /// Open the in-TUI watchlist manager bar.
     pub fn open_watchlist_manager(&mut self) {
         self.watchlist_prompt = Some(WatchlistPrompt::menu());
+    }
+
+    /// Ask whether to take the selected symbol out of its watchlist.
+    pub(crate) fn ask_to_remove(&mut self) {
+        self.watchlist_prompt = None;
+        let Some(name) = self.active_managed_group_name() else {
+            self.status_line = "Cannot remove symbols from this group".into();
+            return;
+        };
+        let Some(symbol) = self.selected_instrument() else {
+            self.status_line = "No symbol selected".into();
+            return;
+        };
+        self.watchlist_prompt = Some(WatchlistPrompt {
+            mode: WatchlistMode::ConfirmRemove { name, symbol },
+            input: String::new(),
+        });
+    }
+
+    /// Open the line for a note about the selected symbol, with the note it has.
+    pub(crate) fn open_note(&mut self) {
+        self.watchlist_prompt = self.selected_instrument().map(|symbol| WatchlistPrompt {
+            input: self.notes.get(&symbol).cloned().unwrap_or_default(),
+            mode: WatchlistMode::Note { symbol },
+        });
+        if self.watchlist_prompt.is_none() {
+            self.status_line = "No symbol selected".into();
+        }
     }
 
     /// Index of the active group if it is a user-managed watchlist (not typed symbols, one that fills itself, the broker's, or `Looked up`).
@@ -192,6 +227,14 @@ impl DeskState {
                             None
                         }
                     }
+                })
+            }
+            WatchlistMode::Note { symbol } => {
+                self.handle_text_prompt(key, ctrl_or_alt, MOST_NOTE_CHARS, |_, text| {
+                    Some(DeskCommand::Watchlist(WatchlistAction::SetNote {
+                        symbol,
+                        text,
+                    }))
                 })
             }
             WatchlistMode::ConfirmDelete { name } => match key.code {
@@ -280,20 +323,11 @@ impl DeskState {
                 None
             }
             KeyCode::Char('x' | 'X') => {
-                let Some(name) = self.active_managed_group_name() else {
-                    self.watchlist_prompt = None;
-                    self.status_line = "Cannot remove symbols from this group".into();
-                    return None;
-                };
-                let Some(symbol) = self.selected_instrument() else {
-                    self.watchlist_prompt = None;
-                    self.status_line = "No symbol selected".into();
-                    return None;
-                };
-                self.watchlist_prompt = Some(WatchlistPrompt {
-                    mode: WatchlistMode::ConfirmRemove { name, symbol },
-                    input: String::new(),
-                });
+                self.ask_to_remove();
+                None
+            }
+            KeyCode::Char('n' | 'N') => {
+                self.open_note();
                 None
             }
             KeyCode::Char('<' | '[') => {
@@ -450,6 +484,94 @@ mod tests {
                 symbol: id("SHILCTECH.BO"),
             }))
         );
+    }
+
+    #[test]
+    fn n_writes_a_note_about_the_selected_symbol_in_any_list() {
+        let mut state = DeskState::new(
+            vec![WatchGroupState::new("core", vec![id("AAPL")])],
+            Currency::USD,
+            1000,
+        );
+        state.typed_group = Some(0);
+        state.handle_key(key('n'));
+        for c in "buy below 180, q".chars() {
+            state.handle_key(key(c));
+        }
+        assert!(!state.should_quit, "every letter goes into the note");
+        let sent = state.handle_key(KeyEvent::from(KeyCode::Enter));
+        let note = |text: &str| {
+            Some(DeskCommand::Watchlist(WatchlistAction::SetNote {
+                symbol: id("AAPL"),
+                text: text.into(),
+            }))
+        };
+        assert_eq!(sent, note("buy below 180, q"));
+
+        state.notes.insert(id("AAPL"), "buy below 180".to_string());
+        let screen = crate::render_text(&state, 100, 24);
+        assert!(screen.contains("Note: buy below 180"), "{screen}");
+        // A problem with the price comes first.
+        state.groups[0].rows[0].error = Some("no answer".into());
+        let screen = crate::render_text(&state, 100, 24);
+        let (problem, said) = (screen.find("AAPL: no answer"), screen.find("Note: buy"));
+        assert!(problem.unwrap() < said.unwrap(), "{screen}");
+
+        // The old text can be changed, and an empty one forgets the note.
+        state.handle_key(key('n'));
+        for _ in 0..13 {
+            state.handle_key(KeyEvent::from(KeyCode::Backspace));
+        }
+        assert_eq!(state.handle_key(KeyEvent::from(KeyCode::Enter)), note(""));
+        state.handle_key(key('n'));
+        assert_eq!(state.handle_key(KeyEvent::from(KeyCode::Esc)), None);
+        assert_eq!(state.watchlist_prompt, None);
+    }
+
+    #[test]
+    fn the_end_of_a_long_note_is_seen_while_it_is_typed() {
+        let mut state = DeskState::new(
+            vec![WatchGroupState::new("core", vec![id("AAPL")])],
+            Currency::USD,
+            1000,
+        );
+        state.handle_key(key('n'));
+        for c in format!("{} end", "x".repeat(150)).chars() {
+            state.handle_key(key(c));
+        }
+        for width in [60, 80, 120] {
+            let screen = crate::render_text(&state, width, 24);
+            assert!(screen.contains("x end█"), "{width}:\n{screen}");
+            assert!(screen.contains("Note on AAPL"), "{width}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn d_asks_before_it_takes_a_symbol_out_of_its_list() {
+        let mut state = DeskState::new(
+            vec![WatchGroupState::new("core", vec![id("AAPL")])],
+            Currency::USD,
+            1000,
+        );
+        assert_eq!(state.handle_key(key('d')), None);
+        let label = state.watchlist_prompt.as_ref().unwrap().label();
+        assert!(label.contains("Remove `AAPL` from `core`?"), "{label}");
+        assert_eq!(
+            state.handle_key(key('y')),
+            Some(DeskCommand::Watchlist(WatchlistAction::RemoveSymbol {
+                name: "core".into(),
+                symbol: id("AAPL"),
+            }))
+        );
+        state.typed_group = Some(0);
+        state.handle_key(key('d'));
+        assert_eq!(state.watchlist_prompt, None);
+        assert!(state.status_line.contains("Cannot remove"));
+        // No other tab shows the list.
+        state.typed_group = None;
+        state.set_tab(crate::DeskTab::Chart);
+        state.handle_key(key('d'));
+        assert_eq!(state.watchlist_prompt, None);
     }
 
     #[test]
