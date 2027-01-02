@@ -1929,9 +1929,17 @@ impl Broker for RunBroker {
                 answer,
                 ExecutionEvent::Accepted { .. } | ExecutionEvent::Filled(_)
             )
+            && let Err(e) = self
+                .paper
+                .record_order_signal(answer.client_order_id(), now_ns)
         {
-            self.paper
-                .record_order_signal(answer.client_order_id(), now_ns)?;
+            // The order is already committed; failing here would make the runner retry the bar
+            // and risk submitting a duplicate order. On restart warm-up falls back to next-bar
+            // matching when no signal timestamp is recorded.
+            self.risk_notes.push(format!(
+                "warning: could not record the signal time for {}: {e}",
+                answer.client_order_id()
+            ));
         }
         let told = with_id(&answer, id);
         self.signals
