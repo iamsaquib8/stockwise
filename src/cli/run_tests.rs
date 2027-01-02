@@ -8,7 +8,9 @@ use stockwise_engine::{
     CostModel, FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy,
     run_replay, run_replay_after,
 };
-use stockwise_types::{OrderType, RiskLimits, SessionState, Split, SplitRatio, TimeInForce};
+use stockwise_types::{
+    Dividend, OrderType, RiskLimits, SessionState, Split, SplitRatio, TimeInForce,
+};
 use stockwise_venues::ReconnectPolicy;
 use stockwise_venues::risk::ReadLimits;
 
@@ -89,6 +91,8 @@ struct Venue {
     post_market: bool,
     /// Happens while the venue is asked for a history.
     meanwhile: Option<Meanwhile>,
+    /// Listed from the open of the ex-date on.
+    dividends: Vec<Dividend>,
 }
 
 type Meanwhile = Arc<dyn Fn() + Send + Sync>;
@@ -259,6 +263,26 @@ impl MarketFeed for Venue {
             .chain(minutes)
             .map(|b| as_of(&shown(b), self.split.as_ref(), now))
             .collect())
+    }
+
+    fn has_dividends(&self, _: &InstrumentId) -> bool {
+        !self.dividends.is_empty()
+    }
+
+    async fn fetch_history_between(
+        &self,
+        id: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+        let bars = self
+            .fetch_bars_between(id, resolution, from_ns, to_ns)
+            .await?;
+        let listed = from_ns..=to_ns.min(self.clock.now_ns());
+        let paid = self.dividends.iter();
+        let paid = paid.filter(|d| d.instrument == *id && listed.contains(&d.ex_ns));
+        Ok((bars, paid.cloned().collect()))
     }
 
     async fn fetch_history(
@@ -572,6 +596,8 @@ struct Session1 {
     post_market: bool,
     /// Happens while the venue is asked for a history.
     meanwhile: Option<Meanwhile>,
+    /// Listed from the open of the ex-date on.
+    dividends: Vec<Dividend>,
     charges: PriceList,
     /// User-added holidays and special sessions for tests.
     holidays: ExtraDays,
@@ -620,6 +646,7 @@ impl Session1 {
             quotes_take: None,
             post_market: false,
             meanwhile: None,
+            dividends: Vec::new(),
             charges: PriceList::default(),
             holidays: ExtraDays::default(),
             kept: Default::default(),
@@ -687,6 +714,7 @@ impl Session1 {
             quotes_take: self.quotes_take,
             post_market: self.post_market,
             meanwhile: self.meanwhile.clone(),
+            dividends: self.dividends.clone(),
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -2963,6 +2991,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         quotes_take: None,
         post_market: false,
         meanwhile: None,
+        dividends: Vec::new(),
     };
     // In the prices of old shares, before a split and before the smallest reverse split there is.
     let before = |new: i64, old: i64, bar: &Bar| {

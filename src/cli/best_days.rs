@@ -1,11 +1,13 @@
 //! How far each paper strategy is below its best day, for `max_drawdown_pct`.
 //!
 //! The money of a strategy is what the account had before its first trade, with what its own trades have made
-//! since, open positions at their price. So another strategy or an order by hand does not count. The
+//! since, open positions at their price, and the dividends of its own shares. So another strategy or an order by
+//! hand does not count. The
 //! highest value at a close is in the file `best-days.json` beside the paper account, because it cannot be worked
 //! out again later.
 
 use crate::cli::error::bail_invalid;
+use crate::cli::own_dividends::{own_part, paid_since};
 use crate::cli::pause::Pause;
 use crate::cli::run_compare::worth_before;
 use crate::cli::run_days::{change_file, read_file};
@@ -15,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::path::{Path, PathBuf};
-use stockwise_engine::{BestDay, LossLimit, PortfolioLedger, StoppedBuying};
+use stockwise_engine::{BestDay, LossLimit, PaperDividendRecord, PortfolioLedger, StoppedBuying};
 use stockwise_types::{Currency, InstrumentId, Price, StartingCash};
+use stockwise_venues::history::DAY_NS;
 
 const FORMAT: u32 = 1;
 const WHAT: &str = "how much each strategy had on its best day";
@@ -29,6 +32,9 @@ struct Kept {
     /// The end of the last pause by the limit that `best` knows of. After a later one it begins anew.
     #[serde(default)]
     resumed_ns: i64,
+    /// Dividends of others are not in `best`. An older version counted them.
+    #[serde(default)]
+    own_dividends: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -55,12 +61,29 @@ pub(super) struct OwnMoney {
     first_ns: i64,
     first_order: String,
     pub(super) value: Decimal,
+    /// When the dividends since then were booked, and how much of each others got.
+    others: Vec<(i64, Decimal)>,
+}
+
+impl OwnMoney {
+    /// The value of `best`, which an older version saw, without the dividends of others.
+    fn without_others(&self, best: &BestDay) -> Decimal {
+        // The start counts as a best day, and had everything in it that was booked until somebody looked.
+        if best.at_ns == self.first_ns {
+            return self.start;
+        }
+        let day = |ns: i64| ns.div_euclid(DAY_NS);
+        let until = self.others.iter();
+        let until = until.filter(|(booked_ns, _)| day(*booked_ns) <= day(best.at_ns));
+        best.value - until.map(|(_, cash)| cash).sum::<Decimal>()
+    }
 }
 
 /// The money of a strategy in each currency it has traded in; `own` says which orders are its own. A currency is left out
 /// while a share in it has no price in `prices`; those shares are the second value.
 pub(super) fn own_money(
     ledger: &PortfolioLedger,
+    paid: &[PaperDividendRecord],
     own: impl Fn(&str) -> bool,
     prices: &BTreeMap<InstrumentId, Price>,
 ) -> Result<(BTreeMap<Currency, OwnMoney>, Vec<InstrumentId>)> {
@@ -82,13 +105,15 @@ pub(super) fn own_money(
             let now = match money.entry(currency) {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(new) => {
-                    let start =
+                    let worth =
                         worth_before(ledger, &StartingCash::default(), currency, fill.ts_ns)?;
+                    let start = worth - paid_since(paid, currency, fill.ts_ns)?;
                     new.insert(OwnMoney {
                         start,
                         first_ns: fill.ts_ns,
                         first_order: fill.client_order_id.clone(),
                         value: start,
+                        others: Vec::new(),
                     })
                 }
             };
@@ -104,6 +129,17 @@ pub(super) fn own_money(
             if let Some(money) = share.currency.and_then(|code| money.get_mut(&code)) {
                 money.value += sold * price;
             }
+        }
+    }
+    for one in paid {
+        let Some(money) = money.get_mut(&one.currency) else {
+            continue;
+        };
+        // What was there before its first trade is in its start.
+        if one.ex_ns.max(one.booked_ns) >= money.first_ns {
+            let part = own_part(one, &ledger.fills, &own)?;
+            money.value += part;
+            money.others.push((one.booked_ns, one.cash - part));
         }
     }
     let price = |id: &InstrumentId| {
@@ -169,6 +205,7 @@ impl BestDays {
                     best: BestDay { value, at_ns },
                     first_order: now.first_order.clone(),
                     resumed_ns,
+                    own_dividends: true,
                 };
                 let kept = kept
                     .entry(currency.code().to_string())
@@ -177,6 +214,10 @@ impl BestDays {
                     *kept = begin(now.start, now.first_ns);
                 } else if resumed_ns > kept.resumed_ns {
                     *kept = begin(now.value, at_ns);
+                }
+                if !kept.own_dividends {
+                    kept.best.value = now.without_others(&kept.best);
+                    kept.own_dividends = true;
                 }
                 let lost = kept.best.see(now.value, at_ns);
                 if lost >= limit.pct {

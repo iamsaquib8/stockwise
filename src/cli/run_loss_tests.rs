@@ -493,3 +493,127 @@ async fn a_holiday_changes_no_best_day_and_a_weekend_session_counts() {
     assert_eq!(db_drop.pauses().of("three").unwrap().len(), 1);
     assert_eq!(decided_date(&db_drop, &infy_id), budget_date);
 }
+
+/// A dividend of `amount` a share on day `day` of `bars`.
+fn pays(bars: &[Bar], day: usize, amount: Decimal) -> Dividend {
+    Dividend {
+        instrument: bars[day].instrument.clone(),
+        ex_ns: bars[day].open_ts_ns,
+        amount,
+    }
+}
+
+/// Days on which `symbol` stays at 50.
+fn still(symbol: &str, like: &[Bar]) -> Vec<Bar> {
+    let same = |b: &Bar| Bar {
+        instrument: inst(symbol),
+        open: px(dec!(50)),
+        high: px(dec!(50)),
+        low: px(dec!(50)),
+        close: px(dec!(50)),
+        ..b.clone()
+    };
+    like.iter().map(same).collect()
+}
+
+/// Somebody buys `qty` shares by hand at the open of `bar`, for nothing but their price.
+fn buy_by_hand(db: &Db, bar: &Bar, qty: Decimal) {
+    let mut paper = db.open();
+    let cash = Money::new(dec!(100000), Currency::USD);
+    paper.ensure_currency_cash(cash).unwrap();
+    let order = OrderIntent::Submit {
+        client_order_id: "cli-1".into(),
+        instrument: bar.instrument.clone(),
+        side: Side::Buy,
+        qty: Qty::new(qty),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Gtc,
+    };
+    let marks = [(bar.instrument.clone(), bar.open)].into();
+    let (free, risk) = (CostModel::none(), limits());
+    let before = bar.open_ts_ns - 1;
+    paper
+        .submit_for_next_price(
+            &order,
+            bar.open,
+            Currency::USD,
+            &free,
+            &risk,
+            &marks,
+            before,
+        )
+        .unwrap();
+    let event = MarketEvent::Bar(bar.clone());
+    let filled = paper.on_market(&event, &risk, &marks, bar.close_ts_ns);
+    assert_eq!(filled.unwrap().len(), 1);
+}
+
+/// Buys 9 shares on the first day and keeps them.
+fn keeping() -> TomlStrategySpec {
+    let text = "name = \"three\"\nkind = \"rules\"\norder_qty = \"9\"\nmax_drawdown_pct = \"0.5\"\n\
+                entry = [\"close > 1\"]\nexit = [\"close < 1\"]\n";
+    toml::from_str(text).unwrap()
+}
+
+/// Days of which each has one price.
+fn flat(prices: impl IntoIterator<Item = Decimal>) -> Vec<Bar> {
+    let prices: Vec<Price> = prices.into_iter().map(px).collect();
+    let days = us_days(prices.len().try_into().unwrap());
+    let one = |(bar, price): (Bar, Price)| Bar {
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        ..bar
+    };
+    days.into_iter().zip(prices).map(one).collect()
+}
+
+/// `run` from day 4 to the last one, or `run --once` on each evening after it.
+async fn all_days(db: &Db, session: &mut Session1, once: bool) -> Vec<String> {
+    session.once = once;
+    let days = session.bars.clone();
+    let strategy = || keeping().build().unwrap();
+    if !once {
+        let (from, to) = (after(&days, 4), after(&days, days.len() - 1));
+        return session.run(db, strategy(), from, to).await;
+    }
+    let mut said = Vec::new();
+    for day in 5..days.len() {
+        let evening = after(&days, day) + HOUR_NS;
+        said.extend(
+            session
+                .run(db, strategy(), evening, evening + 2 * HOUR_NS)
+                .await,
+        );
+    }
+    said
+}
+
+/// The dividend of a share that somebody bought by hand hid the losses of the strategy.
+#[tokio::test(start_paused = true)]
+async fn a_dividend_of_others_does_not_delay_the_limit() {
+    // 9 shares lose 360 on day 9, and 630 from day 10 on, which is 0.63% of the account.
+    let price = |n| match n {
+        0..=8 => dec!(1000),
+        9 => dec!(960),
+        _ => dec!(930),
+    };
+    let days = flat((0..13).map(price));
+    for once in [false, true] {
+        let db = Db::new(&format!("loss-others-dividend-{once}"));
+        let other = still("KO", &days);
+        buy_by_hand(&db, &other[2], dec!(100));
+        let mut session = Session1::daily(&days);
+        // 1,000 for the 100 shares, while the strategy is losing.
+        session.dividends = vec![pays(&other, 9, dec!(10))];
+        session.only_held = other;
+        let said = all_days(&db, &mut session, once).await;
+        let paid = db.open().recorded_dividends().unwrap();
+        assert_eq!(paid.iter().map(|d| d.cash).sum::<Decimal>(), dec!(1000));
+        let pauses = db.pauses().of("three").unwrap();
+        assert_eq!(pauses.len(), 1, "{once}: {said:#?}");
+        let evening = days[10].close_ts_ns..days[10].close_ts_ns + 3 * HOUR_NS;
+        assert!(evening.contains(&pauses[0].from_ns), "{once}: {said:#?}");
+    }
+}

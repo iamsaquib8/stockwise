@@ -770,8 +770,8 @@ buys nothing and still sells. The limit can also be in the [strategy file](backt
 number counts. There is no limit unless you set one.
 
 - **Each strategy has its own money here:** what the account had before its first trade, with what its own trades have
-  made since, open positions at their price. Another strategy or an order of yours does not count. Ex-date cash
-  dividends are credited into paper accounts using the same rule as `backtest` (shares held over the prior close).
+  made since, open positions at their price. Another strategy or an order of yours does not count. A dividend counts
+  for the shares that the strategy held itself before the ex-date. When others held that share too, each gets its part.
 - **It is looked at when a bar has closed** for all of its symbols. Purchases that wait then are cancelled. With several
   symbols on bars shorter than a day, or coins, one can fill before the last symbol has its close.
 - **You get one message**, on the screen and at the targets under `notify`.
