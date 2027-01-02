@@ -9,14 +9,15 @@ use stockwise_venues::history::DAY_NS;
 
 const TOO_LARGE: &str = "the dividends of the paper account are too large";
 
-/// The dividends in `currency` with an ex-date from `ts_ns` on. The cash of today has all of them in it, so they are
-/// taken out of what the account had before.
+/// The dividends in `currency` that the account did not have yet at `ts_ns`. The cash of today has all of them in it, so
+/// they are taken out of what it had then. One can be booked weeks after its ex-date.
 pub(super) fn paid_since(
     paid: &[PaperDividendRecord],
     currency: Currency,
     ts_ns: i64,
 ) -> Result<Decimal> {
-    let mut later = (paid.iter()).filter(|d| d.currency == currency && d.ex_ns >= ts_ns);
+    let mut later =
+        (paid.iter()).filter(|d| d.currency == currency && d.ex_ns.max(d.booked_ns) >= ts_ns);
     later
         .try_fold(Decimal::ZERO, |sum, d| sum.checked_add(d.cash))
         .context(TOO_LARGE)
@@ -94,6 +95,30 @@ mod tests {
             booked_ns: EX_DAY * DAY_NS + DAY_NS / 2,
         };
         own_part(&paid, fills, |id| id == "a").unwrap()
+    }
+
+    #[test]
+    fn what_was_booked_later_was_not_there_yet() {
+        let paid = |ex_day: i64, booked_day: i64, currency| PaperDividendRecord {
+            instrument: "AAPL".parse().unwrap(),
+            ex_ns: ex_day * DAY_NS,
+            qty: dec!(1),
+            amount: dec!(5),
+            cash: dec!(5),
+            currency,
+            booked_ns: booked_day * DAY_NS,
+        };
+        let all = [
+            paid(10, 10, Currency::USD),
+            paid(11, 30, Currency::USD),
+            paid(25, 25, Currency::USD),
+            paid(25, 25, Currency::INR),
+        ];
+        let since = |day: i64| paid_since(&all, Currency::USD, day * DAY_NS).unwrap();
+        assert_eq!(
+            (since(5), since(20), since(31)),
+            (dec!(15), dec!(10), dec!(0))
+        );
     }
 
     #[test]
