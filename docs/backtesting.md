@@ -138,6 +138,42 @@ Conditions are judged on finished bars. While an indicator warms up, its conditi
 win over entries on the same bar. After a stop, a level such as `close > sma(200)` can buy again on
 the next bar; use a cross to avoid that.
 
+### Breakouts that have run too far
+
+A rule that buys strength can buy too late: on the third day of a jump, far above every average. And a breakout can fail, which
+means that the price closes back below the level it broke. `examples/strategies/breakout_guarded.toml` has a guard for each:
+
+| Guard | Rule | Why |
+|---|---|---|
+| Do not chase | `close < sma(50) + 3 * atr(14)` and `close < highest(55) + 1 * atr(14)` | The price is still near its average and near the level. An ATR is the average range of a day, so this means the same for a calm and a wild share |
+| A tight base | `highest(20) - lowest(20) < 4 * atr(50)[1]` | The days before were quiet. `highest` and `lowest` leave the current bar out already |
+| Sell a failed breakout | `close < highest(55) at entry` in `exit` | The reason for the purchase is gone. Without it, the plain rule waits for a 20-day low |
+
+**`at entry`** is the value of a price or an indicator on the bar that gave the signal to buy. `highest(55)` alone rises with the price after the
+purchase; `highest(55) at entry` stays. It works in `exit` of `kind = "rules"`, also behind `[m]`, `on` and `of`. It is unknown, and so no
+reason to sell, for a position that you opened yourself or that is older than the prices `run` loads at its start. Keep another exit beside it.
+
+`breakout` has the first part of the first guard as a setting: `max_extension_atr = 3.0`.
+
+**None of these is a default, because they did not earn it.** We tested them on 12 large US and 16 large Indian shares, with charges, and wrote down
+before the test what would count as better. From 2017 to 2026:
+
+| | Win rate | Average loss | Largest drawdown | Trades | Return a year | Sharpe |
+|---|---|---|---|---|---|---|
+| US, `breakout.toml` | 43% | -6.3% | 24.2% | 164 | 8.6% | 0.72 |
+| US, `breakout_guarded.toml` | 30% | -2.8% | 9.2% | 23 | 0.1% | 0.06 |
+| India, `breakout.toml` | 39% | -7.3% | 28.0% | 216 | 6.4% | 0.54 |
+| India, `breakout_guarded.toml` | 20% | -1.9% | 8.9% | 59 | 3.4% | 0.66 |
+
+- **The guards do what they say:** a bad trade loses less than half as much, and the largest drawdown is a third.
+- **They also leave out most of the good breakouts.** The money is then in cash most of the time, 95% of it in the US test. In the ten years before, the guarded
+  file lost a little money in both markets.
+- 23 trades in ten years are too few to judge, and the lists hold [companies that did well](#the-trap-of-todays-list).
+
+The cap on a basket was no clear help either: it did better in India and worse in the US. All twelve variants and the rule for deciding are in the
+[design](superpowers/specs/2027-01-02-breakout-guards-design.md). To see how far a price has run without changing a rule, look at the
+[extension](commands.md#how-far-a-price-has-run) that `signal check` shows.
+
 ### Rules that look at larger bars
 
 Put `on` and a bar size behind a price or an indicator. This buys a daily breakout only while the last weekly close is

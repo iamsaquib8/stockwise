@@ -3,6 +3,8 @@
 
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use std::path::Path;
+use std::sync::LazyLock;
 use stockwise_engine::{
     CostModel, FillModel, FillTiming, ReplayConfig, ReplayResult, TomlStrategySpec, extension,
     run_replay,
@@ -85,19 +87,11 @@ entry = ["close > highest(55)", "volume > 1.5 * avg_volume(20)"]
 exit = ["close < lowest(20)"]
 "#;
 
-const GUARDED: &str = r#"
-name = "b"
-kind = "rules"
-order_qty = "10"
-entry = [
-  "close > highest(55)",
-  "volume > 1.5 * avg_volume(20)",
-  "close < sma(50) + 3 * atr(14)",
-  "close < highest(55) + 1 * atr(14)",
-  "highest(20) - lowest(20) < 4 * atr(50)[1]",
-]
-exit = [{ any_of = ["close < lowest(20)", "close < highest(55) at entry"] }]
-"#;
+/// The file that is shipped.
+static GUARDED: LazyLock<String> = LazyLock::new(|| {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies");
+    std::fs::read_to_string(examples.join("breakout_guarded.toml")).unwrap()
+});
 
 fn preset(more: &str) -> String {
     format!("name = 'p'\nkind = 'breakout'\norder_qty = '10'\n{more}")
@@ -113,7 +107,7 @@ fn a_stretched_gap_up_is_refused() {
         (241.0, 238.0, 240.0, 1_000),
     ]);
     assert_eq!(fills(PLAIN, &days), [(141, Side::Buy)]);
-    assert_eq!(fills(GUARDED, &days), []);
+    assert_eq!(fills(&GUARDED, &days), []);
 }
 
 #[test]
@@ -121,13 +115,13 @@ fn a_gap_far_past_the_level_is_refused_right_out_of_the_base() {
     let gap = [(112.0, 108.0, 111.0, 5_000), (112.0, 110.0, 111.0, 1_000)];
     let days = after_a_base(&gap);
     assert_eq!(fills(PLAIN, &days), [(81, Side::Buy)]);
-    assert_eq!(fills(GUARDED, &days), []);
+    assert_eq!(fills(&GUARDED, &days), []);
 }
 
 #[test]
 fn a_breakout_from_a_tight_base_is_bought() {
     let days = after_a_base(&[(102.0, 100.0, 101.8, 5_000), (103.0, 101.5, 102.5, 1_000)]);
-    assert_eq!(fills(GUARDED, &days), [(81, Side::Buy)]);
+    assert_eq!(fills(&GUARDED, &days), [(81, Side::Buy)]);
 }
 
 #[test]
@@ -139,7 +133,7 @@ fn a_wide_range_is_no_base() {
         *day = (close + 1.0, close - 1.0, close, 1_000);
     }
     assert_eq!(fills(PLAIN, &days), [(81, Side::Buy)]);
-    assert_eq!(fills(GUARDED, &days), []);
+    assert_eq!(fills(&GUARDED, &days), []);
 }
 
 #[test]
@@ -154,7 +148,7 @@ fn a_close_back_below_the_level_sells() {
     ];
     let days = after_a_base(&failed);
     assert_eq!(fills(PLAIN, &days), [(81, Side::Buy)]);
-    let result = replay(GUARDED, &days);
+    let result = replay(&GUARDED, &days);
     let seen: Vec<_> = (result.fills.iter())
         .map(|f| (f.ts_ns / DAY, f.side))
         .collect();
@@ -173,7 +167,7 @@ fn the_level_is_that_of_the_signal_and_does_not_move() {
         (108.0, 103.0, 103.0, 1_000),
         (104.0, 102.0, 103.0, 1_000),
     ]);
-    assert_eq!(fills(GUARDED, &days), [(81, Side::Buy)]);
+    assert_eq!(fills(&GUARDED, &days), [(81, Side::Buy)]);
 }
 
 #[test]
@@ -206,13 +200,13 @@ fn without_volume_nothing_is_bought() {
     for day in &mut days {
         day.3 = 0;
     }
-    assert_eq!(fills(GUARDED, &days), []);
+    assert_eq!(fills(&GUARDED, &days), []);
 }
 
 #[test]
 fn a_short_history_buys_nothing() {
     let days = after_a_base(&[(102.0, 100.0, 101.8, 5_000), (103.0, 101.5, 102.5, 1_000)]);
-    assert_eq!(fills(GUARDED, &days[40..]), []);
+    assert_eq!(fills(&GUARDED, &days[40..]), []);
 }
 
 #[test]
@@ -329,7 +323,7 @@ fn symbols_do_not_share_a_level() {
         bar
     }));
     both.sort_by_key(|bar| bar.close_ts_ns);
-    let spec = TomlStrategySpec::from_toml(GUARDED).unwrap();
+    let spec = TomlStrategySpec::from_toml(&GUARDED).unwrap();
     let events: Vec<_> = both.into_iter().map(MarketEvent::Bar).collect();
     let cfg = ReplayConfig {
         initial_cash: Money::new(dec!(100_000), Currency::USD),

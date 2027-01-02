@@ -218,9 +218,8 @@ impl fmt::Display for Indicator {
         if let Some(size) = self.on {
             write!(f, " on {}", size.name())?;
         }
-        match &self.of {
-            Some(symbol) => write!(f, " of {}", short_name(symbol))?,
-            None => {}
+        if let Some(symbol) = &self.of {
+            write!(f, " of {}", short_name(symbol))?;
         }
         if self.at_entry {
             f.write_str(" at entry")?;

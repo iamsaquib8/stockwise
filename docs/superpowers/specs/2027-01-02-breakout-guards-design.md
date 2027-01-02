@@ -101,3 +101,125 @@ The numbers in the rules are those of the issue and are never changed after a re
 
 Otherwise it ships as an opt-in example. For `breakout.toml` the guards are judged one by one and together. The deflated Sharpe ratio
 and the grid search of #720 are not used for the decision.
+
+## Results
+
+Run on 2 January 2027 with the plan above, unchanged. "Average loss" is the mean result of the losing sales after charges, as a part of what
+the shares cost. "Invested" is the average part of the account in shares.
+
+**US. Late period, 2017 to 2026, which decides**
+
+| Variant | Win rate | Average loss | Largest drawdown | Trades | CAGR | Sharpe | Invested |
+|---|---|---|---|---|---|---|---|
+| 55-day plain | 43% | -6.3% | 24.2% | 164 | 8.6% | 0.72 | 62% |
+| 55-day, cap | 50% | -5.4% | 12.4% | 38 | 3.8% | 0.59 | 20% |
+| 55-day, base | 37% | -5.9% | 20.1% | 79 | 1.2% | 0.19 | 32% |
+| 55-day, failed | 31% | -3.1% | 23.0% | 203 | 7.2% | 0.68 | 46% |
+| 55-day, guarded | 30% | -2.8% | 9.2% | 23 | 0.1% | 0.06 | 5% |
+| 55-day, guarded + stop | 30% | -2.8% | 9.3% | 23 | -0.3% | -0.14 | 4% |
+| Preset plain | 49% | -5.7% | 16.6% | 340 | 18.0% | 1.19 | 82% |
+| Preset, cap | 47% | -5.6% | 15.1% | 306 | 14.6% | 1.01 | 79% |
+| Momentum plain | 77% | -6.3% | 34.4% | 227 | 17.1% | 0.86 | 96% |
+| Momentum, cap | 65% | -7.3% | 34.9% | 231 | 14.6% | 0.81 | 88% |
+| Near high plain | 65% | -5.7% | 12.6% | 274 | 4.7% | 0.75 | 42% |
+| Near high, cap | 49% | -5.7% | 9.7% | 163 | 1.2% | 0.32 | 22% |
+
+**India. Late period, 2017 to 2026, which decides**
+
+| Variant | Win rate | Average loss | Largest drawdown | Trades | CAGR | Sharpe | Invested |
+|---|---|---|---|---|---|---|---|
+| 55-day plain | 39% | -7.3% | 28.0% | 216 | 6.4% | 0.54 | 71% |
+| 55-day, cap | 44% | -6.2% | 14.6% | 88 | 4.2% | 0.50 | 42% |
+| 55-day, base | 40% | -6.9% | 21.3% | 134 | 5.7% | 0.56 | 54% |
+| 55-day, failed | 22% | -3.6% | 25.3% | 323 | 6.1% | 0.54 | 57% |
+| 55-day, guarded | 20% | -1.9% | 8.9% | 59 | 3.4% | 0.66 | 14% |
+| 55-day, guarded + stop | 20% | -1.9% | 8.5% | 59 | 1.9% | 0.43 | 12% |
+| Preset plain | 35% | -6.9% | 26.4% | 380 | 9.8% | 0.75 | 85% |
+| Preset, cap | 38% | -7.3% | 26.8% | 330 | 11.7% | 0.86 | 83% |
+| Momentum plain | 68% | -6.1% | 25.1% | 260 | 14.0% | 0.84 | 94% |
+| Momentum, cap | 58% | -5.6% | 26.3% | 275 | 17.2% | 1.07 | 91% |
+| Near high plain | 57% | -4.6% | 14.6% | 310 | 4.0% | 0.57 | 41% |
+| Near high, cap | 49% | -4.7% | 8.6% | 195 | 2.3% | 0.52 | 22% |
+
+**US. Early period, 2007 to 2016**
+
+| Variant | Win rate | Average loss | Largest drawdown | Trades | CAGR | Sharpe | Invested |
+|---|---|---|---|---|---|---|---|
+| 55-day plain | 40% | -4.8% | 30.1% | 164 | 2.2% | 0.26 | 55% |
+| 55-day, cap | 34% | -6.1% | 26.9% | 53 | -2.6% | -0.42 | 20% |
+| 55-day, base | 43% | -4.6% | 15.0% | 88 | 1.9% | 0.28 | 37% |
+| 55-day, failed | 27% | -2.3% | 24.6% | 211 | -2.4% | -0.27 | 37% |
+| 55-day, guarded | 14% | -1.6% | 8.7% | 43 | -0.8% | -0.35 | 6% |
+| 55-day, guarded + stop | 14% | -1.6% | 8.2% | 43 | -0.8% | -0.32 | 6% |
+| Preset plain | 44% | -5.1% | 39.8% | 335 | 4.8% | 0.41 | 75% |
+| Preset, cap | 44% | -5.1% | 36.5% | 313 | 6.1% | 0.52 | 74% |
+| Momentum plain | 69% | -7.1% | 44.9% | 221 | 6.1% | 0.43 | 89% |
+| Momentum, cap | 55% | -6.2% | 40.7% | 231 | 5.6% | 0.41 | 83% |
+| Near high plain | 52% | -4.4% | 14.9% | 230 | 1.3% | 0.22 | 41% |
+| Near high, cap | 44% | -5.1% | 11.7% | 179 | 0.3% | 0.09 | 25% |
+
+**India. Early period, 2007 to 2016**
+
+| Variant | Win rate | Average loss | Largest drawdown | Trades | CAGR | Sharpe | Invested |
+|---|---|---|---|---|---|---|---|
+| 55-day plain | 41% | -8.4% | 31.6% | 192 | 6.7% | 0.47 | 64% |
+| 55-day, cap | 41% | -7.5% | 26.4% | 80 | 6.4% | 0.56 | 45% |
+| 55-day, base | 36% | -9.3% | 37.8% | 122 | 4.3% | 0.38 | 50% |
+| 55-day, failed | 24% | -4.3% | 28.7% | 279 | 5.6% | 0.44 | 49% |
+| 55-day, guarded | 20% | -2.8% | 15.2% | 61 | -1.1% | -0.23 | 11% |
+| 55-day, guarded + stop | 19% | -2.8% | 20.2% | 62 | -2.0% | -0.51 | 8% |
+| Preset plain | 37% | -10.3% | 38.0% | 362 | 13.3% | 0.75 | 83% |
+| Preset, cap | 35% | -10.2% | 37.9% | 330 | 15.9% | 0.88 | 82% |
+| Momentum plain | 61% | -7.5% | 48.5% | 246 | 10.6% | 0.57 | 92% |
+| Momentum, cap | 51% | -7.4% | 52.4% | 272 | 4.6% | 0.32 | 90% |
+| Near high plain | 57% | -5.9% | 13.9% | 272 | 1.5% | 0.22 | 32% |
+| Near high, cap | 46% | -5.9% | 12.9% | 155 | 0.3% | 0.09 | 17% |
+
+**Walk-forward over 20 years: average Sharpe ratio of the two test windows**
+
+| Variant | US | India |
+|---|---|---|
+| 55-day plain | 0.63 | 0.71 |
+| 55-day, cap | 0.34 | 0.48 |
+| 55-day, base | 0.19 | 0.59 |
+| 55-day, failed | 0.44 | 0.70 |
+| 55-day, guarded | -0.09 | 0.71 |
+| 55-day, guarded + stop | -0.36 | 0.61 |
+| Preset plain | 0.95 | 1.22 |
+| Preset, cap | 0.67 | 1.11 |
+| Momentum plain | 0.91 | 1.10 |
+| Momentum, cap | 0.78 | 1.24 |
+| Near high plain | 0.73 | 0.70 |
+| Near high, cap | 0.34 | 0.64 |
+
+### Decision for each guard
+
+The numbers are the guard minus the plain version in the late period.
+
+| Guard | US: Sharpe, CAGR, drawdown | India: Sharpe, CAGR, drawdown | Passes | Decision |
+|---|---|---|---|---|
+| 55-day, cap | -0.12, -4.8, -11.8 | -0.04, -2.2, -13.4 | Neither | Opt in, in `breakout_guarded.toml` |
+| 55-day, base | -0.53, -7.5, -4.0 | +0.02, -0.7, -6.6 | Neither | Opt in, in `breakout_guarded.toml` |
+| 55-day, failed | -0.04, -1.4, -1.2 | +0.00, -0.3, -2.7 | India only | Opt in, in `breakout_guarded.toml` |
+| 55-day, guarded | -0.66, -8.5, -15.0 | +0.12, -3.0, -19.0 | Neither | Opt in: `breakout_guarded.toml` |
+| 55-day, guarded + stop | -0.86, -9.0, -14.9 | -0.11, -4.5, -19.4 | Neither | Not shipped. Worse than without the stop |
+| Preset, cap | -0.18, -3.4, -1.4 | +0.12, +1.9, +0.4 | Neither | Opt in: `max_extension_atr`, not set by default |
+| Momentum, cap | -0.04, -2.5, +0.5 | +0.23, +3.2, +1.2 | Neither | Opt in: a line in a comment of the file |
+| Near high, cap | -0.42, -3.6, -2.9 | -0.05, -1.7, -6.0 | Neither | Opt in: a line in a comment of the file |
+
+**No guard passes in both markets, so no default changes.** `breakout.toml` stays as it is and there is no `breakout_plain.toml`, which would be
+the same file twice. The guards ship as `breakout_guarded.toml`.
+
+- The guards do what they are for: the average loss falls by more than half and the drawdown by about two thirds. They cost more than that,
+  because they also leave out the breakouts that went on.
+- The guarded file has 23 closed trades in the US in ten years, which are too few to judge.
+- **A stop near the base low** is not in the file. A close below the base low is always below the breakout level too, so the exit of a failed breakout
+  sells first. The trailing stop of 4 ATR, which is about that distance, only ended good trades earlier.
+- The cap on the momentum basket helped in India in the late period and hurt there in the early one. That looks like luck and not like a rule.
+- Today's lists contain survivors, so all returns are too high.
+- With 25% for each purchase, the account holds at most four shares. When more give a signal, the order of the list decides, for all
+  variants alike. Another order would give other numbers.
+
+**Check of the numbers.** A separate script without the engine recomputed the conditions from the exported bars for each of the purchases and sales of the
+first five variants in both periods: none was wrong, and no exit came later than its condition. The grid search of #720 was not used. That change only made
+helpers of the validation visible to it, and did not touch the walk-forward.
