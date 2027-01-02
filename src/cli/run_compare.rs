@@ -1729,13 +1729,13 @@ fn market_text(m: &Market, named: bool) -> String {
     };
     row("", ["RUN", "BACKTEST", "DIFFERENCE"].map(String::from));
     let (a, b) = (&m.run, &m.backtest);
-    let gap = a.return_pct - b.return_pct;
+    let gap = apart(a.return_pct, b.return_pct);
     row(
         "Return",
         [
             format!("{}%", points(a.return_pct)),
             format!("{}%", points(b.return_pct)),
-            format!("{}{}", if gap >= 0.005 { "+" } else { "" }, points(gap)),
+            format!("{}{gap:.2}", if gap > Decimal::ZERO { "+" } else { "" }),
         ],
     );
     let gap = a.trades as i64 - b.trades as i64;
@@ -1818,6 +1818,16 @@ fn digits(price: Decimal) -> usize {
 
 fn price(price: Decimal) -> String {
     format!("{price:.*}", digits(price))
+}
+
+/// `value` as it is printed, with two digits.
+pub(super) fn printed(value: f64) -> Decimal {
+    points(value).parse().unwrap_or_default()
+}
+
+/// How many points `a` is above `b`, for a reader who sees both with two digits.
+pub(super) fn apart(a: f64, b: f64) -> Decimal {
+    printed(a) - printed(b)
 }
 
 /// Percent points, without a minus sign when they round to nothing.

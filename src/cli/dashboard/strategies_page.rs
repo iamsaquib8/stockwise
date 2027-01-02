@@ -11,10 +11,9 @@ use crate::cli::monthly::{Measured, Part};
 use crate::cli::paper_trades::Row;
 use crate::cli::report::short;
 use crate::cli::returns::show::yearly;
-use crate::cli::run_compare::{Comparison, Market, Trade};
+use crate::cli::run_compare::{Comparison, Market, Trade, apart, printed};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use stockwise_engine::insights::money;
@@ -95,15 +94,11 @@ fn word(text: &str) -> String {
 /// `+1.23%` with its arrow, as the commands round it.
 fn percent(value: f64) -> String {
     let text = format!("{:.2}%", value.abs());
-    signed(rounded(value), &text)
-}
-
-fn rounded(value: f64) -> Decimal {
-    Decimal::from_f64(value).unwrap_or_default().round_dp(2)
+    signed(printed(value), &text)
 }
 
 pub(super) fn plain(value: f64) -> String {
-    let sign = match rounded(value) {
+    let sign = match printed(value) {
         v if v.is_zero() => "",
         v if v.is_sign_negative() => "−",
         _ => "",
@@ -117,7 +112,7 @@ fn of(value: Option<f64>) -> String {
 
 /// How many points `own` is ahead of `other`, in words.
 fn points(own: f64, other: f64) -> String {
-    let gap = rounded(own - other);
+    let gap = apart(own, other);
     match gap {
         gap if gap.is_zero() => "level with".into(),
         gap if gap.is_sign_negative() => format!("{:.2} points behind", gap.abs()),
@@ -192,7 +187,7 @@ fn headline(desk: &Desk, studied: Option<&Studied>) -> (String, String) {
         .collect();
     let ahead = compared
         .iter()
-        .filter(|(own, index)| rounded(own - index) > Decimal::ZERO)
+        .filter(|(own, index)| apart(*own, *index) > Decimal::ZERO)
         .count();
     // A strategy with two currencies has two results.
     let what = if studied.parts.len() == count {
@@ -274,7 +269,10 @@ fn measured_cells(measured: &Measured) -> String {
     let (own, index) = made(measured);
     let gap = own.zip(index).map_or_else(
         || DASH.into(),
-        |(own, index)| signed(rounded(own - index), &format!("{:.2}", (own - index).abs())),
+        |(own, index)| {
+            let gap = apart(own, index);
+            signed(gap, &format!("{:.2}", gap.abs()))
+        },
     );
     format!(
         "<td>{}</td><td>{}</td><td>{}</td><td>{gap}</td><td>{}</td>",
@@ -697,7 +695,7 @@ fn market_html(market: &Market, several: bool) -> String {
             currency.code()
         );
     }
-    let gap = run.return_pct - tested.return_pct;
+    let gap = apart(run.return_pct, tested.return_pct);
     let charges = |amount: Decimal| hidden(&money(amount, currency));
     let _ = write!(
         out,
@@ -710,7 +708,7 @@ fn market_html(market: &Market, several: bool) -> String {
         plain(tested.return_pct),
         percent(run.return_pct),
         percent(tested.return_pct),
-        signed(rounded(gap), &format!("{:.2}", gap.abs())),
+        signed(gap, &format!("{:.2}", gap.abs())),
         run.trades,
         tested.trades,
         run.trades.abs_diff(tested.trades),

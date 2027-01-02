@@ -552,3 +552,25 @@ async fn a_booked_dividend_is_in_the_numbers_of_the_page() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The page shows the difference that `compare` prints, and both are that of the two numbers beside it.
+#[tokio::test]
+async fn differences_are_those_of_the_numbers_shown() {
+    let dir = account("apart", &THREE[..1], DAYS);
+    let mut studied = studied(&dir).await;
+    let (comparison, _) = studied.drifts.get_mut("cross").unwrap().as_mut().unwrap();
+    let market = &mut comparison.markets[0];
+    (market.run.return_pct, market.backtest.return_pct) = (9.474, 9.265);
+    let last = studied.parts[0].measured.as_mut().unwrap();
+    let last = last.days.last_mut().unwrap();
+    (last.growth, last.index_growth) = (1.09474, Some(1.092651));
+    let pages = pages(&numbered(&dir), known(studied));
+    for page in &pages {
+        assert!(
+            page.contains("+0.20</td>") && !page.contains("0.21</td>"),
+            "{page}"
+        );
+    }
+    assert!(pages[1].contains("cross is 0.20 points ahead of its index so far."));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -958,3 +958,23 @@ fn shares_of_run_that_somebody_else_sold_get_no_dividend() {
     let run = |c: &Comparison| (c.markets[0].initial_cash, c.markets[0].run.final_value);
     assert_eq!(run(&with), run(&plain));
 }
+
+/// 9.474 and 9.265 are 0.209 apart. A reader sees 9.47 and 9.27, which are 0.20 apart.
+#[test]
+fn the_difference_is_that_of_the_two_numbers_shown() {
+    let days = turn();
+    let mut found = with_dividends(&days, &[], Vec::new(), Vec::new());
+    for (run, tested, want) in [
+        (9.474, 9.265, "+0.20"),
+        (9.265, 9.474, "-0.20"),
+        (1.004, 0.996, "0.00"),
+        (-0.001, 0.0, "0.00"),
+    ] {
+        let market = &mut found.markets[0];
+        (market.run.return_pct, market.backtest.return_pct) = (run, tested);
+        let text = human(&found);
+        let line = text.lines().find(|line| line.contains("Return  "));
+        let last = line.and_then(|line| line.split_whitespace().last());
+        assert_eq!(last, Some(want), "{text}");
+    }
+}
