@@ -158,6 +158,31 @@ impl WatchRow {
     }
 }
 
+/// How the prices of the lists on the screen arrive, in two words: a mark and its meaning. `None` without a list.
+pub(crate) fn feed_health(state: &DeskState) -> Option<(char, String)> {
+    let other = state.split.as_ref().and_then(|o| state.groups.get(o.group));
+    let rows = state.active_group_state().into_iter().chain(other);
+    let rows: Vec<&WatchRow> = rows.flat_map(|group| &group.rows).collect();
+    let marks = rows.iter().map(|row| {
+        let label = row.state_label_with(state.now_ns, &state.holidays);
+        label.chars().next().unwrap_or(' ')
+    });
+    let marks: Vec<char> = marks.collect();
+    let bad = marks
+        .iter()
+        // One with a dropped stream is polled, and so it is current.
+        .filter(|mark| matches!(mark, '✕' | '!'))
+        .count();
+    let any = |status| rows.iter().any(|row| row.status == status);
+    Some(match bad {
+        _ if rows.is_empty() => return None,
+        0 if any(SymbolStatus::Streaming) => ('●', "live".into()),
+        0 if any(SymbolStatus::Polling) => ('○', "polled".into()),
+        0 => ('…', "loading".into()),
+        bad => ('✕', format!("{bad} of {} not current", rows.len())),
+    })
+}
+
 /// Summary lines for the desk naming the next known holiday per market on screen and any
 /// built-in holiday list that has ended.
 pub(crate) fn holiday_lines(state: &DeskState) -> Vec<String> {
@@ -267,6 +292,31 @@ mod tests {
         assert_eq!(row.state_label_with(NOW, &extra), "● after-hrs");
         row.session = SessionState::Closed;
         assert_eq!(row.state_label_with(NOW, &extra), "● closed");
+    }
+
+    #[test]
+    fn the_bottom_line_says_how_prices_arrive() {
+        let ids = ["BTC-USD", "ETH-USD"].map(|s| s.parse().unwrap()).to_vec();
+        let group = crate::WatchGroupState::new("coins", ids);
+        let usd = stockwise_types::Currency::USD;
+        let mut state = DeskState::new(vec![group], usd, 1_000);
+        let says = |state: &DeskState| feed_health(state).unwrap().1;
+        assert_eq!(says(&state), "loading");
+        for (row, status) in [(0, SymbolStatus::Polling), (1, SymbolStatus::Streaming)] {
+            let row = &mut state.groups[0].rows[row];
+            row.status = status;
+            row.last = Some(stockwise_types::Price::try_new(rust_decimal::Decimal::ONE).unwrap());
+        }
+        assert_eq!(says(&state), "live");
+        state.groups[0].rows[1].status = SymbolStatus::Polling;
+        state.groups[0].rows[1].stream_error = Some("closed".into());
+        assert_eq!(says(&state), "polled");
+        state.groups[0].rows[0].error = Some("no answer".into());
+        assert_eq!(says(&state), "1 of 2 not current");
+        let screen = crate::render_text(&state, 160, 30);
+        assert!(screen.contains("✕ 1 of 2 not current"), "{screen}");
+        state.groups.clear();
+        assert_eq!(feed_health(&state), None);
     }
 
     #[test]

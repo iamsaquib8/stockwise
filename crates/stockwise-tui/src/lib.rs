@@ -4,6 +4,7 @@ pub mod app;
 mod auto;
 mod feeds;
 mod fit;
+mod keys;
 mod marks;
 mod panes;
 pub mod runner;

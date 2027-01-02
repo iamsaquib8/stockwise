@@ -25,6 +25,7 @@ use ratatui::widgets::{
     Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Wrap,
 };
 
+mod overlay;
 mod small;
 
 const BG_BAR: Color = Color::Rgb(18, 22, 28);
@@ -78,7 +79,13 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         (None, Some(prompt)) => draw_watchlist_prompt(frame, chunks[2], prompt),
         (None, None) => draw_status(frame, chunks[2], state),
     }
-    draw_footer(frame, chunks[3], state, !alone);
+    draw_footer(frame, chunks[3], state);
+    if let Some(palette) = &state.palette {
+        overlay::draw_palette(frame, area, state, palette);
+    }
+    if let Some(line) = state.help {
+        overlay::draw_help(frame, area, state, line);
+    }
 
     if let Some(ticket) = &state.order_ticket {
         let size = state.size_line();
@@ -210,51 +217,61 @@ fn draw_watchlist_prompt(frame: &mut Frame<'_>, area: Rect, prompt: &WatchlistPr
     frame.render_widget(line, area);
 }
 
-fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState, panes: bool) {
-    // The longest that fits is shown, so that no key is cut off.
-    let texts: &[&str] = if state.search.is_some() {
-        &[" Enter Stay there   Esc Go back   Every letter goes into the line above"]
+/// The keys that work now, as many as have room, and how the prices arrive. What matters least goes first.
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+    let muted = Style::default().fg(TEXT_MUTED);
+    let bold = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let bar = Style::default().bg(BG_BAR);
+    let said = if state.help.is_some() {
+        " j k Go on and back   Any other key closes the help"
+    } else if state.palette.is_some() {
+        " Enter Do it   ↑ ↓ Choose   Esc Close   Every letter goes into the line above"
+    } else if state.search.is_some() {
+        " Enter Stay there   Esc Go back   Every letter goes into the line above"
     } else if state.watchlist_prompt.is_some() {
-        &[" Enter Confirm   Esc Cancel   Use the keys shown above"]
-    } else if panes && state.tab == DeskTab::Chart {
-        &[
-            " 1-5 Tabs  Tab Pane  z Zoom  m Marks  a Paper/Own  j/k Move  / Find  n Note  o Order  ! Halt  r Refresh  q Quit",
-            " 1-5 Tabs  Tab Pane  z Zoom  m Marks  a Paper/Own  j/k Move  / Find  o Order  ! Halt  q Quit",
-        ]
-    } else if panes && state.split.is_some() {
-        &[
-            " 1-5 Tabs  Tab Pane  z Zoom  [ ] List  W One List  w Lists  j/k Move  / Find  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
-            " 1-5 Tabs Tab Pane z Zoom [ ] List W One w Lists / Find n Note s Sort o Order ! Halt q Quit",
-        ]
-    } else if panes {
-        &[
-            " 1-5 Tabs  Tab Pane  z Zoom  [ ] List  W Two Lists  w Lists  a Account  j/k Move  / Find  d Remove  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
-            " 1-5 Tabs  Tab Pane  z Zoom  [ ] List  W Two  w Lists  j/k Move  / Find  n Note  s Sort  o Order  ! Halt  q Quit",
-            " 1-5 Tabs Tab Pane z Zoom [ ] List W Two w Lists / Find n Note s Sort o Order ! Halt q Quit",
-        ]
-    } else if state.zoomed && area.width >= 100 && frame.area().height >= 24 {
-        &[
-            " 1-5 Tabs  z All Panes  Tab Pane  [ ] List  j/k Move  / Find  n Note  o Order  ! Halt  q Quit",
-        ]
-    } else if state.tab == DeskTab::Chart {
-        &[" 1-5 Tabs m Marks a Paper/Own j/k / Find w Lists o Order ! Halt r Load q Quit"]
-    } else if state.split.is_some() && state.tab == DeskTab::Watchlist {
-        &[
-            " 1-5 Tabs  H/L Left/Right List  Tab Pane  [ ] List  W One List  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Halt  q Quit",
-            " 1-5 Tabs H/L Side [ ] List W One / Find w Lists s Sort o Order ! Halt q Quit",
-        ]
+        " Enter Confirm   Esc Cancel   Use the keys shown above"
     } else {
-        &[
-            " 1-5 Tabs  Tab Pane  [ ] List  W Two Lists  a Account  j/k Move  / Find  w Lists  d Remove  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
-            " 1-5 Tabs  Tab Pane  [ ] List  W Two  a Account  / Find  w Lists  s Sort  o Order  ! Halt  q Quit",
-            " 1-5 Tabs Tab Pane [ ] List a Acct / Find w Lists s Sort o Order ! Halt q Quit",
-        ]
+        ""
     };
-    let fits = |text: &&&str| text.chars().count() <= usize::from(area.width);
-    let text = texts.iter().find(fits).or(texts.last());
-    let footer = Paragraph::new(text.copied().unwrap_or_default())
-        .style(Style::default().fg(TEXT_MUTED).bg(BG_BAR));
-    frame.render_widget(footer, area);
+    if !said.is_empty() {
+        let line = Line::styled(said, muted);
+        frame.render_widget(Paragraph::new(line).style(bar), area);
+        return;
+    }
+    let room = crate::panes::has_room((area.width, frame.area().height));
+    let keys = crate::keys::KEYS.iter();
+    let keys = keys.filter(|key| key.rank > 0 && state.works(key) && (room || key.keys != "z"));
+    let mut parts: Vec<(u8, Vec<Span<'static>>)> = keys
+        .map(|key| {
+            // The way back from one pane to all is no small matter.
+            let rank = if key.keys == "z" && state.zoomed {
+                10
+            } else {
+                key.rank
+            };
+            let name = format!(" {}", state.short_name(key));
+            let spans = vec![
+                Span::raw(" "),
+                Span::styled(key.keys, bold),
+                Span::styled(name, muted),
+            ];
+            (rank, [spans, vec![Span::raw(" ")]].concat())
+        })
+        .collect();
+    if let Some((mark, text)) = crate::status::feed_health(state) {
+        let color = match mark {
+            '●' => UP,
+            '✕' => DOWN,
+            _ => TEXT_MUTED,
+        };
+        let border = Span::styled("│ ", Style::default().fg(BORDER_MUTED));
+        let health = Span::styled(format!("{mark} {text}"), Style::default().fg(color));
+        parts.push((5, vec![border, health, Span::raw(" ")]));
+    }
+    let notice = "(Educational — see DISCLAIMER.md)";
+    parts.push((4, vec![Span::styled(notice, muted)]));
+    let line = fit::line(parts, area.width);
+    frame.render_widget(Paragraph::new(line).style(bar), area);
 }
 
 /// The list, or two of them, below the totals. `pane` is their place beside the chart.
