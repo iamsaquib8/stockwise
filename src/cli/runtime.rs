@@ -77,14 +77,56 @@ pub(super) fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
         .collect()
 }
 
-/// A row for each of `ids`, why some failed, and the first of those errors.
+/// Result of fetching watch quotes for a batch of instruments.
+#[derive(Debug)]
+pub(super) struct WatchFetch {
+    pub(super) rows: Vec<QuoteRow>,
+    /// One error message per symbol whose fetch failed.
+    pub(super) errors: Vec<String>,
+    /// Non-fatal listing warnings for symbols whose quote succeeded (e.g. BSE notices).
+    pub(super) warnings: Vec<String>,
+    pub(super) first_error: Option<VenueError>,
+}
+
+/// Combine rows, fetch errors, listing warnings, and source notes for `run_watch`.
+///
+/// Returns `(all_failed, warnings)`.
+pub(super) fn finalize_watch(
+    id_count: usize,
+    rows: &mut Vec<QuoteRow>,
+    errors: &mut Vec<String>,
+    listing_warnings: Vec<String>,
+    broker_problem: Option<String>,
+) -> (bool, Vec<String>) {
+    let mut notes: Vec<String> = rows.iter().filter_map(|r| r.source_note.clone()).collect();
+    notes.dedup();
+    let shown_at = chrono::Utc::now().timestamp();
+    for last in rows.iter_mut().filter_map(|row| row.last_good.as_mut()) {
+        last.age_until(shown_at);
+    }
+    // When everything failed, the returned error carries the reasons.
+    let all_failed = errors.len() == id_count;
+    if all_failed {
+        rows.retain(|row| row.last_good.is_some());
+        errors.extend(broker_problem);
+        (true, Vec::new())
+    } else {
+        let mut warnings = std::mem::take(errors);
+        warnings.extend(listing_warnings);
+        warnings.extend(notes);
+        (false, warnings)
+    }
+}
+
+/// A row for each of `ids`, why some failed, non-fatal listing warnings, and the first fetch error.
 pub(super) async fn watch_rows(
     router: &KeylessRouter,
     ids: &[InstrumentId],
     choose: symbols::Choose<'_>,
-) -> Result<(Vec<QuoteRow>, Vec<String>, Option<VenueError>)> {
+) -> Result<WatchFetch> {
     let mut rows = Vec::with_capacity(ids.len());
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
     let mut first_error = None;
     let mut searches = 3;
     let now = chrono::Utc::now().timestamp();
@@ -95,6 +137,11 @@ pub(super) async fn watch_rows(
                 Ok(quoted) => {
                     statusbar::keep_row(&id, &statusbar::Row::shown(&id, &quoted, now));
                     rows.push(QuoteRow::shown(&id, &quoted));
+                    if let Some(note) =
+                        stockwise_venues::symbols::bse_listing_warning(&id, None, false)
+                    {
+                        warnings.push(note);
+                    }
                     break;
                 }
                 Err(err) => err,
@@ -120,7 +167,12 @@ pub(super) async fn watch_rows(
             break;
         }
     }
-    Ok((rows, errors, first_error))
+    Ok(WatchFetch {
+        rows,
+        errors,
+        warnings,
+        first_error,
+    })
 }
 
 /// Execute `stockwise watch [SYMBOLS...] [--stream]`.
@@ -146,26 +198,19 @@ pub async fn run_watch(
     }
 
     let router = broker::router(cfg)?;
-    let (mut rows, mut errors, first_error) = watch_rows(&router, &ids, choose).await?;
-    let mut notes: Vec<String> = rows.iter().filter_map(|r| r.source_note.clone()).collect();
-    notes.dedup();
-    let shown_at = chrono::Utc::now().timestamp();
-    for last in rows.iter_mut().filter_map(|row| row.last_good.as_mut()) {
-        last.age_until(shown_at);
-    }
-    // When everything failed, the returned error carries the reasons.
-    let all_failed = errors.len() == ids.len();
-    if all_failed {
-        rows.retain(|row| row.last_good.is_some());
-        errors.extend(router.broker().and_then(BrokerQuotes::problem));
-    } else {
-        errors.extend(notes);
-    }
-    let warnings: &[String] = if all_failed { &[] } else { &errors };
-    emit_quotes(format, &rows, warnings, true)?;
-    match first_error {
+    let mut fetched = watch_rows(&router, &ids, choose).await?;
+    let broker_problem = router.broker().and_then(BrokerQuotes::problem);
+    let (all_failed, warnings) = finalize_watch(
+        ids.len(),
+        &mut fetched.rows,
+        &mut fetched.errors,
+        fetched.warnings,
+        broker_problem,
+    );
+    emit_quotes(format, &fetched.rows, &warnings, true)?;
+    match fetched.first_error {
         Some(err) if all_failed => {
-            let reasons = errors.join("; ");
+            let reasons = fetched.errors.join("; ");
             if format == OutputFormat::Json {
                 Err(err).with_context(|| reasons)
             } else {
