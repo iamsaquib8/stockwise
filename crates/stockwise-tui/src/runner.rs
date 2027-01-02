@@ -1161,13 +1161,21 @@ fn apply_watchlist_action(
 
     match result {
         Ok((msg, modified)) => {
-            let modified = modified || unseen;
+            let lists = |state: &DeskState| -> Vec<(String, Vec<InstrumentId>)> {
+                let groups = state.groups.iter();
+                groups
+                    .map(|g| (g.name.clone(), g.symbols.clone()))
+                    .collect()
+            };
+            let before = lists(state);
             if let Ok(saved) = SavedWatchlists::load(&src.path) {
-                if modified {
+                if modified || unseen {
                     state.apply_watchlists(saved.merged(&src.settings));
                 }
                 state.notes = saved.notes;
             }
+            // Another program can have changed only a note, and then the feeds can stay.
+            let modified = before != lists(state);
             state.status_line = msg;
             WatchlistOutcome {
                 saved: true,
@@ -2805,8 +2813,14 @@ mod tests {
         })
         .unwrap();
         assert!(apply_watchlist_action(&mut state, &src, note(), seen).modified);
-        assert_eq!(state.groups[0].symbols, [aapl.clone(), nvda]);
+        assert_eq!(state.groups[0].symbols, [aapl.clone(), nvda.clone()]);
         assert!(state.status_line.contains("Saved your note"));
+
+        // A note of another program is shown, and no feed starts again.
+        let seen = changed_at(&src.path);
+        change(&src.path, |saved| saved.set_note(&nvda, "from elsewhere")).unwrap();
+        assert!(!apply_watchlist_action(&mut state, &src, note(), seen).modified);
+        assert_eq!(state.notes[&nvda], "from elsewhere");
         let _ = std::fs::remove_dir_all(dir);
     }
 
