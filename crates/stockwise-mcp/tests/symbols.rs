@@ -629,3 +629,74 @@ async fn paper_orders_never_pick_a_match_and_save_nothing() {
     );
     assert!(!dir.0.join("paper.db").exists());
 }
+
+#[cfg(feature = "personal")]
+#[tokio::test]
+async fn find_symbol_surfaces_amfi_hits_alongside_five_yahoo_hits_and_reports_yahoo_errors() {
+    let dir = TempDir::new();
+    let yahoo_body = json!({
+        "quotes": [
+            {"symbol": "AXISBANK.NS", "shortname": "Axis Bank", "exchDisp": "NSE", "quoteType": "EQUITY"},
+            {"symbol": "AXISBANK.BO", "shortname": "Axis Bank BSE", "exchDisp": "BSE", "quoteType": "EQUITY"},
+            {"symbol": "AXISCETF.NS", "shortname": "Axis ETF", "exchDisp": "NSE", "quoteType": "ETF"},
+            {"symbol": "AXISGOLD.NS", "shortname": "Axis Gold", "exchDisp": "NSE", "quoteType": "ETF"},
+            {"symbol": "AXISNIFTY.NS", "shortname": "Axis Nifty", "exchDisp": "NSE", "quoteType": "ETF"},
+            {"symbol": "AXISTECH.NS", "shortname": "Axis Tech", "exchDisp": "NSE", "quoteType": "ETF"}
+        ]
+    })
+    .to_string();
+    let amfi_body = "\
+Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Net Asset Value;Date\r\n\
+120503;INF846K01EW2;-;Axis ELSS Tax Saver Fund - Direct Plan - Growth;105.4321;31-Dec-2026\r\n\
+120502;INF846K01EX0;-;Axis ELSS Tax Saver Fund - Direct Plan - IDCW;32.1500;31-Dec-2026\r\n"
+        .to_string();
+    let (yahoo_url, _) = local_server(move |_| ("200 OK", yahoo_body.clone())).await;
+    let (amfi_url, _) = local_server(move |_| ("200 OK", amfi_body.clone())).await;
+    let router = KeylessRouter::from_feeds(
+        BinanceFeed::with_base_url(&yahoo_url).unwrap(),
+        CoinbaseFeed::with_base_url(&yahoo_url).unwrap(),
+        YahooFeed::with_base_url(&yahoo_url).unwrap(),
+    )
+    .with_amfi(stockwise_venues::AmfiFeed::with_url(format!("{amfi_url}/NAVAll.txt")).unwrap());
+    let server = StockWiseMcpServer::new(McpContext {
+        router: Some(router),
+        ..offline(&dir)
+    });
+
+    let out = call_ok(&server, "find_symbol", json!({ "query": "axis" })).await;
+    assert_eq!(out["count"], 5, "{out}");
+    let symbols: Vec<&str> = out["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["symbol"].as_str().unwrap())
+        .collect();
+    assert!(symbols.contains(&"AMFI:120503"), "{symbols:?}");
+    let tool = all_tools()
+        .into_iter()
+        .find(|t| t.name == "find_symbol")
+        .unwrap();
+    assert!(
+        tool.description.as_deref().unwrap_or("").contains("AMFI"),
+        "{:?}",
+        tool.description
+    );
+
+    // When Yahoo fails but AMFI returns hits, surface the Yahoo failure in `note`.
+    let (bad_yahoo_url, _) =
+        local_server(|_| ("500 Internal Server Error", "{}".to_string())).await;
+    let err_router = KeylessRouter::from_feeds(
+        BinanceFeed::with_base_url(&bad_yahoo_url).unwrap(),
+        CoinbaseFeed::with_base_url(&bad_yahoo_url).unwrap(),
+        YahooFeed::with_base_url(&bad_yahoo_url).unwrap(),
+    )
+    .with_amfi(stockwise_venues::AmfiFeed::with_url(format!("{amfi_url}/NAVAll.txt")).unwrap());
+    let err_server = StockWiseMcpServer::new(McpContext {
+        router: Some(err_router),
+        ..offline(&dir)
+    });
+    let out = call_ok(&err_server, "find_symbol", json!({ "query": "axis elss" })).await;
+    assert_eq!(out["matches"][0]["symbol"], "AMFI:120503", "{out}");
+    let note = out["note"].as_str().unwrap_or("");
+    assert!(note.contains("Yahoo Finance search failed"), "{note}");
+}

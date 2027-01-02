@@ -10,6 +10,8 @@ use crate::feeds::{BinanceFeed, CoinbaseFeed, SearchMatch, YahooFeed, massive};
 use crate::traits::{History, MarketFeed, OddBar, VenueError};
 use async_trait::async_trait;
 use std::sync::Arc;
+#[cfg(feature = "personal")]
+use std::time::Duration;
 use stockwise_types::{
     Bar, Dividend, InstrumentId, OrderBookL2, Position, Price, Qty, Side, Tick, exchange_suffix,
 };
@@ -221,19 +223,49 @@ impl KeylessRouter {
     /// Search Yahoo Finance for listed instruments matching `query`.
     ///
     /// When built with `--features personal`, also searches AMFI Direct Growth/IDCW schemes
-    /// best-effort so offline AMFI failures never block equity search.
+    /// concurrently and merges them so AMFI hits are visible alongside Yahoo hits.
     pub async fn search_symbols(&self, query: &str) -> Result<Vec<SearchMatch>, VenueError> {
-        let results = self.yahoo.search_matches(query).await;
-        #[cfg(feature = "personal")]
-        if let Some(amfi) = &self.amfi
-            && let Ok(mf_hits) = amfi.search_matches(query).await
-            && !mf_hits.is_empty()
-        {
-            let mut combined = results.unwrap_or_default();
-            combined.extend(mf_hits);
-            return Ok(combined);
+        let (matches, warning) = self.search_symbols_with_note(query).await?;
+        if let Some(warning) = warning {
+            eprintln!("warning: {warning}");
         }
-        results
+        Ok(matches)
+    }
+
+    /// Search Yahoo Finance (and AMFI when `personal` is enabled), returning any non-fatal
+    /// warning when Yahoo failed but AMFI still returned matching schemes.
+    pub async fn search_symbols_with_note(
+        &self,
+        query: &str,
+    ) -> Result<(Vec<SearchMatch>, Option<String>), VenueError> {
+        #[cfg(feature = "personal")]
+        if let Some(amfi) = &self.amfi {
+            let (yahoo_res, amfi_res) = tokio::join!(
+                self.yahoo.search_matches(query),
+                tokio::time::timeout(AMFI_SEARCH_TIMEOUT, amfi.search_matches(query)),
+            );
+            let mf_hits = amfi_res.ok().and_then(Result::ok).unwrap_or_default();
+            return match yahoo_res {
+                Ok(yahoo_hits) => {
+                    let combined =
+                        merge_search_matches(yahoo_hits, mf_hits, search_prefers_amfi(query));
+                    Ok((combined, None))
+                }
+                Err(yahoo_err) if !mf_hits.is_empty() => {
+                    let note = match &yahoo_err {
+                        VenueError::Disconnected(_) | VenueError::Timeout(_) => format!(
+                            "Yahoo Finance search failed (no connection: {yahoo_err}); showing AMFI mutual fund matches only."
+                        ),
+                        _ => format!(
+                            "Yahoo Finance search failed ({yahoo_err}); showing AMFI mutual fund matches only."
+                        ),
+                    };
+                    Ok((mf_hits, Some(note)))
+                }
+                Err(yahoo_err) => Err(yahoo_err),
+            };
+        }
+        self.yahoo.search_matches(query).await.map(|m| (m, None))
     }
 
     fn select(&self, instrument: &InstrumentId) -> Result<&dyn MarketFeed, VenueError> {
@@ -375,5 +407,180 @@ impl MarketFeed for KeylessRouter {
         depth: usize,
     ) -> Result<OrderBookL2, VenueError> {
         self.select(instrument)?.fetch_book(instrument, depth).await
+    }
+}
+
+/// Time budget for best-effort AMFI search so a stalled fetch never exhausts MCP's 4s limit.
+#[cfg(feature = "personal")]
+const AMFI_SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether `query` looks targeted at an AMFI mutual fund scheme rather than a listed equity.
+#[cfg(feature = "personal")]
+fn search_prefers_amfi(query: &str) -> bool {
+    let trimmed = query.trim();
+    if amfi::parse_amfi_symbol(trimmed).is_some() || amfi::is_valid_scheme_code(trimmed) {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.len() == 12
+        && upper.starts_with("INF")
+        && upper.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "mutual fund",
+        "direct plan",
+        "direct growth",
+        "idcw",
+        "elss",
+        "index fund",
+        " nav",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Merge Yahoo and AMFI search matches so AMFI hits are not starved by a 5-hit MCP cap.
+#[cfg(feature = "personal")]
+fn merge_search_matches(
+    yahoo: Vec<SearchMatch>,
+    amfi: Vec<SearchMatch>,
+    prefer_amfi: bool,
+) -> Vec<SearchMatch> {
+    if amfi.is_empty() {
+        return yahoo;
+    }
+    if yahoo.is_empty() {
+        return amfi;
+    }
+    if prefer_amfi {
+        let mut out = amfi;
+        out.extend(yahoo);
+        return out;
+    }
+    let mut out = Vec::with_capacity(yahoo.len() + amfi.len());
+    let mut y_iter = yahoo.into_iter();
+    let mut m_iter = amfi.into_iter();
+    loop {
+        match (y_iter.next(), m_iter.next()) {
+            (Some(y), Some(m)) => {
+                out.push(y);
+                out.push(m);
+            }
+            (Some(y), None) => {
+                out.push(y);
+                out.extend(y_iter);
+                break;
+            }
+            (None, Some(m)) => {
+                out.push(m);
+                out.extend(m_iter);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+#[cfg(all(test, feature = "personal"))]
+mod amfi_router_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const SAMPLE_NAV: &str = "\
+Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Net Asset Value;Date\r\n\
+120503;INF846K01EW2;-;Axis ELSS Tax Saver Fund - Direct Plan - Growth;105.4321;31-Dec-2026\r\n\
+120502;INF846K01EX0;-;Axis ELSS Tax Saver Fund - Direct Plan - IDCW;32.1500;31-Dec-2026\r\n";
+
+    async fn mock_server(status: &'static str, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0_u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn interleaves_amfi_hits_even_when_yahoo_returns_five_or_more() {
+        let yahoo_body = r#"{"quotes":[
+            {"symbol":"AXISBANK.NS","shortname":"Axis Bank","quoteType":"EQUITY"},
+            {"symbol":"AXISBANK.BO","shortname":"Axis Bank BSE","quoteType":"EQUITY"},
+            {"symbol":"AXISCETF.NS","shortname":"Axis ETF","quoteType":"ETF"},
+            {"symbol":"AXISGOLD.NS","shortname":"Axis Gold","quoteType":"ETF"},
+            {"symbol":"AXISNIFTY.NS","shortname":"Axis Nifty","quoteType":"ETF"},
+            {"symbol":"AXISTECH.NS","shortname":"Axis Tech","quoteType":"ETF"}
+        ]}"#;
+        let yahoo_url = mock_server("200 OK", yahoo_body).await;
+        let amfi_url = mock_server("200 OK", SAMPLE_NAV).await;
+        let router = KeylessRouter::from_feeds(
+            BinanceFeed::with_base_url(&yahoo_url).unwrap(),
+            CoinbaseFeed::with_base_url(&yahoo_url).unwrap(),
+            YahooFeed::with_base_url(&yahoo_url).unwrap(),
+        )
+        .with_amfi(AmfiFeed::with_url(format!("{amfi_url}/NAVAll.txt")).unwrap());
+
+        let (hits, note) = router.search_symbols_with_note("axis").await.unwrap();
+        assert!(note.is_none());
+        let top5: Vec<&str> = hits.iter().take(5).map(|h| h.symbol.as_str()).collect();
+        assert!(
+            top5.contains(&"AMFI:120503"),
+            "AMFI hit must appear in top 5: {top5:?}"
+        );
+        assert_eq!(
+            top5,
+            [
+                "AXISBANK.NS",
+                "AMFI:120503",
+                "AXISBANK.BO",
+                "AMFI:120502",
+                "AXISCETF.NS"
+            ]
+        );
+
+        let (code_hits, _) = router
+            .search_symbols_with_note("AMFI:120503")
+            .await
+            .unwrap();
+        assert_eq!(code_hits[0].symbol, "AMFI:120503");
+    }
+
+    #[tokio::test]
+    async fn yahoo_error_is_reported_when_amfi_returns_hits_and_propagated_when_empty() {
+        let yahoo_url = mock_server("500 Internal Server Error", "{}").await;
+        let amfi_url = mock_server("200 OK", SAMPLE_NAV).await;
+        let router = KeylessRouter::from_feeds(
+            BinanceFeed::with_base_url(&yahoo_url).unwrap(),
+            CoinbaseFeed::with_base_url(&yahoo_url).unwrap(),
+            YahooFeed::with_base_url(&yahoo_url).unwrap(),
+        )
+        .with_amfi(AmfiFeed::with_url(format!("{amfi_url}/NAVAll.txt")).unwrap());
+
+        let (hits, note) = router.search_symbols_with_note("axis elss").await.unwrap();
+        assert_eq!(hits[0].symbol, "AMFI:120503");
+        let note = note.expect("Yahoo error must be surfaced in note");
+        assert!(note.contains("Yahoo Finance search failed"), "{note}");
+
+        let err = router
+            .search_symbols_with_note("nonexistent-co-xyz")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VenueError::Http(_)), "{err}");
     }
 }

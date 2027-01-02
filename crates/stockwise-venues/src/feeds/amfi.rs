@@ -12,9 +12,11 @@ use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Once};
 use stockwise_types::{
     Bar, InstrumentId, OrderBookL2, Price, Qty, QuoteUnit, SessionState, Tick, folders, private_fs,
 };
@@ -40,6 +42,22 @@ const NS_PER_SEC: i64 = 1_000_000_000;
 
 /// Schema version for the local AMFI cache file.
 const CACHE_FORMAT: u32 = 1;
+
+/// Monotonic counter ensuring temp cache files stay unique even within the same nanosecond.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Return `true` when `raw` is a valid numeric AMFI scheme code (non-empty ASCII digits).
+#[must_use]
+pub fn is_valid_scheme_code(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parse an `AMFI:<scheme_code>` string (case-insensitive prefix) and return the numeric scheme code.
+#[must_use]
+pub fn parse_amfi_symbol(raw: &str) -> Option<&str> {
+    let (prefix, code) = raw.trim().split_once(':')?;
+    (prefix.eq_ignore_ascii_case(AMFI_VENUE) && is_valid_scheme_code(code)).then_some(code)
+}
 
 /// One mutual fund scheme row parsed from AMFI `NAVAll.txt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,17 +323,36 @@ pub fn load_cache(path: &Path) -> Option<AmfiCatalog> {
     (catalog.format == CACHE_FORMAT).then_some(catalog)
 }
 
-/// Persist an AMFI catalog to `path` with private file permissions.
-pub fn save_cache(path: &Path, catalog: &AmfiCatalog) -> Result<(), VenueError> {
-    if let Some(parent) = path.parent() {
-        private_fs::create_dir_all(parent)
-            .map_err(|e| VenueError::Http(format!("cannot create AMFI cache dir: {e}")))?;
+/// Persist an AMFI catalog atomically to `path` with private file permissions.
+pub fn save_cache(path: &Path, catalog: &AmfiCatalog) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    private_fs::create_dir_all(parent)?;
+    let body = serde_json::to_vec(catalog)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(CACHE_FILE);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let unique = crate::http::now_ts_ns();
+    let tmp = parent.join(format!(
+        ".{file_name}-{}-{unique}-{seq}.tmp",
+        std::process::id()
+    ));
+    let written = (|| {
+        let mut file = private_fs::create_new(&tmp)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+        // Drop the writable handle before rename so Windows can replace `path`.
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    let body = serde_json::to_vec(catalog)
-        .map_err(|e| VenueError::Parse(format!("cannot serialize AMFI cache: {e}")))?;
-    private_fs::write(path, &body)
-        .map_err(|e| VenueError::Http(format!("cannot write AMFI cache: {e}")))?;
-    Ok(())
+    written
 }
 
 /// Normalize an optional ISIN cell from AMFI `NAVAll.txt`.
@@ -381,7 +418,7 @@ pub fn parse_nav_all(text: &str) -> Vec<AmfiScheme> {
         };
         let code = code_raw.trim();
         // Skip header row ("Scheme Code;...") or non-numeric codes.
-        if code.is_empty() || !code.bytes().all(|b| b.is_ascii_digit()) {
+        if !is_valid_scheme_code(code) {
             continue;
         }
         let Some(isin_growth_raw) = fields.next() else {
@@ -503,8 +540,16 @@ impl AmfiFeed {
                 if let Some(old) = stale.as_ref() {
                     fresh.carry_forward_prev_navs(old);
                 }
-                if let Some(path) = &self.cache_path {
-                    let _ = save_cache(path, &fresh);
+                if let Some(path) = &self.cache_path
+                    && let Err(err) = save_cache(path, &fresh)
+                {
+                    static WARNED: Once = Once::new();
+                    WARNED.call_once(|| {
+                        eprintln!(
+                            "warning: cannot save AMFI NAV cache to `{}`: {err}",
+                            path.display()
+                        );
+                    });
                 }
                 *self.memory.lock().await = Some(fresh.clone());
                 Ok(fresh)
@@ -537,8 +582,9 @@ impl AmfiFeed {
     pub async fn search_matches(&self, query: &str) -> Result<Vec<SearchMatch>, VenueError> {
         let now = Utc::now().timestamp();
         let catalog = self.catalog(now).await?;
+        let search_query = parse_amfi_symbol(query).unwrap_or(query);
         let matches = catalog
-            .search(query, 10)
+            .search(search_query, 10)
             .into_iter()
             .map(|s| SearchMatch {
                 symbol: s.symbol(),
@@ -746,6 +792,63 @@ UTI Mutual Fund\r\n\
         assert_eq!(day2.prev_nav("120716").map(|p| p.nav), Some(dec!(172.9045)));
         // Same-date scheme should not invent a prev NAV
         assert!(day2.prev_nav("120502").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheme_code_and_amfi_symbol_validation() {
+        assert!(is_valid_scheme_code("120503"));
+        assert!(!is_valid_scheme_code(""));
+        assert!(!is_valid_scheme_code("abc"));
+        assert!(!is_valid_scheme_code("12a3"));
+
+        assert_eq!(parse_amfi_symbol("AMFI:120503"), Some("120503"));
+        assert_eq!(parse_amfi_symbol("amfi:120503"), Some("120503"));
+        assert_eq!(parse_amfi_symbol("  AMFI:120503  "), Some("120503"));
+        assert_eq!(parse_amfi_symbol("AMFI:abc"), None);
+        assert_eq!(parse_amfi_symbol("AMFI:"), None);
+        assert_eq!(parse_amfi_symbol("120503"), None);
+        assert_eq!(parse_amfi_symbol("NSE:120503"), None);
+    }
+
+    #[test]
+    fn save_cache_is_atomic_and_cleans_up_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-amfi-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("amfi-nav.json");
+
+        let day1 = AmfiCatalog::new(1000, parse_nav_all(SAMPLE_NAV_ALL));
+        save_cache(&path, &day1).expect("save day1");
+        assert_eq!(load_cache(&path), Some(day1.clone()));
+
+        let day2 = AmfiCatalog::new(2000, parse_nav_all(SAMPLE_NAV_ALL));
+        save_cache(&path, &day2).expect("save day2");
+        assert_eq!(load_cache(&path), Some(day2));
+
+        let temps: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "leftover temp files: {temps:?}");
+
+        // Renaming a file over an existing directory fails cleanly and leaves no `.tmp` behind.
+        let bad_target = dir.join("dir-target");
+        std::fs::create_dir_all(&bad_target).expect("create target dir");
+        let err = save_cache(&bad_target, &day1).expect_err("saving over directory must fail");
+        assert!(err.kind() != std::io::ErrorKind::NotFound, "{err}");
+        let temps_after: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            temps_after.is_empty(),
+            "leftover temp files: {temps_after:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

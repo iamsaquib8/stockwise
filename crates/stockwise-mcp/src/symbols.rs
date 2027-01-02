@@ -23,15 +23,20 @@ const SYMBOL_TOOLS: &[&str] = &[
     "stage_practice_order",
 ];
 
+#[cfg(not(feature = "personal"))]
+const FIND_SYMBOL_DESC: &str = "Only reads: searches Yahoo Finance for symbols matching a company name and returns up to 5 candidates with symbol, name, exchange and currency. Never picks one for you; pass the exact symbol to other tools.";
+#[cfg(feature = "personal")]
+const FIND_SYMBOL_DESC: &str = "Only reads: searches Yahoo Finance and AMFI Direct mutual fund schemes for symbols matching a name or scheme code and returns up to 5 candidates with symbol, name, exchange and currency. Never picks one for you; pass the exact symbol to other tools.";
+
 pub(crate) fn tool_def() -> Tool {
     Tool::new(
         "find_symbol",
-        "Only reads: searches Yahoo Finance for symbols matching a company name and returns up to 5 candidates with symbol, name, exchange and currency. Never picks one for you; pass the exact symbol to other tools.",
+        FIND_SYMBOL_DESC,
         schema_obj(
             json!({
                 "query": {
                     "type": "string",
-                    "description": "Company name or partial ticker to search (for example: Infosys, Tata Motors)."
+                    "description": "Company name, partial ticker, or (with personal feature) mutual fund name or AMFI scheme code to search."
                 }
             }),
             &["query"],
@@ -103,34 +108,41 @@ pub(crate) async fn tool_find_symbol(
             "cannot search symbols without a connection: live keyless router is not enabled (offline mode)",
         )
     })?;
-    let found = match tokio::time::timeout(SEARCH_LIMIT, router.search_symbols(query)).await {
-        Err(_) => {
-            return Err(ToolError::offline(
-                "symbol search timed out after 4 seconds",
-            ));
-        }
-        Ok(Err(err)) => {
-            let message = match &err {
-                VenueError::Disconnected(_) | VenueError::Timeout(_) => {
-                    format!("symbol search failed (no connection): {err}")
-                }
-                _ => {
-                    format!("symbol search failed: Yahoo search returned no usable answer: {err}")
-                }
-            };
-            return Err(ToolError::caused_by(&err, message));
-        }
-        Ok(Ok(found)) => found,
-    };
+    let (found, warning) =
+        match tokio::time::timeout(SEARCH_LIMIT, router.search_symbols_with_note(query)).await {
+            Err(_) => {
+                return Err(ToolError::offline(
+                    "symbol search timed out after 4 seconds",
+                ));
+            }
+            Ok(Err(err)) => {
+                let message = match &err {
+                    VenueError::Disconnected(_) | VenueError::Timeout(_) => {
+                        format!("symbol search failed (no connection): {err}")
+                    }
+                    _ => {
+                        format!(
+                            "symbol search failed: Yahoo search returned no usable answer: {err}"
+                        )
+                    }
+                };
+                return Err(ToolError::caused_by(&err, message));
+            }
+            Ok(Ok(result)) => result,
+        };
     let matches: Vec<Value> = found
         .into_iter()
         .filter_map(match_to_json)
         .take(MAX_TOOL_MATCHES)
         .collect();
-    let note = if matches.is_empty() {
+    let base_note = if matches.is_empty() {
         "No matching symbols were found. Try another name or check the spelling."
     } else {
         "Pass an exact `symbol` to other tools. This tool never picks a match for you."
+    };
+    let note = match warning {
+        Some(warn) => format!("{warn} {base_note}"),
+        None => base_note.to_string(),
     };
     Ok(json!({
         "query": query,

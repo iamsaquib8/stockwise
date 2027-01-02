@@ -51,8 +51,10 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
-        run: cargo build --workspace --locked --all-targets --all-features --verbose
+        run: cargo build --workspace --locked --all-targets --verbose
       - name: Test
+        run: cargo test --workspace --locked --verbose
+      - name: Test (all features)
         run: cargo test --workspace --locked --all-features --verbose
       # Colours switch on when output is a terminal (Nix builds run tests
       # under a pty); make sure no test depends on plain output.
@@ -78,9 +80,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
-        run: cargo build --workspace --locked --all-targets --all-features --verbose
+        run: cargo build --workspace --locked --all-targets --verbose
       - name: Test
-        run: cargo test --workspace --locked --all-features --verbose
+        run: cargo test --workspace --locked --verbose
 
   fmt:
     name: rustfmt
@@ -109,7 +111,9 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: clippy (all features)
+        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       - name: clippy (minimal build, no tui/server)
         run: cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
 

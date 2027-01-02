@@ -26,7 +26,7 @@ pub(in crate::cli) fn parse_match(typed: &str) -> Result<(String, String), Strin
     #[cfg(feature = "personal")]
     if id.is_amfi_fund() {
         let code = id.symbol();
-        if !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()) {
+        if stockwise_venues::feeds::amfi::is_valid_scheme_code(code) {
             return Ok((isin, format!("AMFI:{code}")));
         }
         return Err(format!(
@@ -154,10 +154,49 @@ async fn ask(feed: &YahooFeed, isin: &str) -> Result<Vec<IndianListing>, VenueEr
     Ok(listings)
 }
 
+#[cfg(feature = "personal")]
+enum AmfiState {
+    Unloaded,
+    Loaded(stockwise_venues::AmfiCatalog),
+    Failed(String),
+}
+
+/// Whether an `INF...` row looks like an exchange-listed ETF rather than an AMFI mutual fund.
+#[cfg(feature = "personal")]
+fn looks_like_etf(share: &Share<'_>) -> bool {
+    share.symbol.is_some_and(|s| !s.trim().is_empty())
+        || share
+            .name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case("ETF") || w.eq_ignore_ascii_case("BEES"))
+}
+
 /// The symbols of `shares`. What the user `chose` counts before anything else, then
 /// what is remembered in `path`.
 pub(super) async fn resolve(
     feed: &YahooFeed,
+    path: &Path,
+    shares: &[Share<'_>],
+    chosen: &[(String, String)],
+) -> Result<Symbols> {
+    #[cfg(all(feature = "personal", not(test)))]
+    let amfi = stockwise_venues::AmfiFeed::new().ok();
+    #[cfg(all(feature = "personal", test))]
+    let amfi: Option<stockwise_venues::AmfiFeed> = None;
+    resolve_inner(
+        feed,
+        #[cfg(feature = "personal")]
+        amfi.as_ref(),
+        path,
+        shares,
+        chosen,
+    )
+    .await
+}
+
+async fn resolve_inner(
+    feed: &YahooFeed,
+    #[cfg(feature = "personal")] amfi: Option<&stockwise_venues::AmfiFeed>,
     path: &Path,
     shares: &[Share<'_>],
     chosen: &[(String, String)],
@@ -168,7 +207,7 @@ pub(super) async fn resolve(
     let mut symbols = Symbols::new();
     let mut failed = None;
     #[cfg(feature = "personal")]
-    let amfi = stockwise_venues::AmfiFeed::new().ok();
+    let mut amfi_state = AmfiState::Unloaded;
     for share in shares {
         let isin = share.isin;
         let symbol = match known.get(isin) {
@@ -176,13 +215,37 @@ pub(super) async fn resolve(
             None => {
                 #[cfg(feature = "personal")]
                 if isin.starts_with("INF")
-                    && let Some(amfi) = amfi.as_ref()
-                    && let Ok(Some(scheme)) = amfi.resolve_isin(isin).await
+                    && let Some(amfi) = amfi
                 {
-                    let sym = scheme.symbol();
-                    answered.push((isin, sym.clone()));
-                    symbols.insert(isin.to_string(), Ok(sym));
-                    continue;
+                    if matches!(amfi_state, AmfiState::Unloaded) {
+                        let now = chrono::Utc::now().timestamp();
+                        amfi_state = match amfi.catalog(now).await {
+                            Ok(catalog) => AmfiState::Loaded(catalog),
+                            Err(err) => AmfiState::Failed(err.to_string()),
+                        };
+                    }
+                    match &amfi_state {
+                        AmfiState::Loaded(catalog) => {
+                            if let Some(scheme) = catalog.by_isin(isin) {
+                                let sym = scheme.symbol();
+                                answered.push((isin, sym.clone()));
+                                symbols.insert(isin.to_string(), Ok(sym));
+                                continue;
+                            }
+                        }
+                        AmfiState::Failed(err) => {
+                            if !looks_like_etf(share) {
+                                symbols.insert(
+                                    isin.to_string(),
+                                    Err(format!(
+                                        "could not check AMFI for this mutual fund ISIN: {err}"
+                                    )),
+                                );
+                                continue;
+                            }
+                        }
+                        AmfiState::Unloaded => {}
+                    }
                 }
                 match ask(feed, isin).await {
                     Ok(listings) => {
@@ -331,5 +394,98 @@ mod tests {
         );
         assert!(parse_match("INF846K01EW2=AMFI:abc").is_err());
         assert!(parse_match("INF846K01EW2=AMFI:").is_err());
+    }
+
+    #[cfg(feature = "personal")]
+    #[tokio::test]
+    async fn amfi_failure_fetches_once_and_does_not_leak_mf_isins_to_yahoo() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn counting_server(
+            status: &'static str,
+            body: &'static str,
+        ) -> (String, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_task = Arc::clone(&hits);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0_u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    hits_task.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            (format!("http://{addr}"), hits)
+        }
+
+        let (amfi_url, amfi_hits) = counting_server("500 Internal Server Error", "").await;
+        let (yahoo_url, yahoo_hits) = counting_server("200 OK", r#"{"quotes":[{"symbol":"NIFTYBEES.NS","quoteType":"EQUITY","longname":"Nippon India ETF Nifty 50 BeES"}]}"#).await;
+
+        let dir = std::env::temp_dir().join(format!("stockwise-isin-amfi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let symbols_path = dir.join("symbols.json");
+
+        let yahoo = YahooFeed::with_base_url(yahoo_url).unwrap();
+        let amfi = stockwise_venues::AmfiFeed::with_url(format!("{amfi_url}/NAVAll.txt")).unwrap();
+        let shares = [
+            Share {
+                isin: "INF846K01EW2",
+                name: "Axis ELSS Tax Saver Direct Growth",
+                symbol: None,
+            },
+            Share {
+                isin: "INF789F01XA0",
+                name: "UTI Nifty 50 Index Direct Growth",
+                symbol: None,
+            },
+            Share {
+                isin: "INF204KB14I2",
+                name: "NIPPON INDIA ETF NIFTY BEES",
+                symbol: None,
+            },
+        ];
+
+        let resolved = resolve_inner(&yahoo, Some(&amfi), &symbols_path, &shares, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            amfi_hits.load(Ordering::SeqCst),
+            1,
+            "AMFI must be fetched only once per resolve session"
+        );
+        assert_eq!(
+            yahoo_hits.load(Ordering::SeqCst),
+            1,
+            "only the ETF INF... ISIN should hit Yahoo, not mutual fund ISINs"
+        );
+        assert!(
+            resolved["INF846K01EW2"]
+                .as_ref()
+                .unwrap_err()
+                .contains("AMFI")
+        );
+        assert!(
+            resolved["INF789F01XA0"]
+                .as_ref()
+                .unwrap_err()
+                .contains("AMFI")
+        );
+        assert_eq!(resolved["INF204KB14I2"].as_deref(), Ok("NIFTYBEES.NS"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
