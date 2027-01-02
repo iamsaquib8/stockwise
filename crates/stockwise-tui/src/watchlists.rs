@@ -510,17 +510,17 @@ mod tests {
 
         state.notes.insert(id("AAPL"), "buy below 180".to_string());
         // A problem with the price comes first, also when there never was one.
-        let screen = crate::render_text(&state, 100, 24);
+        let screen = crate::render_text(&state, 99, 24);
         let (waits, said) = (
             screen.find("waiting for the first"),
             screen.find("Note: buy"),
         );
         assert!(waits.unwrap() < said.unwrap(), "{screen}");
         state.groups[0].rows[0].last = Some(Price::try_new(dec!(190)).unwrap());
-        let screen = crate::render_text(&state, 100, 24);
+        let screen = crate::render_text(&state, 99, 24);
         assert!(screen.contains(" Note: buy below 180 · AAPL"), "{screen}");
         state.groups[0].rows[0].error = Some("no answer".into());
-        let screen = crate::render_text(&state, 100, 24);
+        let screen = crate::render_text(&state, 99, 24);
         let (problem, said) = (screen.find("old. no answer"), screen.find("Note: buy"));
         assert!(problem.unwrap() < said.unwrap(), "{screen}");
 

@@ -80,6 +80,7 @@ Wide, from 120 columns:
 | `z`, `=` | Nothing | Zoom the pane, usual sizes | |
 | `p` | Nothing | Privacy: hide amounts and quantities | |
 | `T` | Nothing | Theme | |
+| `Esc` | Nothing | Leaves the zoom | |
 | `:`, `Ctrl+K` | Nothing | Commands | |
 | `?` | Nothing | Help | |
 | `!`, `r`, `q`, `Ctrl+C` | Halt, refresh, quit | Same | |
