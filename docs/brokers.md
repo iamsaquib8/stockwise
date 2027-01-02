@@ -110,6 +110,27 @@ that names OpenAlgo. On the desk that is the last group (`Tab` through the group
   can run commands on your computer can run `stockwise watch --portfolio` like you can.
 - If they cannot be read, the reason is shown in their place.
 
+### Read-only F&O quotes and option chains
+
+With `[brokers.openalgo]` configured and logged in, `stockwise options` reads Indian F&O expiries, option
+chains, and single futures quotes from your OpenAlgo server:
+
+```bash
+stockwise options expiries NIFTY
+stockwise options expiries NIFTY --futures
+stockwise options chain NIFTY --expiry 2025-12-30 --strikes 5
+stockwise options future NIFTY --expiry 2025-12-30
+```
+
+- **Read only.** It places no orders, changes no paper account, and is not exposed to MCP tools.
+- **Honest timestamps.** OpenAlgo's `/api/v1/optionchain` gives only a snapshot-level `server_ts` (not a
+  per-contract exchange trade time), and `/api/v1/quotes` gives no timestamp at all. `quoted_ts_ns` stays
+  `null`, while `server_ts_ns` (when provided) and `fetched_ts_ns` are recorded.
+- **Exact decimals.** Prices, strikes, lot/tick sizes, volumes, and open interest use exact decimal strings in
+  `--json` and `--csv`. Zero prices from OpenAlgo are shown as `null` / `-`.
+- **Rate paced.** Consecutive requests on the connector stay at least 125 ms apart (at most 8 requests a second).
+- **No IV or Greeks yet**, and no real OpenAlgo server has been smoke-tested against this adapter yet.
+
 ## Your Alpaca practice account
 
 Alpaca gives everybody a practice account with invented money (it calls this paper trading). An AI app can

@@ -25,11 +25,11 @@ pub use backup::{Backup, Instead};
 pub use broker_quotes::{BrokerQuotes, Quoted};
 pub use brokers::{
     AccountOrder, AccountState, AlpacaCredentials, AlpacaVenue, AngelCredentials, AngelVenue,
-    DhanCredentials, DhanVenue, FyersCredentials, FyersVenue, Holding, IbkrConfig, IbkrVenue,
-    OpenAlgoCredentials, OpenAlgoHolding, OpenAlgoOrder, OpenAlgoOrderStatus, OpenAlgoPosition,
-    OpenAlgoVenue, UpstoxCredentials, UpstoxVenue, VenueMetadata, ZerodhaCredentials, ZerodhaVenue,
-    build_venue_catalog, kite_checksum, load_credentials, open_execution_venue,
-    openalgo_server_url,
+    DhanCredentials, DhanVenue, FoUnderlying, FyersCredentials, FyersVenue, Holding, IbkrConfig,
+    IbkrVenue, OpenAlgoCredentials, OpenAlgoHolding, OpenAlgoOrder, OpenAlgoOrderStatus,
+    OpenAlgoPosition, OpenAlgoVenue, UpstoxCredentials, UpstoxVenue, VenueMetadata,
+    ZerodhaCredentials, ZerodhaVenue, build_venue_catalog, kite_checksum, load_credentials,
+    open_execution_venue, openalgo_server_url, resolve_fo_underlying,
 };
 pub use currency::with_currency;
 pub use feeds::{
@@ -45,7 +45,9 @@ pub use secrets::{
     is_real, venue_account_key,
 };
 pub use session::{Login, LoginState};
-pub use traits::{ExecutionVenue, History, MarketFeed, OddBar, ReconnectPolicy, VenueError};
+pub use traits::{
+    DerivativeFeed, ExecutionVenue, History, MarketFeed, OddBar, ReconnectPolicy, VenueError,
+};
 
 /// A previous close is used only for prices this near the quote it came with, so one left over from
 /// the session before is not.

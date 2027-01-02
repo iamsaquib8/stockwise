@@ -15,6 +15,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Mutex;
+use std::time::Instant;
+
+#[path = "openalgo_fo.rs"]
+mod fo;
+
+pub use fo::{FoUnderlying, resolve_fo_underlying};
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, Lot, Money, OrderIntent, Position, Price, Qty,
     SessionState, Side, Tick,
@@ -341,6 +348,7 @@ pub struct OpenAlgoVenue {
     url: String,
     api_key: Secret,
     client: Client,
+    fo_next_at: Mutex<Option<Instant>>,
 }
 
 impl fmt::Debug for OpenAlgoVenue {
@@ -370,6 +378,7 @@ impl OpenAlgoVenue {
                 .map_err(|e| VenueError::Http(format!("failed to build HTTP client: {e}")))?,
             url,
             api_key: creds.api_key,
+            fo_next_at: Mutex::new(None),
         })
     }
 
