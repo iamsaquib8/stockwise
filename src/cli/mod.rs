@@ -25,6 +25,7 @@ mod last_test;
 mod listed;
 mod monthly;
 mod openalgo;
+mod options;
 mod orders;
 mod output;
 mod own;
@@ -658,6 +659,13 @@ pub enum Command {
         /// Venue operation.
         #[command(subcommand)]
         action: VenueCommand,
+    },
+    /// Read-only F&O expiries, option chains, and futures quotes from a connected broker (experimental).
+    #[command(after_help = "Example: stockwise options chain NIFTY --expiry 2025-12-30")]
+    Options {
+        /// Options operation.
+        #[command(subcommand)]
+        action: options::OptionsCommand,
     },
     /// Serve StockWise to AI assistants (Model Context Protocol).
     #[command(after_help = "Example: stockwise mcp")]
@@ -1528,6 +1536,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 runtime::run_venue_test(venue, cli.config.as_deref(), format).await
             }
         },
+        Some(Command::Options { action }) => options::run(action, &cfg, format).await,
         Some(Command::Report {
             month,
             no_open,

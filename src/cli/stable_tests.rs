@@ -113,6 +113,9 @@ const EXCLUDED_COMMANDS: &[&str] = &[
     "watchlist delete",
     "watchlist rename",
     "watchlist move",
+    "options expiries",
+    "options chain",
+    "options future",
 ];
 
 /// Options on stable commands that are intentionally excluded (experimental, deprecated, or hidden).

@@ -36,6 +36,10 @@ pub enum TypesError {
     #[error("lot size must be strictly positive, got {0}")]
     InvalidLotSize(Decimal),
 
+    /// A derivative contract, quote, or option chain violated a structural invariant.
+    #[error("invalid derivative contract: {0}")]
+    InvalidDerivativeContract(String),
+
     /// Attempted operation across mismatched instruments.
     #[error("instrument mismatch: expected {expected}, got {actual}")]
     InstrumentMismatch {

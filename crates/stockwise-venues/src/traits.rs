@@ -10,8 +10,8 @@ use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
 use std::time::Duration;
 use stockwise_types::{
-    Bar, Dividend, ExecutionEvent, InstrumentId, Money, OrderBookL2, OrderIntent, Position, Price,
-    Split, Tick,
+    Bar, ContractQuote, Dividend, ExecutionEvent, InstrumentId, Money, OptionChain, OrderBookL2,
+    OrderIntent, Position, Price, Split, Tick,
 };
 use thiserror::Error;
 
@@ -366,6 +366,37 @@ pub trait MarketFeed: Send + Sync {
             self.id()
         )))
     }
+}
+
+/// Read-only derivative contract discovery and quote feed.
+#[async_trait]
+pub trait DerivativeFeed: Send + Sync {
+    /// Venue identifier (e.g. `"openalgo"`).
+    fn id(&self) -> &str;
+
+    /// List available expiry dates for `underlying` (`futures = false` for options, `true` for
+    /// futures).
+    async fn fetch_expiries(
+        &self,
+        underlying: &InstrumentId,
+        futures: bool,
+    ) -> Result<Vec<NaiveDate>, VenueError>;
+
+    /// Fetch the option chain for `underlying` and `expiry`.
+    /// When `strike_count` is `Some(n)`, requests `n` strikes on each side of ATM.
+    async fn fetch_option_chain(
+        &self,
+        underlying: &InstrumentId,
+        expiry: NaiveDate,
+        strike_count: Option<u32>,
+    ) -> Result<OptionChain, VenueError>;
+
+    /// Fetch a single futures contract quote for `underlying` and `expiry`.
+    async fn fetch_future_quote(
+        &self,
+        underlying: &InstrumentId,
+        expiry: NaiveDate,
+    ) -> Result<ContractQuote, VenueError>;
 }
 
 /// Authenticated order execution backplane accepting validated [`OrderIntent`] instructions.

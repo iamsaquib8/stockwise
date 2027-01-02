@@ -1,7 +1,7 @@
 # Commands
 
-Twenty commands: `tui`, `watch`, `watchlist`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
-`tested`, `signal`, `screen`, `run`, `pause`, `resume`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and
+Twenty-one commands: `tui`, `watch`, `watchlist`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
+`tested`, `signal`, `screen`, `run`, `pause`, `resume`, `compare`, `order`, `venue`, `options` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and
 `folder`, which shows where your data is. `stockwise <command> --help` is the
 full reference.
 
@@ -1354,6 +1354,29 @@ more than the balances. See [OpenAlgo](brokers.md#openalgo).
 
 `massive` is not a broker but a [second source for daily US
 prices](data.md#a-second-source-for-daily-us-prices). It needs your own account and key there.
+
+## options
+
+Read-only Indian F&O expiries, option chains, and single futures quotes from a connected broker
+(currently `openalgo`). Places no orders and saves nothing. Experimental.
+
+```bash
+stockwise options expiries NIFTY
+stockwise options expiries NIFTY --futures
+stockwise options chain NIFTY --expiry 2025-12-30 --strikes 5
+stockwise options future NIFTY --expiry 2025-12-30
+```
+
+| Subcommand | Meaning |
+|---|---|
+| `expiries <SYMBOL>` | List available options expiries (`--futures` for futures expiries) |
+| `chain <SYMBOL> --expiry <YYYY-MM-DD>` | Show the option chain (`--strikes <N>` limits strikes per side of ATM) |
+| `future <SYMBOL> --expiry <YYYY-MM-DD>` | Show one futures contract quote |
+
+All subcommands accept `--venue <NAME>` (default: `openalgo`), `--json`, and `--csv`. Unsupported or
+non-Indian underlyings fail closed. OpenAlgo does not report per-contract trade times, so `quoted_ts_ns`
+is always `null` in `--json` output (`server_ts_ns` carries the snapshot timestamp on option chains, and
+`fetched_ts_ns` records when StockWise received the reply). See [Brokers](brokers.md#read-only-fo-quotes-and-option-chains).
 
 ## mcp
 

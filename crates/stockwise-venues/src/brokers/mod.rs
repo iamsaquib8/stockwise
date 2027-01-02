@@ -17,8 +17,8 @@ pub use dhan::{DhanCredentials, DhanVenue};
 pub use fyers::{FyersCredentials, FyersVenue};
 pub use ibkr::{IbkrConfig, IbkrVenue};
 pub use openalgo::{
-    OpenAlgoCredentials, OpenAlgoHolding, OpenAlgoOrder, OpenAlgoOrderStatus, OpenAlgoPosition,
-    OpenAlgoVenue, server_url as openalgo_server_url,
+    FoUnderlying, OpenAlgoCredentials, OpenAlgoHolding, OpenAlgoOrder, OpenAlgoOrderStatus,
+    OpenAlgoPosition, OpenAlgoVenue, resolve_fo_underlying, server_url as openalgo_server_url,
 };
 pub use upstox::{UpstoxCredentials, UpstoxVenue};
 pub use zerodha::{ZerodhaCredentials, ZerodhaVenue, kite_checksum};
