@@ -251,6 +251,9 @@ mod tests {
                         assert!(rendered.contains("Paper Cash"));
                         assert!(rendered.contains("RiskGate"));
                     }
+                    DeskTab::Queue => {
+                        assert!(rendered.contains("Approval Queue"));
+                    }
                 }
             }
 

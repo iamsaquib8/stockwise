@@ -9,6 +9,7 @@ mod income;
 pub(super) mod isin;
 mod own;
 mod rebalance;
+pub(super) mod risk;
 mod splits;
 mod table;
 #[cfg(feature = "personal")]
@@ -157,6 +158,12 @@ pub enum HoldingsCommand {
     /// gives no advice.
     #[command(after_help = "Example: stockwise holdings rebalance --max-weight 20%")]
     Rebalance(rebalance::RebalanceArgs),
+    /// Check concentration cap breaches, sector exposure, and rolling beta/correlation against benchmark indices.
+    ///
+    /// Uses local vault daily bars and sector overrides (`[sectors]` in stockwise.toml or `holdings/sectors.csv`);
+    /// never mixes currencies silently. Educational output, not financial advice.
+    #[command(after_help = "Example: stockwise holdings risk --max-single 20 --max-sector 35")]
+    Risk(risk::RiskArgs),
     /// Experimental personal tax-lot & STCL/LTCG harvest awareness (educational math only, not tax advice).
     #[cfg(feature = "personal")]
     #[command(after_help = "Example: stockwise holdings tax --fy 2026-27")]
@@ -760,6 +767,7 @@ pub(super) async fn run(
             return super::returns::run(&folder()?, from, to, *daily, charges, format).await;
         }
         HoldingsCommand::Rebalance(args) => return rebalance::run(args, cfg, format).await,
+        HoldingsCommand::Risk(args) => return risk::run(args, cfg, format),
         #[cfg(feature = "personal")]
         HoldingsCommand::Tax(args) => return tax::run(args, format).await,
         HoldingsCommand::Income {

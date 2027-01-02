@@ -616,6 +616,7 @@ mod tests {
             None,
             "1d",
             None,
+            false,
             crate::cli::OutputFormat::Json,
         )
         .await
@@ -630,6 +631,7 @@ mod tests {
             None,
             "1d",
             None,
+            false,
             crate::cli::OutputFormat::Json,
         )
         .await

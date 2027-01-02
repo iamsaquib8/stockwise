@@ -32,18 +32,21 @@ pub enum DeskTab {
     OrderBook,
     /// Tab `4`: Paper cash balances, open positions, recent fills, and risk gate status.
     Execution,
+    /// Tab `5`: Approval queue for semi-auto bot proposals (`run --propose`).
+    Queue,
 }
 
 impl DeskTab {
-    /// All desk tabs in numeric hotkey order (`1`–`4`).
-    pub const ALL: [Self; 4] = [
+    /// All desk tabs in numeric hotkey order (`1`–`5`).
+    pub const ALL: [Self; 5] = [
         Self::Watchlist,
         Self::Chart,
         Self::OrderBook,
         Self::Execution,
+        Self::Queue,
     ];
 
-    /// Numeric tab index (`1`–`4`).
+    /// Numeric tab index (`1`–`5`).
     #[must_use]
     pub const fn number(self) -> u8 {
         match self {
@@ -51,6 +54,7 @@ impl DeskTab {
             Self::Chart => 2,
             Self::OrderBook => 3,
             Self::Execution => 4,
+            Self::Queue => 5,
         }
     }
 
@@ -62,6 +66,7 @@ impl DeskTab {
             Self::Chart => "Chart",
             Self::OrderBook => "Book",
             Self::Execution => "Exec",
+            Self::Queue => "Queue",
         }
     }
 }
@@ -502,8 +507,27 @@ pub enum DeskCommand {
     RefreshNow,
     /// Ask whether this share exists. The answer goes to [`DeskState::looked_up`].
     LookUp(InstrumentId),
+    /// Approve a pending bot proposal and submit it to the paper account.
+    ApproveProposal(String),
+    /// Reject (dismiss) a pending bot proposal.
+    RejectProposal(String),
     /// Save a change to the shared `watchlists.json`.
     Watchlist(WatchlistAction),
+}
+
+/// Action awaiting confirmation in the TUI approval-queue prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalAction {
+    Approve,
+    Reject,
+}
+
+/// Confirmation modal state for approving or rejecting a proposal in the Queue tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalPrompt {
+    pub id: String,
+    pub action: ProposalAction,
+    pub summary: String,
 }
 
 /// Complete state snapshot rendered by `crate::ui::draw`.
@@ -531,8 +555,12 @@ pub struct DeskState {
     pub settings_halt: Option<&'static str>,
     /// The limits the risk gate holds orders to, to be shown.
     pub risk_limits: Option<RiskLimits>,
+    /// Optional portfolio risk & concentration radar snapshot.
+    pub risk_report: Option<stockwise_engine::risk_radar::RiskReport>,
     /// Short status/feedback message displayed in the header and execution panel.
     pub status_line: String,
+    /// Persistent startup/radar note shown alongside `status_line` without being overwritten by transient updates.
+    pub persistent_note: Option<String>,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
     pub last_updated: Option<String>,
     /// Rows for paper positions in symbols that no group lists, so that they are priced too.
@@ -607,6 +635,12 @@ pub struct DeskState {
     pub(crate) looking_for: Option<InstrumentId>,
     /// The group with the shares that were looked up.
     pub(crate) found_group: Option<usize>,
+    /// Staged order proposals from `stockwise run --propose`.
+    pub proposals: Vec<stockwise_engine::Proposal>,
+    /// Selected row index in the Queue tab.
+    pub selected_proposal: usize,
+    /// Active approve/reject confirmation prompt in the Queue tab.
+    pub proposal_prompt: Option<ProposalPrompt>,
     /// The in-TUI watchlist manager bar, while it is open.
     pub watchlist_prompt: Option<WatchlistPrompt>,
     /// Signal for the runner event loop to exit cleanly.
@@ -629,7 +663,9 @@ impl DeskState {
             kill_switch_armed: false,
             settings_halt: None,
             risk_limits: None,
+            risk_report: None,
             status_line: String::new(),
+            persistent_note: None,
             last_updated: None,
             unlisted: Vec::new(),
             account: None,
@@ -665,6 +701,9 @@ impl DeskState {
             last_search: String::new(),
             looking_for: None,
             found_group: None,
+            proposals: Vec::new(),
+            selected_proposal: 0,
+            proposal_prompt: None,
             watchlist_prompt: None,
             should_quit: false,
             upcoming_dividends: Vec::new(),
@@ -812,23 +851,25 @@ impl DeskState {
         FxRates::needed(rows.iter().filter_map(|r| r.currency), self.currency)
     }
 
-    /// Advance to the next tab (wrapping from `Execution` to `Watchlist`).
+    /// Advance to the next tab (wrapping from `Queue` to `Watchlist`).
     pub fn next_tab(&mut self) {
         self.tab = match self.tab {
             DeskTab::Watchlist => DeskTab::Chart,
             DeskTab::Chart => DeskTab::OrderBook,
             DeskTab::OrderBook => DeskTab::Execution,
-            DeskTab::Execution => DeskTab::Watchlist,
+            DeskTab::Execution => DeskTab::Queue,
+            DeskTab::Queue => DeskTab::Watchlist,
         };
     }
 
-    /// Move to the previous tab (wrapping from `Watchlist` to `Execution`).
+    /// Move to the previous tab (wrapping from `Watchlist` to `Queue`).
     pub fn prev_tab(&mut self) {
         self.tab = match self.tab {
-            DeskTab::Watchlist => DeskTab::Execution,
+            DeskTab::Watchlist => DeskTab::Queue,
             DeskTab::Chart => DeskTab::Watchlist,
             DeskTab::OrderBook => DeskTab::Chart,
             DeskTab::Execution => DeskTab::OrderBook,
+            DeskTab::Queue => DeskTab::Execution,
         };
     }
 
@@ -1096,6 +1137,20 @@ impl DeskState {
         marks
     }
 
+    /// Build a mark-price map containing only usable current watchlist quotes.
+    #[must_use]
+    pub fn current_marks_map(&self) -> BTreeMap<InstrumentId, Price> {
+        let mut marks = BTreeMap::new();
+        for row in self.rows() {
+            if row.is_current()
+                && let Some(last) = row.last
+            {
+                marks.insert(row.instrument.clone(), last);
+            }
+        }
+        marks
+    }
+
     /// When the prices in [`Self::marks_map`] were made, and what their day began at.
     pub fn quote_dates(&self) -> BTreeMap<InstrumentId, QuoteDate> {
         let date = |row: &WatchRow| QuoteDate {
@@ -1196,6 +1251,45 @@ impl DeskState {
         ))
     }
 
+    /// Open a confirmation prompt for approving or rejecting the selected proposal.
+    pub fn open_proposal_prompt(&mut self, action: ProposalAction) {
+        let Some(p) = self.proposals.get(self.selected_proposal) else {
+            self.status_line = "No proposal selected".into();
+            return;
+        };
+        if p.status != stockwise_engine::ProposalStatus::Pending {
+            self.status_line = format!("{} is already {}", p.id, p.status);
+            return;
+        }
+        if action == ProposalAction::Approve && !p.risk_verdict.is_allowed() {
+            self.status_line = format!(
+                "{} cannot be approved: risk gate {}",
+                p.id,
+                p.risk_verdict.summary()
+            );
+            return;
+        }
+        let verb = match action {
+            ProposalAction::Approve => "Approve (paper)",
+            ProposalAction::Reject => "Reject",
+        };
+        self.proposal_prompt = Some(ProposalPrompt {
+            id: p.id.clone(),
+            action,
+            summary: format!(
+                "{verb} {}: {} {} {} @ {} {} (est. fees {} {})?",
+                p.id,
+                p.side_str(),
+                p.qty,
+                p.instrument,
+                p.reference_price,
+                p.currency.code(),
+                p.fees,
+                p.currency.code(),
+            ),
+        });
+    }
+
     /// Close the order ticket modal without submitting.
     pub fn close_order_ticket(&mut self) {
         self.order_ticket = None;
@@ -1213,6 +1307,23 @@ impl DeskState {
 
         if self.order_ticket.is_some() {
             return self.handle_ticket_key(key);
+        }
+        if let Some(prompt) = self.proposal_prompt.clone() {
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.proposal_prompt = None;
+                    Some(match prompt.action {
+                        ProposalAction::Approve => DeskCommand::ApproveProposal(prompt.id),
+                        ProposalAction::Reject => DeskCommand::RejectProposal(prompt.id),
+                    })
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.proposal_prompt = None;
+                    self.status_line = "Cancelled".into();
+                    None
+                }
+                _ => None,
+            };
         }
         // Whoever goes on is not moved to the share when the answer comes.
         self.looking_for = None;
@@ -1246,6 +1357,29 @@ impl DeskState {
             }
             KeyCode::Char('4') => {
                 self.set_tab(DeskTab::Execution);
+                None
+            }
+            KeyCode::Char('5') => {
+                self.set_tab(DeskTab::Queue);
+                None
+            }
+            KeyCode::Char('j') | KeyCode::Down if self.tab == DeskTab::Queue => {
+                if !self.proposals.is_empty() {
+                    self.selected_proposal =
+                        (self.selected_proposal + 1).min(self.proposals.len() - 1);
+                }
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Up if self.tab == DeskTab::Queue => {
+                self.selected_proposal = self.selected_proposal.saturating_sub(1);
+                None
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') if self.tab == DeskTab::Queue => {
+                self.open_proposal_prompt(ProposalAction::Approve);
+                None
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') if self.tab == DeskTab::Queue => {
+                self.open_proposal_prompt(ProposalAction::Reject);
                 None
             }
             KeyCode::Char('[') => {

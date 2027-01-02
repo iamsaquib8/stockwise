@@ -33,11 +33,13 @@ pub mod paper_trades;
 mod paper_units;
 mod periods;
 pub mod price_limit;
+pub mod proposal_queue;
 pub mod reason;
 pub mod rebalance;
 pub mod replay;
 pub mod returns;
 pub mod risk_gate;
+pub mod risk_radar;
 mod room;
 pub mod rules;
 pub mod screen;
@@ -94,6 +96,10 @@ pub use paper_dividends::PaperDividendRecord;
 pub use paper_notes::{LONGEST_NOTE, OrderNote, clean_note};
 pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};
 pub use paper_trades::{RoundTrip, TripState};
+pub use proposal_queue::{
+    DEFAULT_TTL_NS, NewProposal, ParseProposalStatusError, Proposal, ProposalQueue, ProposalStatus,
+    QUEUE_FILE, RiskVerdict, StageOutcome,
+};
 pub use reason::{Reason, ReasonKind, Reasons};
 pub use rebalance::{BasketChoice, Chosen, Every, RebalanceStrategy, Weights};
 pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_replay_on};
