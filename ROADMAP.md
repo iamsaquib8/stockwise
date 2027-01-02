@@ -151,7 +151,7 @@ builds so the 1.0 trading engine stays focused.
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 🚧 | **Screen small/mid-cap growth stocks, rank them, and let `run` follow a screen** ([#682](https://github.com/iamsaquib8/stockwise/issues/682)) | Static symbol lists miss new leaders; PRs #689–#695 are in flight | L |
+| ✅ | **Screen small/mid-cap growth stocks, rank them, view saved screens in `dashboard`, and let `run --once` follow a screen** ([#682](https://github.com/iamsaquib8/stockwise/issues/682)) | Static symbol lists miss new leaders; shipped with `roce`, `sharpe(n)`, `sortino(n)`, `dashboard` screens tab, and `compare` figure loading | L |
 | 📋 | **Discover BSE-only (`.BO`) small/micro-caps** with numeric scrip-code lookup and T2T/circuit guards ([#698](https://github.com/iamsaquib8/stockwise/issues/698)) | Many Indian small-caps list only on BSE and Yahoo indexes them by scrip code | M |
 | 📋 | **Manage multiple watchlists in the TUI, CLI and MCP** with live TUI reload ([#699](https://github.com/iamsaquib8/stockwise/issues/699)) | Editing `config.toml` and restarting the desk breaks daily flow | M |
 | 📋 | **Stage bot decisions in a human-approval queue (`run --propose`)** with exact broker fee and risk-gate previews ([#700](https://github.com/iamsaquib8/stockwise/issues/700)) | Safe semi-auto stepping stone toward live trading (#515); MCP stays read/propose-only | M |

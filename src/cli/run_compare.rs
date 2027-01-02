@@ -10,7 +10,7 @@ use crate::cli::own_dividends::{own_part, paid_since};
 use crate::cli::pause::{PAUSED, Pause, Pauses};
 use crate::cli::report::short;
 use crate::cli::run_log::{self, Past, Seen};
-use crate::cli::{OutputFormat, account, bhavcopy, csv_escape, history, paper, runtime};
+use crate::cli::{OutputFormat, account, bhavcopy, csv_escape, figures, history, paper, runtime};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
 use rust_decimal::Decimal;
@@ -304,9 +304,36 @@ async fn comparison(
             "It is not known when the strategy was paused, so a trade can be missing without a reason: {why:#}"
         )),
     }
+    let spec = chosen.last().settings.spec()?;
+    let own = if !spec.figure_names()?.is_empty() {
+        let ids = chosen.last().settings.ids()?;
+        let own = figures::Own::needed_by([&spec])?;
+        figures::check(&spec, &ids, cfg.sec_contact.as_deref(), &own)?;
+        Some(own)
+    } else {
+        None
+    };
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
-    let loaded = load(&feed, &vault, &chosen, report).await?;
+    let mut loaded = load(&feed, &vault, &chosen, report).await?;
+    if let Some(own) = own {
+        let frame = chosen.frame()?;
+        let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
+        let sources = figures::Sources {
+            feed: &feed,
+            edgar: edgar.as_ref(),
+            own: &own,
+            cache: figures::cache(),
+            now_ns: history::now_ns(),
+        };
+        let shares = loaded
+            .prices
+            .iter()
+            .map(|p| (&p.id, p.bars.as_slice(), &vault));
+        let (known, about) = figures::load(spec, frame.base(), shares, &sources).await?;
+        loaded.figures = known.figures.as_deref().cloned();
+        loaded.notes.extend(about.warnings());
+    }
     let mut comparison = compare(&chosen, &account, loaded, cfg.currency)?;
     comparison.account = account::label();
     Ok(comparison)
@@ -580,6 +607,8 @@ pub(super) struct Loaded {
     pub(super) references: Vec<Bar>,
     /// Splits since `run` first started.
     pub(super) splits: Vec<Split>,
+    /// Company figures and dividends loaded for strategies that look at them.
+    pub(super) figures: Option<stockwise_engine::Figures>,
     pub(super) notes: Vec<String>,
 }
 
@@ -1204,11 +1233,15 @@ pub(super) fn compare(
         prices,
         references,
         splits,
+        figures,
         notes: found,
     } = loaded;
     let account = &account.in_new_shares(&splits)?;
     let (settings, frame) = (&chosen.last().settings, chosen.frame()?);
-    let spec = settings.spec()?.with_references(references);
+    let mut spec = settings.spec()?.with_references(references);
+    if let Some(figures) = figures {
+        spec = spec.with_figures(figures);
+    }
     let start_ns = chosen.start_ns();
     let end_ns = chosen.end_ns(frame);
     let compared = |b: &&Bar| {

@@ -348,6 +348,8 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
   charges next to the same money in the index, as in [`holdings returns`](#what-your-shares-earned). Sort it by a column, show one
   market or one of your `[[groups]]`, or search it. Below are the weights with a line that you move, your shares and the same
   money in the index on each day, and how far both were below their best day.
+- **Screens:** read-only view of saved screens from `screens.db`, showing the history, chosen symbols, counts, changes
+  from the previous screen, and sources.
 - **A share:** open it from Today, from Holdings or with `/`. Its closing price over 1 month to 10 years, with your own buys
   and sales, your average cost, the 200-day average, dividends, splits, and the ENTER and EXIT that one of your rules
   [gave](#saved-signals). Below it are your trades, the last answer of each rule, and your notes on paper orders.
@@ -380,7 +382,7 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
   your average cost goes away, and your trades show only their day. Percents and prices stay. On Holdings the value
   over time goes away too, as do the arrows beside your profits, and the list cannot be sorted by an amount. Your browser
   remembers this, and light or dark (`t`).
-- **Keys:** `1` and `2` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
+- **Keys:** `1`, `2` and `3` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
   `→` read a chart, `Esc` goes back, `?` lists them. Without JavaScript all views open and show their charts and tables.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
   start makes a new key, so a bookmark does not work: run the command again. The page cannot place

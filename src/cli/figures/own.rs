@@ -22,17 +22,24 @@ use stockwise_types::{InstrumentId, private_fs};
 
 const FORMAT: u32 = 1;
 /// The columns with figures, as the rules call them.
-const FIGURES: [&str; 7] = [
+const FIGURES: [&str; 8] = [
     "revenue_growth",
     "earnings_growth",
     "roe",
+    "roce",
     "debt_to_equity",
     "market_cap",
     "earnings_yield",
     "book_yield",
 ];
 /// Those that are parts of one, where a service can write 18 for 18%. A `debt_to_equity` of 2 is usual, so it is not here.
-const PARTS: [&str; 4] = ["revenue_growth", "earnings_growth", "roe", "earnings_yield"];
+const PARTS: [&str; 5] = [
+    "revenue_growth",
+    "earnings_growth",
+    "roe",
+    "roce",
+    "earnings_yield",
+];
 const SYMBOL: &str = "symbol";
 const PUBLISHED: &str = "published";
 const PERIOD_END: &str = "period_end";

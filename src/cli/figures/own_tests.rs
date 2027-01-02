@@ -193,8 +193,8 @@ fn the_csv_has_a_line_also_for_a_fund() {
     assert_eq!(
         lines,
         [
-            "AUTO:AAA.NS,false,,2026-05-10,,mine.csv,,,0.2,,,,",
-            "AUTO:FUND.NS,true,,2026-12-31,,mine.csv,,,,,,,",
+            "AUTO:AAA.NS,false,,2026-05-10,,mine.csv,,,0.2,,,,,",
+            "AUTO:FUND.NS,true,,2026-12-31,,mine.csv,,,,,,,,",
         ]
     );
     let columns = out.lines().next().unwrap().split(',').count();
