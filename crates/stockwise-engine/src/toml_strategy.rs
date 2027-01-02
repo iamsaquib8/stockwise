@@ -512,7 +512,7 @@ impl TomlStrategySpec {
         {
             Some(name) => Err(EngineError::InvalidStrategySpec(format!(
                 "the rules look at {name}, which this command does not know; `stockwise screen`, \
-                 `stockwise backtest` and `stockwise run --once` do"
+                 `stockwise backtest`, `stockwise compare` and `stockwise run --once` do"
             ))),
             None => Ok(()),
         }
