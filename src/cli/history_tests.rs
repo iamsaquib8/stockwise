@@ -1595,7 +1595,9 @@ async fn an_indian_day_saved_before_its_closing_auction_is_not_used_until_it_is_
     };
     let minute = DAY_NS / 1_440;
     let kind = SegmentKind::Bars1d;
-    let (before, early) = (day(now_ns() - DAY_NS), day(now_ns() - 10 * minute));
+    // Exactly one day apart, as real ones are: the vault keeps one daily bar for each UTC day.
+    let ended = now_ns() - 10 * minute;
+    let (before, early) = (day(ended - DAY_NS), day(ended));
     v.1.write_bars(&infy, kind, &[before.clone(), early])
         .unwrap();
     let nowhere = router_to_nowhere();
