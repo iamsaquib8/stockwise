@@ -13,8 +13,14 @@ const STABLE: &[(&str, &str)] = &[
     ("dashboard", "--port= --no-open"),
     ("report", "--month= --no-open"),
     ("statusbar", "--format= --pct-only --portfolio --paper"),
-    ("holdings import", "--broker= --match= --yes"),
-    ("holdings trades", "--broker= --yes"),
+    (
+        "holdings import",
+        "--broker= --match= --yes --password-stdin --password-keyring=",
+    ),
+    (
+        "holdings trades",
+        "--broker= --yes --password-stdin --password-keyring=",
+    ),
     ("holdings returns", "--from= --to= --daily"),
     ("vault pull", "--file= --resolution= --from= --to="),
     ("vault record", "--duration-secs="),

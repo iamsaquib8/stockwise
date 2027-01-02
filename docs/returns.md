@@ -12,7 +12,8 @@ stockwise holdings returns --from 2026-04-01 --to 2026-12-31
 
 It needs your trades with their dates, [imported from your broker's file](commands.md#dated-trades). A list of
 holdings is not enough, because it does not say when you bought. Import that too, so that missing trades are
-noticed. Shares in India only, in rupees.
+noticed. Shares in India only, in rupees. Password-protected `.xlsx` broker files are decrypted in memory
+during import with a hidden prompt, `--password-stdin`, or `--password-keyring <PROFILE>`.
 
 ## Your return
 

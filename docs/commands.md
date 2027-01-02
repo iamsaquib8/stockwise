@@ -452,8 +452,9 @@ broker. There is no login, no key and no order.
 
 1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks. In Zerodha's Console, open
    Portfolio, Holdings, and [download the XLSX file](https://support.zerodha.com/category/console/portfolio/articles/holding-report).
-2. If the file asks for a password, open it in a spreadsheet program (Groww's help says the password is
-   your PAN in capitals) and save a copy without one.
+2. If the `.xlsx` file is password-protected (Groww's help says the password is your PAN in capitals),
+   StockWise decrypts it in memory without writing a plaintext copy to disk: it asks with a hidden
+   prompt in a terminal, or accepts `--password-stdin` or `--password-keyring <PROFILE>`.
 3. Run the command. It shows what it found and asks before it saves anything. Without a terminal it saves
    only with `--yes`.
 
@@ -461,6 +462,8 @@ broker. There is no login, no key and no order.
 |---|---|
 | `--broker <NAME>` | Broker the file is from: `groww`, `zerodha` or `csv` |
 | `--match <ISIN=SYMBOL>` | Symbol of a share that was left out. Repeatable |
+| `--password-stdin` | Read the password for an encrypted `.xlsx` file from stdin (one line) |
+| `--password-keyring <PROFILE>` | Read the password for an encrypted `.xlsx` file from the OS keyring (`holdings-password:<PROFILE>`) |
 | `--yes` | Save without asking |
 
 The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show these shares.
@@ -511,7 +514,7 @@ from Groww's "Stocks Order History":
 [Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history),
 or from Zerodha's tradebook for shares, as CSV or `.xlsx`:
 [Console, Reports, Tradebook](https://support.zerodha.com/category/console/reports/articles/where-can-i-see-all-the-trades-i-ve-taken-for-a-particular-period).
-It shows a summary and asks before it saves. `--broker` and `--yes` work as for `import`.
+It shows a summary and asks before it saves. `--broker`, `--yes`, `--password-stdin` and `--password-keyring` work as for `import`.
 
 - **No charges.** Neither file has any, so StockWise says that they are not known. It does not count them
   as zero and does not estimate them here; [`holdings returns`](returns.md#your-return) does, with the broker's price
