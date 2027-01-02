@@ -74,7 +74,9 @@ impl DeskState {
     }
 
     /// Find the other list again after the groups changed: by `name`, or at its old place.
-    pub(crate) fn keep_split(&mut self, name: Option<&str>) {
+    /// `on_typed` is true when the other list was the typed `-w` group at index `0`, so a saved
+    /// watchlist with the same name is not confused with it.
+    pub(crate) fn keep_split(&mut self, name: Option<&str>, on_typed: bool) {
         let count = self.groups.len();
         if count < 2 {
             self.split = None;
@@ -82,12 +84,11 @@ impl DeskState {
         let Some(other) = &mut self.split else {
             return;
         };
-        let found = self
-            .groups
-            .iter()
-            .position(|g| Some(g.name.as_str()) == name);
+        let lists_from = usize::from(self.typed_group.is_some() && !on_typed);
+        let found =
+            name.and_then(|name| (lists_from..count).find(|&i| self.groups[i].name == name));
         other.group = found.unwrap_or(other.group).min(count - 1);
-        if found.is_none() && other.group == self.active_group {
+        if other.group == self.active_group {
             other.group = (other.group + 1) % count;
         }
     }
@@ -278,6 +279,55 @@ mod tests {
         state.apply_watchlists(vec![list("India", "AAA.NS")]);
         assert_eq!(state.split, None);
         assert_eq!(at(&state), "AAA.NS");
+    }
+
+    #[test]
+    fn a_saved_list_with_the_typed_groups_name_stays_separate_on_reload() {
+        let groups = vec![group("India", &["TCS.NS"]), group("India", &["INFY.NS"])];
+        let mut state = DeskState::new(groups, Currency::INR, 1_000);
+        state.typed_group = Some(0);
+        state.sort = SortOrder::Custom;
+        press(&mut state, 'W');
+
+        let list = |name: &str, symbol: &str| Watchlist::new(name, vec![id(symbol)]);
+        // Active is typed "India" (0), other is saved "India" (1).
+        state.apply_watchlists(vec![list("India", "INFY.NS")]);
+        assert_eq!(state.active_group, 0);
+        assert_eq!(state.split.as_ref().unwrap().group, 1);
+        let screen = render_text(&state, 120, 30);
+        assert!(has_line(&screen, "TCS", "INFY"), "{screen}");
+
+        // A new saved list inserted before saved "India" shifts it to index 2.
+        state.apply_watchlists(vec![list("US", "CCC"), list("India", "INFY.NS")]);
+        assert_eq!(state.active_group, 0);
+        assert_eq!(state.split.as_ref().unwrap().group, 2);
+
+        // Reverse: focus saved "India" (2), other is typed "India" (0).
+        press(&mut state, 'L');
+        assert_eq!(state.active_group, 2);
+        assert_eq!(state.split.as_ref().unwrap().group, 0);
+        state.apply_watchlists(vec![list("India", "INFY.NS")]);
+        assert_eq!(state.active_group, 1);
+        assert_eq!(state.split.as_ref().unwrap().group, 0);
+        let screen = render_text(&state, 120, 30);
+        assert!(has_line(&screen, "TCS", "INFY"), "{screen}");
+    }
+
+    #[test]
+    fn deleting_the_active_group_moves_the_other_pane_to_a_different_group() {
+        let mut state = desk();
+        state.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        press(&mut state, 'W');
+        press(&mut state, 'L');
+        assert_eq!(state.active_group, 2);
+        assert_eq!(state.split.as_ref().unwrap().group, 1);
+
+        let list = |name: &str, symbol: &str| Watchlist::new(name, vec![id(symbol)]);
+        state.apply_watchlists(vec![list("India", "AAA.NS"), list("Coins", "BTC-USD")]);
+        assert_eq!(state.active_group, 1);
+        assert_eq!(state.split.as_ref().unwrap().group, 0);
+        let screen = render_text(&state, 120, 30);
+        assert!(has_line(&screen, "India", "> Coins"), "{screen}");
     }
 
     #[test]
