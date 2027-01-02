@@ -168,6 +168,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_list_with_the_focus_has_the_cursor_of_the_keys() {
+        let mut state = desk();
+        press(&mut state, 'W');
+        let screen = render_text(&state, 120, 30);
+        assert!(has_line(&screen, "▸ AAA", "· BTC-USD"), "{screen}");
+        press(&mut state, 'L');
+        let screen = render_text(&state, 120, 30);
+        assert!(has_line(&screen, "· AAA", "▸ BTC-USD"), "{screen}");
+        assert_eq!(screen.matches('▸').count(), 1, "{screen}");
+    }
+
+    #[test]
     fn a_narrow_desk_shows_the_list_with_the_focus_and_names_the_other() {
         let mut state = desk();
         press(&mut state, 'W');
