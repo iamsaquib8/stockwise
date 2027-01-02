@@ -256,6 +256,8 @@ mod tests {
         ("order confirm", "refused: it is for a person at a terminal"),
         ("venue ls", "json, csv"),
         ("watchlist ls", "json, csv"),
+        ("watchlist show", "json, csv"),
+        ("watchlist note", "json, csv"),
         ("watchlist create", "json, csv"),
         ("watchlist add", "json, csv"),
         ("watchlist remove", "json, csv"),

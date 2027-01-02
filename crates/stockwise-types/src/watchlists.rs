@@ -9,6 +9,7 @@ use crate::folders;
 use crate::instrument::InstrumentId;
 use crate::private_fs;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,10 +18,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The name of the file in the data folder.
 pub const FILE_NAME: &str = "watchlists.json";
-/// The format this build writes, and the newest it reads.
-pub const FORMAT_VERSION: u32 = 1;
+/// The newest format this build reads. It is written only when there are notes, so that an older StockWise
+/// refuses such a file and does not lose them.
+pub const FORMAT_VERSION: u32 = 2;
+/// The format of a file without notes.
+const WITHOUT_NOTES: u32 = 1;
 /// Longer names do not fit on the desk.
 pub const MOST_NAME_CHARS: usize = 40;
+/// Longer notes do not fit on one line of the desk.
+pub const MOST_NOTE_CHARS: usize = 200;
 /// Longer lists are not quoted in time.
 pub const MOST_SYMBOLS: usize = 200;
 
@@ -81,6 +87,9 @@ pub enum WatchlistError {
     /// The list would be too long.
     #[error("`{name}` would have {count} symbols, and a watchlist has {MOST_SYMBOLS} at most")]
     TooLong { name: String, count: usize },
+    /// The note cannot be saved.
+    #[error("this note cannot be saved: {0}")]
+    BadNote(&'static str),
 }
 
 fn known(names: &[String]) -> String {
@@ -103,8 +112,8 @@ pub struct Changed {
 /// The watchlists as saved, and which groups of the settings they have taken over.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedWatchlists {
-    /// Always [`FORMAT_VERSION`] when written.
-    #[serde(default = "format_version")]
+    /// 2 when written with notes, and 1 without.
+    #[serde(default = "without_notes")]
     pub format_version: u32,
     /// In the order of the desk.
     #[serde(default)]
@@ -112,10 +121,13 @@ pub struct SavedWatchlists {
     /// The names of the settings groups that were copied in. The settings no longer change them.
     #[serde(default)]
     pub from_settings: Vec<String>,
+    /// What the user wrote about a symbol, whatever lists it is in. Private: no AI app gets to see them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<InstrumentId, String>,
 }
 
-const fn format_version() -> u32 {
-    FORMAT_VERSION
+const fn without_notes() -> u32 {
+    WITHOUT_NOTES
 }
 
 impl SavedWatchlists {
@@ -161,9 +173,10 @@ impl SavedWatchlists {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            format_version: FORMAT_VERSION,
+            format_version: WITHOUT_NOTES,
             lists: Vec::new(),
             from_settings: Vec::new(),
+            notes: BTreeMap::new(),
         }
     }
 
@@ -178,7 +191,11 @@ impl SavedWatchlists {
             private_fs::create_dir_all(dir).map_err(|e| io_error("create the folder of", e))?;
         }
         let mut out = self.clone();
-        out.format_version = FORMAT_VERSION;
+        out.format_version = if out.notes.is_empty() {
+            WITHOUT_NOTES
+        } else {
+            FORMAT_VERSION
+        };
         let mut text = serde_json::to_string_pretty(&out)
             .map_err(|e| io_error("write", io::Error::other(e)))?;
         text.push('\n');
@@ -353,6 +370,27 @@ impl SavedWatchlists {
         Ok(std::mem::replace(&mut self.lists[at].name, to))
     }
 
+    /// Write `text` about `id`, or forget the note when that is empty. Returns the note from before. The lists stay
+    /// as they are, and the symbol need not be in one.
+    pub fn set_note(
+        &mut self,
+        id: &InstrumentId,
+        text: &str,
+    ) -> Result<Option<String>, WatchlistError> {
+        let text = text.trim();
+        if text.chars().any(char::is_control) {
+            return Err(WatchlistError::BadNote("it has more than one line"));
+        }
+        if text.chars().count() > MOST_NOTE_CHARS {
+            return Err(WatchlistError::BadNote("it is longer than 200 characters"));
+        }
+        Ok(if text.is_empty() {
+            self.notes.remove(id)
+        } else {
+            self.notes.insert(id.canonical(), text.to_string())
+        })
+    }
+
     /// Move the list `name` by `by` places, as far as it goes. Returns its new place, from 0.
     pub fn shift(
         &mut self,
@@ -371,7 +409,8 @@ impl SavedWatchlists {
 }
 
 /// Names differ by more than capitals, so that `Core` and `core` are not two lists on the desk.
-fn same(a: &str, b: &str) -> bool {
+#[must_use]
+pub fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
 }
 
@@ -578,13 +617,48 @@ mod tests {
         })
         .unwrap();
         let back = SavedWatchlists::load(&path).unwrap();
-        assert_eq!(back.format_version, FORMAT_VERSION);
+        assert_eq!(back.format_version, WITHOUT_NOTES);
         assert_eq!(names(&back.lists), ["core", "crypto", "ai"]);
         assert_eq!(back.lists[2].symbols, ids(&["NVDA", "NETWEB.BO"]));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"AUTO:NETWEB.BO\""), "{text}");
         assert!(changed_at(&path).is_some());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_note_belongs_to_the_symbol_and_outlives_its_lists() {
+        let path = scratch("notes");
+        let note = |symbol: &str, text: &str| {
+            change(&path, |saved| saved.set_note(&id(symbol), text)).unwrap()
+        };
+        assert_eq!(note("NSE:TCS", "  wait for the results "), None);
+        let saved = SavedWatchlists::load(&path).unwrap();
+        assert_eq!(saved.format_version, 2);
+        assert_eq!(saved.notes[&id("TCS.NS")], "wait for the results");
+        // A note is no change of a list: the settings still decide those.
+        assert_eq!(saved.lists, []);
+        assert!(saved.from_settings_only(&settings(), "core"));
+
+        change(&path, |saved| saved.delete(&settings(), "core")).unwrap();
+        let before = note("TCS.NS", "");
+        assert_eq!(before.as_deref(), Some("wait for the results"));
+        // Without notes an older StockWise can read the file again.
+        let saved = SavedWatchlists::load(&path).unwrap();
+        assert_eq!(saved.format_version, 1);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("notes"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_note_is_one_line_of_two_hundred_characters_at_most() {
+        let mut saved = SavedWatchlists::empty();
+        saved.set_note(&id("AAPL"), &"₹".repeat(200)).unwrap();
+        for bad in ["x".repeat(201), "two\nlines".to_string()] {
+            let err = saved.set_note(&id("AAPL"), &bad).unwrap_err();
+            assert!(matches!(err, WatchlistError::BadNote(_)), "{err}");
+        }
+        assert_eq!(saved.notes[&id("AAPL")], "₹".repeat(200));
     }
 
     #[test]
@@ -621,10 +695,10 @@ mod tests {
     fn a_newer_or_damaged_file_is_not_overwritten() {
         let path = scratch("newer");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, r#"{"format_version": 2, "lists": 5}"#).unwrap();
+        std::fs::write(&path, r#"{"format_version": 3, "lists": 5}"#).unwrap();
         let err = SavedWatchlists::load(&path).unwrap_err();
         assert!(
-            matches!(err, WatchlistError::Newer { found: 2, .. }),
+            matches!(err, WatchlistError::Newer { found: 3, .. }),
             "{err}"
         );
         std::fs::write(&path, r#"{"lists": [{"name": "x", "symbols": ["A:B:C"]}]}"#).unwrap();

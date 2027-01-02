@@ -2,6 +2,7 @@
 
 use crate::auto::{Answers, Auto, AutoKind};
 use crate::marks::ChartTrade;
+use crate::panes::Arrangement;
 use crate::search::SearchLine;
 use crate::split::OtherList;
 use crate::totals::{FxRates, Totals, comparable_values};
@@ -36,10 +37,12 @@ pub enum DeskTab {
     Execution,
     /// Tab `5`: Approval queue for semi-auto bot proposals (`run --propose`).
     Queue,
+    /// What saved signals say about the selected symbol. A pane of the desk, with no number of its own.
+    Signal,
 }
 
 impl DeskTab {
-    /// All desk tabs in numeric hotkey order (`1`–`5`).
+    /// All tabs with a number, in the order of their keys (`1`–`5`).
     pub const ALL: [Self; 5] = [
         Self::Watchlist,
         Self::Chart,
@@ -52,7 +55,7 @@ impl DeskTab {
     #[must_use]
     pub const fn number(self) -> u8 {
         match self {
-            Self::Watchlist => 1,
+            Self::Watchlist | Self::Signal => 1,
             Self::Chart => 2,
             Self::OrderBook => 3,
             Self::Execution => 4,
@@ -64,11 +67,12 @@ impl DeskTab {
     #[must_use]
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::Watchlist => "Watch",
+            Self::Watchlist => "Desk",
             Self::Chart => "Chart",
             Self::OrderBook => "Book",
             Self::Execution => "Exec",
             Self::Queue => "Queue",
+            Self::Signal => "Signal",
         }
     }
 }
@@ -299,7 +303,7 @@ impl WatchRow {
     }
 
     /// Show no value and no P&L: the last price is in another unit than the holding.
-    fn leave_unvalued(&mut self) {
+    pub(crate) fn leave_unvalued(&mut self) {
         self.market_value = None;
         self.unrealized_pnl = None;
     }
@@ -538,8 +542,14 @@ pub struct ProposalPrompt {
 /// Complete state snapshot rendered by `crate::ui::draw`.
 #[derive(Debug, Clone)]
 pub struct DeskState {
-    /// Currently visible desk tab.
+    /// The pane with the focus. On a large window the others stand beside it.
     pub tab: DeskTab,
+    /// The pane with the focus has the whole screen.
+    pub(crate) zoomed: bool,
+    /// The pane below the chart that had the focus last.
+    pub(crate) last_lower: DeskTab,
+    /// Columns and rows of the window, for the keys and for what has to be fetched.
+    pub size: (u16, u16),
     /// Index into `groups` for the active watchlist group.
     pub active_group: usize,
     /// Configured watchlist groups.
@@ -568,6 +578,8 @@ pub struct DeskState {
     pub persistent_note: Option<String>,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
     pub last_updated: Option<String>,
+    /// What the user wrote about each symbol.
+    pub(crate) notes: BTreeMap<InstrumentId, String>,
     /// What saved signals and screens say, for the lists made of them.
     pub(crate) answers: Answers,
     /// The name of the paper account, when there are several.
@@ -658,6 +670,9 @@ impl DeskState {
     pub fn new(groups: Vec<WatchGroupState>, currency: Currency, refresh_ms: u64) -> Self {
         Self {
             tab: DeskTab::Watchlist,
+            zoomed: false,
+            last_lower: DeskTab::Signal,
+            size: (0, 0),
             active_group: 0,
             groups,
             selected_row: 0,
@@ -672,6 +687,7 @@ impl DeskState {
             status_line: String::new(),
             persistent_note: None,
             last_updated: None,
+            notes: BTreeMap::new(),
             answers: Answers::default(),
             account: None,
             changed_units: BTreeMap::new(),
@@ -881,31 +897,33 @@ impl DeskState {
         FxRates::needed(rows.iter().filter_map(|r| r.currency), self.currency)
     }
 
-    /// Advance to the next tab (wrapping from `Queue` to `Watchlist`).
+    /// Advance to the next tab, and from the last to the first.
     pub fn next_tab(&mut self) {
-        self.tab = match self.tab {
-            DeskTab::Watchlist => DeskTab::Chart,
-            DeskTab::Chart => DeskTab::OrderBook,
-            DeskTab::OrderBook => DeskTab::Execution,
-            DeskTab::Execution => DeskTab::Queue,
-            DeskTab::Queue => DeskTab::Watchlist,
-        };
+        self.step_tab(1);
     }
 
-    /// Move to the previous tab (wrapping from `Watchlist` to `Queue`).
+    /// Move to the previous tab, and from the first to the last.
     pub fn prev_tab(&mut self) {
-        self.tab = match self.tab {
-            DeskTab::Watchlist => DeskTab::Queue,
-            DeskTab::Chart => DeskTab::Watchlist,
-            DeskTab::OrderBook => DeskTab::Chart,
-            DeskTab::Execution => DeskTab::OrderBook,
-            DeskTab::Queue => DeskTab::Execution,
-        };
+        self.step_tab(DeskTab::ALL.len() - 1);
     }
 
-    /// Directly activate `tab`.
+    fn step_tab(&mut self, by: usize) {
+        let here = usize::from(self.open_tab().number()) - 1;
+        self.set_tab(DeskTab::ALL[(here + by) % DeskTab::ALL.len()]);
+    }
+
+    /// The numbered tab on the screen: the desk, while several panes are shown.
+    pub(crate) fn open_tab(&self) -> DeskTab {
+        match self.arrangement(self.size) {
+            Arrangement::Single => self.tab,
+            _ => DeskTab::Watchlist,
+        }
+    }
+
+    /// Open `tab` as its number does: the chart, the book and the paper account on the whole screen.
     pub fn set_tab(&mut self, tab: DeskTab) {
-        self.tab = tab;
+        self.focus(tab);
+        self.zoomed = !matches!(tab, DeskTab::Watchlist | DeskTab::Queue);
     }
 
     /// Switch to the next watchlist group (wrapping around) and reset row selection.
@@ -1089,7 +1107,7 @@ impl DeskState {
     }
 
     /// What `account` holds of `instrument`.
-    fn holding(&self, account: Account, instrument: &InstrumentId) -> Option<Position> {
+    pub(crate) fn holding(&self, account: Account, instrument: &InstrumentId) -> Option<Position> {
         let positions = match account {
             Account::Holdings => &self.declared_positions,
             Account::Paper => &self.paper_positions,
@@ -1396,20 +1414,31 @@ impl DeskState {
                 self.open_proposal_prompt(ProposalAction::Reject);
                 None
             }
-            KeyCode::Char('[') => {
+            KeyCode::Left => {
                 self.prev_tab();
                 None
             }
-            KeyCode::Char(']') => {
+            KeyCode::Right => {
                 self.next_tab();
                 None
             }
-            KeyCode::Tab => {
+            KeyCode::Tab => self.step_pane(false),
+            KeyCode::BackTab => self.step_pane(true),
+            KeyCode::Char(key @ ('H' | 'J' | 'K' | 'L')) => self.go_to_pane(key),
+            KeyCode::Char('z') => {
+                self.toggle_zoom();
+                None
+            }
+            KeyCode::Esc => {
+                self.zoomed = false;
+                None
+            }
+            KeyCode::Char(']') => {
                 self.next_group();
                 self.selected_instrument()
                     .map(DeskCommand::SelectInstrument)
             }
-            KeyCode::BackTab => {
+            KeyCode::Char('[') => {
                 self.prev_group();
                 self.selected_instrument()
                     .map(DeskCommand::SelectInstrument)
@@ -1444,7 +1473,7 @@ impl DeskState {
                 None
             }
             KeyCode::Char('a') | KeyCode::Char('A') => self.toggle_account(),
-            KeyCode::Char('m') | KeyCode::Char('M') if self.tab == DeskTab::Chart => {
+            KeyCode::Char('m') | KeyCode::Char('M') if self.shows(DeskTab::Chart) => {
                 self.toggle_marks();
                 None
             }
@@ -1460,12 +1489,17 @@ impl DeskState {
                 self.open_watchlist_manager();
                 None
             }
+            KeyCode::Char('d') if self.tab == DeskTab::Watchlist => {
+                self.ask_to_remove();
+                None
+            }
+            KeyCode::Char('n') if self.tab != DeskTab::Queue => {
+                self.open_note();
+                None
+            }
             KeyCode::Char('W') => {
                 self.toggle_split();
                 None
-            }
-            KeyCode::Char(side @ ('H' | 'L')) if self.tab == DeskTab::Watchlist => {
-                self.focus_list(side == 'H')
             }
             KeyCode::Char('!') => {
                 let armed = self.toggle_kill_switch();

@@ -185,7 +185,8 @@ fn map_error(err: WatchlistError) -> ToolError {
         WatchlistError::NoSuchList { .. }
         | WatchlistError::Exists(_)
         | WatchlistError::BadName { .. }
-        | WatchlistError::TooLong { .. } => ToolError::invalid(err.to_string()),
+        | WatchlistError::TooLong { .. }
+        | WatchlistError::BadNote(_) => ToolError::invalid(err.to_string()),
         WatchlistError::Io { .. }
         | WatchlistError::Damaged { .. }
         | WatchlistError::Newer { .. } => ToolError::new("io_error", err.to_string()),
@@ -467,6 +468,35 @@ mod tests {
 
     fn map(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn an_ai_app_never_gets_a_note_and_cannot_lose_one() {
+        let store = scratch_store("notes", Vec::new());
+        let ctx = offline_ctx(&store);
+        let aapl: InstrumentId = "AAPL".parse().unwrap();
+        change(&store.path, |saved| {
+            saved.create(&[], "core", vec![aapl.clone()])?;
+            saved.set_note(&aapl, "private thought")
+        })
+        .unwrap();
+        let core = json!({ "name": "core", "symbols": ["AAPL"] });
+        for (tool, args) in [
+            ("list_watchlists", json!({})),
+            ("add_to_watchlist", core.clone()),
+            ("remove_from_watchlist", core),
+            (
+                "create_watchlist",
+                json!({ "name": "ai", "symbols": ["AAPL"] }),
+            ),
+            ("delete_watchlist", json!({ "name": "core" })),
+        ] {
+            let answer = call(&ctx, &store, tool, &map(args)).await.unwrap();
+            assert!(!answer.to_string().contains("thought"), "{tool}: {answer}");
+        }
+        let saved = SavedWatchlists::load(&store.path).unwrap();
+        assert_eq!(saved.notes[&aapl], "private thought");
+        let _ = std::fs::remove_dir_all(store.path.parent().unwrap());
     }
 
     #[tokio::test]
