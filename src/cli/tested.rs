@@ -172,16 +172,24 @@ fn human(saved: &SavedTests, shown: &[One<'_>], ids: &[String], all: bool, is_on
             "New backtests are not saved: `test_log = false` is in your settings file.\n\n",
         );
     }
+    let missing = |id: &&String| !saved.entries.iter().any(|e| e.symbols.contains(id));
+    let untested: Vec<String> = ids.iter().filter(missing).map(|id| short(id)).collect();
+    if !untested.is_empty() {
+        out.push_str(&wrapped(
+            "",
+            &format!("{}: {NOT_TESTED}.", untested.join(", ")),
+        ));
+        if untested.len() == ids.len() {
+            return out;
+        }
+        out.push('\n');
+    }
     if shown.is_empty() {
-        out.push_str(&if !ids.is_empty() {
-            let names: Vec<String> = ids.iter().map(|id| short(id)).collect();
-            format!("{}: {NOT_TESTED}.\n", names.join(", "))
-        } else if saved.entries.is_empty() {
+        out.push_str(if saved.entries.is_empty() {
             "No backtest is saved yet. This makes and saves the first one:\n\n  \
              stockwise backtest sma-cross --symbols AAPL\n"
-                .into()
         } else {
-            "No saved backtest fits.\n".into()
+            "No saved backtest fits.\n"
         });
         return out;
     }

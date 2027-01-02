@@ -34,6 +34,8 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const EVENT_POLL: Duration = Duration::from_millis(50);
 /// Redraw at least this often, so that ages and feed states move without a new price.
 const IDLE_REDRAW: Duration = Duration::from_millis(500);
+/// How long the cursor rests on a symbol before its bars and order book are asked for.
+const SETTLE: Duration = Duration::from_millis(150);
 /// How often the daily bars on screen are read again.
 const BARS_REFRESH: Duration = Duration::from_secs(15);
 /// How often the limits on screen are read again. Orders do not wait for this.
@@ -58,11 +60,15 @@ enum DetailUpdate {
     Book(InstrumentId, Result<OrderBookL2, String>),
 }
 
-/// Bars and order book of the instrument on the Chart and Book tabs.
+/// The bars or the order book of the selected instrument, while their pane is on the screen.
 struct Detail {
     market: Arc<dyn MarketFeed>,
+    /// The chart or the order book.
+    pane: DeskTab,
     refresh: Duration,
-    shown: Option<(InstrumentId, DeskTab)>,
+    shown: Option<InstrumentId>,
+    /// When to ask for `shown`, while that has not happened yet.
+    ask_at: Option<Instant>,
     asked_at: Instant,
     tx: mpsc::UnboundedSender<DetailUpdate>,
     rx: mpsc::UnboundedReceiver<DetailUpdate>,
@@ -70,12 +76,18 @@ struct Detail {
 }
 
 impl Detail {
-    fn new(market: Arc<dyn MarketFeed>, refresh: Duration) -> Self {
+    fn new(market: Arc<dyn MarketFeed>, pane: DeskTab, refresh: Duration) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             market,
-            refresh,
+            pane,
+            refresh: if pane == DeskTab::Chart {
+                BARS_REFRESH.max(refresh)
+            } else {
+                refresh
+            },
             shown: None,
+            ask_at: None,
             asked_at: Instant::now(),
             tx,
             rx,
@@ -83,45 +95,56 @@ impl Detail {
         }
     }
 
-    /// Load what the open tab needs and take in what arrived. Returns whether `state` changed.
+    /// Ask for everything again.
+    fn restart(&mut self) {
+        self.shown = None;
+    }
+
+    /// Load what the pane needs and take in what arrived. Returns whether `state` changed.
     fn pump(&mut self, state: &mut DeskState) -> bool {
-        let tab = state.tab;
-        let wanted = matches!(tab, DeskTab::Chart | DeskTab::OrderBook)
+        let wanted = state
+            .shows(self.pane)
             .then(|| state.selected_instrument())
-            .flatten()
-            .map(|id| (id, tab));
+            .flatten();
         let mut changed = false;
-        if let Some((id, _)) = &wanted
-            && wanted != self.shown
-        {
-            // Never show one instrument's bars or book under another's name.
-            if state.bars.first().is_some_and(|b| b.instrument != *id) {
-                state.bars.clear();
-                state.bars_odd.clear();
+        if wanted != self.shown {
+            if let Some(id) = &wanted {
+                // Never show one instrument's bars or book under another's name.
+                if self.pane == DeskTab::Chart {
+                    if state.bars.first().is_some_and(|b| b.instrument != *id) {
+                        state.bars.clear();
+                        state.bars_odd.clear();
+                    }
+                    state.bars_note = format!("Loading daily bars for {}...", id.symbol());
+                } else {
+                    if state.book.as_ref().is_some_and(|b| b.instrument != *id) {
+                        state.book = None;
+                    }
+                    state.book_note = format!("Loading the order book for {}...", id.symbol());
+                }
+                changed = true;
             }
-            if state.book.as_ref().is_some_and(|b| b.instrument != *id) {
-                state.book = None;
-            }
-            state.bars_note = format!("Loading daily bars for {}...", id.symbol());
-            state.book_note = format!("Loading the order book for {}...", id.symbol());
-            changed = true;
-        }
-        let every = if tab == DeskTab::Chart {
-            BARS_REFRESH.max(self.refresh)
-        } else {
-            self.refresh
-        };
-        let due =
-            wanted != self.shown || (self.task.is_empty() && self.asked_at.elapsed() >= every);
-        self.shown = wanted.clone();
-        while self.task.try_join_next().is_some() {}
-        if let Some((id, tab)) = wanted.filter(|_| due) {
-            self.asked_at = Instant::now();
-            // Only the newest request matters when the cursor moves fast.
+            // Whoever goes through the list asks only for where the cursor stops.
+            let pause = if self.shown.is_some() {
+                SETTLE
+            } else {
+                Duration::ZERO
+            };
+            self.ask_at = wanted.is_some().then(|| Instant::now() + pause);
             self.task.abort_all();
-            let (market, tx) = (Arc::clone(&self.market), self.tx.clone());
+            self.shown = wanted.clone();
+        }
+        while self.task.try_join_next().is_some() {}
+        let due = match self.ask_at {
+            Some(at) => Instant::now() >= at,
+            None => self.task.is_empty() && self.asked_at.elapsed() >= self.refresh,
+        };
+        if let Some(id) = wanted.filter(|_| due) {
+            self.ask_at = None;
+            self.asked_at = Instant::now();
+            let (market, tx, pane) = (Arc::clone(&self.market), self.tx.clone(), self.pane);
             self.task.spawn(async move {
-                let update = fetch_detail(market.as_ref(), id, tab).await;
+                let update = fetch_detail(market.as_ref(), id, pane).await;
                 let _ = tx.send(update);
             });
         }
@@ -789,6 +812,14 @@ pub async fn run_desk(
     logs: crate::auto::SavedLogs,
 ) -> Result<()> {
     let mut logs_seen = LogsSeen::default();
+    // The command told already when the file cannot be read.
+    let saved = watchlists.as_ref().map(|src| {
+        let path = &src.path;
+        stockwise_types::watchlists::SavedWatchlists::load(path)
+    });
+    if let Some(Ok(saved)) = saved {
+        state.notes = saved.notes;
+    }
     refresh_logs(&mut state, &logs, &mut logs_seen, now_ns());
     let mut paper = PaperBackplane::open(&paper_db_path)?;
     paper.set_starting_cash(starting_cash);
@@ -825,7 +856,8 @@ pub async fn run_desk(
         ..LiveConfig::default()
     };
     let mut feeds = DeskFeeds::new(Arc::clone(&market), config);
-    let mut detail = Detail::new(Arc::clone(&market), refresh);
+    let mut chart = Detail::new(Arc::clone(&market), DeskTab::Chart, refresh);
+    let mut book = Detail::new(Arc::clone(&market), DeskTab::OrderBook, refresh);
     let mut sizes = Sizes::new(Arc::clone(&market));
     let mut look_up = LookUp::new(Arc::clone(&market));
     let mut own_splits = OwnSplits::new(Arc::clone(&market));
@@ -836,6 +868,8 @@ pub async fn run_desk(
     let mut dirty = true;
 
     while !state.should_quit {
+        let size = terminal.size()?;
+        state.size = (size.width, size.height);
         // Prices that grow old can change the order of the rows.
         let selected = state.selected_instrument();
         let paused_ns = now_ns() - state.now_ns;
@@ -854,7 +888,8 @@ pub async fn run_desk(
             dirty |= waiting_orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
             state.select(selected.as_ref());
             dirty |= look_up.pump(&mut state);
-            dirty |= detail.pump(&mut state);
+            dirty |= chart.pump(&mut state);
+            dirty |= book.pump(&mut state);
             dirty |= own_splits.pump(&mut state);
             dirty |= sizes.pump(&mut state);
         }
@@ -924,7 +959,8 @@ pub async fn run_desk(
                 }
                 Some(DeskCommand::RefreshNow) => {
                     feeds.restart();
-                    detail.shown = None;
+                    chart.restart();
+                    book.restart();
                     sync_proposals(&mut state, &paper_db_path);
                 }
                 Some(DeskCommand::LookUp(id)) => look_up.ask(id),
@@ -936,7 +972,8 @@ pub async fn run_desk(
                 }
                 Some(DeskCommand::Watchlist(action)) => {
                     if let Some(src) = &watchlists {
-                        let outcome = apply_watchlist_action(&mut state, src, action);
+                        let outcome =
+                            apply_watchlist_action(&mut state, src, action, watchlists_stamp);
                         if outcome.saved {
                             watchlists_stamp = stockwise_types::watchlists::changed_at(&src.path);
                         }
@@ -1049,6 +1086,7 @@ fn reload_watchlists(state: &mut DeskState, src: &crate::watchlists::WatchlistSo
     match stockwise_types::watchlists::SavedWatchlists::load(&src.path) {
         Ok(saved) => {
             state.apply_watchlists(saved.merged(&src.settings));
+            state.notes = saved.notes;
             state.status_line = "Watchlists reloaded".into();
             true
         }
@@ -1071,72 +1109,101 @@ fn apply_watchlist_action(
     state: &mut DeskState,
     src: &crate::watchlists::WatchlistSource,
     action: crate::watchlists::WatchlistAction,
+    seen: Option<(std::time::SystemTime, u64)>,
 ) -> WatchlistOutcome {
     use crate::watchlists::{WatchlistAction, shown};
     use stockwise_types::watchlists::{SavedWatchlists, change};
 
+    let mut unseen = false;
     let result: Result<(String, bool), stockwise_types::watchlists::WatchlistError> =
-        change(&src.path, |saved| match action {
-            WatchlistAction::Create { name } => {
-                saved.create(&src.settings, &name, Vec::new())?;
-                Ok((format!("Created watchlist `{name}`"), true))
-            }
-            WatchlistAction::Rename { from, to } => {
-                let old = saved.rename(&src.settings, &from, &to)?;
-                Ok((format!("Renamed `{old}` to `{to}`"), true))
-            }
-            WatchlistAction::Delete { name } => {
-                let removed = saved.delete(&src.settings, &name)?;
-                Ok((
-                    format!(
-                        "Deleted watchlist `{}` ({} symbols)",
-                        removed.name,
-                        removed.symbols.len()
-                    ),
-                    true,
-                ))
-            }
-            WatchlistAction::Shift { name, by } => {
-                let place = saved.shift(&src.settings, &name, by)?;
-                Ok((format!("Moved `{name}` to group {}", place + 1), true))
-            }
-            WatchlistAction::AddSymbol { name, symbol } => {
-                let (saved_name, changed) =
-                    saved.add(&src.settings, &name, std::slice::from_ref(&symbol))?;
-                if changed.done.is_empty() {
+        change(&src.path, |saved| {
+            // Nobody else writes now. What another program wrote since the last look is still to be shown.
+            unseen = stockwise_types::watchlists::changed_at(&src.path) != seen;
+            match action {
+                WatchlistAction::Create { name } => {
+                    saved.create(&src.settings, &name, Vec::new())?;
+                    Ok((format!("Created watchlist `{name}`"), true))
+                }
+                WatchlistAction::Rename { from, to } => {
+                    let old = saved.rename(&src.settings, &from, &to)?;
+                    Ok((format!("Renamed `{old}` to `{to}`"), true))
+                }
+                WatchlistAction::Delete { name } => {
+                    let removed = saved.delete(&src.settings, &name)?;
                     Ok((
-                        format!("`{}` is already in `{saved_name}`", shown(&symbol)),
-                        false,
-                    ))
-                } else {
-                    Ok((
-                        format!("Added `{}` to `{saved_name}`", shown(&symbol)),
+                        format!(
+                            "Deleted watchlist `{}` ({} symbols)",
+                            removed.name,
+                            removed.symbols.len()
+                        ),
                         true,
                     ))
                 }
-            }
-            WatchlistAction::RemoveSymbol { name, symbol } => {
-                let (saved_name, changed) =
-                    saved.remove(&src.settings, &name, std::slice::from_ref(&symbol))?;
-                if changed.done.is_empty() {
-                    Ok((
-                        format!("`{}` was not in `{saved_name}`", shown(&symbol)),
-                        false,
-                    ))
-                } else {
-                    Ok((
-                        format!("Removed `{}` from `{saved_name}`", shown(&symbol)),
-                        true,
-                    ))
+                WatchlistAction::Shift { name, by } => {
+                    let place = saved.shift(&src.settings, &name, by)?;
+                    Ok((format!("Moved `{name}` to group {}", place + 1), true))
+                }
+                // No list changes, so the feeds can stay.
+                WatchlistAction::SetNote { symbol, text } => {
+                    let before = saved.set_note(&symbol, &text)?;
+                    let name = shown(&symbol);
+                    let said = match (text.trim().is_empty(), before) {
+                        (false, _) => format!("Saved your note on {name}"),
+                        (true, Some(_)) => format!("Forgot your note on {name}"),
+                        (true, None) => format!("No note on {name}"),
+                    };
+                    Ok((said, false))
+                }
+                WatchlistAction::AddSymbol { name, symbol } => {
+                    let (saved_name, changed) =
+                        saved.add(&src.settings, &name, std::slice::from_ref(&symbol))?;
+                    if changed.done.is_empty() {
+                        Ok((
+                            format!("`{}` is already in `{saved_name}`", shown(&symbol)),
+                            false,
+                        ))
+                    } else {
+                        Ok((
+                            format!("Added `{}` to `{saved_name}`", shown(&symbol)),
+                            true,
+                        ))
+                    }
+                }
+                WatchlistAction::RemoveSymbol { name, symbol } => {
+                    let (saved_name, changed) =
+                        saved.remove(&src.settings, &name, std::slice::from_ref(&symbol))?;
+                    if changed.done.is_empty() {
+                        Ok((
+                            format!("`{}` was not in `{saved_name}`", shown(&symbol)),
+                            false,
+                        ))
+                    } else {
+                        Ok((
+                            format!("Removed `{}` from `{saved_name}`", shown(&symbol)),
+                            true,
+                        ))
+                    }
                 }
             }
         });
 
     match result {
         Ok((msg, modified)) => {
-            if modified && let Ok(saved) = SavedWatchlists::load(&src.path) {
-                state.apply_watchlists(saved.merged(&src.settings));
+            let lists = |state: &DeskState| -> Vec<(String, Vec<InstrumentId>)> {
+                let groups = state.groups.iter();
+                groups
+                    .map(|g| (g.name.clone(), g.symbols.clone()))
+                    .collect()
+            };
+            let before = lists(state);
+            if let Ok(saved) = SavedWatchlists::load(&src.path) {
+                if modified || unseen {
+                    state.apply_watchlists(saved.merged(&src.settings));
+                }
+                state.notes = saved.notes;
             }
+            // Another program can have changed only a note, and then the feeds can stay.
+            let modified = before != lists(state);
             state.status_line = msg;
             WatchlistOutcome {
                 saved: true,
@@ -2401,6 +2468,98 @@ mod tests {
         }
     }
 
+    /// Writes down what it is asked for.
+    #[derive(Default)]
+    struct Asked(std::sync::Mutex<Vec<String>>);
+
+    impl Asked {
+        fn note(&self, what: &str, id: &InstrumentId) {
+            let asked = format!("{what} {}", id.symbol());
+            self.0.lock().unwrap().push(asked);
+        }
+
+        fn take(&self) -> Vec<String> {
+            let mut asked = std::mem::take(&mut *self.0.lock().unwrap());
+            asked.sort();
+            asked
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MarketFeed for Asked {
+        fn id(&self) -> &str {
+            "test"
+        }
+
+        async fn fetch_quote(&self, _: &InstrumentId) -> Result<Tick, VenueError> {
+            Err(VenueError::Unsupported("no prices".into()))
+        }
+
+        async fn fetch_bars(
+            &self,
+            id: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            self.note("bars", id);
+            Ok(Vec::new())
+        }
+
+        async fn fetch_bars_between(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_book(&self, id: &InstrumentId, _: usize) -> Result<OrderBookL2, VenueError> {
+            self.note("book", id);
+            Err(VenueError::Unsupported("no depth".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_what_is_on_the_screen_is_asked_for_and_only_where_the_cursor_stops() {
+        let ids = ["AAA", "BBB", "CCC"].map(|s| s.parse().unwrap()).to_vec();
+        let group = crate::WatchGroupState::new("us", ids);
+        let usd = stockwise_types::Currency::USD;
+        let mut state = DeskState::new(vec![group], usd, 1_000);
+        state.sort = crate::SortOrder::Custom;
+        let feed = Arc::new(Asked::default());
+        let detail = |pane| Detail::new(Arc::clone(&feed) as _, pane, Duration::from_secs(60));
+        let mut panes = [detail(DeskTab::Chart), detail(DeskTab::OrderBook)];
+        let mut look = async |state: &mut DeskState, rest: Duration| {
+            for pane in &mut panes {
+                pane.pump(state);
+            }
+            tokio::time::sleep(rest).await;
+            for pane in &mut panes {
+                pane.pump(state);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            feed.take()
+        };
+        let stop = SETTLE + Duration::from_millis(50);
+        assert_eq!(look(&mut state, stop).await, [] as [String; 0], "one pane");
+        state.size = (160, 40);
+        assert_eq!(look(&mut state, stop).await, ["bars AAA", "book AAA"]);
+        // Through the list without a stop.
+        state.move_selection(1);
+        let none: [String; 0] = [];
+        assert_eq!(look(&mut state, Duration::from_millis(5)).await, none);
+        state.move_selection(1);
+        assert_eq!(look(&mut state, stop).await, ["bars CCC", "book CCC"]);
+        // With one pane below the chart, and that is not the book.
+        state.size = (110, 40);
+        state.move_selection(-1);
+        assert_eq!(look(&mut state, stop).await, ["bars BBB"]);
+        state.focus(DeskTab::OrderBook);
+        assert_eq!(look(&mut state, stop).await, ["book BBB"]);
+    }
+
     #[test]
     fn the_chart_gets_every_trade_of_the_account() {
         let (mut state, mut paper) = old_holding();
@@ -2741,6 +2900,48 @@ mod tests {
         assert_eq!(orders.refuses(&state, &paper, "AAPL"), None);
         drop((paper, other));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_note_does_not_hide_what_another_program_did_to_the_lists() {
+        use crate::watchlists::{WatchlistAction, WatchlistSource};
+        use stockwise_types::watchlists::{SavedWatchlists, change, changed_at};
+        let dir = std::env::temp_dir().join(format!("stockwise-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let [aapl, nvda]: [InstrumentId; 2] = ["AAPL", "NVDA"].map(|s| s.parse().unwrap());
+        let src = WatchlistSource {
+            path: dir.join("watchlists.json"),
+            settings: Vec::new(),
+        };
+        change(&src.path, |saved| {
+            saved.create(&[], "core", vec![aapl.clone()])
+        })
+        .unwrap();
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
+        state.apply_watchlists(SavedWatchlists::load(&src.path).unwrap().lists);
+        let seen = changed_at(&src.path);
+        let note = || WatchlistAction::SetNote {
+            symbol: aapl.clone(),
+            text: "wait".into(),
+        };
+        // Nothing else happened, so the feeds can stay.
+        assert!(!apply_watchlist_action(&mut state, &src, note(), seen).modified);
+
+        let seen = changed_at(&src.path);
+        change(&src.path, |saved| {
+            saved.add(&[], "core", std::slice::from_ref(&nvda))
+        })
+        .unwrap();
+        assert!(apply_watchlist_action(&mut state, &src, note(), seen).modified);
+        assert_eq!(state.groups[0].symbols, [aapl.clone(), nvda.clone()]);
+        assert!(state.status_line.contains("Saved your note"));
+
+        // A note of another program is shown, and no feed starts again.
+        let seen = changed_at(&src.path);
+        change(&src.path, |saved| saved.set_note(&nvda, "from elsewhere")).unwrap();
+        assert!(!apply_watchlist_action(&mut state, &src, note(), seen).modified);
+        assert_eq!(state.notes[&nvda], "from elsewhere");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// As if every price on the desk was made at `ts_ns`. A share can be in several lists.

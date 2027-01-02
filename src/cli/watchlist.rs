@@ -19,6 +19,24 @@ pub enum WatchlistCommand {
     /// List the watchlists and their symbols.
     #[command(after_help = "Example: stockwise watchlist ls --json")]
     Ls,
+    /// Show one watchlist, with your notes.
+    #[command(after_help = "Example: stockwise watchlist show core")]
+    Show {
+        /// The watchlist.
+        name: String,
+    },
+    /// Write a note about a symbol, such as why you watch it. Without a text it shows the note, and without a
+    /// symbol all notes. AI apps do not get them from StockWise.
+    #[command(after_help = "Example: stockwise watchlist note TCS.NS wait for the results")]
+    Note {
+        /// The symbol.
+        symbol: Option<String>,
+        /// The note: one line, up to 200 characters. It takes the place of the one before.
+        text: Vec<String>,
+        /// Forget the note about this symbol.
+        #[arg(long, requires = "symbol", conflicts_with = "text")]
+        clear: bool,
+    },
     /// Start a watchlist, after the others.
     #[command(
         after_help = "Example: stockwise watchlist create bse-smallcaps SHILCTECH.BO NETWEB.BO"
@@ -132,6 +150,47 @@ fn apply_at(
         WatchlistCommand::Ls => {
             let saved = SavedWatchlists::load(path)?;
             print_lists(path, &saved, settings, format)?;
+            return Ok(None);
+        }
+        WatchlistCommand::Show { name } => {
+            let saved = SavedWatchlists::load(path)?;
+            let lists = saved.merged(settings);
+            let Some(list) = lists.iter().find(|l| watchlists::same(&l.name, name)) else {
+                let names = lists.iter().map(|l| l.name.clone()).collect();
+                let name = name.clone();
+                bail_invalid!("{}", WatchlistError::NoSuchList { name, names });
+            };
+            let rows: Vec<_> = list
+                .symbols
+                .iter()
+                .map(|id| (id.clone(), saved.notes.get(id).cloned()))
+                .collect();
+            print_notes(Some(&list.name), &rows, format)?;
+            return Ok(None);
+        }
+        WatchlistCommand::Note {
+            symbol,
+            text,
+            clear,
+        } => {
+            if symbol.as_ref().is_some_and(|s| s.trim().is_empty()) {
+                bail_invalid!("the symbol is empty");
+            }
+            let ids = parse_symbols(symbol.as_slice())?;
+            let id = ids.first();
+            if let (Some(id), true) = (id, *clear || !text.is_empty()) {
+                let text = text.join(" ");
+                if !clear && text.trim().is_empty() {
+                    bail_invalid!("the note is empty; `--clear` forgets one");
+                }
+                edit(path, |saved| saved.set_note(id, &text))?;
+            }
+            let notes = SavedWatchlists::load(path)?.notes;
+            let rows: Vec<_> = match id {
+                Some(id) => vec![(id.clone(), notes.get(id).cloned())],
+                None => notes.into_iter().map(|(id, n)| (id, Some(n))).collect(),
+            };
+            print_notes(None, &rows, format)?;
             return Ok(None);
         }
         WatchlistCommand::Create { name, symbols } => {
@@ -341,6 +400,63 @@ fn print_lists(
     Ok(())
 }
 
+/// Each symbol with its note. `list` is the watchlist they are from.
+fn print_notes(
+    list: Option<&str>,
+    rows: &[(InstrumentId, Option<String>)],
+    format: OutputFormat,
+) -> Result<()> {
+    match format {
+        OutputFormat::Json => {
+            let symbols = rows
+                .iter()
+                .map(|(id, note)| json!({ "symbol": shown(id), "note": note }));
+            let mut out = json!({ "symbols": symbols.collect::<Vec<_>>() });
+            if let Some(list) = list {
+                out["watchlist"] = json!(list);
+            }
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        OutputFormat::Csv => {
+            println!("symbol,note");
+            for (id, note) in rows {
+                let note = note.as_deref().unwrap_or_default();
+                println!("{},{}", csv_escape(&shown(id)), csv_escape(note));
+            }
+        }
+        OutputFormat::Human => {
+            if let Some(list) = list {
+                println!("{list}");
+            }
+            if rows.is_empty() {
+                println!(
+                    "{}",
+                    if list.is_some() {
+                        "  (empty)"
+                    } else {
+                        NO_NOTES
+                    }
+                );
+            }
+            let wide = rows.iter().map(|(id, _)| shown(id).chars().count()).max();
+            let wide = wide.unwrap_or(0);
+            for (id, note) in rows {
+                let none = if list.is_some() { "" } else { "(no note)" };
+                let line = format!(
+                    "  {:<wide$}  {}",
+                    shown(id),
+                    note.as_deref().unwrap_or(none)
+                );
+                println!("{}", line.trim_end());
+            }
+        }
+    }
+    Ok(())
+}
+
+const NO_NOTES: &str =
+    "No notes yet. Write one with `stockwise watchlist note SYMBOL \"why you watch it\"`";
+
 fn print_csv<'a>(lists: impl Iterator<Item = &'a Watchlist>) {
     println!("watchlist,symbol");
     for list in lists {
@@ -361,7 +477,8 @@ fn edit<T>(
             e @ (WatchlistError::NoSuchList { .. }
             | WatchlistError::Exists(_)
             | WatchlistError::BadName { .. }
-            | WatchlistError::TooLong { .. }),
+            | WatchlistError::TooLong { .. }
+            | WatchlistError::BadNote(_)),
         ) => bail_invalid!("{e}"),
         Err(e) => Err(e).context("your watchlists are unchanged"),
     }
@@ -498,6 +615,43 @@ mod tests {
         .unwrap_err();
         assert_eq!(super::super::error::error_code(&err), "invalid_input");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_note_is_written_kept_and_cleared() {
+        let path = scratch("note");
+        let note = |symbol: Option<&str>, text: Option<&str>, clear| {
+            let action = WatchlistCommand::Note {
+                symbol: symbol.map(Into::into),
+                text: text.into_iter().map(Into::into).collect(),
+                clear,
+            };
+            run(&path, action)
+        };
+        let saved = || SavedWatchlists::load(&path).unwrap().notes;
+        note(None, None, false).unwrap();
+        note(Some("TCS.NS"), None, false).unwrap();
+        assert!(!path.exists(), "looking writes nothing");
+        note(Some("TCS.NS"), Some("results on 12 January"), false).unwrap();
+        let tcs: InstrumentId = "NSE:TCS".parse().unwrap();
+        assert_eq!(saved()[&tcs], "results on 12 January");
+        for (symbol, text) in [("TCS.NS", "two\nlines"), ("TCS.NS", " "), ("A:B:C", "x")] {
+            let err = note(Some(symbol), Some(text), false).unwrap_err();
+            assert_eq!(super::super::error::error_code(&err), "invalid_input");
+        }
+        assert_eq!(saved().len(), 1);
+        for (text, clear) in [(None, true), (Some("x"), false), (None, false)] {
+            let err = note(Some(" "), text, clear).unwrap_err();
+            assert_eq!(super::super::error::error_code(&err), "invalid_input");
+        }
+        note(Some("TCS.NS"), None, true).unwrap();
+        assert!(saved().is_empty());
+
+        let show = |name: &str| run(&path, WatchlistCommand::Show { name: name.into() });
+        show("CORE").unwrap();
+        let err = show("nope").unwrap_err();
+        assert!(err.to_string().contains("there are core"), "{err}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
