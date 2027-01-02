@@ -1,7 +1,7 @@
 //! What the paper strategies did. The account is only read.
 
 use super::watch::{Days, Runs, day_of};
-use super::{Kind, Part, Row, month_name, signed};
+use super::{Kind, Measured, Part, Row, month_name, signed};
 use crate::cli::pause::{Pause, Pauses};
 use crate::cli::returns::show::{fund_note, long_day, so_far, yearly, yearly_note};
 use crate::cli::returns::{self, FUND, FUND_NAME, Prices};
@@ -14,7 +14,8 @@ use std::path::Path;
 use stockwise_engine::PaperBackplane;
 use stockwise_engine::benchmark::{display_money, index_name, market_index, total_return_index};
 use stockwise_engine::returns::{
-    Charge, DatedTrade, LeftOut, Returns, ShareHistory, measure_set_aside, plain_name, settled,
+    Charge, DatedTrade, LeftOut, Returns, ShareHistory, measure_set_aside_daily, plain_name,
+    settled,
 };
 use stockwise_engine::verdict::{Judged, Verdict};
 use stockwise_types::{Currency, Fill, InstrumentId, Side};
@@ -359,7 +360,7 @@ fn part(
     };
     let priced: Vec<DatedTrade> = strategy.trades.iter().filter(usable).cloned().collect();
     let history = index.map(|(_, history)| history);
-    let r = measure_set_aside(
+    let (r, daily) = measure_set_aside_daily(
         &priced,
         &prices.histories,
         history,
@@ -489,10 +490,17 @@ fn part(
         ),
         index: index_label,
         verdict: judged.verdict,
-        why: judged.why,
+        why: judged.why.clone(),
         unsure,
         about,
         json,
+        measured: Some(Measured {
+            returns: r,
+            days: daily.days,
+            currency: strategy.currency,
+            verdict: judged,
+            on_and_off: counted,
+        }),
     })
 }
 

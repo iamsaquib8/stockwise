@@ -324,7 +324,7 @@ fn day_fields(d: &DayValue) -> [(&'static str, Option<String>); 5] {
     ]
 }
 
-fn day_json(d: &DayValue) -> Value {
+pub(in crate::cli) fn day_json(d: &DayValue) -> Value {
     let fields = day_fields(d).into_iter();
     fields
         .map(|(name, text)| (name.to_string(), json!(text)))

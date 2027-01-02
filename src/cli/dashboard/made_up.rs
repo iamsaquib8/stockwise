@@ -12,7 +12,7 @@ use std::collections::BTreeMap as Map;
 use stockwise_engine::insights::{Curve, TestFact};
 use stockwise_engine::{Answer, CostModel, LogEntry, PaperBackplane, SignalLog};
 use stockwise_types::{
-    Bar, Currency, Dividend, Money, OrderIntent, OrderType, Price, Qty, RiskLimits, Side, Split,
+    Bar, Currency, Dividend, OrderIntent, OrderType, Price, Qty, RiskLimits, Side, Split,
     SplitRatio, Tick, TimeInForce,
 };
 
@@ -96,7 +96,7 @@ fn history(id: &InstrumentId, now: i64) -> History {
             high: close,
             low: close,
             close,
-            volume: dec!(1000),
+            volume: dec!(1000000),
         }
     });
     let ago = |days: i64| open_ns(id, now / DAY - days);
@@ -148,15 +148,25 @@ impl MarketFeed for MadeUp {
         &self,
         id: &InstrumentId,
         _: &str,
-        _: i64,
-        _: i64,
+        from_ns: i64,
+        to_ns: i64,
     ) -> Result<History, VenueError> {
-        if symbol(id) != returns::FUND {
-            return Ok(history(id, self.0));
-        }
-        // The fund moves like one of the shares, and a little less.
-        let mut fund = history(&SHARES[2].0.parse().unwrap(), self.0);
+        // The funds move like one of the shares, and a little less.
+        let like = match symbol(id).as_str() {
+            returns::FUND => 2,
+            "^SP500TR" => 6,
+            _ => {
+                let mut all = history(id, self.0);
+                let asked = from_ns..=to_ns;
+                all.bars.retain(|b| asked.contains(&b.open_ts_ns));
+                all.dividends.retain(|d| asked.contains(&d.ex_ns));
+                all.splits.retain(|s| asked.contains(&s.ex_ns));
+                return Ok(all);
+            }
+        };
+        let mut fund = history(&SHARES[like].0.parse().unwrap(), self.0);
         fund.dividends.clear();
+        fund.splits.clear();
         for bar in &mut fund.bars {
             let close = bar.close.as_decimal() / dec!(5) + dec!(90);
             bar.close = Price::try_new(close.round_dp(2)).unwrap();
@@ -256,18 +266,65 @@ fn save_signals(path: &Path, now: i64) {
     }
 }
 
+const TREND: &str =
+    "name = \"trend\"\nkind = \"sma_cross\"\norder_qty = \"60\"\nfast = 10\nslow = 30\n";
+const DIPS: &str = "name = \"dip-buyer\"\nkind = \"rules\"\norder_qty = \"90\"\nentry = [\"close < lowest(10)[1]\"]\nexit = [\"close > sma(20)\"]\n";
+const TOP: &str = "name = \"monthly-top\"\nkind = \"rebalance\"\nevery = \"month\"\ntop = 2\nrank_by = \"return(60)\"\nhold_if = [\"close > sma(100)\"]\nscreen = true\n";
+const US: &str = "name = \"us breakout\"\nkind = \"breakout\"\norder_qty = \"20\"\nlookback = 20\n";
+
+/// Four strategies with their trades, the newest days of whose prices are not saved yet.
+fn save_strategies(path: &Path, vault: &Path, now: i64) {
+    let bars: Vec<Bar> = SHARES
+        .iter()
+        .flat_map(|share| history(&share.0.parse().unwrap(), now).bars)
+        .collect();
+    let today = now / DAY;
+    let ago = |days: i64| (today - days) * DAY * 1_000_000_000;
+    let (india, us) = (&SHARES.map(|s| s.0)[..6], &SHARES.map(|s| s.0)[6..]);
+    let long = [india[0], india[1], india[3]];
+    let on = |text, symbols, from: i64, off| practice::Practice {
+        text,
+        symbols,
+        from_ns: ago(from),
+        off,
+    };
+    let off: Vec<i64> = (today - 61..today - 54).collect();
+    let all = [
+        on(TREND, &india[2..3], 420, &[][..]),
+        on(DIPS, &india[4..], 260, &off[..]),
+        on(TOP, &long, 190, &[][..]),
+        on(US, us, 30, &[][..]),
+    ];
+    practice::practise(path, &all, &bars);
+    let vault = stockwise_vault::Vault::open(vault).unwrap();
+    let daily = stockwise_vault::SegmentKind::Bars1d;
+    for share in SHARES {
+        let id: InstrumentId = share.0.parse().unwrap();
+        let own = bars.iter().filter(|b| b.instrument == id);
+        let own: Vec<Bar> = own.filter(|b| b.open_ts_ns < ago(9)).cloned().collect();
+        let last = own.last().unwrap().open_ts_ns;
+        vault.write_bars(&id, daily, &own).unwrap();
+        vault
+            .add_coverage(&id, daily, own[0].open_ts_ns, last)
+            .unwrap();
+    }
+}
+
 fn save_paper(path: &Path) {
     let mut paper = PaperBackplane::open(path).unwrap();
-    paper
-        .deposit(Money::new(dec!(500000), Currency::INR))
-        .unwrap();
     let limits = RiskLimits {
         max_order_notional: dec!(1000000),
         max_position_weight_pct: dec!(100),
         max_daily_loss: dec!(1000000),
         kill_switch_armed: false,
     };
-    let mut marks = Map::new();
+    let price = |share: &(&str, f64, f64, f64, i64, f64)| {
+        (
+            share.0.parse().unwrap(),
+            Price::try_new(dec(share.2)).unwrap(),
+        )
+    };
+    let mut marks: Map<InstrumentId, Price> = SHARES.iter().map(price).collect();
     for (name, qty, price) in [
         ("KAVPAINT.NS", dec!(34), dec!(1389)),
         ("NILGTEA.NS", dec!(120), dec!(398)),
@@ -360,6 +417,7 @@ async fn a_page_to_look_at() {
     let time = now();
     save_trades(&dir.join("holdings"), time);
     save_signals(&dir.join("signals.db"), time);
+    save_strategies(&dir.join("paper.db"), &dir.join("vault"), time);
     save_paper(&dir.join("paper.db"));
     save_test(&dir.join("last-backtest.json"), time);
     let app = App {
@@ -383,6 +441,13 @@ async fn a_page_to_look_at() {
                 let now_ns = now * 1_000_000_000;
                 let list = Some(PriceList::Groww);
                 returns::report_daily(&MadeUp(now), &folder, now_ns, list).await
+            })
+        }),
+        study: Arc::new(|cfg, account, vault, now| {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let now_ns = now * 1_000_000_000;
+                strategies::study(&MadeUp(now), &cfg, &account, &vault, now_ns).await
             })
         }),
         ..App::new(Some(config), WorkspaceConfig::default())

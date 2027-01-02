@@ -398,7 +398,7 @@ fn without_damaged(covered: &[(i64, i64)], damaged: &[Damaged]) -> Vec<(i64, i64
 }
 
 /// Parts that both `a` and `b` (ascending, disjoint) include.
-fn both(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
+pub(crate) fn both(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
     a.iter()
         .flat_map(|&(from, to)| b.iter().map(move |r| (r.0.max(from), r.1.min(to))))
         .filter(|(from, to)| from <= to)
@@ -410,7 +410,12 @@ const RECENT_MINUTES_NS: i64 = 29 * DAY_NS;
 
 /// Last nanosecond of the stretch to request from `start` on. Daily history fits a year in few
 /// requests, minutes do not. Where only dividends are left to find, one request does for a year.
-fn page_end(feed: &dyn MarketFeed, id: &InstrumentId, kind: SegmentKind, start: i64) -> i64 {
+pub(crate) fn page_end(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    start: i64,
+) -> i64 {
     let year = start.saturating_add(300 * DAY_NS - 1);
     if kind != SegmentKind::Bars1m {
         return year;
@@ -425,7 +430,7 @@ fn page_end(feed: &dyn MarketFeed, id: &InstrumentId, kind: SegmentKind, start: 
 }
 
 /// How far a download reaches back into saved bars, to notice rewritten prices.
-fn overlap_ns(kind: SegmentKind) -> i64 {
+pub(crate) fn overlap_ns(kind: SegmentKind) -> i64 {
     if kind == SegmentKind::Bars1m {
         HOUR_NS
     } else {
@@ -481,7 +486,7 @@ pub fn leave_out_idle(
 /// Whether the venue now gives saved closes multiplied by one ratio, as after a split. Bars
 /// that changed each by their own amount, or only some of them, are corrections. One or two
 /// bars prove little, so there the change must also be larger than a usual correction.
-fn rescaled(saved: &BTreeMap<i64, Decimal>, kind: SegmentKind, fetched: &[Bar]) -> bool {
+pub(crate) fn rescaled(saved: &BTreeMap<i64, Decimal>, kind: SegmentKind, fetched: &[Bar]) -> bool {
     let mut ratios: Vec<Decimal> = fetched
         .iter()
         .filter_map(|bar| {
@@ -505,7 +510,7 @@ fn rescaled(saved: &BTreeMap<i64, Decimal>, kind: SegmentKind, fetched: &[Bar]) 
 /// Whether `fetched` is most likely in another unit than `saved`: the two closes nearest in time are
 /// ten times apart or more, and pence and pounds are a hundred times. Unlike [`rescaled`] this needs
 /// no common day, and the newest saved bar counts as well.
-fn far_apart(saved: &[Bar], fetched: &[Bar]) -> bool {
+pub(crate) fn far_apart(saved: &[Bar], fetched: &[Bar]) -> bool {
     let nearest = fetched
         .iter()
         .flat_map(|new| {
@@ -522,7 +527,7 @@ fn far_apart(saved: &[Bar], fetched: &[Bar]) -> bool {
 
 /// The open of the last of the `saved` daily bars before those `fetched`, when months lie between them. Either
 /// the share was halted, or the symbol is another one now.
-fn months_before(saved: &[Bar], fetched: &[Bar]) -> Option<i64> {
+pub(crate) fn months_before(saved: &[Bar], fetched: &[Bar]) -> Option<i64> {
     const MONTHS_NS: i64 = 60 * DAY_NS;
     let first = fetched.first()?.open_ts_ns;
     let before = saved.partition_point(|b| b.open_ts_ns < first);
@@ -577,7 +582,7 @@ async fn old_dividends(
     Ok(minutes_fit(&minutes, &daily).then_some(dividends))
 }
 
-async fn fetch_page(
+pub(crate) async fn fetch_page(
     feed: &dyn MarketFeed,
     id: &InstrumentId,
     kind: SegmentKind,
@@ -615,7 +620,7 @@ fn settled(from: i64, to: i64, bars: &[Bar]) -> (i64, i64) {
 }
 
 /// [`settled`] for the dividends. Those of a day without an official close are known as well.
-fn settled_dividends(from: i64, to: i64, page: &History) -> (i64, i64) {
+pub(crate) fn settled_dividends(from: i64, to: i64, page: &History) -> (i64, i64) {
     settled(
         from,
         to,
