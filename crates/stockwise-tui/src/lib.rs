@@ -1,20 +1,24 @@
 //! Zero-friction `ratatui` live trading desk and terminal utilities for StockWise.
 
 pub mod app;
+mod auto;
 mod feeds;
 mod fit;
 mod marks;
 pub mod runner;
 mod search;
+mod split;
 mod status;
 pub mod totals;
 pub mod ui;
 pub mod watchlists;
 
 pub use app::{DeskCommand, DeskState, DeskTab, OrderTicket, SortOrder, WatchGroupState, WatchRow};
+pub use auto::SavedLogs;
 pub use marks::ChartTrade;
 pub use runner::{handle_submit_order, run_desk};
 pub use search::SearchLine;
+pub use split::OtherList;
 pub use totals::{FxRates, Total, Totals};
 pub use ui::draw;
 pub use watchlists::{WatchlistAction, WatchlistMode, WatchlistPrompt, WatchlistSource};
@@ -180,11 +184,13 @@ mod tests {
                     name: "Crypto".into(),
                     symbols: vec![btc.clone(), eth.clone()],
                     rows: vec![btc_row, eth_row],
+                    auto: None,
                 },
                 WatchGroupState {
                     name: "US Equities".into(),
                     symbols: vec![aapl],
                     rows: vec![aapl_row],
+                    auto: None,
                 },
             ],
             status_line: "Ready".into(),

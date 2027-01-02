@@ -71,12 +71,14 @@ quotes once instead.
 
 | Key | Action |
 |---|---|
-| `1` `2` `3` `4` | Watchlist, chart, order book, paper execution |
+| `1` … `5` | Watchlist, chart, order book, paper execution, [approval queue](paper.md#semi-auto-approval-queue-run---propose) |
 | `[` `]` | Previous or next tab |
 | `Tab` / `Shift+Tab` | Next or previous watch group |
 | `j` `k`, arrows | Move |
 | `/` | [Find a share](#find-a-share) by typing |
 | `w` | Manage [watchlists](#watchlist) (`c` create, `a` add symbol, `r` rename, `d` delete group, `x` remove symbol, `<`/`>` move) |
+| `W` | [Two lists side by side](#two-lists-side-by-side), or one again |
+| `H` `L` | With two lists: go to the left or the right one |
 | `Enter` | Chart for the selected symbol |
 | `s` | Change sort order |
 | `o` | Paper order ticket (`Esc` closes it). Needs a live price |
@@ -101,6 +103,34 @@ column share a mark.
 - **`m`** switches the marks off and on.
 
 It only reads: neither the paper account nor your files change.
+
+### Two lists side by side
+
+`W` puts the next list beside the one on screen, such as India on the left and coins on the right.
+
+- **`H` and `L`** go to the left and the right list. The one with the focus has a bright border and a `>`. Each keeps its own
+  symbol, order (`s`) and group (`Tab`), and both get live prices.
+- **Everything else follows the list with the focus:** the summary on top, the chart, the order book and the order ticket.
+- **Below 100 columns** there is no room for two, so the desk shows the one with the focus and names the other in its title.
+- **`W` again** shows one list, the one with the focus. The desk does not remember two lists when you close it.
+
+### Lists that fill themselves
+
+After your own lists the desk has up to four more. `Tab` reaches them, and each is there only while it has something in it (an empty one stays visible with `(nothing now)` while it is shown in either pane).
+
+| List | What is in it |
+|---|---|
+| Holdings | All your holdings, typed and [imported](#holdings), also those that are in another list |
+| Paper | The open positions of the paper account |
+| Signals | Shares for which a rule said ENTER, HOLD or EXIT in the last 7 days, from your [saved signals](#signal). The newest answer of each rule counts |
+| Screen | What the [screen](#screen) that you saved last chose. The sort order `CUSTOM` (`s`) has the best place first |
+
+- **The line below the list** says why the selected share is in it: which rule said what on which day, or its place in the screen.
+  They are saved answers of your own rules, not advice, and the desk does not calculate them again.
+- **Holdings and Paper always show their own numbers,** so with `W` they can stand side by side. `a` goes from one to the other.
+- **You cannot change them.** `w`, then `a` puts the selected share into a watchlist of yours. They are not in
+  `watchlists.json`, and AI apps and `stockwise watchlist` do not see them.
+- **An open desk follows** new paper orders, signals and screens by itself.
 
 ### Find a share
 

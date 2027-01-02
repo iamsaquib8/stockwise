@@ -1,8 +1,7 @@
 //! In-TUI watchlist manager prompt and live reload for `watchlists.json`.
 
-use crate::app::{DeskCommand, DeskState, WatchGroupState, WatchRow};
+use crate::app::{DeskCommand, DeskState, WatchGroupState};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_types::InstrumentId;
 use stockwise_types::watchlists::{MOST_NAME_CHARS, Watchlist};
@@ -113,10 +112,10 @@ impl DeskState {
         self.watchlist_prompt = Some(WatchlistPrompt::menu());
     }
 
-    /// Index of the active group if it is a user-managed watchlist (not typed symbols, `holdings`, broker, or `Looked up`).
+    /// Index of the active group if it is a user-managed watchlist (not typed symbols, one that fills itself, the broker's, or `Looked up`).
     fn is_special_group(&self, index: usize) -> bool {
         self.typed_group == Some(index)
-            || self.holdings_group == Some(index)
+            || self.groups.get(index).is_some_and(|g| g.auto.is_some())
             || self.found_group == Some(index)
             || self.broker.as_ref().is_some_and(|b| b.index == index)
     }
@@ -241,8 +240,9 @@ impl DeskState {
                     self.status_line = "Create a watchlist first (press w then c)".into();
                     return None;
                 };
-                // When adding from the `Looked up` group, pre-fill the highlighted symbol.
-                let prefill = if self.found_group == Some(self.active_group) {
+                // From a list that is no watchlist, the highlighted symbol is the one to add.
+                let own = self.active_managed_group_name().is_some();
+                let prefill = if !own && self.typed_group != Some(self.active_group) {
                     self.selected_instrument()
                         .map(|id| shown(&id))
                         .unwrap_or_default()
@@ -354,105 +354,52 @@ impl DeskState {
         }
     }
 
-    /// Replace user-managed watchlist groups with `lists` while preserving live quotes and special groups
-    /// (typed symbols, `holdings`, broker, `Looked up`).
+    /// Replace the user's watchlists with `lists`. The other groups and all prices stay: typed symbols, the
+    /// broker's holdings, `Looked up` and the lists that fill themselves.
     pub fn apply_watchlists(&mut self, lists: Vec<Watchlist>) {
-        let prev_group_name = self.active_group_state().map(|g| g.name.clone());
-        let prev_symbol = self.selected_instrument();
-        let on_typed = self.typed_group == Some(self.active_group);
+        // So that no price is lost with the last list of a holding.
+        self.sync_auto_lists();
+        let active = self.key_of(self.active_group);
+        let other = self.split.as_ref().and_then(|o| self.key_of(o.group));
+        let selected = self.selected_instrument();
+        let live = self.live_rows();
 
-        // Snapshot existing rows by instrument so live quotes are kept on reload.
-        let mut live_rows: BTreeMap<InstrumentId, WatchRow> = BTreeMap::new();
-        for group in &self.groups {
-            for row in &group.rows {
-                live_rows
-                    .entry(row.instrument.clone())
-                    .or_insert_with(|| row.clone());
-            }
-        }
-
-        // Preserve special groups in their relative order.
-        let mut holdings_group = self
-            .holdings_group
-            .and_then(|i| self.groups.get(i).cloned());
-        let broker_group = self
-            .broker
-            .as_ref()
-            .and_then(|b| self.groups.get(b.index).cloned());
-        let found_group = self.found_group.and_then(|i| self.groups.get(i).cloned());
+        let keep = |index: Option<usize>| index.and_then(|i| self.groups.get(i).cloned());
+        let typed = keep(self.typed_group);
+        let broker = keep(self.broker.as_ref().map(|b| b.index));
+        let found = keep(self.found_group);
+        let auto: Vec<_> = self
+            .groups
+            .iter()
+            .filter(|g| g.auto.is_some())
+            .cloned()
+            .collect();
 
         // Before the lists, where the desk began with it.
-        let typed_group = self.typed_group.and_then(|i| self.groups.get(i).cloned());
-        self.typed_group = typed_group.is_some().then_some(0);
-        let mut groups: Vec<WatchGroupState> = typed_group.into_iter().collect();
+        self.typed_group = typed.is_some().then_some(0);
+        let mut groups: Vec<WatchGroupState> = typed.into_iter().collect();
         groups.extend(lists.into_iter().map(|list| {
-            let mut g = WatchGroupState::new(list.name, list.symbols);
-            for row in &mut g.rows {
-                if let Some(existing) = live_rows.get(&row.instrument) {
-                    *row = existing.clone();
-                }
-            }
-            g
+            let mut group = WatchGroupState::new(list.name, list.symbols);
+            group.take_rows(&live);
+            group
         }));
-
-        // Re-append holdings group only for declared positions no longer listed in any watchlist.
-        let unlisted: Vec<InstrumentId> = self
-            .declared_positions
-            .iter()
-            .map(|p| p.instrument.clone())
-            .filter(|id| groups.iter().all(|g| !g.symbols.contains(id)))
-            .collect();
-        if !unlisted.is_empty() {
-            let mut hg = holdings_group
-                .take()
-                .unwrap_or_else(|| WatchGroupState::new("holdings", Vec::new()));
-            hg.symbols = InstrumentId::one_per_listing(unlisted);
-            hg.rows = hg
-                .symbols
-                .iter()
-                .map(|id| {
-                    live_rows
-                        .get(id)
-                        .cloned()
-                        .unwrap_or_else(|| WatchRow::new(id.clone()))
-                })
-                .collect();
-            self.holdings_group = Some(groups.len());
-            groups.push(hg);
-        } else {
-            self.holdings_group = None;
+        if let (Some(group), Some(broker)) = (broker, &mut self.broker) {
+            broker.index = groups.len();
+            groups.push(group);
         }
-
-        if let Some(bg) = broker_group {
-            if let Some(broker) = self.broker.as_mut() {
-                broker.index = groups.len();
-            }
-            groups.push(bg);
-        }
-
-        if let Some(fg) = found_group {
-            self.found_group = Some(groups.len());
-            groups.push(fg);
-        } else {
-            self.found_group = None;
-        }
-
+        self.found_group = found.is_some().then_some(groups.len());
+        groups.extend(found);
+        groups.extend(auto);
         self.groups = groups;
-        self.sync_positions();
 
-        // Restore active group by name, falling back to clamped index. A list can have the name of the typed group.
-        let lists_from = usize::from(self.typed_group.is_some() && !on_typed);
-        if let Some(name) = prev_group_name
-            && let Some(idx) =
-                (lists_from..self.groups.len()).find(|&i| self.groups[i].name == name)
-        {
-            self.active_group = idx;
-        } else if self.groups.is_empty() {
-            self.active_group = 0;
-        } else {
-            self.active_group = self.active_group.min(self.groups.len() - 1);
-        }
-        self.select(prev_symbol.as_ref());
+        // A list that is gone leaves its place to the next one.
+        let last = self.groups.len().saturating_sub(1);
+        let active = active.and_then(|key| self.place_of(&key));
+        self.active_group = active.unwrap_or(self.active_group).min(last);
+        let other = other.and_then(|key| self.place_of(&key));
+        self.keep_split(other);
+        self.sync_positions();
+        self.select(selected.as_ref());
     }
 }
 
@@ -574,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_watchlists_synthesizes_holdings_group_when_deleted_list_leaves_position_uncovered() {
+    fn a_holding_keeps_its_row_and_price_when_its_list_is_deleted() {
         let mut state = DeskState::new(
             vec![WatchGroupState::new("core", vec![id("AAPL")])],
             Currency::USD,
@@ -599,13 +546,10 @@ mod tests {
             session: SessionState::Regular,
         };
         state.apply_quote(&tick);
-        assert_eq!(state.holdings_group, None);
 
-        // Deleting `core` leaves AAPL uncovered; synthesize `holdings` and keep its live quote.
         state.apply_watchlists(vec![]);
-        assert_eq!(state.holdings_group, Some(0));
         assert_eq!(state.groups.len(), 1);
-        assert_eq!(state.groups[0].name, "holdings");
+        assert_eq!(state.groups[0].name, "Holdings");
         assert_eq!(state.groups[0].symbols, [id("AAPL")]);
         assert_eq!(
             state.groups[0].rows[0].last,

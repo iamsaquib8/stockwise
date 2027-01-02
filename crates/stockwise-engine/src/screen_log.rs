@@ -327,6 +327,15 @@ impl ScreenLog {
         found.optional()?.transpose()
     }
 
+    /// The screen that was saved last.
+    pub fn newest(&self) -> Result<Option<SavedScreen>, EngineError> {
+        let mut query = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM screens ORDER BY id DESC LIMIT 1"
+        ))?;
+        let found = query.query_row([], |row| Ok(read_screen(row)));
+        found.optional()?.transpose()
+    }
+
     /// All screens, those of the newest day first.
     pub fn screens(&self) -> Result<Vec<SavedScreen>, EngineError> {
         Ok(self
