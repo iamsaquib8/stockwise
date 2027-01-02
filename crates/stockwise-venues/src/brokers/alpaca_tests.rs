@@ -390,22 +390,29 @@ fn no_address_of_an_account_with_real_money_is_in_the_program() {
     sources(&root.join("src"), &mut files);
     sources(&root.join("crates"), &mut files);
     assert!(files.len() > 100, "{} files", files.len());
-    let mut addresses = 0;
+    let mut paper_addresses = 0;
+    let mut data_addresses = 0;
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap().to_lowercase();
         for (at, _) in text.match_indices("alpaca.markets") {
-            addresses += 1;
-            assert!(
-                text[..at].ends_with("https://paper-api."),
-                "{} has another Alpaca address",
-                file.display()
-            );
+            let prefix = &text[..at];
+            if prefix.ends_with("https://paper-api.") {
+                paper_addresses += 1;
+            } else if prefix.ends_with("https://data.") && file.ends_with("actions/alpaca.rs") {
+                data_addresses += 1;
+            } else {
+                panic!("{} has another Alpaca address", file.display());
+            }
         }
         let sets = text.matches("base_url: paper_base_url").count();
         let inside = file.ends_with("brokers/alpaca.rs");
         assert_eq!(sets, usize::from(inside), "{}", file.display());
     }
-    assert_eq!(addresses, 1, "the constant and nothing else");
+    assert_eq!(paper_addresses, 1, "the paper constant and nothing else");
+    assert_eq!(
+        data_addresses, 1,
+        "the read-only market data constant and nothing else"
+    );
 }
 
 #[test]

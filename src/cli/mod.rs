@@ -1,6 +1,7 @@
 //! `clap` CLI definitions, output formatters, and Phase 1 handlers.
 
 mod account;
+mod actions;
 mod alerts;
 mod best_days;
 pub mod bhavcopy;
@@ -441,6 +442,24 @@ pub enum Command {
         /// Holdings operation.
         #[command(subcommand)]
         action: holdings::HoldingsCommand,
+    },
+    /// Show upcoming splits, bonus issues, rights, buybacks, and filing hints.
+    ///
+    /// Strictly read-only: never adjusts holdings, paper positions, orders, or cash.
+    #[command(after_help = "Example: stockwise actions --symbols AAPL,RELIANCE.NS --days 90")]
+    Actions {
+        /// Comma-separated symbols. Default: deduplicated lots, watchlists, and imported holdings.
+        #[arg(long, value_delimiter = ',')]
+        symbols: Option<Vec<String>>,
+        /// Lookahead window in calendar days.
+        #[arg(long, default_value_t = actions::DEFAULT_DAYS)]
+        days: u32,
+        /// Use only cached data and local `corporate-actions-manual.toml`.
+        #[arg(long)]
+        offline: bool,
+        /// Include past actions and filing hints older than 30 days.
+        #[arg(long)]
+        include_past: bool,
     },
     /// Download, save and export price history kept on this computer.
     #[command(after_help = "Example: stockwise vault pull AAPL --from 2024-01-01")]
@@ -1266,6 +1285,22 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             statusbar::run_statusbar(&cfg, &effective_symbols, *bar, *pct_only, format).await
         }
         Some(Command::Holdings { action }) => holdings::run(action, &cfg, format).await,
+        Some(Command::Actions {
+            symbols,
+            days,
+            offline,
+            include_past,
+        }) => {
+            actions::run(
+                &cfg,
+                symbols.as_deref(),
+                *days,
+                *offline,
+                *include_past,
+                format,
+            )
+            .await
+        }
         #[cfg(feature = "personal")]
         Some(Command::Ipo { action }) => ipo::run(action, format),
         Some(Command::Vault { action }) => runtime::run_vault(action, format).await,

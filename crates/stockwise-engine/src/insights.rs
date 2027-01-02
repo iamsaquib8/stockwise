@@ -1249,6 +1249,74 @@ fn points(ahead: f64) -> String {
     }
 }
 
+/// Pure attention helper turning active upcoming corporate actions into [`Kind::Look`] insights.
+///
+/// Ready for terminal desk and dashboard attention panels without mutating any state.
+#[must_use]
+pub fn action_insights(actions: &[stockwise_types::UpcomingAction], now_ns: i64) -> Vec<Insight> {
+    let active = crate::actions::active_on(actions.to_vec(), now_ns, false, None);
+    let mut out = Vec::with_capacity(active.len());
+    for action in active {
+        let symbol = action.instrument.symbol();
+        let kind_label = action.kind.label().replace('_', " ");
+        let date_label = action
+            .anchor_date()
+            .or(action.filed_date)
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| "undated".into());
+        let id = format!(
+            "action {} {} {}",
+            action.instrument.canonical(),
+            action.kind.label(),
+            date_label
+        );
+        let fact = match action.anchor_date() {
+            Some(date) => format!("{symbol} has an upcoming {kind_label} on {date}."),
+            None => match action.filed_date {
+                Some(filed) => format!("{symbol} filed a {kind_label} notice on {filed}."),
+                None => format!("{symbol} has an upcoming {kind_label}."),
+            },
+        };
+        let compare = match &action.terms {
+            Some(terms) => format!("Terms: {terms}."),
+            None => String::new(),
+        };
+        let age = match action.anchor_date() {
+            Some(date) => {
+                let today = stockwise_bus::holidays::exchange_date(&action.instrument, now_ns);
+                let days = (date - today).num_days();
+                match days {
+                    0 => "today".into(),
+                    1 => "in 1 day".into(),
+                    n if n > 1 => format!("in {n} days"),
+                    _ => String::new(),
+                }
+            }
+            None => String::new(),
+        };
+        let mut notes = Vec::new();
+        if action.single_source {
+            notes.push("Reported by one source only.".to_string());
+        }
+        if action.disputed {
+            notes.push("Sources disagree on date or terms.".to_string());
+        }
+        if !action.sources.is_empty() {
+            let names: Vec<&str> = action.sources.iter().map(|s| s.source.as_str()).collect();
+            notes.push(format!("Sources: {}.", names.join(", ")));
+        }
+        out.push(Insight {
+            id,
+            kind: Kind::Look,
+            fact,
+            compare,
+            age,
+            detail: notes.join(" "),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 #[path = "insights_tests.rs"]
 mod tests;

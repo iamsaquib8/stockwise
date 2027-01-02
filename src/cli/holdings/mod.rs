@@ -318,6 +318,24 @@ fn all_imported(folder: &Path) -> Result<Vec<Imported>> {
         .collect()
 }
 
+/// Distinct canonical symbols across all saved broker snapshots. Strictly read-only: never calls
+/// Yahoo and never touches `holding-splits.json`.
+pub(super) fn saved_symbols() -> Result<Vec<String>> {
+    let dir = folder()?;
+    let mut symbols = Vec::new();
+    for &broker in Broker::value_variants() {
+        if let Some(snapshot) = load(&dir, broker)? {
+            for h in snapshot.holdings {
+                let sym = h.symbol.trim();
+                if !sym.is_empty() && !symbols.iter().any(|s| s == sym) {
+                    symbols.push(sym.to_string());
+                }
+            }
+        }
+    }
+    Ok(symbols)
+}
+
 /// What imports have under `old`, a line for each broker that has any.
 pub(super) fn booked(folder: &Path, old: &InstrumentId, new: &InstrumentId) -> Result<Vec<String>> {
     let (Some(old), Some(new)) = (indian(old), indian(new)) else {

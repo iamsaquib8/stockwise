@@ -1,6 +1,6 @@
 # Commands
 
-Twenty commands: `tui`, `watch`, `watchlist`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
+Twenty-one commands: `tui`, `watch`, `watchlist`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `actions`, `vault`, `backtest`,
 `tested`, `signal`, `screen`, `run`, `pause`, `resume`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and
 `folder`, which shows where your data is. `stockwise <command> --help` is the
 full reference.
@@ -734,6 +734,24 @@ strategy. A basket that chooses its shares with `hold_if`, `top` or `rank_by` is
   rupees is left out of every number with a warning and a note on its line.
 - **What leaves your computer:** the symbols, as for every price, and no quantity or amount. AI apps have no tool for
   this.
+
+## actions
+
+Read-only calendar of upcoming splits, reverse splits, unit splits, bonus issues, stock dividends, rights, buybacks, and
+SEC Form 8-K filing hints (Items `3.03`, `5.03`, `8.01`). Never adjusts holdings, paper positions, orders, or cash.
+
+| Command | Options |
+|---|---|
+| `stockwise actions` | `--symbols A,B` (default: lots, watchlists, and imported holdings), `--days N` (default `90`), `--offline`, `--include-past` |
+
+Configured sources are read automatically and cached under `corporate-actions.json`:
+
+- **US:** Alpaca Market Data (`/v1/corporate-actions`, practice `PK*` keyring creds), Massive (`/stocks/v1/splits`,
+  `venue:massive` keyring key), and SEC EDGAR Form 8-K hints (uses `sec_contact` from `stockwise.toml`).
+- **Global (optional keyring keys):** Twelve Data (`venue:twelvedata`), FMP (`venue:fmp`), and EODHD (`venue:eodhd`).
+- **India (optional keyring keys):** DalalOS (`venue:dalalos`, 7-day cache) and BharatStock (`venue:bharatstock`,
+  24-hour cache).
+- **Local overlay (always available offline):** `corporate-actions-manual.toml` in your settings or data folder.
 
 ## vault
 
