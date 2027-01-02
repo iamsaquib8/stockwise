@@ -250,7 +250,7 @@ fn the_answer_is_that_of_holdings_returns() {
 }
 
 /// `html` as it is drawn while amounts are hidden.
-fn when_hidden(html: &str) -> String {
+pub(crate) fn when_hidden(html: &str) -> String {
     let mut out = String::new();
     let mut rest = html;
     while let Some(at) = rest.find("class=\"paid\"") {

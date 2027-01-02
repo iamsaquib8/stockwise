@@ -49,6 +49,9 @@ Each view begins with a sentence that answers its question.
   never depends on what was paid. On Holdings the chart of the value goes away as a whole, because its steps show when how much
   was put in. An order by amounts is replaced by the order by part, and a test compares the page of two people with the same parts.
 - **Numbers that no command had** get one first. The value on each day is in `holdings returns --daily`, and the page draws the same.
+- **Paper strategies** have the numbers of `report` next to the index, of `compare` next to the backtest, and of `order trades`.
+  The page calls the same functions, and `report --json --daily` has the value on each day. `compare` saves the prices it loads;
+  the page looks at the saved ones and keeps in memory what is missing. A test compares the two answers.
 - **Order, group and line of the list** are in its address as known words and numbers. What is typed into its search stays in the
   page, because it can be the name of a share.
 - **A largest share of real holdings** will be a line on the page that is forgotten when it closes, not a setting.

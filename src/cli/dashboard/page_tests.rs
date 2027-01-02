@@ -251,6 +251,22 @@ fn sample_paper() -> Paper {
     }
 }
 
+/// Next to a price the arrow of a gain tells whether the cost was higher.
+#[test]
+fn a_hidden_gain_has_no_arrow_and_no_sign() {
+    let mut view = ordinary();
+    let of = |gain: i64| {
+        let mut paper = sample_paper();
+        paper.positions[0].gain = Some((gain.into(), "$200.00".into()));
+        view.paper = Account::Open(Box::new(paper));
+        content(&view)
+    };
+    let mut of = of;
+    let (up, down) = (of(200), of(-200));
+    assert_ne!(up, down);
+    assert_eq!(hidden_text(&up), hidden_text(&down));
+}
+
 #[test]
 fn paper_money_is_marked_and_kept_apart() {
     let mut view = ordinary();
@@ -331,6 +347,7 @@ fn amounts_are_found_in_sentences() {
         ("10 shares × −$6.13 = −$61.25, or", "• shares × −• = −•, or"),
         ("1 share at AUD 1,200.50. Next", "• share at •. Next"),
         ("0.5 units", "• units"),
+        ("USDT 0.39 and FDUSD 12", "• and •"),
         (
             "sma(10) in 2026, 4.33%, Nifty 50",
             "sma(10) in 2026, 4.33%, Nifty 50",

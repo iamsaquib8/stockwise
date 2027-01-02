@@ -383,6 +383,9 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
 - **A share:** open it from Today, from Holdings or with `/`. Its closing price over 1 month to 10 years, with your own buys
   and sales, your average cost, the 200-day average, dividends, splits, and the ENTER and EXIT that one of your rules
   [gave](#saved-signals). Below it are your trades, the last answer of each rule, and your notes on paper orders.
+- **Paper:** each strategy that [`run`](paper.md) has traded with paper money, baskets and screens too, next to its index and with the verdict
+  of [`report`](#report). Open one to see its return on each day, how far it is from its backtest, as in [`compare`](#compare),
+  and its trades with the reasons, as in `order trades`.
 
 | Option | Meaning |
 |---|---|
@@ -405,18 +408,24 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
 - **What your shares earned** needs your [dated trades](#dated-trades). When you open Holdings, StockWise asks the price source for
   the prices of all shares you traded, at most once an hour, and works it out behind the page. Nothing of it is saved. Shares
   outside India are not measured.
+- **What your paper strategies did** is worked out behind the page with the prices of their shares, at most once an hour, and
+  again after a start of `run` and after a trade. Prices that are not saved yet are asked for and not saved. When the saved
+  ones no longer fit the source, as after a split, the page does not compare: `stockwise compare` loads them again. It
+  does not compare a strategy whose rules look at dividends or company figures either, and shows that command. The two
+  percents differ: next to the index it is of the money that the strategy used at most, and next to the backtest it is of
+  the whole paper account.
 - **The line for the largest share** is only arithmetic. It is forgotten when you leave the page, changes no setting, counts no
   charges and no tax, and is no advice.
 - **The fall below the best day** counts only how prices and dividends moved. Money that you put in or took out is no gain and no fall.
 - **`h` hides your amounts,** numbers of shares and costs, so that you can show the screen to others. On the chart the line of
-  your average cost goes away, and your trades show only their day. Percents and prices stay. On Holdings the value
-  over time goes away too, as do the arrows beside your profits, and the list cannot be sorted by an amount. Your browser
-  remembers this, and light or dark (`t`).
-- **Keys:** `1`, `2` and `3` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
+  your average cost goes away, and your trades show only their day. Percents and prices stay, and
+  the arrows beside your gains go away. On Holdings the value over time goes away too, and the list cannot be sorted by an
+  amount. Your browser remembers this, and light or dark (`t`).
+- **Keys:** `1` to `4` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
   `→` read a chart, `Esc` goes back, `?` lists them. Without JavaScript all views open and show their charts and tables.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
   start makes a new key, so a bookmark does not work: run the command again. The page cannot place
-  orders or change anything, and it loads nothing from outside. Its addresses have a number for each share and never
+  orders or change anything, and it loads nothing from outside. Its addresses have a number for each share and strategy and never
   the name, because browsers keep addresses.
 
 ## report
@@ -434,6 +443,7 @@ gets a verdict: ahead of the index, behind it, or too early to tell. The rules a
 |---|---|
 | `--month <YYYY-MM>` | Month to report on. Default: the last one that is over |
 | `--no-open` | Save the page without opening the browser |
+| `--daily` | With `--json`: also what each paper strategy and its index were worth on each day, as `days` |
 
 - **Real and paper money are never added together.** Each has its own part.
 - **It names what is missing or not certain,** such as days on which a paper strategy was off, a price that is
