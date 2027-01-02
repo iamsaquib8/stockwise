@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::io::IsTerminal;
-use stockwise_venues::secrets::{OsKeyring, SecretBackend};
+use stockwise_venues::secrets::SecretBackend;
 use zeroize::Zeroizing;
 
 /// OLE2 / CFB magic signature.
@@ -32,6 +32,9 @@ pub(super) const KEYRING_PREFIX: &str = "holdings-password:";
 
 /// Maximum allowed spin count to guard against crafted denial-of-service files.
 const MAX_SPIN_COUNT: u32 = 10_000_000;
+
+/// Maximum accepted password byte length on `--password-stdin`.
+const MAX_PASSWORD_BYTES: usize = 1024;
 
 /// Maximum decrypted package size (must not exceed the file/unpack budget).
 const MAX_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -70,16 +73,33 @@ pub(super) fn is_cfb(bytes: &[u8]) -> bool {
     bytes.starts_with(&CFB_SIGNATURE)
 }
 
+/// Classification of a CFB (OLE2) file header and directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CfbKind {
+    /// Contains both `EncryptionInfo` and `EncryptedPackage` streams (encrypted `.xlsx`).
+    Encrypted,
+    /// Valid CFB container without OOXML encryption streams (e.g. legacy `.xls`).
+    LegacyOrOther,
+    /// Starts with the CFB signature, but the container is malformed or truncated.
+    Corrupt(String),
+}
+
+/// Inspect a CFB container to distinguish encrypted `.xlsx`, legacy `.xls`, and corrupt files.
+pub(super) fn inspect_cfb(bytes: &[u8]) -> CfbKind {
+    match Cfb::parse(bytes) {
+        Ok(cfb) if cfb.has_stream("EncryptionInfo") && cfb.has_stream("EncryptedPackage") => {
+            CfbKind::Encrypted
+        }
+        Ok(_) => CfbKind::LegacyOrOther,
+        Err(err) => CfbKind::Corrupt(err.to_string()),
+    }
+}
+
 /// Returns `true` when `bytes` is a CFB file containing both `EncryptionInfo` and
 /// `EncryptedPackage` directory entries.
+#[cfg(test)]
 pub(super) fn is_encrypted_ooxml(bytes: &[u8]) -> bool {
-    if !is_cfb(bytes) {
-        return false;
-    }
-    let Ok(cfb) = Cfb::parse(bytes) else {
-        return false;
-    };
-    cfb.has_stream("EncryptionInfo") && cfb.has_stream("EncryptedPackage")
+    is_cfb(bytes) && matches!(inspect_cfb(bytes), CfbKind::Encrypted)
 }
 
 /// Keyring account name for a password profile.
@@ -90,7 +110,7 @@ pub(super) fn keyring_account(profile: &str) -> String {
 /// Resolve the password for an encrypted file using the configured safe source.
 ///
 /// Order:
-/// 1. `--password-stdin`: read one line from `stdin_reader` (stripping trailing `\r`/`\n`).
+/// 1. `--password-stdin`: read one line from stdin (stripping trailing `\r`/`\n`).
 /// 2. `--password-keyring <profile>`: look up `holdings-password:<profile>` in `backend`.
 /// 3. Interactive terminal: hidden prompt via `rpassword::prompt_password`.
 /// 4. Non-interactive without flags: error telling the user which flags to pass.
@@ -101,11 +121,7 @@ pub(super) fn resolve_password(
     backend: &dyn SecretBackend,
 ) -> Result<Zeroizing<String>, String> {
     if password_stdin {
-        let mut line = Zeroizing::new(String::new());
-        std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|_| "cannot read password from stdin".to_string())?;
-        return trim_line_password(line);
+        return read_password_from(std::io::stdin().lock());
     }
     if let Some(profile) = password_keyring {
         return resolve_keyring_password(profile, backend);
@@ -127,13 +143,20 @@ pub(super) fn resolve_password(
     )
 }
 
-/// Resolve a password from the platform OS keyring.
-pub(super) fn resolve_password_default(
-    password_stdin: bool,
-    password_keyring: Option<&str>,
-    shown_file: &str,
-) -> Result<Zeroizing<String>, String> {
-    resolve_password(password_stdin, password_keyring, shown_file, &OsKeyring)
+fn read_password_from<R: std::io::Read>(reader: R) -> Result<Zeroizing<String>, String> {
+    use std::io::BufRead;
+    let mut line = Zeroizing::new(String::new());
+    let mut limited = std::io::BufReader::new(reader.take((MAX_PASSWORD_BYTES + 2) as u64));
+    limited
+        .read_line(&mut line)
+        .map_err(|_| "cannot read password from stdin".to_string())?;
+    let trimmed = trim_line_password(line)?;
+    if trimmed.len() > MAX_PASSWORD_BYTES {
+        return Err(format!(
+            "password on stdin exceeds {MAX_PASSWORD_BYTES} bytes"
+        ));
+    }
+    Ok(trimmed)
 }
 
 fn trim_line_password(mut line: Zeroizing<String>) -> Result<Zeroizing<String>, String> {
@@ -302,34 +325,50 @@ fn fit_block(mut buf: Zeroizing<Vec<u8>>, target_len: usize) -> Zeroizing<Vec<u8
 // AES-CBC and AES-ECB helpers (no padding removal)
 // ---------------------------------------------------------------------------
 
-fn aes_decrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<(), DecryptError> {
-    let arr = block.into();
-    match key.len() {
-        16 => {
-            let cipher = Aes128::new_from_slice(key)
-                .map_err(|_| DecryptError::Corrupt("invalid AES-128 key".into()))?;
-            cipher.decrypt_block(arr);
-        }
-        24 => {
-            let cipher = Aes192::new_from_slice(key)
-                .map_err(|_| DecryptError::Corrupt("invalid AES-192 key".into()))?;
-            cipher.decrypt_block(arr);
-        }
-        32 => {
-            let cipher = Aes256::new_from_slice(key)
-                .map_err(|_| DecryptError::Corrupt("invalid AES-256 key".into()))?;
-            cipher.decrypt_block(arr);
-        }
-        n => {
-            return Err(DecryptError::Unsupported(format!(
+enum AesDecryptor {
+    Aes128(Box<Aes128>),
+    Aes192(Box<Aes192>),
+    Aes256(Box<Aes256>),
+}
+
+impl AesDecryptor {
+    fn new(key: &[u8]) -> Result<Self, DecryptError> {
+        match key.len() {
+            16 => Aes128::new_from_slice(key)
+                .map(|c| Self::Aes128(Box::new(c)))
+                .map_err(|_| DecryptError::Corrupt("invalid AES-128 key".into())),
+            24 => Aes192::new_from_slice(key)
+                .map(|c| Self::Aes192(Box::new(c)))
+                .map_err(|_| DecryptError::Corrupt("invalid AES-192 key".into())),
+            32 => Aes256::new_from_slice(key)
+                .map(|c| Self::Aes256(Box::new(c)))
+                .map_err(|_| DecryptError::Corrupt("invalid AES-256 key".into())),
+            n => Err(DecryptError::Unsupported(format!(
                 "AES key length {n} bytes"
-            )));
+            ))),
         }
     }
-    Ok(())
+
+    fn decrypt_block(&self, block: &mut [u8; 16]) {
+        let arr = block.into();
+        match self {
+            Self::Aes128(c) => c.decrypt_block(arr),
+            Self::Aes192(c) => c.decrypt_block(arr),
+            Self::Aes256(c) => c.decrypt_block(arr),
+        }
+    }
 }
 
 fn aes_cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
+    let cipher = AesDecryptor::new(key)?;
+    aes_cbc_decrypt_with(&cipher, iv, data)
+}
+
+fn aes_cbc_decrypt_with(
+    cipher: &AesDecryptor,
+    iv: &[u8],
+    data: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
     if iv.len() != 16 {
         return Err(DecryptError::Corrupt(format!(
             "AES-CBC IV must be 16 bytes, got {}",
@@ -347,7 +386,7 @@ fn aes_cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<u
         .map_err(|_| DecryptError::Corrupt("invalid IV".into()))?;
     for &ct in data.as_chunks::<16>().0 {
         let mut block = ct;
-        aes_decrypt_block(key, &mut block)?;
+        cipher.decrypt_block(&mut block);
         for (b, &p) in block.iter_mut().zip(prev.iter()) {
             *b ^= p;
         }
@@ -363,10 +402,11 @@ fn aes_ecb_decrypt(key: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Decryp
             "AES-ECB ciphertext is not block-aligned".into(),
         ));
     }
+    let cipher = AesDecryptor::new(key)?;
     let mut out = Zeroizing::new(Vec::with_capacity(data.len()));
     for &block in data.as_chunks::<16>().0 {
         let mut block = block;
-        aes_decrypt_block(key, &mut block)?;
+        cipher.decrypt_block(&mut block);
         out.extend_from_slice(&block);
     }
     Ok(out)
@@ -387,6 +427,7 @@ struct AgileKeyEncryptor {
     spin_count: u32,
     block_size: usize,
     key_bytes: usize,
+    salt_size: usize,
     hash_size: usize,
     hash_alg: HashAlg,
     salt: Vec<u8>,
@@ -449,14 +490,21 @@ fn decrypt_agile(
         &key_enc.encrypted_verifier_hash_value,
     )?;
 
-    let expected_hash = key_enc.hash_alg.digest(&[&verifier_input]);
-    let actual_len = key_enc.hash_size.min(expected_hash.len());
-    let Some(actual_hash) = verifier_value.get(..actual_len) else {
+    let verifier_input_data = verifier_input.get(..key_enc.salt_size).ok_or_else(|| {
+        DecryptError::Corrupt("decrypted verifier input shorter than saltSize".into())
+    })?;
+    let expected_hash = key_enc.hash_alg.digest(&[verifier_input_data]);
+    if key_enc.hash_size != expected_hash.len() {
+        return Err(DecryptError::Corrupt(
+            "encryptedKey hashSize does not match hash output length".into(),
+        ));
+    }
+    let Some(actual_hash) = verifier_value.get(..key_enc.hash_size) else {
         return Err(DecryptError::Corrupt(
             "decrypted verifier hash shorter than hashSize".into(),
         ));
     };
-    if !ct_eq(&expected_hash[..actual_len], actual_hash) {
+    if !ct_eq(&expected_hash, actual_hash) {
         return Err(DecryptError::WrongPassword);
     }
 
@@ -493,6 +541,7 @@ fn decrypt_agile_package(
         ));
     }
 
+    let cipher = AesDecryptor::new(pkg_key)?;
     let mut out = Zeroizing::new(Vec::with_capacity(ciphertext.len()));
     for (seg_idx, segment) in ciphertext.chunks(4096).enumerate() {
         let seg_u32 = u32::try_from(seg_idx)
@@ -501,7 +550,7 @@ fn decrypt_agile_package(
             .hash_alg
             .digest(&[&key_data.salt, &seg_u32.to_le_bytes()]);
         let iv = fit_block(iv_raw, key_data.block_size);
-        let plain = aes_cbc_decrypt(pkg_key, &iv, segment)?;
+        let plain = aes_cbc_decrypt_with(&cipher, &iv, segment)?;
         out.extend_from_slice(&plain);
         if out.len() >= total_size {
             break;
@@ -547,10 +596,7 @@ fn parse_agile_key_data(xml: &str) -> Result<AgileKeyData, DecryptError> {
 }
 
 fn parse_agile_key_encryptor(xml: &str) -> Result<AgileKeyEncryptor, DecryptError> {
-    // Prefer the password keyEncryptor block if multiple keyEncryptors exist.
-    let search = xml.find("keyEncryptor").map_or(xml, |idx| &xml[idx..]);
-    let tag = find_xml_tag(search, "p:encryptedKey")
-        .or_else(|| find_xml_tag(search, "encryptedKey"))
+    let tag = find_password_encrypted_key(xml)
         .ok_or_else(|| DecryptError::Corrupt("missing <p:encryptedKey>".into()))?;
 
     let cipher = xml_attr(tag, "cipherAlgorithm")
@@ -580,10 +626,31 @@ fn parse_agile_key_encryptor(xml: &str) -> Result<AgileKeyEncryptor, DecryptErro
     let hash_name = xml_attr(tag, "hashAlgorithm")
         .ok_or_else(|| DecryptError::Corrupt("missing encryptedKey hashAlgorithm".into()))?;
     let hash_alg = HashAlg::from_name(hash_name)?;
-    let hash_size = xml_attr(tag, "hashSize")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| hash_alg.output_len());
+    let hash_size = match xml_attr(tag, "hashSize") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| DecryptError::Corrupt("invalid hashSize".into()))?,
+        None => hash_alg.output_len(),
+    };
+    if hash_size != hash_alg.output_len() {
+        return Err(DecryptError::Corrupt(format!(
+            "encryptedKey hashSize {hash_size} does not match {hash_name} output length {}",
+            hash_alg.output_len()
+        )));
+    }
     let salt = parse_b64_attr(tag, "saltValue")?;
+    let salt_size = match xml_attr(tag, "saltSize") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| DecryptError::Corrupt("invalid saltSize".into()))?,
+        None => salt.len(),
+    };
+    if salt_size == 0 || salt_size != salt.len() {
+        return Err(DecryptError::Corrupt(format!(
+            "encryptedKey saltSize {salt_size} does not match salt length {}",
+            salt.len()
+        )));
+    }
     let encrypted_verifier_hash_input = parse_b64_attr(tag, "encryptedVerifierHashInput")?;
     let encrypted_verifier_hash_value = parse_b64_attr(tag, "encryptedVerifierHashValue")?;
     let encrypted_key_value = parse_b64_attr(tag, "encryptedKeyValue")?;
@@ -592,6 +659,7 @@ fn parse_agile_key_encryptor(xml: &str) -> Result<AgileKeyEncryptor, DecryptErro
         spin_count,
         block_size,
         key_bytes: key_bits / 8,
+        salt_size,
         hash_size,
         hash_alg,
         salt,
@@ -599,6 +667,43 @@ fn parse_agile_key_encryptor(xml: &str) -> Result<AgileKeyEncryptor, DecryptErro
         encrypted_verifier_hash_value,
         encrypted_key_value,
     })
+}
+
+fn find_password_encrypted_key(xml: &str) -> Option<&str> {
+    const PASSWORD_URI: &str = "http://schemas.microsoft.com/office/2006/keyEncryptor/password";
+    let mut rest = xml;
+    let mut saw_key_encryptor = false;
+    while let Some(pos) = rest.find("<keyEncryptor") {
+        let after = &rest[pos + "<keyEncryptor".len()..];
+        if !after.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
+            rest = after;
+            continue;
+        }
+        saw_key_encryptor = true;
+        let tag_end = after.find('>')?;
+        let attrs = &after[..tag_end];
+        let body = &after[tag_end + 1..];
+        if attrs.ends_with('/') {
+            rest = body;
+            continue;
+        }
+        let block_end = body.find("</keyEncryptor>").unwrap_or(body.len());
+        let block = &body[..block_end];
+        let is_password =
+            xml_attr(attrs, "uri").is_some_and(|uri| uri.eq_ignore_ascii_case(PASSWORD_URI));
+        if is_password
+            && let Some(tag) = find_xml_tag(block, "p:encryptedKey")
+                .or_else(|| find_xml_tag(block, "encryptedKey"))
+        {
+            return Some(tag);
+        }
+        rest = &body[block_end..];
+    }
+    if saw_key_encryptor {
+        None
+    } else {
+        find_xml_tag(xml, "p:encryptedKey").or_else(|| find_xml_tag(xml, "encryptedKey"))
+    }
 }
 
 fn find_xml_tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
@@ -621,9 +726,13 @@ fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
         let before = &rest[..pos];
         let boundary_ok = before.is_empty() || before.ends_with(|c: char| c.is_ascii_whitespace());
         let after = &rest[pos + name.len()..];
-        if boundary_ok && let Some(after_eq) = after.strip_prefix("=\"") {
-            let end = after_eq.find('"')?;
-            return Some(&after_eq[..end]);
+        if boundary_ok && let Some(after_eq) = after.strip_prefix('=') {
+            let mut chars = after_eq.chars();
+            if let Some(quote @ ('"' | '\'')) = chars.next() {
+                let inner = chars.as_str();
+                let end = inner.find(quote)?;
+                return Some(&inner[..end]);
+            }
         }
         rest = after;
     }
@@ -689,7 +798,12 @@ fn decrypt_standard(
         )));
     }
     let key_bytes = match key_size_bits {
-        0 => 16,
+        0 => match alg_id {
+            0x660e => 16,
+            0x660f => 24,
+            0x6610 => 32,
+            _ => unreachable!("alg_id validated above"),
+        },
         128 => 16,
         192 => 24,
         256 => 32,
@@ -720,6 +834,12 @@ fn decrypt_standard(
     let encrypted_verifier = &verifier[20..36];
     let verifier_hash_size = usize::try_from(u32_le(verifier, 36)?)
         .map_err(|_| DecryptError::Corrupt("verifierHashSize overflow".into()))?;
+    if verifier_hash_size != HashAlg::Sha1.output_len() {
+        return Err(DecryptError::Corrupt(format!(
+            "standard verifierHashSize {verifier_hash_size} does not match SHA-1 output length {}",
+            HashAlg::Sha1.output_len()
+        )));
+    }
     let encrypted_verifier_hash = &verifier[40..72];
 
     let key = derive_standard_key(salt, password_utf16, key_bytes);
@@ -727,13 +847,12 @@ fn decrypt_standard(
     let dec_verifier = aes_ecb_decrypt(&key, encrypted_verifier)?;
     let dec_verifier_hash = aes_ecb_decrypt(&key, encrypted_verifier_hash)?;
     let expected_hash = HashAlg::Sha1.digest(&[&dec_verifier]);
-    let check_len = verifier_hash_size.min(expected_hash.len());
-    let Some(actual_hash) = dec_verifier_hash.get(..check_len) else {
+    let Some(actual_hash) = dec_verifier_hash.get(..verifier_hash_size) else {
         return Err(DecryptError::Corrupt(
             "standard verifier hash truncated".into(),
         ));
     };
-    if !ct_eq(&expected_hash[..check_len], actual_hash) {
+    if !ct_eq(&expected_hash, actual_hash) {
         return Err(DecryptError::WrongPassword);
     }
 
@@ -829,33 +948,58 @@ impl<'a> Cfb<'a> {
         let num_difat_sectors = usize::try_from(u32_le(data, 72)?)
             .map_err(|_| DecryptError::Corrupt("DIFAT sector count overflow".into()))?;
 
+        let total_sectors = data
+            .len()
+            .checked_sub(sector_size)
+            .ok_or_else(|| DecryptError::Corrupt("CFB file shorter than header".into()))?
+            / sector_size;
+        if num_fat_sectors > total_sectors {
+            return Err(DecryptError::Corrupt(
+                "FAT sector count exceeds file size".into(),
+            ));
+        }
+
         // Gather FAT sector indices from inline header DIFAT (109 entries) + DIFAT chain.
         let mut fat_sectors = Vec::with_capacity(num_fat_sectors);
         for i in 0..109 {
+            if fat_sectors.len() >= num_fat_sectors {
+                break;
+            }
             let s = u32_le(data, 76 + i * 4)?;
             if s != FREESECT && s <= MAX_REGULAR_SECTOR {
                 fat_sectors.push(s);
             }
         }
         let entries_per_sector = sector_size / 4;
-        let mut seen_difat = 0usize;
+        let max_difat_sectors = num_difat_sectors.min(total_sectors);
+        let mut seen_difat = std::collections::HashSet::new();
         while difat_sector != ENDOFCHAIN
             && difat_sector != FREESECT
-            && seen_difat < num_difat_sectors
+            && fat_sectors.len() < num_fat_sectors
+            && seen_difat.len() < max_difat_sectors
         {
+            if !seen_difat.insert(difat_sector) {
+                return Err(DecryptError::Corrupt("DIFAT chain cycle detected".into()));
+            }
             let sec = sector_slice(data, sector_size, difat_sector)?;
             for i in 0..(entries_per_sector - 1) {
+                if fat_sectors.len() >= num_fat_sectors {
+                    break;
+                }
                 let s = u32_le(sec, i * 4)?;
                 if s != FREESECT && s <= MAX_REGULAR_SECTOR {
                     fat_sectors.push(s);
                 }
             }
             difat_sector = u32_le(sec, (entries_per_sector - 1) * 4)?;
-            seen_difat += 1;
         }
         fat_sectors.truncate(num_fat_sectors);
 
-        let mut fat = Vec::with_capacity(fat_sectors.len() * entries_per_sector);
+        let fat_cap = fat_sectors
+            .len()
+            .checked_mul(entries_per_sector)
+            .ok_or_else(|| DecryptError::Corrupt("FAT table size overflow".into()))?;
+        let mut fat = Vec::with_capacity(fat_cap);
         for &sec_idx in &fat_sectors {
             let sec = sector_slice(data, sector_size, sec_idx)?;
             for i in 0..entries_per_sector {
@@ -980,8 +1124,9 @@ fn sector_slice(data: &[u8], sector_size: usize, sector: u32) -> Result<&[u8], D
     let idx = usize::try_from(sector)
         .map_err(|_| DecryptError::Corrupt("sector index overflow".into()))?;
     // Header is 512 bytes for v3, 4096 bytes for v4 (one sector_size).
-    let offset = (idx + 1)
-        .checked_mul(sector_size)
+    let offset = idx
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(sector_size))
         .ok_or_else(|| DecryptError::Corrupt("sector offset overflow".into()))?;
     let end = offset
         .checked_add(sector_size)
@@ -1083,7 +1228,7 @@ fn u64_le(bytes: &[u8], offset: usize) -> Result<u64, DecryptError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use aes::cipher::BlockCipherEncrypt;
     use stockwise_venues::secrets::MemoryKeyring;
@@ -1092,7 +1237,7 @@ mod tests {
     // Minimal synthetic CFB builder (v3, 512-byte sectors) for offline tests
     // -----------------------------------------------------------------------
 
-    fn build_cfb(streams: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(in crate::cli::holdings) fn build_cfb(streams: &[(&str, &[u8])]) -> Vec<u8> {
         let sector_size = 512usize;
         let mut sectors: Vec<Vec<u8>> = Vec::new();
         let mut fat: Vec<u32> = Vec::new();
@@ -1424,6 +1569,23 @@ mod tests {
         assert!(!missing.contains("ABCDE1234F"));
     }
 
+    #[derive(Clone, Copy)]
+    pub(in crate::cli::holdings) enum TestHash {
+        Sha512,
+    }
+
+    pub(in crate::cli::holdings) fn build_agile_for_test(
+        plaintext: &[u8],
+        password: &str,
+        hash: TestHash,
+    ) -> Vec<u8> {
+        match hash {
+            TestHash::Sha512 => {
+                build_agile_encrypted_cfb(plaintext, password, HashAlg::Sha512, "SHA512", 256, 10)
+            }
+        }
+    }
+
     #[test]
     fn trim_line_password_strips_crlf_and_rejects_empty() {
         assert_eq!(
@@ -1433,5 +1595,302 @@ mod tests {
             "secret"
         );
         assert!(trim_line_password(Zeroizing::new("\n".into())).is_err());
+    }
+
+    #[test]
+    fn read_password_from_caps_length() {
+        let exact = format!("{}\r\n", "a".repeat(MAX_PASSWORD_BYTES));
+        let got = read_password_from(exact.as_bytes()).unwrap();
+        assert_eq!(got.len(), MAX_PASSWORD_BYTES);
+
+        let too_long = format!("{}\n", "b".repeat(MAX_PASSWORD_BYTES + 1));
+        let err = read_password_from(too_long.as_bytes()).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(!err.contains("bbb"));
+
+        // Huge stream without newline must also be capped cleanly without OOM.
+        let huge = std::io::repeat(b'x');
+        let err = read_password_from(huge).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn agile_rejects_hash_size_zero_and_mismatch() {
+        let payload = b"PK\x03\x04secret workbook";
+        let ke_salt = [0x22u8; 16];
+        let kd_salt = [0x11u8; 16];
+        let hash_alg = HashAlg::Sha256;
+        let verifier_input = [0x55u8; 16];
+        let verifier_hash = hash_alg.digest(&[&verifier_input]);
+        let pkg_key = [0x44u8; 32];
+        let pw = encode_utf16le("RIGHT");
+        let h = hash_alg.digest(&[&ke_salt, &pw]);
+        let derive = |bk: &[u8]| fit_block(hash_alg.digest(&[&h, bk]), 32);
+        let enc_vhi = aes_cbc_encrypt(
+            &derive(&BLOCK_KEY_VERIFIER_HASH_INPUT),
+            &ke_salt,
+            &verifier_input,
+        );
+        let enc_vhv = aes_cbc_encrypt(
+            &derive(&BLOCK_KEY_VERIFIER_HASH_VALUE),
+            &ke_salt,
+            &verifier_hash,
+        );
+        let enc_kv = aes_cbc_encrypt(&derive(&BLOCK_KEY_ENCRYPTED_KEY), &ke_salt, &pkg_key);
+
+        for bad_hash_size in ["0", "8", "64", "abc"] {
+            let xml = format!(
+                r#"<encryption>
+  <keyData saltSize="16" blockSize="16" keyBits="256" hashSize="32" cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA256" saltValue="{kd}"/>
+  <keyEncryptors>
+    <keyEncryptor uri="http://schemas.microsoft.com/office/2006/keyEncryptor/password">
+      <p:encryptedKey spinCount="0" saltSize="16" blockSize="16" keyBits="256" hashSize="{bad_hash_size}" cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA256" saltValue="{ke}" encryptedVerifierHashInput="{vhi}" encryptedVerifierHashValue="{vhv}" encryptedKeyValue="{kv}"/>
+    </keyEncryptor>
+  </keyEncryptors>
+</encryption>"#,
+                kd = BASE64.encode(kd_salt),
+                ke = BASE64.encode(ke_salt),
+                vhi = BASE64.encode(&enc_vhi),
+                vhv = BASE64.encode(&enc_vhv),
+                kv = BASE64.encode(&enc_kv),
+            );
+            let mut info = Vec::new();
+            info.extend_from_slice(&4u16.to_le_bytes());
+            info.extend_from_slice(&4u16.to_le_bytes());
+            info.extend_from_slice(&0x40u32.to_le_bytes());
+            info.extend_from_slice(xml.as_bytes());
+            let mut pkg = (payload.len() as u64).to_le_bytes().to_vec();
+            let iv = fit_block(hash_alg.digest(&[&kd_salt, &0u32.to_le_bytes()]), 16);
+            pkg.extend_from_slice(&aes_cbc_encrypt(&pkg_key, &iv, payload));
+            let cfb = build_cfb(&[("EncryptionInfo", &info), ("EncryptedPackage", &pkg)]);
+
+            let err = decrypt_ooxml(&cfb, "ANY_WRONG_PASSWORD").unwrap_err();
+            assert!(
+                matches!(err, DecryptError::Corrupt(_)),
+                "hashSize={bad_hash_size} should be Corrupt, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agile_non_block_aligned_salt_size_truncates_verifier_input() {
+        let payload = b"PK\x03\x04non-aligned salt test";
+        let hash_alg = HashAlg::Sha256;
+        let kd_salt = [0x11u8; 16];
+        let ke_salt = [0x22u8; 20]; // not multiple of 16
+        let pkg_key = [0x33u8; 32];
+        let verifier_input = [0x55u8; 20]; // padded to 32 bytes when encrypted
+        let verifier_hash = hash_alg.digest(&[&verifier_input]);
+
+        let pw = encode_utf16le("PAN99999Z");
+        let h = hash_alg.digest(&[&ke_salt, &pw]);
+        let derive = |bk: &[u8]| fit_block(hash_alg.digest(&[&h, bk]), 32);
+        let iv = &ke_salt[..16];
+
+        let enc_vhi = aes_cbc_encrypt(&derive(&BLOCK_KEY_VERIFIER_HASH_INPUT), iv, &verifier_input);
+        let enc_vhv = aes_cbc_encrypt(&derive(&BLOCK_KEY_VERIFIER_HASH_VALUE), iv, &verifier_hash);
+        let enc_kv = aes_cbc_encrypt(&derive(&BLOCK_KEY_ENCRYPTED_KEY), iv, &pkg_key);
+
+        let xml = format!(
+            r#"<encryption>
+  <keyData saltSize="16" blockSize="16" keyBits="256" hashSize="32" cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA256" saltValue="{kd}"/>
+  <keyEncryptors>
+    <keyEncryptor uri="http://schemas.microsoft.com/office/2006/keyEncryptor/password">
+      <p:encryptedKey spinCount="0" saltSize="20" blockSize="16" keyBits="256" hashSize="32" cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA256" saltValue="{ke}" encryptedVerifierHashInput="{vhi}" encryptedVerifierHashValue="{vhv}" encryptedKeyValue="{kv}"/>
+    </keyEncryptor>
+  </keyEncryptors>
+</encryption>"#,
+            kd = BASE64.encode(kd_salt),
+            ke = BASE64.encode(ke_salt),
+            vhi = BASE64.encode(&enc_vhi),
+            vhv = BASE64.encode(&enc_vhv),
+            kv = BASE64.encode(&enc_kv),
+        );
+        let mut info = Vec::new();
+        info.extend_from_slice(&4u16.to_le_bytes());
+        info.extend_from_slice(&4u16.to_le_bytes());
+        info.extend_from_slice(&0x40u32.to_le_bytes());
+        info.extend_from_slice(xml.as_bytes());
+        let mut pkg = (payload.len() as u64).to_le_bytes().to_vec();
+        let pkg_iv = fit_block(hash_alg.digest(&[&kd_salt, &0u32.to_le_bytes()]), 16);
+        pkg.extend_from_slice(&aes_cbc_encrypt(&pkg_key, &pkg_iv, payload));
+        let cfb = build_cfb(&[("EncryptionInfo", &info), ("EncryptedPackage", &pkg)]);
+
+        let dec = decrypt_ooxml(&cfb, "PAN99999Z").expect("decrypt ok");
+        assert_eq!(dec.as_slice(), payload);
+        assert_eq!(
+            decrypt_ooxml(&cfb, "WRONG").unwrap_err(),
+            DecryptError::WrongPassword
+        );
+    }
+
+    #[test]
+    fn agile_skips_certificate_key_encryptor_and_supports_single_quotes() {
+        let payload = b"PK\x03\x04cert-then-password workbook";
+        let hash_alg = HashAlg::Sha256;
+        let kd_salt = [0x11u8; 16];
+        let ke_salt = [0x22u8; 16];
+        let pkg_key = [0x42u8; 16];
+        let verifier_input = [0x7au8; 16];
+        let verifier_hash = hash_alg.digest(&[&verifier_input]);
+        let pw = encode_utf16le("SingleQuote1!");
+        let h = hash_alg.digest(&[&ke_salt, &pw]);
+        let derive = |bk: &[u8]| fit_block(hash_alg.digest(&[&h, bk]), 16);
+        let enc_vhi = aes_cbc_encrypt(
+            &derive(&BLOCK_KEY_VERIFIER_HASH_INPUT),
+            &ke_salt,
+            &verifier_input,
+        );
+        let enc_vhv = aes_cbc_encrypt(
+            &derive(&BLOCK_KEY_VERIFIER_HASH_VALUE),
+            &ke_salt,
+            &verifier_hash,
+        );
+        let enc_kv = aes_cbc_encrypt(&derive(&BLOCK_KEY_ENCRYPTED_KEY), &ke_salt, &pkg_key);
+
+        let xml = format!(
+            r#"<encryption>
+  <keyData saltSize='16' blockSize='16' keyBits='128' hashSize='32' cipherAlgorithm='AES' cipherChaining='ChainingModeCBC' hashAlgorithm='SHA256' saltValue='{kd}'/>
+  <keyEncryptors>
+    <keyEncryptor uri='http://schemas.microsoft.com/office/2006/keyEncryptor/certificate'>
+      <p:encryptedKey spinCount='0' saltSize='16' blockSize='16' keyBits='128' hashSize='32' cipherAlgorithm='DES' cipherChaining='ChainingModeCBC' hashAlgorithm='SHA256' saltValue='{kd}' encryptedVerifierHashInput='{kd}' encryptedVerifierHashValue='{kd}' encryptedKeyValue='{kd}'/>
+    </keyEncryptor>
+    <keyEncryptor uri='http://schemas.microsoft.com/office/2006/keyEncryptor/password'>
+      <p:encryptedKey spinCount='0' saltSize='16' blockSize='16' keyBits='128' hashSize='32' cipherAlgorithm='AES' cipherChaining='ChainingModeCBC' hashAlgorithm='SHA256' saltValue='{ke}' encryptedVerifierHashInput='{vhi}' encryptedVerifierHashValue='{vhv}' encryptedKeyValue='{kv}'/>
+    </keyEncryptor>
+  </keyEncryptors>
+</encryption>"#,
+            kd = BASE64.encode(kd_salt),
+            ke = BASE64.encode(ke_salt),
+            vhi = BASE64.encode(&enc_vhi),
+            vhv = BASE64.encode(&enc_vhv),
+            kv = BASE64.encode(&enc_kv),
+        );
+        let mut info = Vec::new();
+        info.extend_from_slice(&4u16.to_le_bytes());
+        info.extend_from_slice(&4u16.to_le_bytes());
+        info.extend_from_slice(&0x40u32.to_le_bytes());
+        info.extend_from_slice(xml.as_bytes());
+        let mut pkg = (payload.len() as u64).to_le_bytes().to_vec();
+        let pkg_iv = fit_block(hash_alg.digest(&[&kd_salt, &0u32.to_le_bytes()]), 16);
+        pkg.extend_from_slice(&aes_cbc_encrypt(&pkg_key, &pkg_iv, payload));
+        let cfb = build_cfb(&[("EncryptionInfo", &info), ("EncryptedPackage", &pkg)]);
+
+        let dec = decrypt_ooxml(&cfb, "SingleQuote1!").expect("decrypt ok");
+        assert_eq!(dec.as_slice(), payload);
+    }
+
+    #[test]
+    fn standard_rejects_verifier_hash_size_zero_and_mismatch() {
+        let payload = b"PK\x03\x04standard workbook";
+        for bad_len in [0u32, 8, 32] {
+            let mut header = vec![0u8; 32];
+            header[0..4].copy_from_slice(&0x24u32.to_le_bytes());
+            header[8..12].copy_from_slice(&0x660eu32.to_le_bytes());
+            header[12..16].copy_from_slice(&0x8004u32.to_le_bytes());
+            header[16..20].copy_from_slice(&128u32.to_le_bytes());
+
+            let mut info = Vec::new();
+            info.extend_from_slice(&3u16.to_le_bytes());
+            info.extend_from_slice(&2u16.to_le_bytes());
+            info.extend_from_slice(&0x24u32.to_le_bytes());
+            info.extend_from_slice(&(header.len() as u32).to_le_bytes());
+            info.extend_from_slice(&header);
+            info.extend_from_slice(&16u32.to_le_bytes()); // saltSize
+            info.extend_from_slice(&[0x33u8; 16]); // salt
+            info.extend_from_slice(&[0u8; 16]); // enc_verifier
+            info.extend_from_slice(&bad_len.to_le_bytes()); // bad verifierHashSize
+            info.extend_from_slice(&[0u8; 32]); // enc_verifier_hash
+
+            let mut pkg = (payload.len() as u64).to_le_bytes().to_vec();
+            pkg.extend_from_slice(&[0u8; 32]);
+            let cfb = build_cfb(&[("EncryptionInfo", &info), ("EncryptedPackage", &pkg)]);
+
+            let err = decrypt_ooxml(&cfb, "ANY_WRONG_PASSWORD").unwrap_err();
+            assert!(
+                matches!(err, DecryptError::Corrupt(_)),
+                "verifierHashSize={bad_len} should be Corrupt, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_key_size_zero_derives_from_alg_id() {
+        let payload = b"PK\x03\x04aes256 default key size";
+        let salt = [0x33u8; 16];
+        let pw = encode_utf16le("PAN256");
+        let key = derive_standard_key(&salt, &pw, 32); // AES-256
+
+        let verifier = [0x77u8; 16];
+        let verifier_hash = HashAlg::Sha1.digest(&[&verifier]);
+        let mut vh_padded = [0u8; 32];
+        vh_padded[..verifier_hash.len()].copy_from_slice(&verifier_hash);
+        let enc_verifier = aes_ecb_encrypt(&key, &verifier);
+        let enc_verifier_hash = aes_ecb_encrypt(&key, &vh_padded);
+
+        let mut header = vec![0u8; 32];
+        header[0..4].copy_from_slice(&0x24u32.to_le_bytes());
+        header[8..12].copy_from_slice(&0x6610u32.to_le_bytes()); // AES-256
+        header[12..16].copy_from_slice(&0x8004u32.to_le_bytes()); // SHA-1
+        header[16..20].copy_from_slice(&0u32.to_le_bytes()); // keySize=0 -> derive 32 bytes
+
+        let mut info = Vec::new();
+        info.extend_from_slice(&3u16.to_le_bytes());
+        info.extend_from_slice(&2u16.to_le_bytes());
+        info.extend_from_slice(&0x24u32.to_le_bytes());
+        info.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        info.extend_from_slice(&header);
+        info.extend_from_slice(&16u32.to_le_bytes());
+        info.extend_from_slice(&salt);
+        info.extend_from_slice(&enc_verifier);
+        info.extend_from_slice(&20u32.to_le_bytes());
+        info.extend_from_slice(&enc_verifier_hash);
+
+        let mut pkg = (payload.len() as u64).to_le_bytes().to_vec();
+        pkg.extend_from_slice(&aes_ecb_encrypt(&key, payload));
+        let cfb = build_cfb(&[("EncryptionInfo", &info), ("EncryptedPackage", &pkg)]);
+
+        let dec = decrypt_ooxml(&cfb, "PAN256").expect("decrypt ok");
+        assert_eq!(dec.as_slice(), payload);
+    }
+
+    #[test]
+    fn cfb_rejects_huge_num_fat_sectors_without_oom() {
+        let mut header = vec![0u8; 512];
+        header[..8].copy_from_slice(&CFB_SIGNATURE);
+        header[30..32].copy_from_slice(&9u16.to_le_bytes()); // 512-byte sectors
+        header[32..34].copy_from_slice(&6u16.to_le_bytes()); // 64-byte mini sector
+        header[44..48].copy_from_slice(&u32::MAX.to_le_bytes()); // absurd FAT count
+        let err = Cfb::parse(&header).err().expect("should fail");
+        assert!(matches!(err, DecryptError::Corrupt(_)), "{err:?}");
+        assert!(matches!(inspect_cfb(&header), CfbKind::Corrupt(_)));
+    }
+
+    #[test]
+    fn cfb_rejects_cyclic_difat() {
+        let sector_size = 512usize;
+        let total_sectors = 112usize;
+        let mut data = vec![0u8; (total_sectors + 1) * sector_size];
+        data[..8].copy_from_slice(&CFB_SIGNATURE);
+        data[30..32].copy_from_slice(&9u16.to_le_bytes()); // 512-byte sectors
+        data[32..34].copy_from_slice(&6u16.to_le_bytes()); // 64-byte mini sector
+        data[44..48].copy_from_slice(&110u32.to_le_bytes()); // needs DIFAT beyond inline 109
+        data[68..72].copy_from_slice(&0u32.to_le_bytes()); // first DIFAT = sector 0
+        data[72..76].copy_from_slice(&10u32.to_le_bytes()); // claims 10 DIFAT sectors
+        for i in 0..109 {
+            data[76 + i * 4..76 + (i + 1) * 4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+        }
+        // Sector 0: DIFAT sector whose next-DIFAT pointer loops back to sector 0.
+        let sec0 = sector_size;
+        for i in 0..127 {
+            data[sec0 + i * 4..sec0 + (i + 1) * 4].copy_from_slice(&FREESECT.to_le_bytes());
+        }
+        data[sec0 + 127 * 4..sec0 + 128 * 4].copy_from_slice(&0u32.to_le_bytes());
+
+        let err = Cfb::parse(&data).err().expect("should detect cycle");
+        assert_eq!(
+            err,
+            DecryptError::Corrupt("DIFAT chain cycle detected".into())
+        );
     }
 }

@@ -38,6 +38,14 @@ pub(super) fn read(path: &Path) -> Result<Vec<Vec<Row>>> {
 
 /// The tables of the file at `path`, decrypting password-protected `.xlsx` files in memory.
 pub(super) fn read_with_password(path: &Path, password: &PasswordArgs) -> Result<Vec<Vec<Row>>> {
+    read_with_secret_backend(path, password, &stockwise_venues::secrets::OsKeyring)
+}
+
+fn read_with_secret_backend(
+    path: &Path,
+    password: &PasswordArgs,
+    backend: &dyn stockwise_venues::secrets::SecretBackend,
+) -> Result<Vec<Vec<Row>>> {
     let shown = path.display().to_string();
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -46,24 +54,38 @@ pub(super) fn read_with_password(path: &Path, password: &PasswordArgs) -> Result
     if bytes.len() > MAX_FILE {
         bail_invalid!("`{shown}` is larger than {} MB", MAX_FILE / 1024 / 1024);
     }
-    if decrypt::is_encrypted_ooxml(&bytes) {
-        let secret = decrypt::resolve_password_default(
-            password.password_stdin,
-            password.password_keyring.as_deref(),
-            &shown,
-        );
-        let secret = match secret {
-            Ok(secret) => secret,
-            Err(why) => bail_invalid!("cannot open `{shown}`: {why}"),
-        };
-        let decrypted = match decrypt::decrypt_ooxml(&bytes, &secret) {
-            Ok(decrypted) => decrypted,
-            Err(why) => bail_invalid!("cannot open `{shown}`: {why}"),
-        };
-        return match parse(&decrypted) {
-            Ok(tables) => Ok(tables),
-            Err(why) => bail_invalid!("cannot use `{shown}`: {why}"),
-        };
+    if decrypt::is_cfb(&bytes) {
+        match decrypt::inspect_cfb(&bytes) {
+            decrypt::CfbKind::Encrypted => {
+                let secret = decrypt::resolve_password(
+                    password.password_stdin,
+                    password.password_keyring.as_deref(),
+                    &shown,
+                    backend,
+                );
+                let secret = match secret {
+                    Ok(secret) => secret,
+                    Err(why) => bail_invalid!("cannot open `{shown}`: {why}"),
+                };
+                let decrypted = match decrypt::decrypt_ooxml(&bytes, &secret) {
+                    Ok(decrypted) => decrypted,
+                    Err(why) => bail_invalid!("cannot open `{shown}`: {why}"),
+                };
+                return match parse(&decrypted) {
+                    Ok(tables) => Ok(tables),
+                    Err(why) => bail_invalid!("cannot use `{shown}`: {why}"),
+                };
+            }
+            decrypt::CfbKind::LegacyOrOther => {
+                bail_invalid!(
+                    "cannot open `{shown}`: it is an old .xls file, not an .xlsx; \
+                     open it in a spreadsheet program and save it as .xlsx or CSV"
+                );
+            }
+            decrypt::CfbKind::Corrupt(msg) => {
+                bail_invalid!("cannot open `{shown}`: {msg}; download it again");
+            }
+        }
     }
     match parse(&bytes) {
         Ok(tables) => Ok(tables),
@@ -612,5 +634,81 @@ pub(super) mod tests {
             let err = parse(bytes).unwrap_err();
             assert!(err.contains(want), "{err}");
         }
+    }
+
+    #[test]
+    fn read_with_secret_backend_decrypts_xlsx_and_classifies_cfb_errors() {
+        use stockwise_venues::secrets::{MemoryKeyring, SecretBackend};
+
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-enc-table-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let plain = xlsx(&[&["Symbol", "Qty"], &["INFY", "10"]]);
+        let enc = decrypt::tests::build_agile_for_test(
+            &plain,
+            "ABCDE1234F",
+            decrypt::tests::TestHash::Sha512,
+        );
+        let enc_path = dir.join("enc.xlsx");
+        std::fs::write(&enc_path, &enc).unwrap();
+
+        let kr = MemoryKeyring::new();
+        kr.set(&decrypt::keyring_account("groww"), "ABCDE1234F")
+            .unwrap();
+        let args = PasswordArgs {
+            password_stdin: false,
+            password_keyring: Some("groww".into()),
+        };
+        let tables = read_with_secret_backend(&enc_path, &args, &kr).unwrap();
+        assert_eq!(
+            cells(&tables[0]),
+            [(1, vec!["Symbol", "Qty"]), (2, vec!["INFY", "10"])]
+        );
+
+        let wrong_kr = MemoryKeyring::new();
+        wrong_kr
+            .set(&decrypt::keyring_account("groww"), "WRONGBAD99")
+            .unwrap();
+        let err = read_with_secret_backend(&enc_path, &args, &wrong_kr).unwrap_err();
+        let json: serde_json::Value =
+            serde_json::from_str(&crate::cli::error::json_error(&err)).unwrap();
+        assert_eq!(json["error"]["code"], "invalid_input");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("wrong password")
+        );
+        assert!(!err.to_string().contains("WRONGBAD99"));
+
+        let xls_path = dir.join("legacy.xls");
+        std::fs::write(
+            &xls_path,
+            decrypt::tests::build_cfb(&[("Workbook", b"old")]),
+        )
+        .unwrap();
+        let err = read_with_secret_backend(&xls_path, &PasswordArgs::default(), &kr).unwrap_err();
+        assert!(err.to_string().contains("old .xls"), "{err}");
+        assert!(!err.to_string().contains("without a password"), "{err}");
+
+        let bad_path = dir.join("bad.xlsx");
+        let mut bad = vec![0u8; 512];
+        bad[..8].copy_from_slice(&decrypt::CFB_SIGNATURE);
+        bad[30..32].copy_from_slice(&9u16.to_le_bytes());
+        bad[32..34].copy_from_slice(&6u16.to_le_bytes());
+        bad[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&bad_path, &bad).unwrap();
+        let err = read_with_secret_backend(&bad_path, &PasswordArgs::default(), &kr).unwrap_err();
+        assert!(err.to_string().contains("damaged"), "{err}");
+        assert!(!err.to_string().contains("without a password"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

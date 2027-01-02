@@ -486,7 +486,7 @@ from Groww's "Stocks Order History":
 [Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history),
 or from Zerodha's tradebook for shares, as CSV or `.xlsx`:
 [Console, Reports, Tradebook](https://support.zerodha.com/category/console/reports/articles/where-can-i-see-all-the-trades-i-ve-taken-for-a-particular-period).
-It shows a summary and asks before it saves. `--broker` and `--yes` work as for `import`.
+It shows a summary and asks before it saves. `--broker`, `--yes`, `--password-stdin` and `--password-keyring` work as for `import`.
 
 - **No charges.** Neither file has any, so StockWise says that they are not known. It does not count them
   as zero and does not estimate them here; [`holdings returns`](returns.md#your-return) does, with the broker's price
