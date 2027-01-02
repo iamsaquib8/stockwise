@@ -38,6 +38,8 @@ const IDLE_REDRAW: Duration = Duration::from_millis(500);
 const BARS_REFRESH: Duration = Duration::from_secs(15);
 /// How often the limits on screen are read again. Orders do not wait for this.
 const LIMITS_REFRESH: Duration = Duration::from_secs(1);
+/// Pause before saved signals and screens are read again that could not be read.
+const LOGS_RETRY_NS: i64 = 30 * 1_000_000_000;
 /// A pause of the loop longer than this means the computer slept.
 const SLEPT_NS: i64 = 5 * 60 * 1_000_000_000;
 /// No session has a break this long.
@@ -786,8 +788,8 @@ pub async fn run_desk(
     watchlists: Option<crate::watchlists::WatchlistSource>,
     logs: crate::auto::SavedLogs,
 ) -> Result<()> {
-    let mut logs_stamp = None;
-    refresh_logs(&mut state, &logs, &mut logs_stamp, now_ns());
+    let mut logs_seen = LogsSeen::default();
+    refresh_logs(&mut state, &logs, &mut logs_seen, now_ns());
     let mut paper = PaperBackplane::open(&paper_db_path)?;
     paper.set_starting_cash(starting_cash);
     let mut paper_stamp = Some(crate::auto::db_stamp(&paper_db_path));
@@ -870,7 +872,7 @@ pub async fn run_desk(
             }
             dirty |= refresh_paper(&mut state, &mut paper, &paper_db_path, &mut paper_stamp);
             let now = state.now_ns;
-            dirty |= refresh_logs(&mut state, &logs, &mut logs_stamp, now);
+            dirty |= refresh_logs(&mut state, &logs, &mut logs_seen, now);
             limits_read = Instant::now();
         }
         let warnings = notice::take_warnings();
@@ -986,22 +988,45 @@ fn refresh_paper(
     }
 }
 
-/// Reload saved signals and screens when a file changed or a loaded signal expired past 7 days.
-/// Does not advance `logs_stamp` when a read fails so transient failures are retried.
+/// The files of saved signals and screens as they were read last.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LogsSeen {
+    good: Option<crate::auto::LogsStamp>,
+    /// Files that could not be read, and when to try them again although they are unchanged. Opening a
+    /// locked one stops the desk for seconds, so that must not happen at every look.
+    failed: Option<(crate::auto::LogsStamp, i64)>,
+}
+
+/// Reload saved signals and screens when a file changed, a loaded signal expired past 7 days, or it is time
+/// to try again after a failure.
 fn refresh_logs(
     state: &mut DeskState,
     logs: &crate::auto::SavedLogs,
-    logs_stamp: &mut Option<crate::auto::LogsStamp>,
+    seen: &mut LogsSeen,
     now_ns: i64,
 ) -> bool {
     let stamp = logs.stamp();
-    let expired = state.answers.has_expired_signal(now_ns);
-    if logs_stamp.as_ref() == Some(&stamp) && !expired {
+    let failed = seen.failed.filter(|(failed, _)| *failed == stamp);
+    let due = match failed {
+        Some((_, retry_at_ns)) => now_ns >= retry_at_ns,
+        None => seen.good != Some(stamp) || state.answers.has_expired_signal(now_ns),
+    };
+    if !due {
         return false;
     }
+    let said = state.status_line.clone();
     let (dirty, ok) = read_logs(state, logs, now_ns);
     if ok {
-        *logs_stamp = Some(stamp);
+        *seen = LogsSeen {
+            good: Some(stamp),
+            failed: None,
+        };
+    } else {
+        seen.failed = Some((stamp, now_ns + LOGS_RETRY_NS));
+        if failed.is_some() {
+            // It was told when it began.
+            state.status_line = said;
+        }
     }
     dirty
 }
@@ -3560,10 +3585,10 @@ mod tests {
         drop(log);
 
         let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
-        let mut stamp = None;
+        let mut stamp = LogsSeen::default();
         assert!(refresh_logs(&mut state, &logs, &mut stamp, t0));
         let ok_stamp = stamp;
-        assert!(ok_stamp.is_some());
+        assert!(ok_stamp.good.is_some());
         assert_eq!(state.groups.len(), 1);
         assert_eq!(state.groups[0].symbols, ["AAPL".parse().unwrap()]);
 
@@ -3573,13 +3598,21 @@ mod tests {
         std::fs::write(&logs.signals, "temporarily unreadable").unwrap();
         assert!(refresh_logs(&mut state, &logs, &mut stamp, t0));
         // Stamp must NOT advance on error, and prior AAPL entry must remain.
-        assert_eq!(stamp, ok_stamp);
+        assert_eq!(stamp.good, ok_stamp.good);
         assert_eq!(state.groups[0].symbols, ["AAPL".parse().unwrap()]);
         assert!(
             state.status_line.contains("keeping previous"),
             "{}",
             state.status_line
         );
+
+        // The unchanged file is left alone for a while, and its problem is told once.
+        state.status_line.clear();
+        assert!(!refresh_logs(&mut state, &logs, &mut stamp, t0 + 1));
+        let retried = stamp.failed;
+        refresh_logs(&mut state, &logs, &mut stamp, t0 + LOGS_RETRY_NS);
+        assert_ne!(stamp.failed, retried);
+        assert!(state.status_line.is_empty());
 
         // Restore valid DB with a new signal and verify retry picks it up.
         std::fs::remove_file(&logs.signals).unwrap();
@@ -3644,7 +3677,7 @@ mod tests {
         let day_7: i64 = 1_798_891_200 * 1_000_000_000;
         let day_8: i64 = day_7 + 86_400 * 1_000_000_000;
         let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
-        let mut stamp = None;
+        let mut stamp = LogsSeen::default();
         assert!(refresh_logs(&mut state, &logs, &mut stamp, day_7));
         assert_eq!(state.groups.len(), 1);
         assert_eq!(state.groups[0].symbols, ["AAPL".parse().unwrap()]);
@@ -3666,7 +3699,7 @@ mod tests {
             stockwise_types::Currency::USD,
             1_000,
         );
-        let mut other_stamp = None;
+        let mut other_stamp = LogsSeen::default();
         assert!(refresh_logs(
             &mut other_state,
             &logs,

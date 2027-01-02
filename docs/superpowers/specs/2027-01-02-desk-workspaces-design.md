@@ -46,7 +46,9 @@ Wide, from 120 columns:
 - **Narrow, below 100 columns or 24 rows:** one pane on the whole screen, as today. `Tab` goes to the next.
 - **The badge** `PAPER ORDERS` or `HALTED` has the highest rank of the top bar: everything else goes before it.
 - **Two lists (`W`):** side by side from 100 columns, each with its own cursor and order. Below that the one with the focus is
-  shown and its title says that there is another. In the workspace both share the place of the list.
+  shown and its title says that there is another. Beside the chart both share the place of the list, one above the other:
+  side by side each would have 22 to 30 columns, too few for a price and its state. `z` on a list shows both side by side
+  on the whole screen.
 - All panes follow the cursor of the list that has the focus. Nothing is fetched for a pane that is not on the screen.
 
 ## Keys

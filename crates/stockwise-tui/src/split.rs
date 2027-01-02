@@ -36,9 +36,12 @@ impl DeskState {
             return;
         }
         let group = (self.active_group + 1) % self.groups.len();
+        // The symbol, so that a new price does not put the cursor on another one.
+        let first = self.rows_in_order(group, self.sort);
+        let first = first.first().map(|row| row.instrument.clone());
         self.split = Some(OtherList {
             group,
-            selected: None,
+            selected: first,
             sort: self.sort,
             on_left: false,
         });
@@ -83,7 +86,7 @@ impl DeskState {
             return;
         };
         other.group = found.unwrap_or(other.group).min(count - 1);
-        if found.is_none() && other.group == self.active_group {
+        if other.group == self.active_group {
             other.group = (other.group + 1) % count;
         }
     }
@@ -164,6 +167,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_list_with_the_focus_has_the_cursor_of_the_keys() {
+        let mut state = desk();
+        press(&mut state, 'W');
+        let screen = render_text(&state, 120, 30);
+        assert!(has_line(&screen, "▸ AAA", "· BTC-USD"), "{screen}");
+        press(&mut state, 'L');
+        let screen = render_text(&state, 120, 30);
+        assert!(has_line(&screen, "· AAA", "▸ BTC-USD"), "{screen}");
+        assert_eq!(screen.matches('▸').count(), 1, "{screen}");
+    }
+
+    #[test]
     fn a_narrow_desk_shows_the_list_with_the_focus_and_names_the_other() {
         let mut state = desk();
         press(&mut state, 'W');
@@ -201,6 +216,17 @@ mod tests {
         );
         let screen = render_text(&state, 120, 30);
         assert!(has_line(&screen, "> India", "US"), "{screen}");
+    }
+
+    #[test]
+    fn a_list_that_never_had_the_focus_keeps_its_cursor_too() {
+        let mut state = desk();
+        state.sort = SortOrder::ChangePct;
+        quote(&mut state, "BTC-USD", dec!(100), dec!(120));
+        press(&mut state, 'W');
+        quote(&mut state, "ETH-USD", dec!(100), dec!(150));
+        press(&mut state, 'L');
+        assert_eq!(at(&state), "BTC-USD");
     }
 
     #[test]
@@ -262,6 +288,55 @@ mod tests {
         state.apply_watchlists(vec![list("India", "AAA.NS")]);
         assert_eq!(state.split, None);
         assert_eq!(at(&state), "AAA.NS");
+    }
+
+    #[test]
+    fn a_saved_list_with_the_typed_groups_name_stays_separate_on_reload() {
+        let groups = vec![group("India", &["TCS.NS"]), group("India", &["INFY.NS"])];
+        let mut state = DeskState::new(groups, Currency::INR, 1_000);
+        state.typed_group = Some(0);
+        state.sort = SortOrder::Custom;
+        press(&mut state, 'W');
+
+        let list = |name: &str, symbol: &str| Watchlist::new(name, vec![id(symbol)]);
+        // Active is typed "India" (0), other is saved "India" (1).
+        state.apply_watchlists(vec![list("India", "INFY.NS")]);
+        assert_eq!(state.active_group, 0);
+        assert_eq!(state.split.as_ref().unwrap().group, 1);
+        let screen = render_text(&state, 120, 30);
+        assert!(has_line(&screen, "TCS", "INFY"), "{screen}");
+
+        // A new saved list inserted before saved "India" shifts it to index 2.
+        state.apply_watchlists(vec![list("US", "CCC"), list("India", "INFY.NS")]);
+        assert_eq!(state.active_group, 0);
+        assert_eq!(state.split.as_ref().unwrap().group, 2);
+
+        // Reverse: focus saved "India" (2), other is typed "India" (0).
+        press(&mut state, 'L');
+        assert_eq!(state.active_group, 2);
+        assert_eq!(state.split.as_ref().unwrap().group, 0);
+        state.apply_watchlists(vec![list("India", "INFY.NS")]);
+        assert_eq!(state.active_group, 1);
+        assert_eq!(state.split.as_ref().unwrap().group, 0);
+        let screen = render_text(&state, 120, 30);
+        assert!(has_line(&screen, "TCS", "INFY"), "{screen}");
+    }
+
+    #[test]
+    fn deleting_the_active_group_moves_the_other_pane_to_a_different_group() {
+        let mut state = desk();
+        state.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        press(&mut state, 'W');
+        press(&mut state, 'L');
+        assert_eq!(state.active_group, 2);
+        assert_eq!(state.split.as_ref().unwrap().group, 1);
+
+        let list = |name: &str, symbol: &str| Watchlist::new(name, vec![id(symbol)]);
+        state.apply_watchlists(vec![list("India", "AAA.NS"), list("Coins", "BTC-USD")]);
+        assert_eq!(state.active_group, 1);
+        assert_eq!(state.split.as_ref().unwrap().group, 0);
+        let screen = render_text(&state, 120, 30);
+        assert!(has_line(&screen, "India", "> Coins"), "{screen}");
     }
 
     #[test]

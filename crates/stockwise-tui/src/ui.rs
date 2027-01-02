@@ -423,6 +423,13 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, state: &DeskState, list: &ListPa
         format!(" {} ", truncate(&detail, max))
     });
     let border = if list.focused { ACCENT } else { BORDER_MUTED };
+    // Only one list has the cursor that the keys move, and that must be seen without the border too.
+    let (mark, cursor) = if list.half && !list.focused {
+        ("· ", Style::default())
+    } else {
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        ("▸ ", bold.bg(ROW_SELECTED_BG))
+    };
 
     let table = Table::new(table_rows, widths)
         .header(header.style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
@@ -433,12 +440,8 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, state: &DeskState, list: &ListPa
                 .title(format!("{} ", truncate(&title, max)))
                 .title_bottom(detail),
         )
-        .row_highlight_style(
-            Style::default()
-                .bg(ROW_SELECTED_BG)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▸ ");
+        .row_highlight_style(cursor)
+        .highlight_symbol(mark);
 
     let mut table_state = TableState::default();
     if !rows.is_empty() {
