@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, Lot, Money, OrderIntent, Position, Price, Qty,
-    SessionState, Side, Tick,
+    BookLevel, Currency, ExecutionEvent, InstrumentId, Lot, Money, OrderBookL2, OrderIntent,
+    Position, Price, Qty, SessionState, Side, Tick,
 };
 
 /// Its name for machines.
@@ -201,6 +201,37 @@ fn quantity(row: &Value, instrument: &InstrumentId) -> Result<Decimal, VenueErro
         )));
     }
     Ok(qty)
+}
+
+fn depth_levels(
+    raw: &[Value],
+    instrument: &InstrumentId,
+    side: &str,
+) -> Result<Vec<BookLevel>, VenueError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for row in raw {
+        let px = number(row, "price")?;
+        let qty = number(row, "quantity")?;
+        // Outside market hours, Indian brokers commonly pad depth arrays with zeroed slots.
+        if px.is_zero() && qty.is_zero() {
+            continue;
+        }
+        let price = Price::try_new(px)
+            .map_err(|_| bad(format!("depth `{side}.price` must be greater than zero")))?;
+        if qty < Decimal::ZERO {
+            return Err(bad(format!("depth `{side}.quantity` is below zero")));
+        }
+        if !qty.is_integer() {
+            return Err(bad(format!(
+                "{instrument} depth `{side}.quantity` is not whole"
+            )));
+        }
+        out.push(BookLevel {
+            price,
+            qty: Qty::new(qty),
+        });
+    }
+    Ok(out)
 }
 
 fn product(row: &Value) -> Result<String, VenueError> {
@@ -387,9 +418,25 @@ impl OpenAlgoVenue {
             .map_err(failed)?;
         let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
+            let header_secs = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let body_secs = match header_secs {
+                Some(_) => None,
+                None => response
+                    .text()
+                    .await
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .and_then(|v| v.get("retry_after").and_then(Value::as_u64)),
+            };
             return Err(VenueError::RateLimited {
                 venue: ID.to_string(),
-                retry_after_ms: None,
+                retry_after_ms: header_secs
+                    .or(body_secs)
+                    .map(|secs| secs.saturating_mul(1_000)),
             });
         }
         let text = response.text().await.map_err(failed)?;
@@ -471,6 +518,41 @@ impl OpenAlgoVenue {
             session: SessionState::Regular,
         };
         Ok((tick, price(data, "prev_close")?))
+    }
+
+    /// Level-2 order book snapshot (up to 5 levels from OpenAlgo) for an NSE or BSE share.
+    ///
+    /// OpenAlgo `/api/v1/depth` does not include an exchange snapshot timestamp, so `ts_ns`
+    /// records the local UTC fetch time. Never caches or falls back to old levels.
+    pub async fn depth(
+        &self,
+        instrument: &InstrumentId,
+        depth: usize,
+    ) -> Result<OrderBookL2, VenueError> {
+        let (exchange, ticker) = exchange_and_ticker(ID, instrument)?;
+        let body = json!({ "symbol": ticker, "exchange": exchange.as_str() });
+        let answer = self.read("depth", body).await?;
+        let data = answer
+            .get("data")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| bad("depth answer has no `data` object"))?;
+        let mut bids = depth_levels(list(data, "/bids")?, instrument, "bid")?;
+        let mut asks = depth_levels(list(data, "/asks")?, instrument, "ask")?;
+        bids.sort_by_key(|a| std::cmp::Reverse(a.price));
+        asks.sort_by_key(|a| a.price);
+        if depth > 0 {
+            bids.truncate(depth);
+            asks.truncate(depth);
+        }
+        let book = OrderBookL2 {
+            instrument: instrument.clone(),
+            ts_ns: now_ts_ns(),
+            bids,
+            asks,
+        };
+        book.validate_not_crossed()
+            .map_err(|e| bad(format!("depth invariant: {e}")))?;
+        Ok(book)
     }
 }
 

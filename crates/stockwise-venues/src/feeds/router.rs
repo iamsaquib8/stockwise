@@ -400,6 +400,10 @@ impl MarketFeed for KeylessRouter {
         instrument: &InstrumentId,
         depth: usize,
     ) -> Result<OrderBookL2, VenueError> {
+        ensure_supported(instrument)?;
+        if let Some(broker) = self.broker.as_ref().filter(|b| b.serves(instrument)) {
+            return broker.book(instrument, depth).await;
+        }
         self.select(instrument)?.fetch_book(instrument, depth).await
     }
 }
