@@ -22,6 +22,21 @@ pub const QUEUE_FILE: &str = "approval_queue.db";
 /// Default expiry window for a staged proposal: 24 hours.
 pub const DEFAULT_TTL_NS: i64 = 24 * 60 * 60 * 1_000_000_000;
 
+/// How many digits [`Proposal::client_order_id`] adds for another try.
+const ATTEMPT_DIGITS: usize = 9;
+
+/// The id that `run` gave the order `id`, which ends in a number, without the digits of a later try to approve it.
+#[must_use]
+pub fn first_attempt(id: &str) -> &str {
+    let number = id.rsplit_once('-').map_or(id, |(_, number)| number);
+    let retried = number.len() > ATTEMPT_DIGITS && number.bytes().all(|b| b.is_ascii_digit());
+    if retried {
+        &id[..id.len() - ATTEMPT_DIGITS]
+    } else {
+        id
+    }
+}
+
 /// Schema version stored in `PRAGMA user_version`.
 const FORMAT: i64 = 1;
 
@@ -227,7 +242,8 @@ impl Proposal {
         match (&self.order_id, self.approval_attempt) {
             (Some(id), 0) => id.clone(),
             // An id of `run` ends in the strategy's name and a number, and has to stay so.
-            (Some(id), attempt) => format!("{id}{attempt:09}"),
+            // See `first_attempt`.
+            (Some(id), attempt) => format!("{id}{attempt:0ATTEMPT_DIGITS$}"),
             (None, 0) => format!("queue-{}", self.id),
             (None, attempt) => format!("queue-{}-a{attempt}", self.id),
         }
@@ -1205,6 +1221,8 @@ mod tests {
         q.abort_approval_and_advance("prop-1", None).unwrap();
         let again = q.begin_approval("prop-1", 1_002).unwrap();
         assert_eq!(again.client_order_id(), "run-5-sma-cross-7000000001");
+        assert_eq!(first_attempt(&again.client_order_id()), id);
+        assert_eq!(first_attempt(id), id);
     }
 
     #[test]

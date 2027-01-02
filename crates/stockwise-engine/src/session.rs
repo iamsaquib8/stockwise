@@ -31,6 +31,12 @@ pub trait Broker {
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError>;
 
+    /// After [`Self::submit`]: the order that waits for a person to approve it because of that intent, for
+    /// [`Strategy::on_staged`].
+    fn staged(&self) -> Option<&str> {
+        None
+    }
+
     /// Cash, positions and fills after the last call.
     fn ledger(&self) -> &PortfolioLedger;
 
@@ -88,12 +94,26 @@ pub fn step(
 
     let answered = executions.len();
     for intent in &intents {
-        executions.extend(broker.submit(intent, now_ns)?);
+        executions.extend(submit(strategy, broker, intent, now_ns)?);
     }
     for exec in &executions[answered..] {
         tell(strategy, broker, clock, next_seq(), now_ns, exec);
     }
     Ok(executions)
+}
+
+/// Place an order, and tell the strategy if it has to be approved first. The answers are still to be told.
+fn submit(
+    strategy: &mut dyn Strategy,
+    broker: &mut dyn Broker,
+    intent: &OrderIntent,
+    now_ns: i64,
+) -> Result<Vec<ExecutionEvent>, EngineError> {
+    let answers = broker.submit(intent, now_ns)?;
+    if let Some(waits_as) = broker.staged() {
+        strategy.on_staged(intent.client_order_id(), waits_as);
+    }
+    Ok(answers)
 }
 
 /// Tell `strategy` of `executions` that no market event caused.
@@ -156,7 +176,7 @@ pub fn end_bars(
             return Ok(executions);
         }
         for intent in &intents {
-            for exec in broker.submit(intent, now_ns)? {
+            for exec in submit(strategy, broker, intent, now_ns)? {
                 let current = MonotonicSeq(*seq);
                 *seq = seq.saturating_add(1);
                 tell(strategy, broker, clock, current, now_ns, &exec);

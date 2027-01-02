@@ -250,6 +250,10 @@ impl Strategy for LossLimited {
         self.inner.leave_out(symbols, newest);
     }
 
+    fn on_staged(&mut self, id: &str, waits_as: &str) {
+        self.inner.on_staged(id, waits_as);
+    }
+
     fn on_reference(&mut self, bar: &Bar) {
         self.inner.on_reference(bar);
     }

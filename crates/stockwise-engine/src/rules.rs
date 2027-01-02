@@ -1590,6 +1590,8 @@ struct SavedEntries {
     entry_gaps: Vec<(InstrumentId, CrossGaps)>,
     #[serde(default)]
     pending: BTreeMap<String, (InstrumentId, EntrySnapshot)>,
+    #[serde(default)]
+    staged: Vec<(InstrumentId, (String, EntrySnapshot))>,
 }
 
 impl RuleState {
@@ -2056,6 +2058,9 @@ pub struct RulesStrategy {
     /// Entry snapshots bound to the client order id that generated them, until that order fills
     /// (activating the snapshot if it opens the position) or is cancelled/rejected.
     pending_entries: BTreeMap<String, (InstrumentId, EntrySnapshot)>,
+    /// The order of each share that waits for a person to approve it, and its snapshot. A signal that goes on is
+    /// staged on every bar, so there is only the one that an approval would send.
+    staged_entries: BTreeMap<InstrumentId, (String, EntrySnapshot)>,
     /// Which conditions held on the last bar, and of which symbol it was.
     last: Option<(InstrumentId, Vec<bool>)>,
 }
@@ -2079,12 +2084,32 @@ impl RulesStrategy {
             reasons: Reasons::new(),
             states: BTreeMap::new(),
             pending_entries: BTreeMap::new(),
+            staged_entries: BTreeMap::new(),
             last: None,
         })
     }
 
     fn has_at_entry(&self) -> bool {
         self.rules.indicators.iter().any(|i| i.at_entry)
+    }
+
+    /// The snapshot of the order that `fill` belongs to, if it is one to open a position. It is given once.
+    fn take_snapshot(&mut self, fill: &Fill) -> Option<EntrySnapshot> {
+        if fill.side != self.direction.entry() {
+            return None;
+        }
+        let id = &fill.client_order_id;
+        // After a restart, an old fill of another share can have the id of a new order.
+        let sent = self.pending_entries.get(id);
+        if sent.is_some_and(|(instrument, _)| *instrument == fill.instrument) {
+            return self.pending_entries.remove(id).map(|(_, seen)| seen);
+        }
+        let staged = self.staged_entries.get(&fill.instrument);
+        if staged.is_some_and(|(waiting, _)| waiting == id) {
+            let staged = self.staged_entries.remove(&fill.instrument);
+            return staged.map(|(_, seen)| seen);
+        }
+        None
     }
 
     /// Sell short on the entry conditions and buy back on those to exit.
@@ -2172,26 +2197,25 @@ impl Strategy for RulesStrategy {
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
         match &env.payload {
-            ExecutionEvent::Cancelled { client_order_id }
-            | ExecutionEvent::Rejected {
+            ExecutionEvent::Cancelled { client_order_id } => {
+                self.pending_entries.remove(client_order_id);
+                self.staged_entries
+                    .retain(|_, (id, _)| id != client_order_id);
+            }
+            // Also the answer to an order that was staged. What waits for an approval keeps its snapshot.
+            ExecutionEvent::Rejected {
                 client_order_id, ..
             } => {
                 self.pending_entries.remove(client_order_id);
             }
             ExecutionEvent::Filled(fill) => {
-                // After a restart, an old fill of another share can have the id of a new order.
-                let own = self
-                    .pending_entries
-                    .get(&fill.client_order_id)
-                    .is_some_and(|(instrument, _)| *instrument == fill.instrument)
-                    && fill.side == self.direction.entry();
+                let snapshot = self.take_snapshot(fill);
                 let held = self.direction.held(ctx, &fill.instrument);
                 let opening = self
                     .has_at_entry()
                     .then(|| opening_venue_order_id(ctx, self.direction, &fill.instrument))
                     .flatten();
-                if own
-                    && let Some((_, snapshot)) = self.pending_entries.remove(&fill.client_order_id)
+                if let Some(snapshot) = snapshot
                     && held > Decimal::ZERO
                     && opening == Some(fill.venue_order_id.as_str())
                 {
@@ -2209,6 +2233,21 @@ impl Strategy for RulesStrategy {
                 }
             }
             ExecutionEvent::Accepted { .. } => {}
+        }
+    }
+
+    fn on_staged(&mut self, id: &str, waits_as: &str) {
+        // One to close a position has no snapshot, and says nothing about one to open it.
+        let Some((instrument, snapshot)) = self.pending_entries.remove(id) else {
+            return;
+        };
+        if waits_as == id {
+            self.staged_entries
+                .insert(instrument, (id.to_string(), snapshot));
+        } else if (self.staged_entries.get(&instrument))
+            .is_some_and(|(waiting, _)| waiting != waits_as)
+        {
+            self.staged_entries.remove(&instrument);
         }
     }
 
@@ -2240,7 +2279,7 @@ impl Strategy for RulesStrategy {
             .map(|(inst, state)| (inst.clone(), state.current_entry_cross_gaps(&self.rules)))
             .filter(|(_, gaps)| !gaps.is_empty())
             .collect();
-        if entries.is_empty() && self.pending_entries.is_empty() {
+        if entries.is_empty() && self.pending_entries.is_empty() && self.staged_entries.is_empty() {
             return None;
         }
         let saved = SavedEntries {
@@ -2249,6 +2288,7 @@ impl Strategy for RulesStrategy {
             entry_orders,
             entry_gaps,
             pending: self.pending_entries.clone(),
+            staged: self.staged_entries.clone().into_iter().collect(),
         };
         serde_json::to_value(saved).ok()
     }
@@ -2260,6 +2300,7 @@ impl Strategy for RulesStrategy {
         let saved: SavedEntries = saved_state(saved)?;
         self.seq = saved.seq;
         self.pending_entries = saved.pending;
+        self.staged_entries = saved.staged.into_iter().collect();
         for state in self.states.values_mut() {
             state.clear_entry(&self.rules);
         }

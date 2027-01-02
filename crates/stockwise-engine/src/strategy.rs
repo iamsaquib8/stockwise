@@ -137,6 +137,12 @@ pub trait Strategy: Send {
     /// React to a sequenced execution event (ack, fill, cancel, reject).
     fn on_execution(&mut self, _env: &EventEnvelope<ExecutionEvent>, _ctx: &StrategyContext<'_>) {}
 
+    /// The order `id` was not sent, because a person has to approve it first. [`Self::on_execution`] hears right
+    /// after that it was refused, as nothing of it is in the account. `waits_as` is the order that an approval
+    /// sends, under whose id its fill comes: this one, or an earlier one that this one only repeats. An id that
+    /// the strategy never gave stands for an order it does not know. A wrapper has to pass it on.
+    fn on_staged(&mut self, _id: &str, _waits_as: &str) {}
+
     /// Take in a finished bar of a symbol that the strategy looks at and does not trade, in the order
     /// of time. It counts for the events that end with it or later. Only `run` calls this: a backtest
     /// has all these bars from the start. A wrapper has to pass it on.

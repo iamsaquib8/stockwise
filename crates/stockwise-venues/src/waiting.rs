@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use stockwise_bus::hours::session_day;
 use stockwise_engine::{
-    EngineError, NewPrice, OpenOrder, OrderSize, PaperBackplane, QuoteDate, SplitCheck, split_since,
+    EngineError, NewPrice, OpenOrder, OrderSize, PaperBackplane, QuoteDate, SplitCheck,
+    first_attempt, split_since,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, Qty, SplitRatio,
@@ -642,10 +643,12 @@ pub fn on_volume(
     paper.on_volume(bars, exits_only, &limits, marks, now_ns)
 }
 
-/// The id a strategy gave an order that `run` stored as `run-<time>-<id>`; `None` for others.
+/// The id a strategy gave an order that `run` stored as `run-<time>-<id>`; `None` for others. An order that was
+/// approved at a later try has more digits at its end, which are not the strategy's.
 pub fn strategy_order_id(stored: &str) -> Option<&str> {
     let (time, id) = stored.strip_prefix("run-")?.split_once('-')?;
-    time.bytes().all(|b| b.is_ascii_digit()).then_some(id)
+    let of_run = time.bytes().all(|b| b.is_ascii_digit());
+    of_run.then(|| first_attempt(id))
 }
 
 /// The strategy that asked for the order `id`: `run-<time>-<name>-<number>`, or `-stop-<number>` for its stop.
