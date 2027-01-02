@@ -402,7 +402,7 @@ mod tests {
                 for width in [80, 100, 120, 140, 170] {
                     let screen = render_text(&state, width, 24);
                     let last = screen.trim_end_matches('\n').lines().last().unwrap();
-                    let whole = last.contains("q Quit") && last.contains("1-5 Tabs");
+                    let whole = last.contains("q Quit") && last.contains(": Commands");
                     assert!(whole, "{tab:?} {width}: {last}");
                 }
             }

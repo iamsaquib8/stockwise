@@ -1,6 +1,7 @@
 //! Pure application state, sorting, exact `Decimal` P&L helpers, and key handling for the TUI desk.
 
 use crate::auto::{Answers, Auto, AutoKind};
+use crate::keys::Palette;
 use crate::marks::ChartTrade;
 use crate::panes::Arrangement;
 use crate::search::SearchLine;
@@ -658,6 +659,10 @@ pub struct DeskState {
     pub proposal_prompt: Option<ProposalPrompt>,
     /// The in-TUI watchlist manager bar, while it is open.
     pub watchlist_prompt: Option<WatchlistPrompt>,
+    /// The commands, while they are open. Then every letter goes into them.
+    pub(crate) palette: Option<Palette>,
+    /// The line of the help on top, while that is open.
+    pub(crate) help: Option<usize>,
     /// The list beside the active one, while two are shown.
     pub split: Option<OtherList>,
     /// Signal for the runner event loop to exit cleanly.
@@ -725,6 +730,8 @@ impl DeskState {
             selected_proposal: 0,
             proposal_prompt: None,
             watchlist_prompt: None,
+            palette: None,
+            help: None,
             split: None,
             should_quit: false,
             upcoming_dividends: Vec::new(),
@@ -1359,6 +1366,13 @@ impl DeskState {
         }
         // Whoever goes on is not moved to the share when the answer comes.
         self.looking_for = None;
+        if self.help.is_some() {
+            self.handle_help_key(key);
+            return None;
+        }
+        if self.palette.is_some() {
+            return self.handle_palette_key(key);
+        }
         if self.search.is_some() {
             return self.handle_search_key(key);
         }
@@ -1368,7 +1382,38 @@ impl DeskState {
         // What was said about the last key does not belong to this one.
         self.status_line.clear();
 
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            // With Ctrl no letter is the key of the desk that it is alone.
+            if key.code == KeyCode::Char('k') {
+                self.palette = Some(Palette::default());
+            }
+            return None;
+        }
+
         match key.code {
+            KeyCode::Char(':') => {
+                self.palette = Some(Palette::default());
+                None
+            }
+            KeyCode::Char('?') => {
+                self.help = Some(0);
+                None
+            }
+            KeyCode::Char(key @ ('g' | 'G')) => {
+                let all = isize::MAX;
+                let by = if key == 'g' { -all } else { all };
+                if self.tab == DeskTab::Queue {
+                    let last = self.proposals.len().saturating_sub(1);
+                    self.selected_proposal = if key == 'g' { 0 } else { last };
+                    return None;
+                }
+                let prev = self.selected_row;
+                self.move_selection(by);
+                let moved = self.selected_row != prev;
+                self.selected_instrument()
+                    .filter(|_| moved)
+                    .map(DeskCommand::SelectInstrument)
+            }
             KeyCode::Char('q') | KeyCode::Char('Q') => {
                 self.should_quit = true;
                 None
@@ -1433,6 +1478,7 @@ impl DeskState {
                 self.zoomed = false;
                 None
             }
+            KeyCode::Char('[' | ']') if self.tab == DeskTab::Queue => None,
             KeyCode::Char(']') => {
                 self.next_group();
                 self.selected_instrument()
@@ -1477,7 +1523,7 @@ impl DeskState {
                 self.toggle_marks();
                 None
             }
-            KeyCode::Char('o') | KeyCode::Char('O') => {
+            KeyCode::Char('o' | 'O' | 'b') => {
                 self.open_order_ticket();
                 None
             }
