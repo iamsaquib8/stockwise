@@ -815,6 +815,7 @@ impl DeskState {
         }
         let selected = self.selected_instrument();
         let list = self.other_account_list();
+        let mut switched_pane = false;
         if let Some(kind) = list {
             // These lists always show one account, so the other one is another list.
             let Some(index) = self.auto_list(kind) else {
@@ -825,12 +826,20 @@ impl DeskState {
                 return None;
             };
             self.show_paper = kind == AutoKind::Paper;
-            self.active_group = index;
+            if let Some(other) = self.split.as_ref().filter(|other| other.group == index) {
+                let left = other.on_left;
+                self.focus_list(left);
+                switched_pane = true;
+            } else {
+                self.active_group = index;
+            }
         } else {
             self.show_paper = !self.show_paper;
         }
         self.sync_positions();
-        self.select(selected.as_ref());
+        if !switched_pane {
+            self.select(selected.as_ref());
+        }
         self.status_line = format!("Showing: {}", self.account().label());
         let now = self.selected_instrument();
         now.filter(|id| Some(id) != selected.as_ref())

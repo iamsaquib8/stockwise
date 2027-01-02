@@ -62,8 +62,33 @@ type Reasons = Vec<(InstrumentId, String)>;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Answers {
     signals: Reasons,
+    /// Each active signal's instrument and epoch day, so expiry is re-evaluated as days turn.
+    signal_days: Vec<(InstrumentId, i32)>,
     /// The rule and the day, and what it chose.
     screen: Option<(String, Reasons)>,
+}
+
+impl Answers {
+    /// Whether any loaded signal has aged past `SIGNAL_DAYS` at `now_ns`.
+    pub(crate) fn has_expired_signal(&self, now_ns: i64) -> bool {
+        self.signal_days.iter().any(|(id, day)| {
+            i64::from(exchange_date(id, now_ns).to_epoch_days()) - i64::from(*day) > SIGNAL_DAYS
+        })
+    }
+}
+
+/// File modification time and size, if the file exists.
+pub(crate) type FileStamp = Option<(std::time::SystemTime, u64)>;
+/// Stamps of a SQLite database file and its `-wal` sibling.
+pub(crate) type DbStamp = [FileStamp; 2];
+/// Stamps of `signals.db` and `screens.db`.
+pub(crate) type LogsStamp = [DbStamp; 2];
+
+/// When `path` or its SQLite WAL file last changed.
+pub(crate) fn db_stamp(path: &Path) -> DbStamp {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    [path, Path::new(&wal)].map(stockwise_types::watchlists::changed_at)
 }
 
 /// The files of `signal check` and `screen check`.
@@ -76,37 +101,63 @@ pub struct SavedLogs {
 }
 
 impl SavedLogs {
-    /// Changes when one of the files does.
-    pub(crate) fn stamp(&self) -> impl PartialEq + use<> {
-        [&self.signals, &self.screens].map(|path| stockwise_types::watchlists::changed_at(path))
+    /// Changes when one of the files (or its SQLite WAL file) does.
+    pub(crate) fn stamp(&self) -> LogsStamp {
+        [&self.signals, &self.screens].map(|path| db_stamp(path))
+    }
+
+    /// What the files say at `now_ns`, keeping `prior` for any file whose read failed.
+    pub(crate) fn read_keeping(&self, now_ns: i64, prior: &Answers) -> (Answers, Option<String>) {
+        let mut problems = Vec::new();
+        let mut or_told = |what: &str, kept: bool, e: EngineError| {
+            let msg = if kept {
+                format!("Saved {what} could not be read (keeping previous): {e}")
+            } else {
+                format!("Saved {what} are not shown: {e}")
+            };
+            problems.push(msg);
+        };
+        let (signals, signal_days) = match signals(&self.signals, now_ns) {
+            Ok(found) => found,
+            Err(e) => {
+                or_told("signals", !prior.signals.is_empty(), e);
+                (prior.signals.clone(), prior.signal_days.clone())
+            }
+        };
+        let screen = match screen(&self.screens) {
+            Ok(found) => found,
+            Err(e) => {
+                or_told("screens", prior.screen.is_some(), e);
+                prior.screen.clone()
+            }
+        };
+        let problem = (!problems.is_empty()).then(|| problems.join(" · "));
+        (
+            Answers {
+                signals,
+                signal_days,
+                screen,
+            },
+            problem,
+        )
     }
 
     /// What the files say at `now_ns`, and why one of them could not be read.
+    #[cfg(test)]
     pub(crate) fn read(&self, now_ns: i64) -> (Answers, Option<String>) {
-        let mut problem = None;
-        let mut or_told = |what: &str, e: EngineError| {
-            problem = Some(format!("Saved {what} are not shown: {e}"));
-        };
-        let signals = signals(&self.signals, now_ns).unwrap_or_else(|e| {
-            or_told("signals", e);
-            Vec::new()
-        });
-        let screen = screen(&self.screens).unwrap_or_else(|e| {
-            or_told("screens", e);
-            None
-        });
-        (Answers { signals, screen }, problem)
+        self.read_keeping(now_ns, &Answers::default())
     }
 }
 
 /// The newest answer of each rule about each share, unless it is OUT or too old. Settings that were changed
 /// since do not make it another rule.
-fn signals(path: &Path, now_ns: i64) -> Result<Reasons, EngineError> {
+fn signals(path: &Path, now_ns: i64) -> Result<(Reasons, Vec<(InstrumentId, i32)>), EngineError> {
     let Some(log) = SignalLog::open_existing(path)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let mut seen: Vec<(String, InstrumentId)> = Vec::new();
     let mut found: Reasons = Vec::new();
+    let mut days: Vec<(InstrumentId, i32)> = Vec::new();
     for entry in log.entries()? {
         let today = exchange_date(&entry.instrument, now_ns);
         if (today - entry.day).num_days() > SIGNAL_DAYS {
@@ -128,10 +179,11 @@ fn signals(path: &Path, now_ns: i64) -> Result<Reasons, EngineError> {
                 Some((_, why)) => *why = format!("{why}, {says}"),
                 None => found.push((rule.1.clone(), says)),
             }
+            days.push((rule.1.clone(), entry.day.to_epoch_days()));
         }
         seen.push(rule);
     }
-    Ok(found)
+    Ok((found, days))
 }
 
 fn screen(path: &Path) -> Result<Option<(String, Reasons)>, EngineError> {
@@ -156,11 +208,20 @@ fn screen(path: &Path) -> Result<Option<(String, Reasons)>, EngineError> {
     Ok(Some((about, rows.collect())))
 }
 
+/// Which kind of group a [`GroupKey`] refers to, so same-named user watchlists never collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupRole {
+    User,
+    Typed,
+    Broker,
+    Found,
+    Auto(AutoKind),
+}
+
 /// A group, whatever its place is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupKey {
-    auto: Option<AutoKind>,
-    typed: bool,
+    role: GroupRole,
     name: String,
 }
 
@@ -195,9 +256,20 @@ impl DeskState {
     }
 
     pub(crate) fn key_of(&self, index: usize) -> Option<GroupKey> {
-        self.groups.get(index).map(|group| GroupKey {
-            auto: group.kind(),
-            typed: self.typed_group == Some(index),
+        let group = self.groups.get(index)?;
+        let role = if let Some(kind) = group.kind() {
+            GroupRole::Auto(kind)
+        } else if self.typed_group == Some(index) {
+            GroupRole::Typed
+        } else if self.broker.as_ref().is_some_and(|b| b.index == index) {
+            GroupRole::Broker
+        } else if self.found_group == Some(index) {
+            GroupRole::Found
+        } else {
+            GroupRole::User
+        };
+        Some(GroupKey {
+            role,
             name: group.name.clone(),
         })
     }
@@ -654,5 +726,107 @@ mod tests {
         assert!(answers.signals.is_empty() && answers.screen.is_some());
         assert!(problem.unwrap().contains("Saved signals are not shown"));
         let _ = std::fs::remove_dir_all(logs.signals.parent().unwrap());
+    }
+
+    #[test]
+    fn two_damaged_files_preserve_both_error_messages() {
+        let logs = folder("both-damaged");
+        std::fs::create_dir_all(logs.signals.parent().unwrap()).unwrap();
+        std::fs::write(&logs.signals, "not a sqlite database").unwrap();
+        std::fs::write(&logs.screens, "also not a sqlite database").unwrap();
+        let (answers, problem) = logs.read(NOW);
+        assert!(answers.signals.is_empty() && answers.screen.is_none());
+        let problem = problem.unwrap();
+        assert!(
+            problem.contains("Saved signals are not shown")
+                && problem.contains("Saved screens are not shown"),
+            "{problem}"
+        );
+        let _ = std::fs::remove_dir_all(logs.signals.parent().unwrap());
+    }
+
+    #[test]
+    fn group_key_isolates_broker_and_looked_up_from_same_named_watchlists() {
+        let mut state = desk();
+        state.add_broker_group("OpenAlgo", vec![(id("BBB"), dec!(3))]);
+        state.looked_up(
+            &id("DDD"),
+            Ok(Tick {
+                instrument: id("DDD"),
+                ts_ns: NOW,
+                last: Price::try_new(dec!(7)).unwrap(),
+                size: Qty::ZERO,
+                bid: None,
+                ask: None,
+                session: SessionState::Regular,
+            }),
+        );
+        state.declared_positions = vec![held("AAA", dec!(1), dec!(1))];
+        state.sync_positions();
+
+        let broker_idx = state.broker.as_ref().unwrap().index;
+        let found_idx = state.found_group.unwrap();
+        let broker_key = state.key_of(broker_idx).unwrap();
+        let found_key = state.key_of(found_idx).unwrap();
+
+        state.apply_watchlists(vec![
+            Watchlist::new("OpenAlgo", vec![id("EEE")]),
+            Watchlist::new("Looked up", vec![id("FFF")]),
+            Watchlist::new("Holdings", vec![id("GGG")]),
+        ]);
+
+        assert_eq!(
+            state.place_of(&broker_key),
+            state.broker.as_ref().map(|b| b.index)
+        );
+        assert_eq!(state.place_of(&found_key), state.found_group);
+        assert_ne!(state.place_of(&broker_key), Some(0));
+        assert_ne!(state.place_of(&found_key), Some(1));
+        assert_eq!(state.groups[0].name, "OpenAlgo");
+        assert_eq!(state.groups[1].name, "Looked up");
+        assert_eq!(state.groups[2].name, "Holdings");
+        assert_ne!(state.key_of(0), Some(broker_key));
+        assert_ne!(state.key_of(1), Some(found_key));
+        assert_ne!(
+            state.key_of(2),
+            state.key_of(state.auto_list(AutoKind::Holdings).unwrap())
+        );
+    }
+
+    #[test]
+    fn pressing_a_in_split_mode_keeps_both_panes_on_distinct_lists() {
+        let mut state = desk();
+        state.declared_positions = vec![held("AAA", dec!(15), dec!(150))];
+        state.paper_positions = vec![
+            held("AAA", dec!(20), dec!(180)),
+            held("CCC", dec!(5), dec!(90)),
+        ];
+        state.sync_positions();
+
+        state.active_group = state.auto_list(AutoKind::Holdings).unwrap();
+        press(&mut state, "W");
+        assert_eq!(state.active_group_state().unwrap().name, "Holdings");
+        assert_eq!(
+            state.groups[state.split.as_ref().unwrap().group].name,
+            "Paper"
+        );
+
+        press(&mut state, "a");
+        assert_eq!(state.active_group_state().unwrap().name, "Paper");
+        assert_eq!(
+            state.groups[state.split.as_ref().unwrap().group].name,
+            "Holdings"
+        );
+        assert_ne!(state.active_group, state.split.as_ref().unwrap().group);
+        assert!(state.split.as_ref().unwrap().on_left);
+
+        press(&mut state, "a");
+        assert_eq!(state.active_group_state().unwrap().name, "Holdings");
+        assert_eq!(
+            state.groups[state.split.as_ref().unwrap().group].name,
+            "Paper"
+        );
+        assert_ne!(state.active_group, state.split.as_ref().unwrap().group);
+        assert!(!state.split.as_ref().unwrap().on_left);
     }
 }

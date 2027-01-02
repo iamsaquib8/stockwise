@@ -786,10 +786,11 @@ pub async fn run_desk(
     watchlists: Option<crate::watchlists::WatchlistSource>,
     logs: crate::auto::SavedLogs,
 ) -> Result<()> {
-    let mut logs_stamp = logs.stamp();
-    read_logs(&mut state, &logs);
+    let mut logs_stamp = None;
+    refresh_logs(&mut state, &logs, &mut logs_stamp, now_ns());
     let mut paper = PaperBackplane::open(&paper_db_path)?;
     paper.set_starting_cash(starting_cash);
+    let mut paper_stamp = Some(crate::auto::db_stamp(&paper_db_path));
     sync_paper_state(&mut state, &mut paper)?;
     sync_proposals(&mut state, &paper_db_path);
     for cash in paper.cash_balances()? {
@@ -867,11 +868,9 @@ pub async fn run_desk(
                     }
                 }
             }
-            let stamp = logs.stamp();
-            if stamp != logs_stamp {
-                logs_stamp = stamp;
-                dirty |= read_logs(&mut state, &logs);
-            }
+            dirty |= refresh_paper(&mut state, &mut paper, &paper_db_path, &mut paper_stamp);
+            let now = state.now_ns;
+            dirty |= refresh_logs(&mut state, &logs, &mut logs_stamp, now);
             limits_read = Instant::now();
         }
         let warnings = notice::take_warnings();
@@ -964,14 +963,61 @@ pub async fn run_desk(
     Ok(())
 }
 
-/// Fill the lists of signals and of the newest screen. Returns whether the screen changes.
-fn read_logs(state: &mut DeskState, logs: &crate::auto::SavedLogs) -> bool {
-    let (answers, problem) = logs.read(now_ns());
-    let told = problem.is_some();
-    if let Some(problem) = problem {
-        state.status_line = problem;
+/// Reload the paper account when `paper_db_path` or its SQLite WAL file changed.
+fn refresh_paper(
+    state: &mut DeskState,
+    paper: &mut PaperBackplane,
+    paper_db_path: &std::path::Path,
+    paper_stamp: &mut Option<crate::auto::DbStamp>,
+) -> bool {
+    let stamp = crate::auto::db_stamp(paper_db_path);
+    if paper_stamp.as_ref() == Some(&stamp) {
+        return false;
     }
-    state.set_answers(answers) || told
+    match sync_paper_state(state, paper) {
+        Ok(()) => {
+            *paper_stamp = Some(stamp);
+            true
+        }
+        Err(e) => {
+            state.status_line = format!("Could not refresh paper account: {e}");
+            true
+        }
+    }
+}
+
+/// Reload saved signals and screens when a file changed or a loaded signal expired past 7 days.
+/// Does not advance `logs_stamp` when a read fails so transient failures are retried.
+fn refresh_logs(
+    state: &mut DeskState,
+    logs: &crate::auto::SavedLogs,
+    logs_stamp: &mut Option<crate::auto::LogsStamp>,
+    now_ns: i64,
+) -> bool {
+    let stamp = logs.stamp();
+    let expired = state.answers.has_expired_signal(now_ns);
+    if logs_stamp.as_ref() == Some(&stamp) && !expired {
+        return false;
+    }
+    let (dirty, ok) = read_logs(state, logs, now_ns);
+    if ok {
+        *logs_stamp = Some(stamp);
+    }
+    dirty
+}
+
+/// Fill the lists of signals and of the newest screen. Returns `(dirty, ok)`.
+fn read_logs(state: &mut DeskState, logs: &crate::auto::SavedLogs, now_ns: i64) -> (bool, bool) {
+    let (answers, problem) = logs.read_keeping(now_ns, &state.answers);
+    let ok = problem.is_none();
+    let mut told = false;
+    if let Some(problem) = problem
+        && state.status_line != problem
+    {
+        state.status_line = problem;
+        told = true;
+    }
+    (state.set_answers(answers) || told, ok)
 }
 
 fn reload_watchlists(state: &mut DeskState, src: &crate::watchlists::WatchlistSource) -> bool {
@@ -3477,6 +3523,221 @@ mod tests {
         let stored = queue.get_read_only(&p.id, now_ns + 2).unwrap().unwrap();
         assert_eq!(stored.status, stockwise_engine::ProposalStatus::Approved);
         assert_eq!(stored.execution_order_id.as_deref(), Some("queue-prop-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_logs_keeps_prior_entries_and_retries_after_read_failure() {
+        use stockwise_engine::{Answer, LogEntry, SignalLog};
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-tui-logs-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = crate::auto::SavedLogs {
+            signals: dir.join("signals.db"),
+            screens: dir.join("screens.db"),
+        };
+        // Saturday, 2 January 2027, 12:00 UTC.
+        let t0: i64 = 1_798_891_200 * 1_000_000_000;
+        let log = SignalLog::open(&logs.signals).unwrap();
+        log.add(&LogEntry {
+            made_at_ns: 1,
+            day: "2026-12-31".parse().unwrap(),
+            since: None,
+            instrument: "AAPL".parse::<InstrumentId>().unwrap().canonical(),
+            currency: stockwise_types::Currency::USD,
+            answer: Answer::Enter,
+            close: dec!(100),
+            official_close: true,
+            source: "yahoo".into(),
+            strategy: "cross".into(),
+            settings: "a".into(),
+            settings_hash: "a".into(),
+            version: "0.9.0".into(),
+        })
+        .unwrap();
+        drop(log);
+
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
+        let mut stamp = None;
+        assert!(refresh_logs(&mut state, &logs, &mut stamp, t0));
+        let ok_stamp = stamp;
+        assert!(ok_stamp.is_some());
+        assert_eq!(state.groups.len(), 1);
+        assert_eq!(state.groups[0].symbols, ["AAPL".parse().unwrap()]);
+
+        // Simulate a corrupt/unreadable signals.db update.
+        let backup = dir.join("signals.bak");
+        std::fs::rename(&logs.signals, &backup).unwrap();
+        std::fs::write(&logs.signals, "temporarily unreadable").unwrap();
+        assert!(refresh_logs(&mut state, &logs, &mut stamp, t0));
+        // Stamp must NOT advance on error, and prior AAPL entry must remain.
+        assert_eq!(stamp, ok_stamp);
+        assert_eq!(state.groups[0].symbols, ["AAPL".parse().unwrap()]);
+        assert!(
+            state.status_line.contains("keeping previous"),
+            "{}",
+            state.status_line
+        );
+
+        // Restore valid DB with a new signal and verify retry picks it up.
+        std::fs::remove_file(&logs.signals).unwrap();
+        std::fs::rename(&backup, &logs.signals).unwrap();
+        let log = SignalLog::open(&logs.signals).unwrap();
+        log.add(&LogEntry {
+            made_at_ns: 2,
+            day: "2027-01-01".parse().unwrap(),
+            since: None,
+            instrument: "MSFT".parse::<InstrumentId>().unwrap().canonical(),
+            currency: stockwise_types::Currency::USD,
+            answer: Answer::Hold,
+            close: dec!(200),
+            official_close: true,
+            source: "yahoo".into(),
+            strategy: "cross".into(),
+            settings: "a".into(),
+            settings_hash: "a".into(),
+            version: "0.9.0".into(),
+        })
+        .unwrap();
+        drop(log);
+
+        assert!(refresh_logs(&mut state, &logs, &mut stamp, t0));
+        assert_ne!(stamp, ok_stamp);
+        assert_eq!(state.groups[0].symbols.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_logs_expires_signals_after_seven_days_without_file_change() {
+        use stockwise_engine::{Answer, LogEntry, SignalLog};
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-tui-logs-expiry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = crate::auto::SavedLogs {
+            signals: dir.join("signals.db"),
+            screens: dir.join("screens.db"),
+        };
+        let log = SignalLog::open(&logs.signals).unwrap();
+        log.add(&LogEntry {
+            made_at_ns: 1,
+            day: "2026-12-26".parse().unwrap(),
+            since: None,
+            instrument: "AAPL".parse::<InstrumentId>().unwrap().canonical(),
+            currency: stockwise_types::Currency::USD,
+            answer: Answer::Enter,
+            close: dec!(100),
+            official_close: true,
+            source: "yahoo".into(),
+            strategy: "cross".into(),
+            settings: "a".into(),
+            settings_hash: "a".into(),
+            version: "0.9.0".into(),
+        })
+        .unwrap();
+        drop(log);
+
+        // Saturday, 2 January 2027, 12:00 UTC (7 days after 2026-12-26 -> still shown).
+        let day_7: i64 = 1_798_891_200 * 1_000_000_000;
+        let day_8: i64 = day_7 + 86_400 * 1_000_000_000;
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
+        let mut stamp = None;
+        assert!(refresh_logs(&mut state, &logs, &mut stamp, day_7));
+        assert_eq!(state.groups.len(), 1);
+        assert_eq!(state.groups[0].symbols, ["AAPL".parse().unwrap()]);
+
+        // Same day: no re-read needed.
+        assert!(!refresh_logs(&mut state, &logs, &mut stamp, day_7));
+        // Advance clock to day 8 with no change to signals.db: signal expires.
+        // Because Signals is active on screen (index 0), it stays visible as empty.
+        assert!(refresh_logs(&mut state, &logs, &mut stamp, day_8));
+        assert_eq!(state.groups.len(), 1);
+        assert!(state.groups[0].symbols.is_empty());
+
+        // With another list active on screen, the expired Signals list disappears.
+        let mut other_state = DeskState::new(
+            vec![crate::WatchGroupState::new(
+                "core",
+                vec!["MSFT".parse().unwrap()],
+            )],
+            stockwise_types::Currency::USD,
+            1_000,
+        );
+        let mut other_stamp = None;
+        assert!(refresh_logs(
+            &mut other_state,
+            &logs,
+            &mut other_stamp,
+            day_7
+        ));
+        assert_eq!(other_state.groups.len(), 2);
+        assert!(refresh_logs(
+            &mut other_state,
+            &logs,
+            &mut other_stamp,
+            day_8
+        ));
+        assert_eq!(other_state.groups.len(), 1);
+        assert_eq!(other_state.groups[0].name, "core");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_paper_picks_up_external_paper_db_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-tui-paper-refresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paper_db = dir.join("paper.db");
+
+        let mut paper = PaperBackplane::open(&paper_db).unwrap();
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
+        let mut stamp = Some(crate::auto::db_stamp(&paper_db));
+        sync_paper_state(&mut state, &mut paper).unwrap();
+        assert!(state.paper_positions.is_empty());
+        assert!(!refresh_paper(
+            &mut state, &mut paper, &paper_db, &mut stamp
+        ));
+
+        // Another connection writes a fill to the WAL-backed paper.db.
+        let mut other = PaperBackplane::open(&paper_db).unwrap();
+        other
+            .begin_currency(stockwise_types::Currency::USD)
+            .unwrap();
+        let limits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        };
+        other
+            .execute_order(
+                &OrderIntent::Submit {
+                    client_order_id: "ext-1".into(),
+                    instrument: "NVDA".parse().unwrap(),
+                    side: Side::Buy,
+                    qty: Qty::new(dec!(2)),
+                    order_type: OrderType::Market,
+                    tif: TimeInForce::Ioc,
+                },
+                Price::try_new(dec!(120)).unwrap(),
+                stockwise_types::Currency::USD,
+                &CostModel::none(),
+                &limits,
+            )
+            .unwrap();
+
+        assert!(refresh_paper(&mut state, &mut paper, &paper_db, &mut stamp));
+        assert_eq!(state.paper_positions.len(), 1);
+        assert_eq!(state.paper_positions[0].instrument.symbol(), "NVDA");
+        assert_eq!(state.groups.len(), 1);
+        assert_eq!(state.groups[0].name, "Paper");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

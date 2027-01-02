@@ -2,6 +2,7 @@
 //! other key of the desk works.
 
 use crate::app::{DeskCommand, DeskState, DeskTab, WatchGroupState, WatchRow};
+use crate::auto::GroupKey;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::str::FromStr;
 use stockwise_types::{InstrumentId, Tick};
@@ -25,7 +26,7 @@ pub struct SearchLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Place {
     tab: DeskTab,
-    group: usize,
+    group: Option<GroupKey>,
     instrument: Option<InstrumentId>,
 }
 
@@ -39,7 +40,7 @@ impl DeskState {
     pub(crate) fn open_search(&mut self) {
         let from = Place {
             tab: self.tab,
-            group: self.active_group,
+            group: self.key_of(self.active_group),
             instrument: self.selected_instrument(),
         };
         if self.tab == DeskTab::Execution {
@@ -63,7 +64,7 @@ impl DeskState {
             KeyCode::Esc => {
                 let from = self.search.take()?.from;
                 self.tab = from.tab;
-                self.go_to(from.group, from.instrument.as_ref());
+                self.return_to(&from);
             }
             KeyCode::Enter => return self.end_search(before),
             KeyCode::Backspace => {
@@ -93,6 +94,15 @@ impl DeskState {
         self.select(instrument);
     }
 
+    fn return_to(&mut self, from: &Place) {
+        let group = from
+            .group
+            .as_ref()
+            .and_then(|key| self.place_of(key))
+            .unwrap_or_else(|| self.active_group.min(self.groups.len().saturating_sub(1)));
+        self.go_to(group, from.instrument.as_ref());
+    }
+
     /// Every group from the one on screen on, each with its shares in the order on screen that match.
     fn places(&mut self, typed: &str) -> Vec<(usize, InstrumentId)> {
         let on_screen = self.active_group;
@@ -113,7 +123,7 @@ impl DeskState {
         let Some(line) = self.search.clone() else {
             return;
         };
-        self.go_to(line.from.group, line.from.instrument.as_ref());
+        self.return_to(&line.from);
         let first = if line.typed.is_empty() {
             None
         } else {
@@ -199,8 +209,8 @@ impl DeskState {
         self.sync_positions();
         self.apply_quote(&tick);
         // A key that was pressed since then belongs to the share that was on screen.
-        if wanted {
-            self.go_to(group, Some(id));
+        if wanted && let Some(found) = self.found_group {
+            self.go_to(found, Some(id));
         } else {
             self.select(selected.as_ref());
         }
@@ -431,6 +441,92 @@ mod tests {
         assert_eq!(at(&state), "0 INFY.NS");
         assert_eq!(id(&state.order_ticket.unwrap().symbol), id("INFY.NS"));
         assert_eq!(state.groups[2].symbols, [id("SBIN.NS")]);
+    }
+
+    #[test]
+    fn looked_up_goes_to_found_group_even_after_auto_lists_shift_it() {
+        let mut state = desk();
+        let mut pos =
+            stockwise_types::Position::new(id("AAPL"), Currency::USD, rust_decimal::Decimal::ONE);
+        pos.lots.push(stockwise_types::Lot {
+            qty: Qty::new(dec!(1)),
+            unit_cost: Price::try_new(dec!(100)).unwrap(),
+            fee: rust_decimal::Decimal::ZERO,
+            opened_ts_ns: 0,
+        });
+        state.declared_positions = vec![pos];
+        state.sync_positions();
+        assert_eq!(
+            state
+                .groups
+                .iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>(),
+            ["india", "us", "Holdings"]
+        );
+
+        typed(&mut state, "/sbin.ns");
+        press(&mut state, KeyCode::Enter);
+        state.looked_up(&id("SBIN.NS"), Ok(tick("SBIN.NS")));
+
+        assert_eq!(state.active_group_state().unwrap().name, "Looked up");
+        assert_eq!(state.selected_instrument(), Some(id("SBIN.NS")));
+        assert_eq!(state.active_group, state.found_group.unwrap());
+    }
+
+    #[test]
+    fn search_origin_follows_auto_list_shifts_and_handles_removal() {
+        let mut state = desk();
+        let mut paper =
+            stockwise_types::Position::new(id("MSFT"), Currency::USD, rust_decimal::Decimal::ONE);
+        paper.lots.push(stockwise_types::Lot {
+            qty: Qty::new(dec!(2)),
+            unit_cost: Price::try_new(dec!(300)).unwrap(),
+            fee: rust_decimal::Decimal::ZERO,
+            opened_ts_ns: 0,
+        });
+        state.paper_positions = vec![paper];
+        state.sync_positions();
+        state.active_group = state.auto_list(crate::auto::AutoKind::Paper).unwrap();
+        assert_eq!(state.active_group, 2);
+
+        typed(&mut state, "/nvd");
+        assert_eq!(at(&state), "1 NVDA");
+
+        // Holdings appears before Paper, shifting Paper from index 2 to 3.
+        let mut declared =
+            stockwise_types::Position::new(id("AAPL"), Currency::USD, rust_decimal::Decimal::ONE);
+        declared.lots.push(stockwise_types::Lot {
+            qty: Qty::new(dec!(1)),
+            unit_cost: Price::try_new(dec!(100)).unwrap(),
+            fee: rust_decimal::Decimal::ZERO,
+            opened_ts_ns: 0,
+        });
+        state.declared_positions = vec![declared];
+        state.sync_positions();
+        assert_eq!(state.auto_list(crate::auto::AutoKind::Paper), Some(3));
+
+        // Backspace back to empty search and Esc both return to Paper at its new index.
+        for _ in 0..3 {
+            press(&mut state, KeyCode::Backspace);
+        }
+        assert_eq!(state.active_group_state().unwrap().name, "Paper");
+        assert_eq!(state.selected_instrument(), Some(id("MSFT")));
+
+        typed(&mut state, "nvd");
+        assert_eq!(at(&state), "1 NVDA");
+        press(&mut state, KeyCode::Esc);
+        assert_eq!(state.active_group_state().unwrap().name, "Paper");
+        assert_eq!(state.selected_instrument(), Some(id("MSFT")));
+
+        // If the origin auto list disappears while search moved focus away, Esc stays safe.
+        typed(&mut state, "/nvd");
+        assert_eq!(at(&state), "1 NVDA");
+        state.paper_positions.clear();
+        state.sync_positions();
+        assert_eq!(state.auto_list(crate::auto::AutoKind::Paper), None);
+        press(&mut state, KeyCode::Esc);
+        assert!(state.active_group < state.groups.len());
     }
 
     #[test]

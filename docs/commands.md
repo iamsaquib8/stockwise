@@ -116,7 +116,7 @@ It only reads: neither the paper account nor your files change.
 
 ### Lists that fill themselves
 
-After your own lists the desk has up to four more. `Tab` reaches them, and each is there only while it has something in it.
+After your own lists the desk has up to four more. `Tab` reaches them, and each is there only while it has something in it (an empty one stays visible with `(nothing now)` while it is shown in either pane).
 
 | List | What is in it |
 |---|---|
