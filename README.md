@@ -1,36 +1,21 @@
-# StockWise
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <img src="assets/banner-light.svg" width="880" alt="StockWise: know if your trading idea beats doing nothing. A chart of a real backtest, in which the idea made 8%, the S&P 500 72% and doing nothing 108%.">
+  </picture>
+</p>
 
-**Know if your trading idea beats doing nothing, before it costs you money.**
+# Watch, backtest and paper-trade US and Indian shares in your terminal
 
-StockWise watches, backtests and paper-trades US and Indian shares in your terminal. One Rust program, on your computer, with no account and no API key.
+StockWise is one Rust program on your computer, with no account and no API key. It sets every idea against simply holding the share, and tells you when holding was better. In the chart above, a real backtest, it was.
 
-[![CI](https://github.com/iamsaquib8/stockwise/actions/workflows/ci.yml/badge.svg)](https://github.com/iamsaquib8/stockwise/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/iamsaquib8/stockwise/actions/workflows/ci.yml/badge.svg)](https://github.com/iamsaquib8/stockwise/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/iamsaquib8/stockwise?label=release)](https://github.com/iamsaquib8/stockwise/releases/latest) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+**[Documentation](https://iamsaquib8.github.io/stockwise/)** · [Install](#install) · [First five minutes](#your-first-five-minutes) · [Coming next](#coming-next) · [Limits](#what-it-does-not-do-yet)
 
 ![The StockWise desk with live US and Indian share prices, a candle chart, then a backtest compared with buy and hold and the S&P 500](assets/demo.gif)
 
-Live prices on 28 December 2026, with made-up holdings. Waiting for downloads is cut.
-
-## Why StockWise
-
-- **It tells you when you lose to holding.** A backtest is set against buy and hold, and US or Indian shares also against the S&P 500 or the Nifty 50. Dividends count for all of them except the Nifty 50. The example above lost to both, and says so.
-- **It checks for luck.** Walk-forward, Monte Carlo and cross-validation help you see whether a good result came from the strategy or from trying many settings.
-- **It counts the charges.** Indian orders include typical brokerage, STT, stamp duty, GST and depository charges, and show the price you need to break even.
-- **It never adds rupees to dollars without a rate.** Each currency has its own total. The combined one shows the exchange rate and its age.
-- **Your data stays with you.** Prices, holdings and paper trades are files on your computer. There is no telemetry.
-
-## Your day in one page
-
-`stockwise dashboard` opens a private page in your browser. It says how your holdings did today, which of them did it, what needs your attention, whether your paper account is within its limits, and whether your last backtest beat holding.
-
-![The StockWise dashboard: the day's change with one bar for each holding, a list of what needs attention, the paper account's limits, and a strategy compared with holding](assets/dashboard.gif)
-
-Only your computer can open the page, and it can only read. "Why" means which holding moved the total: StockWise reads no news and gives no advice.
-
-## A result you can share
-
-`stockwise backtest sma-cross --symbols AAPL --size 25% --report aapl.html` saves one HTML page with the curves, every trade, the costs and the settings to repeat it. It loads nothing from the internet.
-
-![A backtest report: the strategy returned less than buy and hold and the S&P 500, with a chart of all three](assets/report.png)
+*Recorded on 28 December 2026 with live prices and made-up holdings. Waiting for downloads is cut.*
 
 ## Install
 
@@ -40,56 +25,110 @@ On macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh
 ```
 
-Windows, packages, Docker and building from source with Rust 1.89 or newer are in the [install guide](docs/install.md).
+Windows, `.deb`, `.rpm`, Docker, Nix and building from source with Rust 1.89 or newer are in the [install guide](docs/install.md). Coming from 0.8? This is a different program, without the finance and tax features. [Read this first](docs/install.md#coming-from-08).
 
-Coming from 0.8? This is a different program, without the finance and tax features. [Read this first](docs/install.md#coming-from-08).
+## Your first five minutes
 
-## Try it
+See prices. `RELIANCE.NS` is India, a bare ticker is a US listing:
 
 ```bash
 stockwise watch AAPL MSFT RELIANCE.NS TCS.NS
-stockwise -w AAPL,NVDA,RELIANCE.NS
-stockwise backtest sma-cross --symbols AAPL --size 25% --report aapl.html
-stockwise order buy RELIANCE.NS 10 --dry-run
-stockwise watch AAPL --stream --alert "AAPL > 350"
 ```
 
-1. Prices and the day's change.
-2. The live desk. Press `q` to quit.
-3. A backtest, saved as one HTML page.
-4. What an order would cost, charge by charge. Nothing is placed.
-5. A notice when the price crosses your level, while the command runs.
+Open the live desk. Press `q` to quit:
 
-`RELIANCE.NS` or `NSE:RELIANCE` is India. A bare ticker is a US listing.
+```bash
+stockwise -w AAPL,NVDA,RELIANCE.NS
+```
+
+Test an idea, and save the result as one page:
+
+```bash
+stockwise backtest sma-cross --symbols AAPL --size 25% --report aapl.html
+```
+
+See what an order would cost, charge by charge. Nothing is placed:
+
+```bash
+stockwise order buy RELIANCE.NS 10 --dry-run
+```
+
+The [quickstart](docs/quickstart.md) goes on from here.
+
+## It tells you when you lose to holding
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/report-dark.png">
+  <img src="assets/report-light.png" alt="A backtest report. The strategy returned 8.34%, buy and hold 108.17% and the S&P 500 with dividends 71.63%. The report says that there is no proof of good timing.">
+</picture>
+
+The built-in `sma-cross` strategy on AAPL, from December 2021 to December 2026, with 25% of the account in each trade. Holding invests all of it, and the report says so.
+
+- **Next to doing nothing.** Each backtest stands beside buy and hold, and US or Indian shares also beside the S&P 500 or the Nifty 50. Dividends count for all of them except the Nifty 50.
+- **Checked for luck.** Walk-forward, Monte Carlo and cross-validation help you see whether a result came from the strategy or from trying many settings. `stockwise tested` remembers what you tried.
+- **After charges.** Indian orders include typical brokerage, STT, stamp duty, GST and depository charges, and show the price you need to break even.
+- **One page to keep or send.** `--report` saves the curves, every trade, the costs and the settings to repeat it. The page loads nothing from the internet.
+
+How the numbers are made is in the [methodology](docs/methodology.md).
+
+## Your day in one page
+
+`stockwise dashboard` opens a private page in your browser: how your holdings did today, which of them did it, what needs your attention, and whether your paper account is within its limits.
+
+![The StockWise dashboard: the day's change with one bar for each holding, a list of what needs attention, the paper account's limits, and a strategy compared with holding](assets/dashboard.gif)
+
+Only your computer can open the page, and it can only read. It reads no news and gives no advice.
 
 ## What you can do
 
-| Task | Command or place | Guide |
-|---|---|---|
-| Watch prices | `stockwise watch`, the desk, `stockwise statusbar` | [Commands](docs/commands.md) |
-| See your portfolio's value | `stockwise watch --portfolio` | [Commands](docs/commands.md#watch) |
-| Import your shares and trades from Groww, Zerodha or a CSV file | `stockwise holdings import`, `stockwise holdings trades` | [Commands](docs/commands.md#holdings) |
-| See your day in one page | `stockwise dashboard` | [Commands](docs/commands.md#dashboard) |
-| See what your shares earned, next to the Nifty 50 | `stockwise holdings returns` | [Returns](docs/returns.md) |
-| See which trades would reach weights that you choose, and their charges | `stockwise holdings rebalance` | [Commands](docs/commands.md#what-it-takes-to-reach-your-weights) |
-| Get one page a month: shares, paper strategies, index | `stockwise report` | [Commands](docs/commands.md#report) |
-| Get alerts | `stockwise watch --stream --alert`, `stockwise alert check` | [Commands](docs/commands.md#alerts) |
-| Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
-| See what your rule says today, and how good it has been | `stockwise signal check`, `stockwise signal list` | [Commands](docs/commands.md#signal) |
-| Choose shares, ETFs or coins from your own list by your own rule | `stockwise screen check`, `stockwise screen score` | [Commands](docs/commands.md#screen) |
-| See how your rule's signals turned out | `stockwise signal score` | [Commands](docs/commands.md#how-saved-signals-turned-out) |
-| Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
-| Compare several strategies | `stockwise backtest sma-cross breakout` | [Compare](docs/backtesting.md#compare-several-strategies) |
-| See what you have tested | `stockwise tested` | [What you tested before](docs/backtesting.md#what-you-tested-before) |
-| Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
-| Place a paper order | `stockwise order buy`, `stockwise order sell` | [Paper trading](docs/paper.md) |
-| Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
-| Pause a paper strategy, so that it only sells | `stockwise pause`, `stockwise resume` | [Paper trading](docs/paper.md#pause-a-strategy) |
-| Check a paper run against its backtest | `stockwise compare` | [Paper trading](docs/paper.md#compare-run-with-its-backtest) |
-| Test on your own prices | `stockwise vault import` | [Data](docs/data.md#your-own-prices) |
-| Check an order from Zerodha's Kite CLI | `stockwise order check` | [Commands](docs/commands.md#check-a-kite-order-before-you-send-it) |
-| Ask your AI app | `stockwise connect` | [AI apps](docs/ai.md) |
-| Try orders in an Alpaca practice account | `stockwise order confirm` | [Practice orders](docs/brokers.md#your-alpaca-practice-account) |
+**Watch**
+
+- Live prices in the [desk](docs/commands.md#tui), a [one-line status bar](docs/commands.md#statusbar) or a plain table: `stockwise watch`
+- What your portfolio is worth. Rupees and dollars have their own totals, and a combined one shows its exchange rate: `stockwise watch --portfolio`
+- [Alerts](docs/commands.md#alerts) on the screen, the desktop, Slack, Discord, Telegram or a webhook: `stockwise watch --stream --alert "AAPL > 350"`
+
+**Test**
+
+- Built-in strategies, or [your own rules](docs/backtesting.md#rules) in a small TOML file: `stockwise backtest`
+- [Several strategies side by side](docs/backtesting.md#compare-several-strategies), [baskets](docs/backtesting.md#baskets), and [your own prices](docs/data.md#your-own-prices) from a CSV file
+- What your rule says [today](docs/commands.md#signal), and how its earlier signals turned out: `stockwise signal check`, `stockwise signal score`
+
+**Practise**
+
+- [Paper orders](docs/paper.md) with typical charges and risk limits: `stockwise order buy`
+- A strategy that [trades on paper](docs/paper.md#run) by itself: `stockwise run`. [Pause it](docs/paper.md#pause-a-strategy), or see [how far it is from its backtest](docs/paper.md#compare-run-with-its-backtest): `stockwise compare`
+- [Practice orders at Alpaca](docs/brokers.md#your-alpaca-practice-account), each confirmed by you in a terminal: `stockwise order confirm`
+
+**Look at your real shares**
+
+- Import them from a [Groww, Zerodha or CSV file](docs/commands.md#holdings). No login: `stockwise holdings import`
+- What they earned [next to the Nifty 50](docs/returns.md), after charges: `stockwise holdings returns`
+- [One page a month](docs/commands.md#report) about your shares, your paper strategies and the index: `stockwise report`
+
+**Ask your AI app**
+
+- Claude, Cursor, VS Code and others can read prices, run backtests and place paper orders through the [MCP server](docs/ai.md): `stockwise connect`
+
+Prices, holdings and paper trades are files on your computer. There is no telemetry.
+
+## Coming next
+
+These are **not in 0.9.0**. The first group is on `main` and works if you [build from source](docs/install.md#other-ways):
+
+- **Screens.** Choose shares, ETFs or coins from your own list by your own rule, and see whether a high rank did better: [`screen check`, `screen score`](docs/commands.md#screen)
+- **Company figures and dividends in rules**, such as `roe`, `revenue_growth` and `dividend_yield` ([rules](docs/backtesting.md#rules-on-company-figures))
+- **A fuller dashboard**, with every holding, its price history and your own trades on it ([dashboard](docs/commands.md#dashboard))
+- **More about your shares:** concentration and sectors with `holdings risk`, [income from dividends](docs/commands.md#passive-income--yield) with `holdings income`, and the trades that would reach [weights you choose](docs/commands.md#what-it-takes-to-reach-your-weights) with `holdings rebalance`
+- **Orders you approve first.** `run --propose` puts paper orders in a [queue](docs/paper.md#semi-auto-approval-queue-run---propose) until you say yes
+- **Watchlists you can edit** from the desk, the command line or an AI app ([`watchlist`](docs/commands.md#watchlist))
+- **Many settings in one test**, with a check for luck ([`backtest --grid`](docs/backtesting.md#parameter-grid-search---grid)), and **a pause around earnings days**
+
+In review now, so details can change:
+
+- A [Paper view](https://github.com/iamsaquib8/stockwise/pull/729) and a [Screens view](https://github.com/iamsaquib8/stockwise/pull/726) in the dashboard
+- [Guards for stretched and failed breakouts](https://github.com/iamsaquib8/stockwise/pull/724), as a choice
+
+Some features for Indian investors are experiments that only a [special build](docs/personal.md) has: tax lots today, and in review an [IPO tracker](https://github.com/iamsaquib8/stockwise/pull/711) and [mutual fund prices from AMFI](https://github.com/iamsaquib8/stockwise/pull/719). Longer plans are in the [roadmap](ROADMAP.md).
 
 ## What it does not do yet
 
@@ -97,17 +136,17 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 - The broker connectors are unverified. That includes the one for the Alpaca practice account.
 - Backtests can [sell short](docs/backtesting.md#selling-short). `run` cannot.
 - The free price feeds can be late, wrong or unavailable. When one fails, `watch` shows the last price it saw with its age, and orders are refused.
-- The full list is under [current limits](docs/backtesting.md#current-limits). Plans are in the [roadmap](ROADMAP.md).
+- The full list is under [current limits](docs/backtesting.md#current-limits).
 
 ## Safety
 
 Paper trading is the default. Risk limits check every paper order; they reduce mistakes but do not prevent losses. An AI app that you connect can place paper orders, never real ones. StockWise is educational software, **not financial advice**, and is not a SEBI-registered investment adviser or research analyst. Read the [disclaimer](DISCLAIMER.md).
 
-## Docs
+## Help and contributing
 
-[Quickstart](docs/quickstart.md) · [Install](docs/install.md) · [Commands](docs/commands.md) · [Data](docs/data.md) · [Paper trading](docs/paper.md) · [Methodology](docs/methodology.md) · [What stays stable](docs/stability.md) · [Troubleshooting](docs/troubleshooting.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
+Everything is on the [documentation site](https://iamsaquib8.github.io/stockwise/), with search. Something does not work? See [troubleshooting](docs/troubleshooting.md). Found a wrong number? Please [open an issue](https://github.com/iamsaquib8/stockwise/issues). To change the code, start with [contributing](CONTRIBUTING.md) and the [architecture](docs/architecture.md).
 
-If StockWise helped you test an idea, a star helps other people find it. Found a wrong number? Please [open an issue](https://github.com/iamsaquib8/stockwise/issues).
+If StockWise helped you test an idea, a star helps other people find it.
 
 MIT licensed. See [LICENSE](LICENSE).
 
