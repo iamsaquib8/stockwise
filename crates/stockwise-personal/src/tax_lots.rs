@@ -400,20 +400,34 @@ pub fn estimate_round_trip(
         };
     }
 
-    let model = match (symbol.parse::<InstrumentId>(), broker) {
-        (Ok(id), Some(list)) => list.for_instrument(&id),
+    let (model, currency) = match (symbol.parse::<InstrumentId>(), broker) {
+        (Ok(id), Some(list)) => {
+            let is_indian = id.is_indian_market();
+            (
+                list.for_instrument(&id),
+                id.quote_currency().unwrap_or(if is_indian {
+                    Currency::INR
+                } else {
+                    Currency::USD
+                }),
+            )
+        }
         (Ok(id), None) => {
-            if id.canonical().symbol().ends_with(".NS") || id.canonical().symbol().ends_with(".BO")
-            {
+            let is_indian = id.is_indian_market();
+            let model = if is_indian {
                 CostModel::in_delivery()
             } else {
                 CostModel::for_instrument(&id)
-            }
+            };
+            let currency = id.quote_currency().unwrap_or(if is_indian {
+                Currency::INR
+            } else {
+                Currency::USD
+            });
+            (model, currency)
         }
-        (Err(_), _) => CostModel::in_delivery(),
+        (Err(_), _) => (CostModel::in_delivery(), Currency::INR),
     };
-
-    let currency = Currency::INR;
     let Ok(price) = Price::try_new(price_pos) else {
         return RoundTripCharges {
             broker: broker_name.into(),
@@ -494,11 +508,12 @@ pub fn compute_report(
     rules: &TaxRules,
     default_broker: Option<PriceList>,
 ) -> TaxReport {
+    let cutoff = as_of.min(fy.end);
     let mut notes = Vec::new();
     let mut by_symbol: BTreeMap<&str, Vec<&TaxTrade>> = BTreeMap::new();
     let mut missing_charges_count = 0usize;
 
-    for trade in trades {
+    for trade in trades.iter().filter(|t| t.date <= cutoff) {
         if trade.charges.is_none() {
             missing_charges_count += 1;
         }
@@ -514,7 +529,20 @@ pub fn compute_report(
     let mut open_lots = Vec::new();
 
     for (symbol, mut sym_trades) in by_symbol {
-        sym_trades.sort_by(|a, b| (a.date, a.time, &a.id).cmp(&(b.date, b.time, &b.id)));
+        sym_trades.sort_by_key(|t| {
+            let side_rank = match t.side {
+                Side::Buy => 0u8,
+                Side::Sell => 1u8,
+            };
+            // Keep untimed buys ahead of sells (and untimed sells after timed trades)
+            // using a strictly transitive 3-bucket sort key.
+            let (bucket, time) = match (t.time, t.side) {
+                (None, Side::Buy) => (0u8, NaiveTime::MIN),
+                (Some(tm), _) => (1u8, tm),
+                (None, Side::Sell) => (2u8, NaiveTime::MIN),
+            };
+            (t.date, bucket, time, side_rank, t.id.as_str())
+        });
         let mut sym_splits = splits.get(symbol).cloned().unwrap_or_default();
         sym_splits.sort_by_key(|s| s.ex_date);
         let mut split_iter = sym_splits.into_iter().peekable();
@@ -523,7 +551,7 @@ pub fn compute_report(
 
         for trade in sym_trades {
             while let Some(split) = split_iter.next_if(|s| s.ex_date <= trade.date) {
-                apply_split(&mut queue, split.ratio);
+                apply_split(&mut queue, split.ratio, symbol, &mut notes);
             }
             match trade.side {
                 Side::Buy => {
@@ -627,9 +655,9 @@ pub fn compute_report(
             }
         }
 
-        // Apply any remaining splits after the last trade up to `as_of`.
-        while let Some(split) = split_iter.next_if(|s| s.ex_date <= as_of) {
-            apply_split(&mut queue, split.ratio);
+        // Apply any remaining splits after the last trade up to `cutoff`.
+        while let Some(split) = split_iter.next_if(|s| s.ex_date <= cutoff) {
+            apply_split(&mut queue, split.ratio, symbol, &mut notes);
         }
 
         if unmatched_sell > Decimal::ZERO {
@@ -683,13 +711,15 @@ pub fn compute_report(
         ));
     }
 
-    let mut stcl_candidates =
-        build_stcl_candidates(&open_lots, prices, as_of, rules, default_broker);
-    stcl_candidates.sort_by(|a, b| {
-        b.harvestable_loss
-            .cmp(&a.harvestable_loss)
-            .then_with(|| a.symbol.cmp(&b.symbol))
-    });
+    let stcl_candidates = build_stcl_candidates(
+        &open_lots,
+        prices,
+        as_of,
+        rules,
+        fy_summary.net_st,
+        fy_summary.net_lt,
+        default_broker,
+    );
 
     let ltcg_candidates = build_ltcg_candidates(
         &open_lots,
@@ -724,16 +754,30 @@ pub fn compute_report(
     }
 }
 
-fn apply_split(queue: &mut VecDeque<OpenLot>, ratio: SplitRatio) {
-    for lot in queue.iter_mut() {
-        let Some(new_qty) = ratio.qty(lot.quantity).map(|q| q.floor()) else {
-            continue;
+fn apply_split(
+    queue: &mut VecDeque<OpenLot>,
+    ratio: SplitRatio,
+    symbol: &str,
+    notes: &mut Vec<String>,
+) {
+    let mut dropped = 0usize;
+    queue.retain_mut(|lot| {
+        let Some(new_qty) = ratio.qty(lot.quantity) else {
+            return true;
         };
-        if new_qty > Decimal::ZERO {
-            // Preserve acquisition date and total cost basis across split/bonus.
-            lot.quantity = new_qty;
-            lot.unit_cost = lot.total_cost / new_qty;
+        if new_qty <= Decimal::ZERO {
+            dropped += 1;
+            return false;
         }
+        // Preserve acquisition date, exact split precision, and total cost basis.
+        lot.quantity = new_qty;
+        lot.unit_cost = lot.total_cost / new_qty;
+        true
+    });
+    if dropped > 0 {
+        notes.push(format!(
+            "{symbol}: {dropped} lot(s) reduced to 0 shares by {ratio} split and removed (check cash-in-lieu)."
+        ));
     }
 }
 
@@ -754,11 +798,18 @@ fn summarize_fy(closed_lots: &[ClosedLot], fy: FinancialYear, rules: &TaxRules) 
 
     let net_st = realized_stcg + realized_stcl;
     let net_lt = realized_ltcg + realized_ltcl;
+    // Under Indian Income Tax rules, net STCL offsets LTCG before the Sec. 112A exemption.
+    // LTCL never offsets STCG.
+    let ltcg_after_stcl = if net_st < Decimal::ZERO {
+        (net_lt + net_st).max(Decimal::ZERO)
+    } else {
+        net_lt.max(Decimal::ZERO)
+    };
     let ltcg_exemption = rules.ltcg_exemption;
-    let ltcg_exemption_used = net_lt.max(Decimal::ZERO).min(ltcg_exemption);
+    let ltcg_exemption_used = ltcg_after_stcl.min(ltcg_exemption);
     let ltcg_headroom = (ltcg_exemption - ltcg_exemption_used).max(Decimal::ZERO);
     let taxable_stcg = net_st.max(Decimal::ZERO);
-    let taxable_ltcg = (net_lt - ltcg_exemption).max(Decimal::ZERO);
+    let taxable_ltcg = (ltcg_after_stcl - ltcg_exemption).max(Decimal::ZERO);
     let estimated_stcg_tax = (taxable_stcg * rules.stcg_rate).round_dp(2);
     let estimated_ltcg_tax = (taxable_ltcg * rules.ltcg_rate).round_dp(2);
 
@@ -782,11 +833,42 @@ fn summarize_fy(closed_lots: &[ClosedLot], fy: FinancialYear, rules: &TaxRules) 
     }
 }
 
+fn fy_tax_saving_for_stcl(
+    loss: Decimal,
+    net_st: Decimal,
+    net_lt: Decimal,
+    rules: &TaxRules,
+) -> Decimal {
+    let current_st_tax = net_st.max(Decimal::ZERO) * rules.stcg_rate;
+    let current_lt_after = if net_st < Decimal::ZERO {
+        (net_lt + net_st).max(Decimal::ZERO)
+    } else {
+        net_lt.max(Decimal::ZERO)
+    };
+    let current_lt_tax =
+        (current_lt_after - rules.ltcg_exemption).max(Decimal::ZERO) * rules.ltcg_rate;
+
+    let new_st = net_st - loss;
+    let new_st_tax = new_st.max(Decimal::ZERO) * rules.stcg_rate;
+    let new_lt_after = if new_st < Decimal::ZERO {
+        (net_lt + new_st).max(Decimal::ZERO)
+    } else {
+        net_lt.max(Decimal::ZERO)
+    };
+    let new_lt_tax = (new_lt_after - rules.ltcg_exemption).max(Decimal::ZERO) * rules.ltcg_rate;
+
+    ((current_st_tax + current_lt_tax) - (new_st_tax + new_lt_tax))
+        .max(Decimal::ZERO)
+        .round_dp(2)
+}
+
 fn build_stcl_candidates(
     open_lots: &[OpenLot],
     prices: &BTreeMap<String, Decimal>,
     as_of: NaiveDate,
     rules: &TaxRules,
+    fy_net_st: Decimal,
+    fy_net_lt: Decimal,
     default_broker: Option<PriceList>,
 ) -> Vec<HarvestCandidate> {
     let mut out = Vec::new();
@@ -804,14 +886,12 @@ fn build_stcl_candidates(
             continue;
         }
         let harvestable_loss = unrealized_gain.abs();
-        let estimated_tax_impact = (harvestable_loss * rules.stcg_rate).round_dp(2);
         let round_trip_charges = estimate_round_trip(
             &lot.symbol,
             lot.quantity,
             market_price,
             lot.broker.or(default_broker),
         );
-        let net_benefit = (estimated_tax_impact - round_trip_charges.total).round_dp(2);
         out.push(HarvestCandidate {
             symbol: lot.symbol.clone(),
             isin: lot.isin.clone(),
@@ -821,10 +901,24 @@ fn build_stcl_candidates(
             unit_cost: lot.unit_cost.round_dp(4),
             market_price,
             harvestable_loss,
-            estimated_tax_impact,
+            estimated_tax_impact: Decimal::ZERO,
             round_trip_charges,
-            net_benefit,
+            net_benefit: Decimal::ZERO,
         });
+    }
+    out.sort_by(|a, b| {
+        b.harvestable_loss
+            .cmp(&a.harvestable_loss)
+            .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.acquired_date.cmp(&b.acquired_date))
+    });
+    let mut remaining_st = fy_net_st;
+    for candidate in &mut out {
+        candidate.estimated_tax_impact =
+            fy_tax_saving_for_stcl(candidate.harvestable_loss, remaining_st, fy_net_lt, rules);
+        remaining_st -= candidate.harvestable_loss;
+        candidate.net_benefit =
+            (candidate.estimated_tax_impact - candidate.round_trip_charges.total).round_dp(2);
     }
     out
 }
@@ -1204,7 +1298,10 @@ mod tests {
         assert_eq!(stcl.harvestable_loss, dec!(4000));
         assert_eq!(stcl.estimated_tax_impact, dec!(800));
         assert_eq!(stcl.round_trip_charges.broker, "zerodha");
-        assert!(stcl.round_trip_charges.total > Decimal::ZERO);
+        // Zerodha delivery, 10 @ 1600 (turnover 16000): buy 19.00, sell 31.94.
+        assert_eq!(stcl.round_trip_charges.buy_fees, dec!(19.00));
+        assert_eq!(stcl.round_trip_charges.sell_fees, dec!(31.94));
+        assert_eq!(stcl.round_trip_charges.total, dec!(50.94));
         assert_eq!(
             stcl.net_benefit,
             (stcl.estimated_tax_impact - stcl.round_trip_charges.total).round_dp(2)
@@ -1216,7 +1313,10 @@ mod tests {
         assert_eq!(lt.suggested_quantity, dec!(125));
         assert_eq!(lt.estimated_gain, dec!(125000));
         assert_eq!(lt.round_trip_charges.broker, "groww");
-        assert!(lt.round_trip_charges.total > Decimal::ZERO);
+        // Groww delivery, 125 @ 2000 (turnover 250000): buy 320.45, sell 306.55.
+        assert_eq!(lt.round_trip_charges.buy_fees, dec!(320.45));
+        assert_eq!(lt.round_trip_charges.sell_fees, dec!(306.55));
+        assert_eq!(lt.round_trip_charges.total, dec!(627.00));
 
         // Pre-March 31 alert active on 2027-03-01 (30 days left)
         let alert = report.alert.expect("alert should fire in March");
@@ -1257,5 +1357,326 @@ mod tests {
         assert!(fy_close_alert(d(2027, 1, 15), &fy, dec!(125000), 1, dec!(5000)).is_none());
         assert!(fy_close_alert(d(2027, 2, 14), &fy, dec!(125000), 0, Decimal::ZERO).is_some());
         assert!(fy_close_alert(d(2027, 4, 1), &fy, dec!(125000), 1, dec!(5000)).is_none());
+    }
+
+    #[test]
+    fn stcl_offsets_stcg_then_ltcg_before_exemption() {
+        let rules = TaxRules::india_listed_equity();
+        let fy = FinancialYear::parse("2026-27").unwrap();
+        let as_of = d(2027, 3, 1);
+
+        // Realized:
+        //   STCG +10,000, STCL -30,000 -> net ST = -20,000
+        //   LTCG +155,000 -> offset by remaining STCL -20,000 -> 135,000
+        //   After Sec. 112A exemption (125,000) -> taxable LTCG = 10,000 (tax 1,250)
+        // Unrealized STCL lot: 10 @ 2,000 -> 500 (-15,000 loss)
+        //   First 10,000 eliminates taxable LTCG @ 12.5% = 1,250; remaining 5,000 absorbed by exemption.
+        let trades = vec![
+            trade(
+                "st1_b",
+                d(2026, 4, 10),
+                Side::Buy,
+                "A.NS",
+                dec!(10),
+                dec!(1000),
+                Some(Decimal::ZERO),
+                None,
+            ),
+            trade(
+                "st1_s",
+                d(2026, 6, 10),
+                Side::Sell,
+                "A.NS",
+                dec!(10),
+                dec!(2000),
+                Some(Decimal::ZERO),
+                None,
+            ),
+            trade(
+                "st2_b",
+                d(2026, 4, 10),
+                Side::Buy,
+                "B.NS",
+                dec!(10),
+                dec!(5000),
+                Some(Decimal::ZERO),
+                None,
+            ),
+            trade(
+                "st2_s",
+                d(2026, 6, 10),
+                Side::Sell,
+                "B.NS",
+                dec!(10),
+                dec!(2000),
+                Some(Decimal::ZERO),
+                None,
+            ),
+            trade(
+                "lt_b",
+                d(2024, 1, 10),
+                Side::Buy,
+                "C.NS",
+                dec!(100),
+                dec!(1000),
+                Some(Decimal::ZERO),
+                None,
+            ),
+            trade(
+                "lt_s",
+                d(2026, 6, 10),
+                Side::Sell,
+                "C.NS",
+                dec!(100),
+                dec!(2550),
+                Some(Decimal::ZERO),
+                None,
+            ),
+            trade(
+                "u_b",
+                d(2026, 11, 1),
+                Side::Buy,
+                "D.NS",
+                dec!(10),
+                dec!(2000),
+                Some(Decimal::ZERO),
+                Some(PriceList::Zerodha),
+            ),
+        ];
+        let mut prices = BTreeMap::new();
+        prices.insert("D.NS".into(), dec!(500));
+
+        let report = compute_report(
+            &trades,
+            &BTreeMap::new(),
+            &prices,
+            fy,
+            as_of,
+            &rules,
+            Some(PriceList::Zerodha),
+        );
+
+        assert_eq!(report.fy.net_st, dec!(-20000));
+        assert_eq!(report.fy.net_lt, dec!(155000));
+        assert_eq!(report.fy.taxable_stcg, Decimal::ZERO);
+        assert_eq!(report.fy.ltcg_exemption_used, dec!(125000));
+        assert_eq!(report.fy.ltcg_headroom, Decimal::ZERO);
+        assert_eq!(report.fy.taxable_ltcg, dec!(10000));
+        assert_eq!(report.fy.estimated_stcg_tax, Decimal::ZERO);
+        assert_eq!(report.fy.estimated_ltcg_tax, dec!(1250));
+
+        assert_eq!(report.stcl_candidates.len(), 1);
+        assert_eq!(report.stcl_candidates[0].harvestable_loss, dec!(15000));
+        assert_eq!(report.stcl_candidates[0].estimated_tax_impact, dec!(1250));
+
+        // When STCL leaves LTCG strictly below exemption, additional STCL has zero tax impact.
+        assert_eq!(
+            fy_tax_saving_for_stcl(dec!(50000), Decimal::ZERO, dec!(100000), &rules),
+            Decimal::ZERO
+        );
+        // STCL offsets STCG (20%) first, then LTCG (12.5%).
+        assert_eq!(
+            fy_tax_saving_for_stcl(dec!(15000), dec!(10000), dec!(200000), &rules),
+            dec!(2625)
+        );
+    }
+
+    #[test]
+    fn historical_cutoff_excludes_post_as_of_and_post_fy_trades() {
+        let rules = TaxRules::india_listed_equity();
+        let fy = FinancialYear::parse("2025-26").unwrap();
+        let trades = vec![
+            trade(
+                "1",
+                d(2025, 5, 1),
+                Side::Buy,
+                "TCS.NS",
+                dec!(10),
+                dec!(3000),
+                Some(Decimal::ZERO),
+                None,
+            ),
+            // After FY 2025-26 end (2026-03-31): must be excluded even if as_of is later.
+            trade(
+                "2",
+                d(2026, 4, 15),
+                Side::Sell,
+                "TCS.NS",
+                dec!(10),
+                dec!(3500),
+                Some(Decimal::ZERO),
+                None,
+            ),
+            // Also after as_of 2025-06-30.
+            trade(
+                "3",
+                d(2025, 9, 1),
+                Side::Buy,
+                "INFY.NS",
+                dec!(5),
+                dec!(1500),
+                None,
+                None,
+            ),
+        ];
+
+        let mut splits = BTreeMap::new();
+        splits.insert(
+            "TCS.NS".into(),
+            vec![TaxSplit {
+                ex_date: d(2026, 5, 1),
+                ratio: SplitRatio::try_new(dec!(2), dec!(1)).unwrap(),
+            }],
+        );
+
+        let full_fy = compute_report(
+            &trades,
+            &splits,
+            &BTreeMap::new(),
+            fy,
+            d(2027, 1, 2),
+            &rules,
+            None,
+        );
+        assert!(full_fy.closed_lots.is_empty());
+        assert_eq!(full_fy.open_lots.len(), 2);
+        let tcs = full_fy
+            .open_lots
+            .iter()
+            .find(|l| l.symbol == "TCS.NS")
+            .unwrap();
+        assert_eq!(tcs.quantity, dec!(10));
+
+        let mid_fy = compute_report(
+            &trades,
+            &splits,
+            &BTreeMap::new(),
+            fy,
+            d(2025, 6, 30),
+            &rules,
+            None,
+        );
+        assert_eq!(mid_fy.open_lots.len(), 1);
+        assert_eq!(mid_fy.open_lots[0].symbol, "TCS.NS");
+        assert!(
+            !mid_fy.notes.iter().any(|n| n.contains("broker charges")),
+            "post-cutoff trade with missing charges must not affect notes: {:?}",
+            mid_fy.notes
+        );
+    }
+
+    #[test]
+    fn reverse_split_preserves_fractional_qty_and_handles_zero_qty() {
+        let rules = TaxRules::india_listed_equity();
+        let fy = FinancialYear::parse("2026-27").unwrap();
+        let trades = vec![trade(
+            "1",
+            d(2025, 1, 10),
+            Side::Buy,
+            "REV.NS",
+            dec!(5),
+            dec!(1000),
+            Some(Decimal::ZERO),
+            None,
+        )];
+        let mut splits = BTreeMap::new();
+        splits.insert(
+            "REV.NS".into(),
+            vec![TaxSplit {
+                ex_date: d(2026, 1, 1),
+                ratio: SplitRatio::try_new(dec!(1), dec!(2)).unwrap(),
+            }],
+        );
+        let report = compute_report(
+            &trades,
+            &splits,
+            &BTreeMap::new(),
+            fy,
+            d(2026, 6, 1),
+            &rules,
+            None,
+        );
+        assert_eq!(report.open_lots.len(), 1);
+        assert_eq!(report.open_lots[0].quantity, dec!(2.5));
+        assert_eq!(report.open_lots[0].total_cost, dec!(5000));
+        assert_eq!(report.open_lots[0].unit_cost, dec!(2000));
+
+        // Direct check: a lot reduced to 0 at 8-decimal precision is removed with a note.
+        let mut queue = VecDeque::from([OpenLot {
+            symbol: "TINY.NS".into(),
+            isin: "INE000A01001".into(),
+            acquired_date: d(2025, 1, 1),
+            quantity: dec!(0.00000001),
+            unit_cost: dec!(1000),
+            total_cost: dec!(0.00001),
+            buy_charges: Decimal::ZERO,
+            broker: None,
+        }]);
+        let mut notes = Vec::new();
+        apply_split(
+            &mut queue,
+            SplitRatio::try_new(dec!(1), dec!(10)).unwrap(),
+            "TINY.NS",
+            &mut notes,
+        );
+        assert!(queue.is_empty());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("TINY.NS"));
+    }
+
+    #[test]
+    fn same_day_untimed_trades_match_buys_before_sells() {
+        let rules = TaxRules::india_listed_equity();
+        let fy = FinancialYear::parse("2026-27").unwrap();
+        // Deliberately give the sell a lexicographically smaller id than the buy.
+        let trades = vec![
+            trade(
+                "a-sell",
+                d(2026, 6, 1),
+                Side::Sell,
+                "RELIANCE.NS",
+                dec!(5),
+                dec!(1100),
+                Some(Decimal::ZERO),
+                None,
+            ),
+            trade(
+                "z-buy",
+                d(2026, 6, 1),
+                Side::Buy,
+                "RELIANCE.NS",
+                dec!(5),
+                dec!(1000),
+                Some(Decimal::ZERO),
+                None,
+            ),
+        ];
+        let report = compute_report(
+            &trades,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            fy,
+            d(2026, 7, 1),
+            &rules,
+            None,
+        );
+        assert_eq!(report.closed_lots.len(), 1);
+        assert_eq!(report.closed_lots[0].gain, dec!(500));
+        assert!(report.open_lots.is_empty());
+        assert!(report.notes.is_empty());
+    }
+
+    #[test]
+    fn estimate_round_trip_uses_instrument_currency() {
+        // US equity uses us-zero (USD) rather than hardcoding INR.
+        let rt = estimate_round_trip("AAPL", dec!(10), dec!(200), None);
+        assert_eq!(rt.broker, "in-delivery");
+        assert_eq!(rt.total, Decimal::ZERO);
+        // Indian equity with Groww uses exact INR delivery charges.
+        let in_rt = estimate_round_trip("ITC.NS", dec!(125), dec!(2000), Some(PriceList::Groww));
+        assert_eq!(in_rt.broker, "groww");
+        assert_eq!(in_rt.buy_fees, dec!(320.45));
+        assert_eq!(in_rt.sell_fees, dec!(306.55));
+        assert_eq!(in_rt.total, dec!(627.00));
     }
 }

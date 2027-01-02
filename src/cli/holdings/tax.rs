@@ -80,8 +80,8 @@ fn load_tax_trades(dir: &Path) -> Result<(Vec<TaxTrade>, Vec<trades::Trade>)> {
     Ok((tax_trades, raw_trades))
 }
 
-fn last_trade_prices(raw: &[trades::Trade]) -> BTreeMap<String, Decimal> {
-    let mut sorted: Vec<&trades::Trade> = raw.iter().collect();
+fn last_trade_prices(raw: &[trades::Trade], cutoff: NaiveDate) -> BTreeMap<String, Decimal> {
+    let mut sorted: Vec<&trades::Trade> = raw.iter().filter(|t| t.date <= cutoff).collect();
     sorted.sort_by(|a, b| (a.date, a.time, &a.id).cmp(&(b.date, b.time, &b.id)));
     let mut prices = BTreeMap::new();
     for t in sorted {
@@ -121,7 +121,7 @@ pub(in crate::cli) fn fy_close_note(dir: &Path, today: NaiveDate) -> Option<Stri
     }
     let rules = TaxRules::india_listed_equity();
     let fy = FinancialYear::containing(today, rules.fy_start_month, rules.fy_start_day);
-    let prices = last_trade_prices(&raw_trades);
+    let prices = last_trade_prices(&raw_trades, today.min(fy.end));
     let report = compute_report(
         &tax_trades,
         &BTreeMap::new(),
@@ -164,7 +164,7 @@ pub(super) async fn run(args: &TaxArgs, format: OutputFormat) -> Result<()> {
 
     let dir = folder()?;
     let (tax_trades, raw_trades) = load_tax_trades(&dir)?;
-    let mut prices = last_trade_prices(&raw_trades);
+    let mut prices = last_trade_prices(&raw_trades, as_of.min(fy.end));
     let mut splits_map = BTreeMap::new();
     let mut extra_notes = Vec::new();
 
@@ -187,12 +187,23 @@ pub(super) async fn run(args: &TaxArgs, format: OutputFormat) -> Result<()> {
                     raw_trades.iter().map(|t| t.symbol.clone()).collect();
                 symbols.sort();
                 symbols.dedup();
+                let mut quote_failures = Vec::new();
                 for symbol in symbols {
-                    if let Ok(id) = symbol.parse::<InstrumentId>()
-                        && let Ok(quote) = feed.fetch_quote(&id).await
-                    {
-                        prices.insert(symbol, quote.last.as_decimal());
+                    match symbol.parse::<InstrumentId>() {
+                        Ok(id) => match feed.fetch_quote(&id).await {
+                            Ok(quote) => {
+                                prices.insert(symbol, quote.last.as_decimal());
+                            }
+                            Err(_) => quote_failures.push(symbol),
+                        },
+                        Err(_) => quote_failures.push(symbol),
                     }
+                }
+                if !quote_failures.is_empty() {
+                    extra_notes.push(format!(
+                        "Could not fetch live quote for: {} (falling back to last trade price if available).",
+                        quote_failures.join(", ")
+                    ));
                 }
             }
             Err(err) => {
