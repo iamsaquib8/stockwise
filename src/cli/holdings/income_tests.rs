@@ -111,7 +111,7 @@ fn computes_exact_decimal_ttm_income_yoc_current_yield_and_separates_currencies(
             currency: Some("INR".into()),
         },
     ];
-    let payouts = merge_payouts(&feed_divs, &overrides);
+    let payouts = merge_payouts(&feed_divs, &overrides).unwrap();
     let mut prices = BTreeMap::new();
     prices.insert(
         "EMBASSY.NS".into(),
@@ -123,7 +123,7 @@ fn computes_exact_decimal_ttm_income_yoc_current_yield_and_separates_currencies(
     );
     prices.insert("SCHD".into(), (dec!(80), "yahoo".into(), None));
 
-    let report = build_report(&positions, &payouts, &prices, as_of, 90, vec![]);
+    let report = build_report(&positions, &payouts, &prices, as_of, 90, vec![]).unwrap();
     assert_eq!(report.currencies.len(), 2);
 
     let inr = report
@@ -169,4 +169,144 @@ fn computes_exact_decimal_ttm_income_yoc_current_yield_and_separates_currencies(
     let csv = render_csv(&report);
     assert!(csv.contains("INR,EMBASSY.NS,100,35000,400,40000"));
     assert!(csv.contains("USD,SCHD,50,3750,80,4000"));
+    assert!(csv.contains("2027-01-20"));
+    assert!(csv.contains("2027-02-15"));
+}
+
+#[test]
+fn parses_quoted_csv_with_utf8_bom_and_reports_invalid_inputs_as_invalid_input() {
+    use crate::cli::error::CliError;
+
+    let bom_csv = "\u{feff}# distribution note\n\
+\"symbol\",\"ex_date\",\"dividend\",\"interest\",\"capital_return\",\"currency\"\n\
+\"EMBASSY.NS\",\"2026-08-14\",\"1.25\",\"2.50\",\"1.75\",\"INR\"\n";
+    let parsed = parse_overrides(Path::new("dist.csv"), bom_csv).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].symbol, "EMBASSY.NS");
+    assert_eq!(parsed[0].total_per_unit(), dec!(5.50));
+    assert_eq!(parsed[0].currency.as_deref(), Some("INR"));
+
+    let assert_invalid = |err: anyhow::Error| {
+        assert!(
+            matches!(
+                err.downcast_ref::<CliError>(),
+                Some(CliError::InvalidInput(_))
+            ),
+            "expected CliError::InvalidInput, got {err:?}"
+        );
+    };
+
+    assert_invalid(parse_overrides(Path::new("bad.toml"), "[[distributions]\nbad").unwrap_err());
+    assert_invalid(
+        parse_overrides(
+            Path::new("bad.csv"),
+            "symbol,ex_date,dividend\nSCHD,2026-08-14,not-a-number\n",
+        )
+        .unwrap_err(),
+    );
+    assert_invalid(
+        parse_overrides(
+            Path::new("bad.csv"),
+            "symbol,ex_date,dividend\nSCHD,14-08-2026,1.00\n",
+        )
+        .unwrap_err(),
+    );
+    assert_invalid(
+        parse_overrides(
+            Path::new("bad.csv"),
+            "symbol,ex_date,dividend,currency\nSCHD,2026-08-14,1.00,GBX\n",
+        )
+        .unwrap_err(),
+    );
+}
+
+#[test]
+fn rejects_override_currency_mismatch_and_excludes_unquoted_holdings_from_current_yield() {
+    let as_of = date("2026-12-31");
+    let positions = vec![
+        LotPosition {
+            symbol: "AAPL".into(),
+            instrument: "AAPL".parse().unwrap(),
+            currency: Currency::USD,
+            qty: dec!(10),
+            cost_basis: dec!(1_000),
+        },
+        LotPosition {
+            symbol: "UNQUOTED".into(),
+            instrument: "UNQUOTED".parse().unwrap(),
+            currency: Currency::USD,
+            qty: dec!(100),
+            cost_basis: dec!(5_000),
+        },
+    ];
+    let feed_divs = vec![
+        Dividend {
+            instrument: "AAPL".parse().unwrap(),
+            ex_ns: date_ns("2026-06-01"),
+            amount: dec!(2.00), // $20 income on $1,000 MV -> 2%
+        },
+        Dividend {
+            instrument: "UNQUOTED".parse().unwrap(),
+            ex_ns: date_ns("2026-06-01"),
+            amount: dec!(5.00), // $500 income with NO quote -> must NOT inflate current_yield_pct!
+        },
+    ];
+    let payouts = merge_payouts(&feed_divs, &[]).unwrap();
+    let mut prices = BTreeMap::new();
+    prices.insert("AAPL".into(), (dec!(100), "yahoo".into(), None));
+
+    let report = build_report(&positions, &payouts, &prices, as_of, 90, vec![]).unwrap();
+    let usd = &report.currencies[0];
+    assert_eq!(usd.totals.ttm_income, dec!(520.00));
+    assert_eq!(usd.totals.market_value, Some(dec!(1_000)));
+    assert!((usd.totals.current_yield_pct.unwrap() - 2.0).abs() < 1e-6);
+
+    // Multiple upcoming ex-dates appear pipe-separated in render_csv.
+    let future_divs = vec![
+        Dividend {
+            instrument: "AAPL".parse().unwrap(),
+            ex_ns: date_ns("2027-01-15"),
+            amount: dec!(0.50),
+        },
+        Dividend {
+            instrument: "AAPL".parse().unwrap(),
+            ex_ns: date_ns("2027-02-15"),
+            amount: dec!(0.50),
+        },
+    ];
+    let future_payouts = merge_payouts(&future_divs, &[]).unwrap();
+    let future_report =
+        build_report(&positions[..1], &future_payouts, &prices, as_of, 90, vec![]).unwrap();
+    let csv = render_csv(&future_report);
+    assert!(csv.contains(",2027-01-15,5.00,2027-01-15|2027-02-15\n"));
+
+    // Currency mismatch between override and position is rejected.
+    let bad_override = vec![DistributionOverride {
+        symbol: "AAPL".into(),
+        ex_date: date("2026-06-01"),
+        dividend: dec!(1.00),
+        interest: Decimal::ZERO,
+        capital_return: Decimal::ZERO,
+        currency: Some("INR".into()),
+    }];
+    let bad_payouts = merge_payouts(&[], &bad_override).unwrap();
+    assert!(build_report(&positions[..1], &bad_payouts, &prices, as_of, 90, vec![]).is_err());
+}
+
+#[test]
+fn aggregate_positions_errors_on_decimal_overflow() {
+    let snap = Snapshot {
+        format: 1,
+        broker: Broker::Csv,
+        as_of: None,
+        holdings: vec![super::super::Holding {
+            isin: "US0378331005".into(),
+            symbol: "AAPL".into(),
+            name: "Apple".into(),
+            quantity: Decimal::MAX,
+            average_price: dec!(2),
+        }],
+        left_out: vec![],
+    };
+    assert!(aggregate_positions(&[snap], &[], Currency::USD).is_err());
 }

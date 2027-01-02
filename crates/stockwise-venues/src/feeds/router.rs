@@ -191,7 +191,7 @@ impl KeylessRouter {
                 {
                     return Ok(Quoted {
                         tick: btick,
-                        prev: bprev.or(prev),
+                        prev: bprev,
                         source: openalgo::ID.into(),
                         note: Some(format!(
                             "{} quote was stale; using {}",

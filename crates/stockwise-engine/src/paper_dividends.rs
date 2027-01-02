@@ -9,8 +9,11 @@
 //! still open the account and see the updated cash balance.
 
 use crate::error::EngineError;
-use crate::paper::{PaperBackplane, decode_currency, decode_decimal, encode_currency, load_fills};
-use crate::today::utc_day_index;
+use crate::paper::{
+    PaperBackplane, decode_currency, decode_decimal, encode_currency, load_raw_fills,
+};
+use crate::paper_splits;
+use crate::today::{NS_PER_UTC_DAY, utc_day_index};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -98,7 +101,8 @@ fn decode_row(
 /// Net quantity of `instrument` held over the close before `ex_ns` (same rule as `backtest`).
 ///
 /// Fills booked strictly before the UTC day of `ex_ns` count. A buy on the ex-date gets nothing;
-/// a sell on the ex-date keeps the dividend.
+/// a sell on the ex-date keeps the dividend. Only splits with `split.ex_ns <= ex_ns` are applied,
+/// so a split occurring after the dividend's ex-date never restates the eligible share count.
 fn qty_before_ex_date(
     conn: &Connection,
     instrument: &InstrumentId,
@@ -106,8 +110,10 @@ fn qty_before_ex_date(
 ) -> Result<Decimal, EngineError> {
     let canonical = instrument.canonical();
     let ex_day = utc_day_index(ex_ns);
+    let mut fills = load_raw_fills(conn)?;
+    paper_splits::in_shares_as_of(conn, &mut fills, Some(ex_ns))?;
     let mut qty = Decimal::ZERO;
-    for (_, fill, fill_day) in load_fills(conn)? {
+    for (_, fill, fill_day) in fills {
         if fill.instrument.canonical() != canonical {
             continue;
         }
@@ -119,6 +125,37 @@ fn qty_before_ex_date(
         }
     }
     Ok(qty)
+}
+
+fn already_credited_on_day(
+    tx: &Connection,
+    instrument: &str,
+    ex_day: i64,
+) -> Result<bool, EngineError> {
+    if let Some((day_start, day_end)) = ex_day
+        .checked_mul(NS_PER_UTC_DAY)
+        .and_then(|start| start.checked_add(NS_PER_UTC_DAY).map(|end| (start, end)))
+    {
+        let found: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM paper_dividends
+                 WHERE instrument = ?1 AND ex_ns >= ?2 AND ex_ns < ?3
+                 LIMIT 1",
+                params![instrument, day_start, day_end],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return Ok(found.is_some());
+    }
+    let mut stmt = tx.prepare("SELECT ex_ns FROM paper_dividends WHERE instrument = ?1")?;
+    let mut rows = stmt.query([instrument])?;
+    while let Some(row) = rows.next()? {
+        let existing_ex_ns: i64 = row.get(0)?;
+        if utc_day_index(existing_ex_ns) == ex_day {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn add_cash(conn: &Connection, currency: Currency, delta: Decimal) -> Result<(), EngineError> {
@@ -166,14 +203,9 @@ impl PaperBackplane {
         let conn = self.conn_mut();
         ensure_table(conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM paper_dividends WHERE instrument = ?1 AND ex_ns = ?2",
-                params![instrument.to_string(), dividend.ex_ns],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_some() {
+        let ex_day = utc_day_index(dividend.ex_ns);
+        let instrument_str = instrument.to_string();
+        if already_credited_on_day(&tx, &instrument_str, ex_day)? {
             return Ok(None);
         }
         let qty = qty_before_ex_date(&tx, &instrument, dividend.ex_ns)?;
@@ -207,7 +239,7 @@ impl PaperBackplane {
         )?;
         add_cash(&tx, currency, cash)?;
         tx.commit()?;
-        self.reload_ledger()?;
+        self.reload_ledger_at(booked_ns)?;
         Ok(Some(record))
     }
 

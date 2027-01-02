@@ -125,4 +125,33 @@ async fn openalgo_fallback_triggers_when_yahoo_reit_quote_is_stale() {
     );
     assert_eq!(openalgo_hits.load(Ordering::SeqCst), 1);
     assert_eq!(STALE_QUOTE_NS, 3 * DAY_NS);
+    assert_eq!(fell_back.prev.map(|p| p.as_decimal()), Some(dec!(360)));
+
+    // When OpenAlgo omits prev_close, stale Yahoo prev_close must NOT be paired with OpenAlgo ltp.
+    let openalgo_no_prev = spawn_json_server(move || {
+        json!({
+            "status": "success",
+            "data": {
+                "ltp": 365.0,
+                "bid": 364.5,
+                "ask": 365.5,
+                "volume": 4000
+            }
+        })
+        .to_string()
+    })
+    .await;
+    let venue_no_prev = OpenAlgoVenue::new(OpenAlgoCredentials {
+        api_key: Secret::new("test-key"),
+        url: openalgo_no_prev,
+    })
+    .unwrap();
+    let broker_no_prev = BrokerQuotes::new(Ok(venue_no_prev));
+    let no_prev = router
+        .fetch_quote_with_stale_fallback(&embassy, Some(&broker_no_prev), now_ns, STALE_QUOTE_NS)
+        .await
+        .unwrap();
+    assert_eq!(no_prev.source, "openalgo");
+    assert_eq!(no_prev.tick.last.as_decimal(), dec!(365));
+    assert_eq!(no_prev.prev, None);
 }

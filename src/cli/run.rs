@@ -3477,37 +3477,52 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Check held non-crypto positions for due ex-date dividends and credit them into the paper
-    /// account (at most once per UTC day per instrument, and each `(instrument, ex_ns)` once ever).
+    /// Check held or recently traded non-crypto positions for due ex-date dividends and credit them
+    /// into the paper account (at most once per UTC day per instrument after a successful fetch, and
+    /// each `(instrument, ex_day)` once ever).
     pub(super) async fn credit_due_dividends(&mut self) -> Result<()> {
         let now_ns = self.clock.now_ns();
         let today = now_ns.div_euclid(86_400 * 1_000_000_000);
         let from_ns = now_ns.saturating_sub(45 * 86_400 * 1_000_000_000);
-        let positions = self.broker.paper.positions()?;
-        for pos in positions {
-            if pos.net_qty().is_zero() || pos.instrument.is_crypto_pair() {
+        let candidates: Vec<(InstrumentId, Currency)> = {
+            let ledger = self.broker.paper.ledger();
+            ledger
+                .positions
+                .values()
+                .filter(|pos| {
+                    if pos.instrument.is_crypto_pair() || !self.feed.has_dividends(&pos.instrument)
+                    {
+                        return false;
+                    }
+                    if !pos.net_qty().is_zero() {
+                        return true;
+                    }
+                    let canonical = pos.instrument.canonical();
+                    ledger
+                        .fills
+                        .iter()
+                        .any(|f| f.instrument.canonical() == canonical && f.ts_ns >= from_ns)
+                })
+                .map(|pos| (pos.instrument.clone(), pos.currency))
+                .collect()
+        };
+        for (instrument, currency) in candidates {
+            if self.dividend_checked_day.get(&instrument) == Some(&today) {
                 continue;
             }
-            if !self.feed.has_dividends(&pos.instrument) {
-                continue;
-            }
-            if self.dividend_checked_day.get(&pos.instrument) == Some(&today) {
-                continue;
-            }
-            self.dividend_checked_day
-                .insert(pos.instrument.clone(), today);
             let Ok((_, dividends)) = self
                 .feed
-                .fetch_history_between(&pos.instrument, "1d", from_ns, now_ns)
+                .fetch_history_between(&instrument, "1d", from_ns, now_ns)
                 .await
             else {
                 continue;
             };
+            self.dividend_checked_day.insert(instrument.clone(), today);
             for dividend in &dividends {
-                if let Some(paid) =
-                    self.broker
-                        .paper
-                        .credit_dividend(dividend, pos.currency, now_ns)?
+                if let Some(paid) = self
+                    .broker
+                    .paper
+                    .credit_dividend(dividend, currency, now_ns)?
                 {
                     self.note(format!(
                         "dividend credited: {} {} on {} ({} x {})",

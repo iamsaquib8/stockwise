@@ -1443,12 +1443,20 @@ impl Test<'_> {
             }
         }
         if !backtest.total_dividends.is_zero() {
+            let scoped_ids: BTreeSet<InstrumentId> =
+                ids.iter().map(InstrumentId::canonical).collect();
             let paper_div = self
                 .account
                 .paper_dividends
                 .iter()
-                .filter(|d| d.currency == currency && d.ex_ns >= self.start_ns && d.ex_ns <= end_ns)
-                .fold(Decimal::ZERO, |sum, d| sum + d.cash);
+                .filter(|d| {
+                    d.currency == currency
+                        && d.ex_ns >= self.start_ns
+                        && d.ex_ns <= end_ns
+                        && scoped_ids.contains(&d.instrument.canonical())
+                })
+                .try_fold(Decimal::ZERO, |sum, d| sum.checked_add(d.cash))
+                .context("overflow summing paper dividends")?;
             if paper_div.is_zero() {
                 notes.push(format!(
                     "The return of the backtest includes {} {} of dividends. None were recorded in the paper account for this period.",

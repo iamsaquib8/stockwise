@@ -73,13 +73,28 @@ pub(super) struct PayoutEvent {
     pub dividend: Decimal,
     pub interest: Decimal,
     pub capital_return: Decimal,
+    pub currency: Option<Currency>,
     pub source: &'static str,
 }
 
 impl PayoutEvent {
-    pub(super) fn total_per_unit(&self) -> Decimal {
-        self.dividend + self.interest + self.capital_return
+    pub(super) fn total_per_unit(&self) -> Result<Decimal> {
+        checked_add(
+            checked_add(self.dividend, self.interest, "distribution total")?,
+            self.capital_return,
+            "distribution total",
+        )
     }
+}
+
+fn checked_add(a: Decimal, b: Decimal, label: &str) -> Result<Decimal> {
+    a.checked_add(b)
+        .with_context(|| format!("decimal overflow adding {label}"))
+}
+
+fn checked_mul(a: Decimal, b: Decimal, label: &str) -> Result<Decimal> {
+    a.checked_mul(b)
+        .with_context(|| format!("decimal overflow multiplying {label}"))
 }
 
 /// Income metrics for a single holding.
@@ -174,30 +189,57 @@ pub(super) fn parse_overrides(path: &Path, text: &str) -> Result<Vec<Distributio
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ext == "toml" {
-        let parsed: OverrideFile = toml::from_str(text)
-            .with_context(|| format!("cannot parse TOML overrides from `{}`", path.display()))?;
-        return Ok(parsed.distributions);
+    let parsed = if ext == "toml" {
+        let file: OverrideFile = match toml::from_str(text) {
+            Ok(file) => file,
+            Err(err) => bail_invalid!(
+                "cannot parse TOML overrides from `{}`: {err}",
+                path.display()
+            ),
+        };
+        file.distributions
+    } else if ext == "csv" {
+        parse_overrides_csv(path, text)?
+    } else {
+        bail_invalid!(
+            "`{}` must be a `.toml` or `.csv` distribution override file",
+            path.display()
+        )
+    };
+    for ov in &parsed {
+        if let Some(code) = ov.currency.as_deref()
+            && Currency::from_str(code.trim()).is_err()
+        {
+            bail_invalid!(
+                "invalid `currency` `{code}` for `{}` on {} in `{}`",
+                ov.symbol,
+                ov.ex_date,
+                path.display()
+            );
+        }
     }
-    if ext == "csv" {
-        return parse_overrides_csv(path, text);
-    }
-    bail_invalid!(
-        "`{}` must be a `.toml` or `.csv` distribution override file",
-        path.display()
-    )
+    Ok(parsed)
 }
 
 fn parse_overrides_csv(path: &Path, text: &str) -> Result<Vec<DistributionOverride>> {
-    let mut lines = text.lines().filter(|l| {
-        let t = l.trim();
-        !t.is_empty() && !t.starts_with('#')
+    let text = text.trim_start_matches('\u{feff}');
+    let rows = match super::table::csv(text) {
+        Ok(rows) => rows,
+        Err(why) => bail_invalid!(
+            "cannot parse CSV overrides from `{}`: {why}",
+            path.display()
+        ),
+    };
+    let mut rows = rows.into_iter().filter(|row| {
+        let first = row.cell(0);
+        !first.starts_with('#') && row.cells.iter().any(|c| !c.trim().is_empty())
     });
-    let Some(header_line) = lines.next() else {
+    let Some(header_row) = rows.next() else {
         return Ok(Vec::new());
     };
-    let headers: Vec<String> = header_line
-        .split(',')
+    let headers: Vec<String> = header_row
+        .cells
+        .iter()
         .map(|h| h.trim().to_ascii_lowercase())
         .collect();
     let idx = |name: &str| headers.iter().position(|h| h == name);
@@ -218,47 +260,46 @@ fn parse_overrides_csv(path: &Path, text: &str) -> Result<Vec<DistributionOverri
     let cap_i = idx("capital_return");
     let amt_i = idx("amount");
     let ccy_i = idx("currency");
-    let parse_dec = |cols: &[&str], i: Option<usize>, label: &str| -> Result<Decimal> {
-        let Some(col) = i.and_then(|pos| cols.get(pos)) else {
+    let parse_dec = |row: &super::table::Row, i: Option<usize>, label: &str| -> Result<Decimal> {
+        let Some(pos) = i else {
             return Ok(Decimal::ZERO);
         };
-        let trimmed = col.trim();
+        let trimmed = row.cell(pos);
         if trimmed.is_empty() {
             return Ok(Decimal::ZERO);
         }
-        Decimal::from_str(trimmed).with_context(|| {
-            format!(
-                "invalid `{label}` value `{trimmed}` in `{}`",
+        match Decimal::from_str(trimmed) {
+            Ok(val) => Ok(val),
+            Err(err) => bail_invalid!(
+                "invalid `{label}` value `{trimmed}` on line {} in `{}`: {err}",
+                row.number,
                 path.display()
-            )
-        })
+            ),
+        }
     };
     let mut out = Vec::new();
-    for line in lines {
-        let cols: Vec<&str> = line.split(',').collect();
-        let symbol = cols
-            .get(sym_i)
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+    for row in rows {
+        let symbol = row.cell(sym_i).to_string();
         if symbol.is_empty() {
             continue;
         }
-        let raw_date = cols.get(date_i).map(|s| s.trim()).unwrap_or("");
-        let ex_date = NaiveDate::parse_from_str(raw_date, "%Y-%m-%d").with_context(|| {
-            format!(
-                "invalid `ex_date` `{raw_date}` in `{}` (expected YYYY-MM-DD)",
+        let raw_date = row.cell(date_i);
+        let ex_date = match NaiveDate::parse_from_str(raw_date, "%Y-%m-%d") {
+            Ok(date) => date,
+            Err(err) => bail_invalid!(
+                "invalid `ex_date` `{raw_date}` on line {} in `{}` (expected YYYY-MM-DD): {err}",
+                row.number,
                 path.display()
-            )
-        })?;
-        let mut dividend = parse_dec(&cols, div_i, "dividend")?;
-        let interest = parse_dec(&cols, int_i, "interest")?;
-        let capital_return = parse_dec(&cols, cap_i, "capital_return")?;
+            ),
+        };
+        let mut dividend = parse_dec(&row, div_i, "dividend")?;
+        let interest = parse_dec(&row, int_i, "interest")?;
+        let capital_return = parse_dec(&row, cap_i, "capital_return")?;
         if div_i.is_none() && int_i.is_none() && cap_i.is_none() {
-            dividend = parse_dec(&cols, amt_i, "amount")?;
+            dividend = parse_dec(&row, amt_i, "amount")?;
         }
         let currency = ccy_i
-            .and_then(|i| cols.get(i))
-            .map(|s| s.trim())
+            .map(|i| row.cell(i))
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         out.push(DistributionOverride {
@@ -311,35 +352,42 @@ pub(super) fn aggregate_positions(
     snapshots: &[Snapshot],
     lots: &[ConfigLot],
     fallback_currency: Currency,
-) -> Vec<LotPosition> {
+) -> Result<Vec<LotPosition>> {
     let mut map: BTreeMap<String, LotPosition> = BTreeMap::new();
-    let mut add = |symbol: &str, qty: Decimal, avg_price: Decimal| {
+    let mut add = |symbol: &str, qty: Decimal, avg_price: Decimal| -> Result<()> {
         if qty <= Decimal::ZERO {
-            return;
+            return Ok(());
         }
         let Ok(id) = symbol.parse::<InstrumentId>() else {
-            return;
+            return Ok(());
         };
         let canonical = id.canonical();
         let key = canonical.to_string();
         let currency = canonical.quote_currency().unwrap_or(fallback_currency);
-        let basis = qty.checked_mul(avg_price).unwrap_or(Decimal::ZERO);
-        map.entry(key.clone())
-            .and_modify(|p| {
-                p.qty += qty;
-                p.cost_basis += basis;
-            })
-            .or_insert(LotPosition {
-                symbol: key,
-                instrument: canonical,
-                currency,
-                qty,
-                cost_basis: basis,
-            });
+        let basis = checked_mul(qty, avg_price, "cost basis")?;
+        match map.get_mut(&key) {
+            Some(p) => {
+                p.qty = checked_add(p.qty, qty, "position qty")?;
+                p.cost_basis = checked_add(p.cost_basis, basis, "position cost basis")?;
+            }
+            None => {
+                map.insert(
+                    key.clone(),
+                    LotPosition {
+                        symbol: key,
+                        instrument: canonical,
+                        currency,
+                        qty,
+                        cost_basis: basis,
+                    },
+                );
+            }
+        }
+        Ok(())
     };
     for snap in snapshots {
         for h in &snap.holdings {
-            add(&h.symbol, h.quantity, h.average_price);
+            add(&h.symbol, h.quantity, h.average_price)?;
         }
     }
     for lot in lots {
@@ -347,9 +395,9 @@ pub(super) fn aggregate_positions(
             &lot.symbol.to_string(),
             lot.qty.as_decimal(),
             lot.unit_cost.as_decimal(),
-        );
+        )?;
     }
-    map.into_values().collect()
+    Ok(map.into_values().collect())
 }
 
 /// Combine feed dividends with user overrides. Overrides replace feed entries on the same
@@ -357,7 +405,7 @@ pub(super) fn aggregate_positions(
 pub(super) fn merge_payouts(
     feed_dividends: &[Dividend],
     overrides: &[DistributionOverride],
-) -> BTreeMap<String, Vec<PayoutEvent>> {
+) -> Result<BTreeMap<String, Vec<PayoutEvent>>> {
     let mut by_key: BTreeMap<(String, NaiveDate), PayoutEvent> = BTreeMap::new();
     for div in feed_dividends {
         let Some(ex_date) = ex_date_of(div.ex_ns) else {
@@ -372,6 +420,7 @@ pub(super) fn merge_payouts(
                 dividend: div.amount,
                 interest: Decimal::ZERO,
                 capital_return: Decimal::ZERO,
+                currency: None,
                 source: "feed",
             },
         );
@@ -382,6 +431,17 @@ pub(super) fn merge_payouts(
             .parse::<InstrumentId>()
             .map(|id| id.canonical().to_string())
             .unwrap_or_else(|_| ov.symbol.to_ascii_uppercase());
+        let currency = match ov.currency.as_deref() {
+            Some(code) => match Currency::from_str(code.trim()) {
+                Ok(ccy) => Some(ccy),
+                Err(_) => bail_invalid!(
+                    "invalid `currency` `{code}` for `{}` on {}",
+                    ov.symbol,
+                    ov.ex_date
+                ),
+            },
+            None => None,
+        };
         by_key.insert(
             (symbol.clone(), ov.ex_date),
             PayoutEvent {
@@ -390,6 +450,7 @@ pub(super) fn merge_payouts(
                 dividend: ov.dividend,
                 interest: ov.interest,
                 capital_return: ov.capital_return,
+                currency,
                 source: "override",
             },
         );
@@ -398,7 +459,7 @@ pub(super) fn merge_payouts(
     for ((sym, _), event) in by_key {
         grouped.entry(sym).or_default().push(event);
     }
-    grouped
+    Ok(grouped)
 }
 
 /// Build an [`IncomeReport`] purely from positions, payouts, and quotes (offline & deterministic).
@@ -409,7 +470,7 @@ pub(super) fn build_report(
     as_of: NaiveDate,
     days_ahead: u32,
     mut notes: Vec<String>,
-) -> IncomeReport {
+) -> Result<IncomeReport> {
     let ttm_start = as_of - ChronoDuration::days(365);
     let horizon = as_of + ChronoDuration::days(i64::from(days_ahead));
 
@@ -432,21 +493,39 @@ pub(super) fn build_report(
         let mut next_event: Option<&PayoutEvent> = None;
 
         for ev in events {
+            if let Some(ev_ccy) = ev.currency
+                && ev_ccy != pos.currency
+            {
+                bail_invalid!(
+                    "distribution override for `{}` on {} uses currency {}, but position is held in {}",
+                    pos.symbol,
+                    ev.ex_date,
+                    ev_ccy.code(),
+                    pos.currency.code()
+                );
+            }
             if ev.ex_date > ttm_start && ev.ex_date <= as_of {
-                let d_cash = pos.qty * ev.dividend;
-                let i_cash = pos.qty * ev.interest;
-                let c_cash = pos.qty * ev.capital_return;
-                ttm_dividend += d_cash;
-                ttm_interest += i_cash;
-                ttm_capital_return += c_cash;
+                let d_cash = checked_mul(pos.qty, ev.dividend, "dividend payout")?;
+                let i_cash = checked_mul(pos.qty, ev.interest, "interest payout")?;
+                let c_cash = checked_mul(pos.qty, ev.capital_return, "capital return payout")?;
+                ttm_dividend = checked_add(ttm_dividend, d_cash, "ttm dividend")?;
+                ttm_interest = checked_add(ttm_interest, i_cash, "ttm interest")?;
+                ttm_capital_return = checked_add(ttm_capital_return, c_cash, "ttm capital return")?;
+                let ev_total = checked_add(
+                    checked_add(d_cash, i_cash, "monthly payout")?,
+                    c_cash,
+                    "monthly payout",
+                )?;
                 let month_key = ev.ex_date.format("%Y-%m").to_string();
-                *monthly_by_ccy
+                let entry = monthly_by_ccy
                     .entry(ccy.clone())
                     .or_default()
                     .entry(month_key)
-                    .or_insert(Decimal::ZERO) += d_cash + i_cash + c_cash;
+                    .or_insert(Decimal::ZERO);
+                *entry = checked_add(*entry, ev_total, "monthly payout total")?;
             } else if ev.ex_date > as_of && ev.ex_date <= horizon {
-                let per_unit = ev.total_per_unit();
+                let per_unit = ev.total_per_unit()?;
+                let estimated_payout = checked_mul(pos.qty, per_unit, "upcoming payout")?;
                 upcoming_by_ccy
                     .entry(ccy.clone())
                     .or_default()
@@ -459,7 +538,7 @@ pub(super) fn build_report(
                         dividend: ev.dividend,
                         interest: ev.interest,
                         capital_return: ev.capital_return,
-                        estimated_payout: pos.qty * per_unit,
+                        estimated_payout,
                         source: ev.source.to_string(),
                     });
                 if next_event.is_none_or(|n| ev.ex_date < n.ex_date) {
@@ -468,7 +547,11 @@ pub(super) fn build_report(
             }
         }
 
-        let ttm_income = ttm_dividend + ttm_interest + ttm_capital_return;
+        let ttm_income = checked_add(
+            checked_add(ttm_dividend, ttm_interest, "ttm income")?,
+            ttm_capital_return,
+            "ttm income",
+        )?;
         let (current_price, market_value, price_source, price_note) =
             match prices.get(&canonical).or_else(|| prices.get(&pos.symbol)) {
                 Some((px, src, note)) => {
@@ -477,7 +560,7 @@ pub(super) fn build_report(
                     }
                     (
                         Some(*px),
-                        Some(pos.qty * *px),
+                        Some(checked_mul(pos.qty, *px, "market value")?),
                         Some(src.clone()),
                         note.clone(),
                     )
@@ -487,7 +570,10 @@ pub(super) fn build_report(
         let yield_on_cost_pct = ratio_pct(ttm_income, pos.cost_basis);
         let current_yield_pct = market_value.and_then(|mv| ratio_pct(ttm_income, mv));
         let (next_ex_date, next_payout) = match next_event {
-            Some(ev) => (Some(ev.ex_date), Some(pos.qty * ev.total_per_unit())),
+            Some(ev) => (
+                Some(ev.ex_date),
+                Some(checked_mul(pos.qty, ev.total_per_unit()?, "next payout")?),
+            ),
             None => (None, None),
         };
 
@@ -516,26 +602,31 @@ pub(super) fn build_report(
     let mut currencies = Vec::new();
     for (ccy, mut rows) in by_currency {
         rows.sort_by(|a, b| a.1.symbol.cmp(&b.1.symbol));
-        let total_cost = rows.iter().fold(Decimal::ZERO, |s, r| s + r.1.cost_basis);
-        let total_mv = if rows.iter().all(|r| r.1.market_value.is_some()) {
-            Some(
-                rows.iter()
-                    .filter_map(|r| r.1.market_value)
-                    .fold(Decimal::ZERO, |s, v| s + v),
-            )
-        } else {
-            let some_sum = rows
-                .iter()
-                .filter_map(|r| r.1.market_value)
-                .fold(Decimal::ZERO, |s, v| s + v);
-            (!some_sum.is_zero()).then_some(some_sum)
-        };
-        let ttm_div = rows.iter().fold(Decimal::ZERO, |s, r| s + r.1.ttm_dividend);
-        let ttm_int = rows.iter().fold(Decimal::ZERO, |s, r| s + r.1.ttm_interest);
-        let ttm_cap = rows
-            .iter()
-            .fold(Decimal::ZERO, |s, r| s + r.1.ttm_capital_return);
-        let ttm_inc = ttm_div + ttm_int + ttm_cap;
+        let mut total_cost = Decimal::ZERO;
+        let mut total_mv = Decimal::ZERO;
+        let mut has_mv = false;
+        let mut valued_ttm_income = Decimal::ZERO;
+        let mut ttm_div = Decimal::ZERO;
+        let mut ttm_int = Decimal::ZERO;
+        let mut ttm_cap = Decimal::ZERO;
+        for (_, h) in &rows {
+            total_cost = checked_add(total_cost, h.cost_basis, "total cost basis")?;
+            if let Some(mv) = h.market_value {
+                has_mv = true;
+                total_mv = checked_add(total_mv, mv, "total market value")?;
+                valued_ttm_income =
+                    checked_add(valued_ttm_income, h.ttm_income, "valued ttm income")?;
+            }
+            ttm_div = checked_add(ttm_div, h.ttm_dividend, "total ttm dividend")?;
+            ttm_int = checked_add(ttm_int, h.ttm_interest, "total ttm interest")?;
+            ttm_cap = checked_add(ttm_cap, h.ttm_capital_return, "total ttm capital return")?;
+        }
+        let total_mv = has_mv.then_some(total_mv);
+        let ttm_inc = checked_add(
+            checked_add(ttm_div, ttm_int, "total ttm income")?,
+            ttm_cap,
+            "total ttm income",
+        )?;
         let mut upcoming = upcoming_by_ccy.remove(&ccy).unwrap_or_default();
         upcoming.sort_by(|a, b| {
             a.ex_date
@@ -553,20 +644,20 @@ pub(super) fn build_report(
                 ttm_capital_return: ttm_cap,
                 ttm_income: ttm_inc,
                 yield_on_cost_pct: ratio_pct(ttm_inc, total_cost),
-                current_yield_pct: total_mv.and_then(|mv| ratio_pct(ttm_inc, mv)),
+                current_yield_pct: total_mv.and_then(|mv| ratio_pct(valued_ttm_income, mv)),
             },
             monthly: monthly_by_ccy.remove(&ccy).unwrap_or_default(),
             upcoming,
         });
     }
 
-    IncomeReport {
+    Ok(IncomeReport {
         as_of,
         ttm_start,
         days_ahead,
         currencies,
         notes,
-    }
+    })
 }
 
 fn format_money_opt(value: Option<Decimal>, code: &str) -> String {
@@ -659,10 +750,17 @@ pub(super) fn render_human(report: &IncomeReport) -> String {
 
 pub(super) fn render_csv(report: &IncomeReport) -> String {
     let mut out = String::from(
-        "currency,symbol,qty,cost_basis,current_price,market_value,ttm_dividend,ttm_interest,ttm_capital_return,ttm_income,yield_on_cost_pct,current_yield_pct,price_source,next_ex_date,next_payout\n",
+        "currency,symbol,qty,cost_basis,current_price,market_value,ttm_dividend,ttm_interest,ttm_capital_return,ttm_income,yield_on_cost_pct,current_yield_pct,price_source,next_ex_date,next_payout,upcoming_ex_dates\n",
     );
     for group in &report.currencies {
         for h in &group.holdings {
+            let upcoming_dates = group
+                .upcoming
+                .iter()
+                .filter(|u| u.symbol == h.symbol)
+                .map(|u| u.ex_date.to_string())
+                .collect::<Vec<_>>()
+                .join("|");
             let row = [
                 group.currency.clone(),
                 h.symbol.clone(),
@@ -681,6 +779,7 @@ pub(super) fn render_csv(report: &IncomeReport) -> String {
                 h.price_source.clone().unwrap_or_default(),
                 h.next_ex_date.map_or(String::new(), |d| d.to_string()),
                 h.next_payout.map_or(String::new(), |v| v.to_string()),
+                upcoming_dates,
             ];
             let escaped: Vec<String> = row.iter().map(|s| csv_escape(s)).collect();
             out.push_str(&escaped.join(","));
@@ -707,8 +806,12 @@ pub(super) async fn run(
     format: OutputFormat,
 ) -> Result<()> {
     let as_of = match as_of_arg {
-        Some(raw) => NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-            .with_context(|| format!("invalid `--as-of` date `{raw}` (expected YYYY-MM-DD)"))?,
+        Some(raw) => match NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+            Ok(date) => date,
+            Err(err) => {
+                bail_invalid!("invalid `--as-of` date `{raw}` (expected YYYY-MM-DD): {err}")
+            }
+        },
         None => Utc::now().date_naive(),
     };
     let folder = holdings_folder()?;
@@ -719,7 +822,7 @@ pub(super) async fn run(
         }
     }
     let fallback_ccy = cfg.currency;
-    let positions = aggregate_positions(&snapshots, &cfg.lots, fallback_ccy);
+    let positions = aggregate_positions(&snapshots, &cfg.lots, fallback_ccy)?;
     let (overrides, mut notes) = load_overrides(overrides_path, &folder)?;
 
     let mut feed = KeylessRouter::new()?;
@@ -765,8 +868,8 @@ pub(super) async fn run(
         }
     }
 
-    let payouts = merge_payouts(&feed_dividends, &overrides);
-    let report = build_report(&positions, &payouts, &prices, as_of, days_ahead, notes);
+    let payouts = merge_payouts(&feed_dividends, &overrides)?;
+    let report = build_report(&positions, &payouts, &prices, as_of, days_ahead, notes)?;
 
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),

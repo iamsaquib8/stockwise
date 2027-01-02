@@ -254,3 +254,115 @@ fn batch_credit_uses_currency_map_and_persists_to_disk() {
         dec!(15_540.00)
     );
 }
+
+#[test]
+fn deduplicates_shifted_ex_ns_within_same_utc_day() {
+    let db = TempDb::new("sameday");
+    let mut paper = db.open();
+    paper
+        .deposit(Money::new(dec!(10_000), Currency::USD))
+        .unwrap();
+    order(
+        &db,
+        &mut paper,
+        "b1",
+        "VTI",
+        Side::Buy,
+        dec!(10),
+        dec!(200),
+        Currency::USD,
+        day_ns(0),
+    );
+
+    let first = Dividend {
+        instrument: id("VTI"),
+        ex_ns: day_ns(1),
+        amount: dec!(1.25),
+    };
+    let shifted_same_day = Dividend {
+        instrument: id("VTI"),
+        ex_ns: day_ns(1) + 14 * 3_600 * 1_000_000_000,
+        amount: dec!(1.25),
+    };
+    let paid = paper
+        .credit_dividend(&first, Currency::USD, day_ns(1))
+        .unwrap()
+        .expect("first dividend should credit");
+    assert_eq!(paid.cash, dec!(12.50));
+    assert!(
+        paper
+            .credit_dividend(&shifted_same_day, Currency::USD, day_ns(2))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(paper.recorded_dividends().unwrap().len(), 1);
+    assert_eq!(
+        paper.ledger().cash_balance(Currency::USD).amount,
+        dec!(8_012.50)
+    );
+}
+
+#[test]
+fn split_after_ex_date_does_not_restate_dividend_qty() {
+    use stockwise_types::{Split, SplitRatio};
+
+    let db = TempDb::new("split_after_ex");
+    let mut paper = db.open();
+    paper
+        .deposit(Money::new(dec!(10_000), Currency::USD))
+        .unwrap();
+    // Buy 10 shares on day 0.
+    order(
+        &db,
+        &mut paper,
+        "b1",
+        "AAPL",
+        Side::Buy,
+        dec!(10),
+        dec!(200),
+        Currency::USD,
+        day_ns(0),
+    );
+    // Split 2-for-1 on day 10 (AFTER the dividend ex-date on day 5), booked on day 11.
+    let split = Split {
+        instrument: id("AAPL"),
+        ex_ns: day_ns(10),
+        ratio: SplitRatio::try_new(dec!(2), dec!(1)),
+    };
+    paper.book_split(&split, day_ns(11)).unwrap();
+
+    // Credit dividend whose ex-date was day 5 (before the split).
+    let pre_split_div = Dividend {
+        instrument: id("AAPL"),
+        ex_ns: day_ns(5),
+        amount: dec!(1.00),
+    };
+    let paid = paper
+        .credit_dividend(&pre_split_div, Currency::USD, day_ns(12))
+        .unwrap()
+        .expect("pre-split dividend should credit");
+    // Must use pre-split 10 shares, NOT post-split 20 shares!
+    assert_eq!(paid.qty, dec!(10));
+    assert_eq!(paid.cash, dec!(10.00));
+    assert_eq!(
+        paper.ledger().cash_balance(Currency::USD).amount,
+        dec!(8_010.00)
+    );
+
+    // A later dividend whose ex-date is day 15 (after the split) uses post-split 20 shares.
+    let post_split_div = Dividend {
+        instrument: id("AAPL"),
+        ex_ns: day_ns(15),
+        amount: dec!(0.50),
+    };
+    let paid_after = paper
+        .credit_dividend(&post_split_div, Currency::USD, day_ns(16))
+        .unwrap()
+        .expect("post-split dividend should credit");
+    assert_eq!(paid_after.qty, dec!(20));
+    assert_eq!(paid_after.cash, dec!(10.00));
+    assert_eq!(
+        paper.ledger().cash_balance(Currency::USD).amount,
+        dec!(8_020.00)
+    );
+}
