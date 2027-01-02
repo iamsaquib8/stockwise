@@ -21,6 +21,7 @@ use stockwise_types::{Currency, InstrumentId};
 #[derive(Debug, Clone, Subcommand)]
 pub enum IpoCommand {
     /// List upcoming, open, closed, and listed IPOs from the local store.
+    #[command(after_help = "Example: stockwise ipo list --status open")]
     List {
         /// Filter by lifecycle status (`upcoming`, `open`, `closed`, `listed`).
         #[arg(long)]
@@ -33,11 +34,13 @@ pub enum IpoCommand {
         avoid_lockin_days: Option<u32>,
     },
     /// Show full details for one IPO record.
+    #[command(after_help = "Example: stockwise ipo show acme-2026")]
     Show {
         /// IPO identifier (as imported).
         id: String,
     },
     /// Analyze one IPO's valuation vs listed peers and objective structural facts.
+    #[command(after_help = "Example: stockwise ipo analyze acme-2026 --peer TCS.NS,INFY.NS")]
     Analyze {
         /// IPO identifier (as imported).
         id: String,
@@ -49,6 +52,7 @@ pub enum IpoCommand {
         avoid_lockin_days: Option<u32>,
     },
     /// Import IPO records from a local TOML or CSV file.
+    #[command(after_help = "Example: stockwise ipo import ipos.toml")]
     Import {
         /// Path to the TOML (`[[ipos]]`) or CSV file.
         path: PathBuf,

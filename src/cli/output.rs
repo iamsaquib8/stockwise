@@ -268,6 +268,17 @@ mod tests {
         ("dashboard", "json (once, then it exits); csv is refused"),
         ("holdings returns", "json; csv is refused"),
         ("holdings rebalance", "json; csv is refused"),
+        #[cfg(feature = "personal")]
+        ("holdings tax", "json, csv"),
+        ("holdings income", "json, csv"),
+        #[cfg(feature = "personal")]
+        ("ipo list", "json, csv"),
+        #[cfg(feature = "personal")]
+        ("ipo show", "json, csv"),
+        #[cfg(feature = "personal")]
+        ("ipo analyze", "json, csv"),
+        #[cfg(feature = "personal")]
+        ("ipo import", "json, csv"),
         ("report", "json (saves and opens no page); csv is refused"),
         ("mcp", "none: stdout carries the MCP protocol"),
         ("connect", "json, csv"),

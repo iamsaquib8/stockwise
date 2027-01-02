@@ -119,22 +119,28 @@ stockwise-tui = { workspace = true }
 stockwise-mcp = { workspace = true }
 stockwise-personal = { workspace = true, optional = true }
 
+aes = "0.9"
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
+base64 = "0.23"
 chrono = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true, features = ["unstable-dynamic"] }
 flate2 = { workspace = true }
 getrandom = { workspace = true }
 reqwest = { workspace = true }
+rpassword = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha1 = "0.11"
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+zeroize = "1"
 
 [dev-dependencies]
 rusqlite = { workspace = true }

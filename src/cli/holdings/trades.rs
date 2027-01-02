@@ -3,8 +3,8 @@
 
 use super::groww::{self, TradesFile};
 use super::{
-    Broker, FORMAT, SYMBOLS, Snapshot, agreed, alone, day, folder, load, outcome, own, read_json,
-    table, write_json, zerodha,
+    Broker, FORMAT, PasswordArgs, SYMBOLS, Snapshot, agreed, alone, day, folder, load, outcome,
+    own, read_json, table, write_json, zerodha,
 };
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, csv_escape};
@@ -227,7 +227,7 @@ pub(super) fn name_shares(trades: &mut [Trade], known: &BTreeMap<String, String>
 }
 
 /// The day in India at a moment.
-pub(super) fn india(ns: i64) -> NaiveDate {
+pub(in crate::cli) fn india(ns: i64) -> NaiveDate {
     let zone = FixedOffset::east_opt(19_800).expect("5:30 is a valid offset");
     DateTime::from_timestamp_nanos(ns)
         .with_timezone(&zone)
@@ -375,8 +375,9 @@ async fn look(
     broker: Broker,
     file: &Path,
     now_ns: i64,
+    password: &PasswordArgs,
 ) -> Result<Found> {
-    let tables = table::read(file)?;
+    let tables = table::read_with_password(file, password)?;
     let mut known = None;
     let read = match broker {
         Broker::Groww => groww::trades(&tables),
@@ -569,11 +570,12 @@ pub(super) async fn run(
     file: &Path,
     broker: Broker,
     yes: bool,
+    password: &PasswordArgs,
     format: OutputFormat,
 ) -> Result<()> {
     let folder = folder()?;
     let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
-    let found = look(&YahooFeed::new()?, &folder, broker, file, now_ns).await?;
+    let found = look(&YahooFeed::new()?, &folder, broker, file, now_ns, password).await?;
     if format == OutputFormat::Human {
         println!("{}\n", preview(&found, broker));
     }

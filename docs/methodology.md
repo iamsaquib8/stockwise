@@ -388,6 +388,13 @@ as on any other day:
   below the median out of sample. On random prices it is below 50% almost half of the time.
 - **Deflated Sharpe**: the probability that the true Sharpe ratio is above what the luckiest of the
   settings tried would reach without skill. With `--cpcv` it is given for the best of them.
+- **Parameter grid search (`--grid`)**: expands the Cartesian product of the given parameter lists (capped at
+  500 combinations by default), skips invalid pairs such as `fast >= slow`, runs every valid combination in
+  parallel over shared in-memory bars, records all evaluated combinations in `tested`, and computes per-trial
+  Deflated Sharpe Ratios plus CPCV/PBO across 8 contiguous groups (`C(8, 4) = 70` purged/embargoed splits).
+  Each combination's luck-adjusted score combines mean out-of-sample Sharpe with its below-median OOS rate so
+  the best raw in-sample combo can be compared side by side against the best luck-adjusted combo. `--max-pbo`
+  flags combinations and rejects the grid when PBO exceeds the threshold.
 - **How the figures for random prices were measured**: the three built-in strategies with their default
   settings and 20% of the account in each buy, on made-up daily prices without a pattern: eleven years
   that move 1.5% a day, once without a trend and once rising 15% a year. 1,000 series for each strategy

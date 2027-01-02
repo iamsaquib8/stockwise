@@ -408,6 +408,7 @@ mod unix {
             ("signal_log", "signals.db"),
             ("screens", "screens.db"),
             ("company_figures", "figures.json"),
+            ("watchlists", "watchlists.json"),
             ("alert_notes", "alerts.db"),
             ("holdings", "holdings"),
             ("cache", "cache"),

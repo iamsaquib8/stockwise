@@ -91,6 +91,7 @@ fn compared_with(db: &Db, starts: Vec<Past>, bars: &[Bar], more: Loaded) -> Valu
             .into_iter()
             .map(|o| o.client_order_id)
             .collect(),
+        paper_dividends: Vec::new(),
     };
     let args = Args {
         strategy: starts[0].settings.name.clone(),

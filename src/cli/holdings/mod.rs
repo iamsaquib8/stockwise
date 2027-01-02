@@ -3,12 +3,16 @@
 //! They are kept in the user's settings folder, one file for each broker, and join the typed
 //! `[[lots]]` wherever holdings are shown. No broker is contacted and no order can be sent.
 
+mod decrypt;
 mod groww;
+mod income;
 pub(super) mod isin;
 mod own;
 mod rebalance;
 mod splits;
 mod table;
+#[cfg(feature = "personal")]
+pub(super) mod tax;
 pub(super) mod trades;
 mod zerodha;
 
@@ -76,13 +80,28 @@ impl Broker {
     }
 }
 
+/// Where to obtain the password for an encrypted `.xlsx` broker file.
+///
+/// Raw `--password <plain>` CLI flags are intentionally not offered so secrets never leak via
+/// shell history or process listings.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct PasswordArgs {
+    /// Read the password for an encrypted file from stdin (one line).
+    #[arg(long, conflicts_with = "password_keyring")]
+    pub password_stdin: bool,
+    /// Read the password for an encrypted file from the OS keyring under this profile name.
+    #[arg(long, value_name = "PROFILE", conflicts_with = "password_stdin")]
+    pub password_keyring: Option<String>,
+}
+
 /// Holdings subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum HoldingsCommand {
     /// Read your shares from the holdings file of your broker, `.xlsx` or CSV.
     ///
-    /// Shows what the file holds and saves only after you agree. The file names shares by ISIN; each
-    /// ISIN is sent to Yahoo's search once to find its symbol, and nothing else is.
+    /// Shows what the file holds and saves only after you agree. Password-protected `.xlsx` files
+    /// are decrypted in memory. The file names shares by ISIN; each ISIN is sent to Yahoo's search
+    /// once to find its symbol, and nothing else is.
     #[command(after_help = "Example: stockwise holdings import holdings.xlsx --broker groww")]
     Import {
         /// The file you downloaded.
@@ -96,11 +115,14 @@ pub enum HoldingsCommand {
         /// Save without asking.
         #[arg(long)]
         yes: bool,
+        #[command(flatten)]
+        password: PasswordArgs,
     },
     /// Read your dated buys and sells from the order history or tradebook of your broker, `.xlsx` or CSV.
     ///
-    /// Shows a summary and saves only after you agree. A trade that is saved already is not added again.
-    /// With imported holdings it also names every share whose number does not follow from the trades.
+    /// Shows a summary and saves only after you agree. Password-protected `.xlsx` files are
+    /// decrypted in memory. A trade that is saved already is not added again. With imported
+    /// holdings it also names every share whose number does not follow from the trades.
     #[command(after_help = "Example: stockwise holdings trades orders.xlsx --broker groww")]
     Trades {
         /// The file you downloaded.
@@ -111,6 +133,8 @@ pub enum HoldingsCommand {
         /// Save without asking.
         #[arg(long)]
         yes: bool,
+        #[command(flatten)]
+        password: PasswordArgs,
     },
     /// Show what your imported trades earned after charges, next to the same money in a Nifty 50 fund.
     ///
@@ -133,6 +157,25 @@ pub enum HoldingsCommand {
     /// gives no advice.
     #[command(after_help = "Example: stockwise holdings rebalance --max-weight 20%")]
     Rebalance(rebalance::RebalanceArgs),
+    /// Experimental personal tax-lot & STCL/LTCG harvest awareness (educational math only, not tax advice).
+    #[cfg(feature = "personal")]
+    #[command(after_help = "Example: stockwise holdings tax --fy 2026-27")]
+    Tax(tax::TaxArgs),
+    /// Show trailing 12-month dividends, yield-on-cost, current yield, and upcoming ex-dividend dates.
+    ///
+    /// Uses your imported holdings and typed `[[lots]]`, separated by currency.
+    #[command(after_help = "Example: stockwise holdings income --overrides distributions.toml")]
+    Income {
+        /// Optional CSV or TOML file with distribution overrides (e.g. Indian REIT/InvIT payouts split into dividend, interest, and capital return).
+        #[arg(long, value_name = "FILE")]
+        overrides: Option<PathBuf>,
+        /// Reference date (`YYYY-MM-DD`) for the trailing 12-month window. Default: today (UTC).
+        #[arg(long, value_name = "DATE")]
+        as_of: Option<String>,
+        /// Days ahead to look for upcoming ex-dividend dates.
+        #[arg(long, default_value_t = 90)]
+        days_ahead: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,8 +477,9 @@ async fn look(
     broker: Broker,
     file: &Path,
     matches: &[(String, String)],
+    password: &PasswordArgs,
 ) -> Result<Found> {
-    let tables = table::read(file)?;
+    let tables = table::read_with_password(file, password)?;
     let read = match broker {
         Broker::Groww => groww::holdings(&tables),
         Broker::Zerodha => zerodha::holdings(&tables),
@@ -694,15 +738,21 @@ pub(super) async fn run(
     cfg: &WorkspaceConfig,
     format: OutputFormat,
 ) -> Result<()> {
-    let (file, broker, matches, yes) = match action {
+    let (file, broker, matches, yes, password) = match action {
         HoldingsCommand::Import {
             file,
             broker,
             matches,
             yes,
-        } => (file, *broker, matches, *yes),
-        HoldingsCommand::Trades { file, broker, yes } => {
-            return trades::run(file, *broker, *yes, format).await;
+            password,
+        } => (file, *broker, matches, *yes, password),
+        HoldingsCommand::Trades {
+            file,
+            broker,
+            yes,
+            password,
+        } => {
+            return trades::run(file, *broker, *yes, password, format).await;
         }
         HoldingsCommand::Returns { from, to, daily } => {
             let charges = super::returns::named_price_list(cfg.charges);
@@ -710,9 +760,34 @@ pub(super) async fn run(
             return super::returns::run(&folder()?, from, to, *daily, charges, format).await;
         }
         HoldingsCommand::Rebalance(args) => return rebalance::run(args, cfg, format).await,
+        #[cfg(feature = "personal")]
+        HoldingsCommand::Tax(args) => return tax::run(args, format).await,
+        HoldingsCommand::Income {
+            overrides,
+            as_of,
+            days_ahead,
+        } => {
+            return income::run(
+                cfg,
+                overrides.as_deref(),
+                as_of.as_deref(),
+                *days_ahead,
+                format,
+            )
+            .await;
+        }
     };
     let folder = folder()?;
-    let found = look(&YahooFeed::new()?, &folder, cfg, broker, file, matches).await?;
+    let found = look(
+        &YahooFeed::new()?,
+        &folder,
+        cfg,
+        broker,
+        file,
+        matches,
+        password,
+    )
+    .await?;
     let path = snapshot_path(&folder, broker);
     if format == OutputFormat::Human {
         println!("{}", preview(&found));

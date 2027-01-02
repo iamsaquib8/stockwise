@@ -4,7 +4,7 @@
 use crate::cli::account;
 use crate::cli::compare::{self, Comparison};
 use crate::cli::config::WorkspaceConfig;
-use crate::cli::error::bail_invalid;
+use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::local_date;
 use crate::cli::figures;
 use crate::cli::history;
@@ -77,14 +77,56 @@ pub(super) fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
         .collect()
 }
 
-/// A row for each of `ids`, why some failed, and the first of those errors.
+/// Result of fetching watch quotes for a batch of instruments.
+#[derive(Debug)]
+pub(super) struct WatchFetch {
+    pub(super) rows: Vec<QuoteRow>,
+    /// One error message per symbol whose fetch failed.
+    pub(super) errors: Vec<String>,
+    /// Non-fatal listing warnings for symbols whose quote succeeded (e.g. BSE notices).
+    pub(super) warnings: Vec<String>,
+    pub(super) first_error: Option<VenueError>,
+}
+
+/// Combine rows, fetch errors, listing warnings, and source notes for `run_watch`.
+///
+/// Returns `(all_failed, warnings)`.
+pub(super) fn finalize_watch(
+    id_count: usize,
+    rows: &mut Vec<QuoteRow>,
+    errors: &mut Vec<String>,
+    listing_warnings: Vec<String>,
+    broker_problem: Option<String>,
+) -> (bool, Vec<String>) {
+    let mut notes: Vec<String> = rows.iter().filter_map(|r| r.source_note.clone()).collect();
+    notes.dedup();
+    let shown_at = chrono::Utc::now().timestamp();
+    for last in rows.iter_mut().filter_map(|row| row.last_good.as_mut()) {
+        last.age_until(shown_at);
+    }
+    // When everything failed, the returned error carries the reasons.
+    let all_failed = errors.len() == id_count;
+    if all_failed {
+        rows.retain(|row| row.last_good.is_some());
+        errors.extend(broker_problem);
+        (true, Vec::new())
+    } else {
+        let mut warnings = std::mem::take(errors);
+        warnings.extend(listing_warnings);
+        warnings.extend(notes);
+        (false, warnings)
+    }
+}
+
+/// A row for each of `ids`, why some failed, non-fatal listing warnings, and the first fetch error.
 pub(super) async fn watch_rows(
     router: &KeylessRouter,
     ids: &[InstrumentId],
     choose: symbols::Choose<'_>,
-) -> Result<(Vec<QuoteRow>, Vec<String>, Option<VenueError>)> {
+) -> Result<WatchFetch> {
     let mut rows = Vec::with_capacity(ids.len());
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
     let mut first_error = None;
     let mut searches = 3;
     let now = chrono::Utc::now().timestamp();
@@ -95,6 +137,11 @@ pub(super) async fn watch_rows(
                 Ok(quoted) => {
                     statusbar::keep_row(&id, &statusbar::Row::shown(&id, &quoted, now));
                     rows.push(QuoteRow::shown(&id, &quoted));
+                    if let Some(note) =
+                        stockwise_venues::symbols::bse_listing_warning(&id, None, false)
+                    {
+                        warnings.push(note);
+                    }
                     break;
                 }
                 Err(err) => err,
@@ -120,7 +167,12 @@ pub(super) async fn watch_rows(
             break;
         }
     }
-    Ok((rows, errors, first_error))
+    Ok(WatchFetch {
+        rows,
+        errors,
+        warnings,
+        first_error,
+    })
 }
 
 /// Execute `stockwise watch [SYMBOLS...] [--stream]`.
@@ -146,26 +198,19 @@ pub async fn run_watch(
     }
 
     let router = broker::router(cfg)?;
-    let (mut rows, mut errors, first_error) = watch_rows(&router, &ids, choose).await?;
-    let mut notes: Vec<String> = rows.iter().filter_map(|r| r.source_note.clone()).collect();
-    notes.dedup();
-    let shown_at = chrono::Utc::now().timestamp();
-    for last in rows.iter_mut().filter_map(|row| row.last_good.as_mut()) {
-        last.age_until(shown_at);
-    }
-    // When everything failed, the returned error carries the reasons.
-    let all_failed = errors.len() == ids.len();
-    if all_failed {
-        rows.retain(|row| row.last_good.is_some());
-        errors.extend(router.broker().and_then(BrokerQuotes::problem));
-    } else {
-        errors.extend(notes);
-    }
-    let warnings: &[String] = if all_failed { &[] } else { &errors };
-    emit_quotes(format, &rows, warnings, true)?;
-    match first_error {
+    let mut fetched = watch_rows(&router, &ids, choose).await?;
+    let broker_problem = router.broker().and_then(BrokerQuotes::problem);
+    let (all_failed, warnings) = finalize_watch(
+        ids.len(),
+        &mut fetched.rows,
+        &mut fetched.errors,
+        fetched.warnings,
+        broker_problem,
+    );
+    emit_quotes(format, &fetched.rows, &warnings, true)?;
+    match fetched.first_error {
         Some(err) if all_failed => {
-            let reasons = errors.join("; ");
+            let reasons = fetched.errors.join("; ");
             if format == OutputFormat::Json {
                 Err(err).with_context(|| reasons)
             } else {
@@ -723,6 +768,111 @@ async fn backtest(
         }
     }
     let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    // Handle parameter grid search (`--grid` or `[grid]` block in TOML strategy).
+    let active_grid = if args.others.is_empty() {
+        match &args.grid {
+            Some(raw) => Some(
+                stockwise_engine::GridSpec::parse(raw).context("invalid `--grid` specification")?,
+            ),
+            None => specs[0].grid.clone(),
+        }
+    } else if args.grid.is_some() {
+        bail_invalid!("`--grid` sweeps one strategy at a time; leave out extra strategies");
+    } else {
+        None
+    };
+    if let Some(grid_spec) = active_grid {
+        let base_spec = &specs[0];
+        if let Some(threshold) = args.max_pbo
+            && (!threshold.is_finite() || !(0.0..=1.0).contains(&threshold))
+        {
+            bail_invalid!("`--max-pbo` must be between 0.0 and 1.0; got {threshold}");
+        }
+        let grid_cfg = stockwise_engine::GridConfig {
+            cpcv: true,
+            max_pbo: args.max_pbo,
+            max_combinations: stockwise_engine::DEFAULT_MAX_GRID_COMBINATIONS,
+            walkforward: args.walkforward,
+        };
+        let eval = stockwise_engine::run_grid_search(
+            base_spec,
+            &grid_spec,
+            &earlier,
+            &events,
+            &replay_cfg,
+            &grid_cfg,
+            |done, total| {
+                if format == OutputFormat::Human && (done == total || done.is_multiple_of(10)) {
+                    eprint!("\rgrid: {done}/{total} combinations evaluated...");
+                }
+            },
+        )
+        .with_context(|| format!("grid search failed for `{}`", base_spec.name))?;
+        if format == OutputFormat::Human {
+            eprintln!();
+        }
+        let now = chrono::Utc::now().timestamp();
+        let yearly = bars_per_year(&events).sqrt();
+        let config = base_spec.config(&replay_cfg)?;
+        let run = report::Run::new(args, ids.clone(), base_spec.clone(), config, frame, &events);
+        let source = report::source_name(query, &ids, &instead);
+        let last_bar = report::last_bar(frame, &events);
+        let mut warnings = not_adjusted.clone();
+        warnings.extend(about_references.into_iter().next().unwrap_or_default());
+        let best_idx = eval.report.best_luck_adjusted_index;
+        let assessment = assess(
+            &eval.runs[best_idx].1,
+            &events,
+            &replay_cfg,
+            index,
+            base_spec.warmup_bars(),
+            ready,
+            warnings.clone(),
+        )?;
+        let shared_warmup = eval
+            .runs
+            .iter()
+            .map(|(s, _)| s.warmup_bars())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(ready);
+        let tested_before = super::grid::note_default(
+            cfg.test_log,
+            &eval.runs,
+            &run,
+            super::grid::GridLogMeta {
+                kept: kept[0],
+                assessment: &assessment,
+                source: &source,
+                cold: shared_warmup,
+                yearly,
+                now,
+            },
+        );
+        let output = super::grid::GridOutput {
+            strategy: base_spec.name.clone(),
+            symbol: symbols.join(","),
+            source,
+            last_bar,
+            report: eval.report,
+            tested_before,
+            warnings,
+        };
+        // In `--json` mode, stdout carries the single JSON report (with `rejected: true`)
+        // and stderr carries only the `{"error":{"code":"rejected",...}}` object on exit 1.
+        super::grid::emit(&output, &run, format, args.report.as_deref())?;
+        if output.report.rejected {
+            bail_rejected!(
+                "{}",
+                output
+                    .report
+                    .rejection_reason
+                    .as_deref()
+                    .unwrap_or("grid PBO exceeded --max-pbo")
+            );
+        }
+        return Ok(());
+    }
     let mut outputs = Vec::with_capacity(specs.len());
     for ((spec, name), about) in specs.iter().zip(args.strategies()).zip(about_references) {
         let ground = (&earlier[..], &events[..], &replay_cfg);
@@ -1083,7 +1233,8 @@ pub(super) fn desk_state(
     let group = |name: &str, ids| stockwise_tui::WatchGroupState::new(name, ids);
     let ids = parse_ids(&default_symbols_or_fallback(symbols))?;
     let configured = cfg.all_watch_symbols();
-    let mut groups = if configured.is_empty() || ids != configured {
+    let typed = configured.is_empty() || ids != configured;
+    let mut groups = if typed {
         vec![group("watch", ids)]
     } else {
         cfg.groups
@@ -1109,6 +1260,7 @@ pub(super) fn desk_state(
     state.risk_limits = Some(cfg.risk);
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
+    state.typed_group = typed.then_some(0);
     state.holidays = cfg.holidays.clone();
     Ok(state)
 }
@@ -1333,6 +1485,40 @@ mod tests {
 
         let typed = desk_state(&cfg, &["TCS.NS".to_string()]).unwrap();
         assert_eq!(typed.groups[0].symbols[0].symbol(), "TCS.NS");
+    }
+
+    #[test]
+    fn symbols_typed_for_the_desk_stay_when_the_watchlists_change() {
+        use stockwise_types::watchlists::Watchlist;
+        let text = "[[groups]]\nname = 'india'\nwatch = ['RELIANCE.NS']\n";
+        let cfg = WorkspaceConfig::load_from_str(text).unwrap();
+        let lists = || {
+            let of = |s: &str| vec![s.parse().unwrap()];
+            // A saved list may have the name that the desk gives to typed symbols.
+            vec![
+                Watchlist::new("india", of("RELIANCE.NS")),
+                Watchlist::new("watch", of("MSFT")),
+            ]
+        };
+        let names = |state: &stockwise_tui::DeskState| -> Vec<String> {
+            state.groups.iter().map(|g| g.name.clone()).collect()
+        };
+        let mut state = desk_state(&cfg, &["TCS.NS".to_string()]).unwrap();
+        for _ in 0..2 {
+            state.apply_watchlists(lists());
+            assert_eq!(names(&state), ["watch", "india", "watch"]);
+            assert_eq!(state.groups[0].symbols[0].symbol(), "TCS.NS");
+            assert_eq!(state.active_group, 0);
+        }
+        // The list that is on screen stays there, not the typed symbols of the same name.
+        state.active_group = 2;
+        state.apply_watchlists(lists());
+        assert_eq!(state.active_group, 2);
+
+        // Without typed symbols the groups are the lists.
+        let mut state = desk_state(&cfg, &["RELIANCE.NS".to_string()]).unwrap();
+        state.apply_watchlists(lists());
+        assert_eq!(names(&state), ["india", "watch"]);
     }
 
     #[test]
