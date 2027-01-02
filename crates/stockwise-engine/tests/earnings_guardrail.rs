@@ -1,13 +1,19 @@
 //! Offline tests for `avoid_earnings_days`, `exit_before_earnings_days`, and `EarningsCalendar`.
 
 use chrono::{Datelike, NaiveDate, TimeZone, Utc};
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use stockwise_bus::{EventEnvelope, EventPriority, MonotonicSeq, SimulatedClock};
 use stockwise_engine::{
     CorporateEvent, CorporateEventKind, CostModel, DividendSet, EarningsCalendar, FillModel,
-    FillTiming, PriceList, ReplayConfig, TomlStrategySpec, run_replay, test_share,
+    FillTiming, PriceList, ReplayConfig, StrategyContext, TomlStrategySpec, run_replay, test_share,
 };
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Price, RiskLimits};
+use stockwise_types::{
+    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, Price, Qty, RiskLimits,
+    Side,
+};
 
 fn ts_ns(y: i32, m: u32, d: u32) -> i64 {
     Utc.with_ymd_and_hms(y, m, d, 14, 30, 0)
@@ -16,8 +22,8 @@ fn ts_ns(y: i32, m: u32, d: u32) -> i64 {
         .unwrap()
 }
 
-fn bar(inst: &InstrumentId, y: i32, m: u32, d: u32, px: f64) -> Bar {
-    let p = Price::try_new(rust_decimal::Decimal::from_f64_retain(px).unwrap()).unwrap();
+fn bar(inst: &InstrumentId, y: i32, m: u32, d: u32, px: Decimal) -> Bar {
+    let p = Price::try_new(px).unwrap();
     let open_ts_ns = ts_ns(y, m, d);
     Bar {
         instrument: inst.clone(),
@@ -130,9 +136,9 @@ avoid_earnings_days = 2
 
     // Bars only inside the 2-trading-day blackout window (Mon, Tue, Wed).
     let events = vec![
-        MarketEvent::Bar(bar(&aapl, 2026, 1, 12, 100.0)),
-        MarketEvent::Bar(bar(&aapl, 2026, 1, 13, 101.0)),
-        MarketEvent::Bar(bar(&aapl, 2026, 1, 14, 102.0)),
+        MarketEvent::Bar(bar(&aapl, 2026, 1, 12, dec!(100))),
+        MarketEvent::Bar(bar(&aapl, 2026, 1, 13, dec!(101))),
+        MarketEvent::Bar(bar(&aapl, 2026, 1, 14, dec!(102))),
     ];
     let result = run_replay(strat.as_mut(), &events, &replay_cfg()).unwrap();
     assert!(result.fills.is_empty(), "expected no entry during blackout");
@@ -185,13 +191,13 @@ exit_before_earnings_days = 1
 
     let events = vec![
         // Mon 12: 3 trading days before Thu 15 -> allowed to enter.
-        MarketEvent::Bar(bar(&aapl, 2026, 1, 12, 100.0)),
+        MarketEvent::Bar(bar(&aapl, 2026, 1, 12, dec!(100))),
         // Tue 13: fills buy at open; 2 trading days before Thu 15 -> holds.
-        MarketEvent::Bar(bar(&aapl, 2026, 1, 13, 101.0)),
+        MarketEvent::Bar(bar(&aapl, 2026, 1, 13, dec!(101))),
         // Wed 14: 1 trading day before Thu 15 -> triggers pre-earnings exit.
-        MarketEvent::Bar(bar(&aapl, 2026, 1, 14, 102.0)),
+        MarketEvent::Bar(bar(&aapl, 2026, 1, 14, dec!(102))),
         // Thu 15: fills sell at open.
-        MarketEvent::Bar(bar(&aapl, 2026, 1, 15, 103.0)),
+        MarketEvent::Bar(bar(&aapl, 2026, 1, 15, dec!(103))),
     ];
     let result = run_replay(strat.as_mut(), &events, &replay_cfg()).unwrap();
     assert_eq!(
@@ -217,7 +223,7 @@ fn signal_test_share_reports_blocked_reason_and_earnings_badge() {
                 day.year(),
                 day.month(),
                 day.day(),
-                100.0 + bars.len() as f64 * 0.5,
+                dec!(100) + Decimal::from(bars.len()) * dec!(0.5),
             ));
         }
         day = day.succ_opt().unwrap();
@@ -272,4 +278,103 @@ avoid_earnings_days = 3
         "unexpected earnings_badge: {:?}",
         signal.earnings_badge
     );
+}
+
+#[test]
+fn prevents_duplicate_exits_and_persists_exit_seq() {
+    let aapl: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+    let cal = Arc::new(EarningsCalendar::from_events([CorporateEvent {
+        instrument: aapl.clone(),
+        date: NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+        kind: CorporateEventKind::Earnings,
+        source: "test".into(),
+        note: None,
+    }]));
+
+    let toml = r#"
+name = "exit-only"
+kind = "rules"
+size = "50%"
+entry = ["close > 90"]
+exit = ["close < 50"]
+exit_before_earnings_days = 2
+"#;
+    let spec = TomlStrategySpec::from_toml(toml)
+        .unwrap()
+        .with_earnings(Arc::clone(&cal));
+    let mut strat = spec.clone().build().unwrap();
+    strat.set_order_prefix("run1");
+
+    // Hold AAPL long.
+    let mut ledger = stockwise_engine::PortfolioLedger::new();
+    ledger
+        .deposit(Money::new(dec!(100_000), Currency::USD))
+        .unwrap();
+    ledger
+        .apply_fill(
+            &Fill {
+                client_order_id: "buy-1".into(),
+                venue_order_id: "v-1".into(),
+                instrument: aapl.clone(),
+                side: Side::Buy,
+                fill_qty: Qty::new(dec!(10)),
+                fill_price: Price::try_new(dec!(100)).unwrap(),
+                fee: Money::new(Decimal::ZERO, Currency::USD),
+                ts_ns: ts_ns(2026, 1, 12),
+            },
+            Currency::USD,
+            Decimal::ONE,
+        )
+        .unwrap();
+    let mut prices = BTreeMap::new();
+    prices.insert(aapl.clone(), Price::try_new(dec!(100)).unwrap());
+    let clock = SimulatedClock::new(ts_ns(2026, 1, 13));
+    let ctx = StrategyContext::new(&clock, &ledger, &prices);
+
+    let env1 = EventEnvelope::new(
+        MonotonicSeq(1),
+        ts_ns(2026, 1, 13),
+        EventPriority::Market,
+        MarketEvent::Bar(bar(&aapl, 2026, 1, 13, dec!(100))),
+    );
+    let first = strat.on_event(&env1, &ctx);
+    assert_eq!(first.len(), 1);
+    let first_id = first[0].client_order_id().to_string();
+    assert_eq!(first_id, "run1-earn-exit-1");
+    assert!(
+        strat.blocked_reason(&aapl).is_some(),
+        "exit_before_earnings_days-only should set blocked_reason"
+    );
+
+    // Next bar while first exit is still pending: must NOT emit a duplicate exit.
+    let env2 = EventEnvelope::new(
+        MonotonicSeq(2),
+        ts_ns(2026, 1, 14),
+        EventPriority::Market,
+        MarketEvent::Bar(bar(&aapl, 2026, 1, 14, dec!(101))),
+    );
+    assert!(strat.on_event(&env2, &ctx).is_empty());
+
+    // After cancellation, a new exit is emitted with incremented sequence.
+    let cancel = EventEnvelope::new(
+        MonotonicSeq(3),
+        ts_ns(2026, 1, 14),
+        EventPriority::Execution,
+        ExecutionEvent::Cancelled {
+            client_order_id: first_id,
+        },
+    );
+    strat.on_execution(&cancel, &ctx);
+    let second = strat.on_event(&env2, &ctx);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].client_order_id(), "run1-earn-exit-2");
+
+    // Save/restore preserves exit_seq so restarts do not collide client_order_id.
+    let saved = strat.save().expect("exit_seq should be saved");
+    let mut restarted = spec.build().unwrap();
+    restarted.set_order_prefix("run1");
+    restarted.restore(&saved).unwrap();
+    let third = restarted.on_event(&env2, &ctx);
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].client_order_id(), "run1-earn-exit-3");
 }

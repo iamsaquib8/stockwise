@@ -793,8 +793,14 @@ fn test_strategy(
         let missing = cal.missing_symbols(spec.symbols.iter());
         if !missing.is_empty() {
             let names: Vec<String> = missing.iter().map(ToString::to_string).collect();
+            let setting = match (spec.avoid_earnings_days, spec.exit_before_earnings_days) {
+                (Some(_), Some(_)) => "avoid_earnings_days and exit_before_earnings_days",
+                (Some(_), None) => "avoid_earnings_days",
+                (None, Some(_)) => "exit_before_earnings_days",
+                (None, None) => "earnings guardrails",
+            };
             cal_warnings.push(format!(
-                "earnings dates unavailable for {}; avoid_earnings_days did not guard them",
+                "earnings dates unavailable for {}; {setting} did not guard them",
                 names.join(", ")
             ));
         }
@@ -808,7 +814,18 @@ fn test_strategy(
         .with_context(|| format!("failed to load strategy `{name}`"))?;
     let result = run_replay_after(strat.as_mut(), earlier, events, replay_cfg)
         .with_context(|| format!("backtest replay failed for `{name}`"))?;
-    let warnings = [cal_warnings, strat.warnings(), strat.left_out()].concat();
+    let earnings_details: Vec<String> = strat
+        .earnings_blocks()
+        .into_iter()
+        .map(|b| format!("{} on {}: {}", b.instrument, b.date, b.reason))
+        .collect();
+    let warnings = [
+        cal_warnings,
+        strat.warnings(),
+        strat.left_out(),
+        earnings_details,
+    ]
+    .concat();
     for warning in &warnings {
         if alone {
             eprintln!("warning: {warning}");

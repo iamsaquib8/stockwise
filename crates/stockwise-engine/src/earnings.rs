@@ -10,8 +10,9 @@ use crate::reason::{Reason, ReasonKind, Reasons};
 use crate::rebalance::BasketChoice;
 use crate::short::Direction;
 use crate::sim::OpenOrder;
-use crate::strategy::{HeldOff, MissedRebalance, Strategy, StrategyContext};
+use crate::strategy::{HeldOff, MissedRebalance, Strategy, StrategyContext, saved_state};
 use chrono::{Duration, NaiveDate};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,7 +60,7 @@ impl CorporateEventKind {
             "split" => Ok(Self::Split),
             "bonus" => Ok(Self::Bonus),
             "dividend" | "div" => Ok(Self::Dividend),
-            other => Err(EngineError::InvalidStrategySpec(format!(
+            other => Err(EngineError::InvalidCorporateEvents(format!(
                 "unknown corporate event kind {other:?}; use earnings, board_meeting, split, bonus, or dividend"
             ))),
         }
@@ -192,12 +193,12 @@ impl EarningsCalendar {
     /// symbol names to arrays of `YYYY-MM-DD` date strings.
     pub fn from_toml(text: &str) -> Result<Self, EngineError> {
         let parsed: TomlCalendarFile = toml::from_str(text).map_err(|e| {
-            EngineError::InvalidStrategySpec(format!("invalid corporate events TOML: {e}"))
+            EngineError::InvalidCorporateEvents(format!("invalid corporate events TOML: {e}"))
         })?;
         let mut cal = Self::new();
         for entry in parsed.events {
             let instrument: InstrumentId = entry.symbol.trim().parse().map_err(|e| {
-                EngineError::InvalidStrategySpec(format!(
+                EngineError::InvalidCorporateEvents(format!(
                     "invalid symbol {:?} in corporate events TOML: {e}",
                     entry.symbol
                 ))
@@ -217,7 +218,7 @@ impl EarningsCalendar {
         }
         for (symbol, dates) in parsed.earnings {
             let instrument: InstrumentId = symbol.trim().parse().map_err(|e| {
-                EngineError::InvalidStrategySpec(format!(
+                EngineError::InvalidCorporateEvents(format!(
                     "invalid symbol {symbol:?} in [earnings] TOML: {e}"
                 ))
             })?;
@@ -237,37 +238,43 @@ impl EarningsCalendar {
 
     /// Parse a local CSV corporate-event file (`symbol,date[,kind[,note]]`).
     ///
-    /// Blank lines and `#` comments are ignored. A header line starting with `symbol` is optional.
+    /// An optional leading UTF-8 BOM, blank lines, and `#` comments are ignored.
+    /// A header line starting with `symbol` is optional. Quoted CSV fields (including
+    /// commas inside `note` and `""` escapes) are supported.
     pub fn from_csv(text: &str) -> Result<Self, EngineError> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut cal = Self::new();
+        let mut seen_data_line = false;
         for (idx, raw_line) in text.lines().enumerate() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-            if idx == 0
-                && fields
+            let fields = parse_csv_fields(line, idx + 1)?;
+            if !seen_data_line {
+                seen_data_line = true;
+                if fields
                     .first()
                     .is_some_and(|f| f.eq_ignore_ascii_case("symbol"))
-            {
-                continue;
+                {
+                    continue;
+                }
             }
             if fields.len() < 2 {
-                return Err(EngineError::InvalidStrategySpec(format!(
+                return Err(EngineError::InvalidCorporateEvents(format!(
                     "line {} of corporate events CSV needs at least `symbol,date`, got {line:?}",
                     idx + 1
                 )));
             }
             let instrument: InstrumentId = fields[0].parse().map_err(|e| {
-                EngineError::InvalidStrategySpec(format!(
+                EngineError::InvalidCorporateEvents(format!(
                     "invalid symbol {:?} on line {} of corporate events CSV: {e}",
                     fields[0],
                     idx + 1
                 ))
             })?;
             let date = parse_date(
-                fields[1],
+                &fields[1],
                 &format!("line {} of corporate events CSV", idx + 1),
             )?;
             let kind = match fields.get(2) {
@@ -292,7 +299,7 @@ impl EarningsCalendar {
     /// Parse a JSON cache file previously written by [`Self::save_cache`].
     pub fn from_json(text: &str) -> Result<Self, EngineError> {
         serde_json::from_str(text).map_err(|e| {
-            EngineError::InvalidStrategySpec(format!("invalid corporate events cache JSON: {e}"))
+            EngineError::InvalidCorporateEvents(format!("invalid corporate events cache JSON: {e}"))
         })
     }
 
@@ -311,7 +318,7 @@ impl EarningsCalendar {
             Some("toml") => Self::from_toml(&text),
             Some("csv") => Self::from_csv(&text),
             Some("json") => Self::from_json(&text),
-            other => Err(EngineError::InvalidStrategySpec(format!(
+            other => Err(EngineError::InvalidCorporateEvents(format!(
                 "unsupported corporate events file extension {other:?} for {} (use .toml, .csv, or .json)",
                 path.display()
             ))),
@@ -326,11 +333,7 @@ impl EarningsCalendar {
                 source,
             })?;
         }
-        let body = serde_json::to_vec_pretty(self).map_err(|e| {
-            EngineError::InvalidStrategySpec(format!(
-                "cannot serialize corporate events cache: {e}"
-            ))
-        })?;
+        let body = serde_json::to_vec_pretty(self)?;
         private_fs::write(path, &body).map_err(|source| EngineError::Io {
             path: path.display().to_string(),
             source,
@@ -498,13 +501,81 @@ pub fn trading_days_between(id: &InstrumentId, from_date: NaiveDate, to_date: Na
     count
 }
 
+fn parse_csv_fields(line: &str, line_num: usize) -> Result<Vec<String>, EngineError> {
+    let mut fields = Vec::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let mut field = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        field.push('"');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    field.push(c);
+                }
+            }
+            if !closed {
+                return Err(EngineError::InvalidCorporateEvents(format!(
+                    "unclosed quote on line {line_num} of corporate events CSV"
+                )));
+            }
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+            fields.push(field.trim().to_string());
+            match chars.next() {
+                Some(',') => continue,
+                None => break,
+                Some(other) => {
+                    return Err(EngineError::InvalidCorporateEvents(format!(
+                        "unexpected character {other:?} after quoted field on line {line_num} of corporate events CSV"
+                    )));
+                }
+            }
+        } else {
+            let mut ended_with_comma = false;
+            for c in chars.by_ref() {
+                if c == ',' {
+                    ended_with_comma = true;
+                    break;
+                }
+                field.push(c);
+            }
+            fields.push(field.trim().to_string());
+            if !ended_with_comma {
+                break;
+            }
+        }
+    }
+    Ok(fields)
+}
+
 fn parse_date(raw: &str, context: &str) -> Result<NaiveDate, EngineError> {
     let trimmed = raw.trim();
     NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|e| {
-        EngineError::InvalidStrategySpec(format!(
+        EngineError::InvalidCorporateEvents(format!(
             "invalid date {trimmed:?} in {context} (expected YYYY-MM-DD): {e}"
         ))
     })
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedGuardrail {
+    #[serde(default)]
+    earnings_exit_seq: u64,
+    #[serde(default)]
+    inner: Option<Value>,
 }
 
 /// Wraps any [`Strategy`] to suppress new entries within `avoid_days` trading days of an upcoming
@@ -518,6 +589,7 @@ pub(crate) struct EarningsGuardrail {
     blocked_reasons: BTreeMap<InstrumentId, String>,
     blocked_log: Vec<EarningsBlock>,
     own_reasons: Reasons,
+    pending_exits: BTreeMap<InstrumentId, BTreeMap<String, Decimal>>,
     order_prefix: String,
     exit_seq: u64,
 }
@@ -539,14 +611,80 @@ impl EarningsGuardrail {
             blocked_reasons: BTreeMap::new(),
             blocked_log: Vec::new(),
             own_reasons: Reasons::new(),
+            pending_exits: BTreeMap::new(),
             order_prefix: String::new(),
             exit_seq: 0,
         }
     }
 
+    fn earnings_hit(&self, inst: &InstrumentId, date: NaiveDate) -> Option<(usize, NaiveDate)> {
+        let (days, edate) = self.calendar.trading_days_until_earnings(inst, date)?;
+        let avoid_hit = self.avoid_days.is_some_and(|n| days <= n);
+        let exit_hit = self.exit_before_days.is_some_and(|m| days <= m);
+        (avoid_hit || exit_hit).then_some((days, edate))
+    }
+
+    fn has_pending_exit(&self, inst: &InstrumentId) -> bool {
+        self.pending_exits
+            .get(&inst.canonical())
+            .is_some_and(|orders| !orders.is_empty())
+    }
+
+    fn track_exit_intent(&mut self, intent: &OrderIntent) {
+        if let OrderIntent::Submit {
+            client_order_id,
+            instrument,
+            side,
+            qty,
+            ..
+        } = intent
+            && *side == self.direction.exit()
+        {
+            self.pending_exits
+                .entry(instrument.canonical())
+                .or_default()
+                .insert(client_order_id.clone(), qty.as_decimal());
+        }
+    }
+
+    fn make_pre_earnings_exit(
+        &mut self,
+        inst: &InstrumentId,
+        qty: Decimal,
+        days: usize,
+        edate: NaiveDate,
+    ) -> OrderIntent {
+        self.exit_seq += 1;
+        let prefix = if self.order_prefix.is_empty() {
+            self.inner.name().to_string()
+        } else {
+            self.order_prefix.clone()
+        };
+        let client_order_id = format!("{prefix}-earn-exit-{}", self.exit_seq);
+        let text = format!(
+            "exit before earnings in {days} trading {} ({edate})",
+            if days == 1 { "day" } else { "days" }
+        );
+        self.own_reasons.push((
+            client_order_id.clone(),
+            Reason::new(ReasonKind::EarningsExit, text),
+        ));
+        let intent = OrderIntent::Submit {
+            client_order_id,
+            instrument: inst.clone(),
+            side: self.direction.exit(),
+            qty: Qty::new(qty),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        self.track_exit_intent(&intent);
+        intent
+    }
+
     fn filter_intents(
         &mut self,
         intents: Vec<OrderIntent>,
+        waiting: &[OpenOrder],
         date_for: impl Fn(&InstrumentId) -> NaiveDate,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
@@ -569,15 +707,12 @@ impl EarningsGuardrail {
             if let OrderIntent::Submit {
                 instrument, side, ..
             } = &intent
-                && *side == entry_side
             {
-                let date = date_for(instrument);
-                if let Some((days, edate)) =
-                    self.calendar.trading_days_until_earnings(instrument, date)
-                {
-                    let avoid_hit = self.avoid_days.is_some_and(|n| days <= n);
-                    let exit_hit = self.exit_before_days.is_some_and(|m| days <= m);
-                    if avoid_hit || exit_hit {
+                if *side == exit_side {
+                    self.track_exit_intent(&intent);
+                } else if *side == entry_side {
+                    let date = date_for(instrument);
+                    if let Some((days, edate)) = self.earnings_hit(instrument, date) {
                         let reason = blocked_message(days, edate);
                         self.blocked_reasons
                             .insert(instrument.canonical(), reason.clone());
@@ -590,14 +725,14 @@ impl EarningsGuardrail {
                         });
                         continue;
                     }
+                    self.blocked_reasons.remove(&instrument.canonical());
                 }
-                self.blocked_reasons.remove(&instrument.canonical());
             }
             out.push(intent);
         }
 
-        // If `exit_before_earnings_days` is active and we have a held position on an instrument
-        // whose event arrived in this batch, ensure an exit order is emitted.
+        // If `exit_before_earnings_days` is active and we have a held position without an
+        // existing exit order in flight, ensure a pre-earnings exit order is emitted.
         if let Some(m) = self.exit_before_days {
             let held: Vec<InstrumentId> = ctx
                 .ledger
@@ -607,7 +742,12 @@ impl EarningsGuardrail {
                 .cloned()
                 .collect();
             for inst in held {
-                if exiting_instruments.contains(&inst.canonical()) {
+                let key = inst.canonical();
+                let waiting_exit = waiting
+                    .iter()
+                    .any(|o| o.instrument.canonical() == key && o.side == exit_side);
+                if exiting_instruments.contains(&key) || self.has_pending_exit(&key) || waiting_exit
+                {
                     continue;
                 }
                 let date = date_for(&inst);
@@ -615,29 +755,7 @@ impl EarningsGuardrail {
                     && days <= m
                 {
                     let qty = self.direction.held(ctx, &inst);
-                    self.exit_seq += 1;
-                    let prefix = if self.order_prefix.is_empty() {
-                        self.inner.name().to_string()
-                    } else {
-                        self.order_prefix.clone()
-                    };
-                    let client_order_id = format!("{prefix}-earn-exit-{}", self.exit_seq);
-                    let text = format!(
-                        "exit before earnings in {days} trading {} ({edate})",
-                        if days == 1 { "day" } else { "days" }
-                    );
-                    self.own_reasons.push((
-                        client_order_id.clone(),
-                        Reason::new(ReasonKind::EarningsExit, text),
-                    ));
-                    out.push(OrderIntent::Submit {
-                        client_order_id,
-                        instrument: inst,
-                        side: exit_side,
-                        qty: Qty::new(qty),
-                        order_type: OrderType::Market,
-                        tif: TimeInForce::Day,
-                    });
+                    out.push(self.make_pre_earnings_exit(&inst, qty, days, edate));
                 }
             }
         }
@@ -646,9 +764,7 @@ impl EarningsGuardrail {
     }
 
     fn update_status_for(&mut self, inst: &InstrumentId, date: NaiveDate) {
-        if let Some((days, edate)) = self.calendar.trading_days_until_earnings(inst, date)
-            && self.avoid_days.is_some_and(|n| days <= n)
-        {
+        if let Some((days, edate)) = self.earnings_hit(inst, date) {
             self.blocked_reasons
                 .insert(inst.canonical(), blocked_message(days, edate));
         } else {
@@ -681,71 +797,50 @@ impl Strategy for EarningsGuardrail {
         let entry_side = self.direction.entry();
         let exit_side = self.direction.exit();
         let mut out = Vec::with_capacity(intents.len());
-        let mut inner_exiting = false;
+        let mut exiting_instruments = BTreeSet::new();
 
         for intent in intents {
             if let OrderIntent::Submit {
                 instrument, side, ..
             } = &intent
-                && instrument.canonical() == inst.canonical()
             {
                 if *side == exit_side {
-                    inner_exiting = true;
-                } else if *side == entry_side
-                    && let Some((days, edate)) = self
-                        .calendar
-                        .trading_days_until_earnings(instrument, event_date)
-                {
-                    let avoid_hit = self.avoid_days.is_some_and(|n| days <= n);
-                    let exit_hit = self.exit_before_days.is_some_and(|m| days <= m);
-                    if avoid_hit || exit_hit {
+                    exiting_instruments.insert(instrument.canonical());
+                    self.track_exit_intent(&intent);
+                } else if *side == entry_side {
+                    let check_date = if instrument.canonical() == inst.canonical() {
+                        event_date
+                    } else {
+                        exchange_date(instrument, ts_ns)
+                    };
+                    if let Some((days, edate)) = self.earnings_hit(instrument, check_date) {
                         let reason = blocked_message(days, edate);
                         self.blocked_reasons
                             .insert(instrument.canonical(), reason.clone());
                         self.blocked_log.push(EarningsBlock {
                             instrument: instrument.clone(),
-                            date: event_date,
+                            date: check_date,
                             earnings_date: edate,
                             trading_days_away: days,
                             reason,
                         });
                         continue;
                     }
+                    self.blocked_reasons.remove(&instrument.canonical());
                 }
             }
             out.push(intent);
         }
 
         if let Some(m) = self.exit_before_days
-            && !inner_exiting
+            && !exiting_instruments.contains(&inst.canonical())
+            && !self.has_pending_exit(inst)
             && let qty = self.direction.held(ctx, inst)
             && !qty.is_zero()
             && let Some((days, edate)) = self.calendar.trading_days_until_earnings(inst, event_date)
             && days <= m
         {
-            self.exit_seq += 1;
-            let prefix = if self.order_prefix.is_empty() {
-                self.inner.name().to_string()
-            } else {
-                self.order_prefix.clone()
-            };
-            let client_order_id = format!("{prefix}-earn-exit-{}", self.exit_seq);
-            let text = format!(
-                "exit before earnings in {days} trading {} ({edate})",
-                if days == 1 { "day" } else { "days" }
-            );
-            self.own_reasons.push((
-                client_order_id.clone(),
-                Reason::new(ReasonKind::EarningsExit, text),
-            ));
-            out.push(OrderIntent::Submit {
-                client_order_id,
-                instrument: inst.clone(),
-                side: exit_side,
-                qty: Qty::new(qty),
-                order_type: OrderType::Market,
-                tif: TimeInForce::Day,
-            });
+            out.push(self.make_pre_earnings_exit(inst, qty, days, edate));
         }
 
         out
@@ -767,10 +862,40 @@ impl Strategy for EarningsGuardrail {
         if intents.is_empty() {
             return intents;
         }
-        self.filter_intents(intents, |id| exchange_date(id, now_ns), ctx)
+        self.filter_intents(intents, waiting, |id| exchange_date(id, now_ns), ctx)
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
+        match &env.payload {
+            ExecutionEvent::Cancelled { client_order_id }
+            | ExecutionEvent::Rejected {
+                client_order_id, ..
+            } => {
+                self.pending_exits.retain(|_, orders| {
+                    orders.remove(client_order_id);
+                    !orders.is_empty()
+                });
+            }
+            ExecutionEvent::Filled(fill) => {
+                let key = fill.instrument.canonical();
+                if self.direction.held(ctx, &fill.instrument).is_zero() {
+                    self.pending_exits.remove(&key);
+                } else if fill.side == self.direction.exit()
+                    && let Some(orders) = self.pending_exits.get_mut(&key)
+                {
+                    if let Some(remaining) = orders.get_mut(&fill.client_order_id) {
+                        *remaining -= fill.fill_qty.as_decimal();
+                        if *remaining <= Decimal::ZERO {
+                            orders.remove(&fill.client_order_id);
+                        }
+                    }
+                    if orders.is_empty() {
+                        self.pending_exits.remove(&key);
+                    }
+                }
+            }
+            ExecutionEvent::Accepted { .. } => {}
+        }
         self.inner.on_execution(env, ctx);
     }
 
@@ -784,10 +909,27 @@ impl Strategy for EarningsGuardrail {
     }
 
     fn save(&self) -> Option<Value> {
-        self.inner.save()
+        let inner = self.inner.save();
+        if self.exit_seq == 0 {
+            return inner;
+        }
+        serde_json::to_value(SavedGuardrail {
+            earnings_exit_seq: self.exit_seq,
+            inner,
+        })
+        .ok()
     }
 
     fn restore(&mut self, saved: &Value) -> Result<(), EngineError> {
+        if let Some(obj) = saved.as_object()
+            && obj.contains_key("earnings_exit_seq")
+        {
+            let state: SavedGuardrail = saved_state(saved)?;
+            self.exit_seq = state.earnings_exit_seq;
+            return state
+                .inner
+                .map_or(Ok(()), |inner| self.inner.restore(&inner));
+        }
         self.inner.restore(saved)
     }
 
@@ -837,7 +979,12 @@ impl Strategy for EarningsGuardrail {
         if !self.blocked_log.is_empty() {
             let n = self.blocked_log.len();
             let noun = if n == 1 { "entry" } else { "entries" };
-            out.push(format!("{n} {noun} blocked by avoid_earnings_days"));
+            let setting = if self.avoid_days.is_some() {
+                "avoid_earnings_days"
+            } else {
+                "exit_before_earnings_days"
+            };
+            out.push(format!("{n} {noun} blocked by {setting}"));
         }
         out
     }
@@ -942,6 +1089,17 @@ RELIANCE.NS,2026-01-20,board_meeting,Dividend decision
     }
 
     #[test]
+    fn parses_csv_with_bom_comments_header_and_quoted_notes() {
+        let csv = "\u{feff}\n# Local overrides\nSYMBOL,DATE,KIND,NOTE\nINFY.NS,2026-01-16,earnings,\"Q3 results, \"\"revised\"\"\"\n";
+        let cal = EarningsCalendar::from_csv(csv).unwrap();
+        let infy: InstrumentId = "INFY.NS".parse().unwrap();
+        let events = cal.events_for(&infy);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].note.as_deref(), Some("Q3 results, \"revised\""));
+        assert!(EarningsCalendar::from_csv("AAPL,2026-01-14,earnings,\"unclosed").is_err());
+    }
+
+    #[test]
     fn rejects_invalid_csv_and_toml() {
         assert!(EarningsCalendar::from_csv("BAD_LINE").is_err());
         assert!(EarningsCalendar::from_csv("AAPL,not-a-date").is_err());
@@ -962,5 +1120,157 @@ RELIANCE.NS,2026-01-20,board_meeting,Dividend decision
         let json = serde_json::to_string(&cal).unwrap();
         let restored = EarningsCalendar::from_json(&json).unwrap();
         assert_eq!(cal, restored);
+    }
+
+    #[test]
+    fn blocks_cross_symbol_entries_respects_waiting_exits_and_restores_legacy_state() {
+        use crate::ledger::PortfolioLedger;
+        use chrono::TimeZone;
+        use rust_decimal_macros::dec;
+        use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
+        use stockwise_types::{Currency, Fill, Money, Price, Side};
+
+        struct CrossSymbolInner(InstrumentId);
+        impl Strategy for CrossSymbolInner {
+            fn name(&self) -> &str {
+                "cross"
+            }
+            fn on_event(
+                &mut self,
+                _env: &EventEnvelope<MarketEvent>,
+                _ctx: &StrategyContext<'_>,
+            ) -> Vec<OrderIntent> {
+                vec![OrderIntent::Submit {
+                    client_order_id: "cross-buy".into(),
+                    instrument: self.0.clone(),
+                    side: Side::Buy,
+                    qty: Qty::new(dec!(1)),
+                    order_type: OrderType::Market,
+                    tif: TimeInForce::Day,
+                }]
+            }
+            fn on_bars_end(
+                &mut self,
+                _now_ns: i64,
+                _waiting: &[OpenOrder],
+                _ctx: &StrategyContext<'_>,
+            ) -> Vec<OrderIntent> {
+                vec![OrderIntent::Submit {
+                    client_order_id: "cross-end-buy".into(),
+                    instrument: self.0.clone(),
+                    side: Side::Buy,
+                    qty: Qty::new(dec!(1)),
+                    order_type: OrderType::Market,
+                    tif: TimeInForce::Day,
+                }]
+            }
+        }
+
+        let aapl: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let msft: InstrumentId = "ALPACA:MSFT".parse().unwrap();
+        let ts_ns = chrono::Utc
+            .with_ymd_and_hms(2026, 1, 13, 14, 30, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let cal = Arc::new(EarningsCalendar::from_events([
+            CorporateEvent {
+                instrument: aapl.clone(),
+                date: NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+                kind: CorporateEventKind::Earnings,
+                source: "test".into(),
+                note: None,
+            },
+            CorporateEvent {
+                instrument: msft.clone(),
+                date: NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+                kind: CorporateEventKind::Earnings,
+                source: "test".into(),
+                note: None,
+            },
+        ]));
+
+        let mut ledger = PortfolioLedger::new();
+        ledger
+            .deposit(Money::new(dec!(100_000), Currency::USD))
+            .unwrap();
+        let p = Price::try_new(dec!(100)).unwrap();
+        ledger
+            .apply_fill(
+                &Fill {
+                    client_order_id: "buy-1".into(),
+                    venue_order_id: "v-1".into(),
+                    instrument: aapl.clone(),
+                    side: Side::Buy,
+                    fill_qty: Qty::new(dec!(10)),
+                    fill_price: p,
+                    fee: Money::new(Decimal::ZERO, Currency::USD),
+                    ts_ns,
+                },
+                Currency::USD,
+                Decimal::ONE,
+            )
+            .unwrap();
+        let mut prices = BTreeMap::new();
+        prices.insert(aapl.clone(), p);
+        let clock = SimulatedClock::new(ts_ns);
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+
+        let mut guardrail = EarningsGuardrail::new(
+            Box::new(CrossSymbolInner(msft)),
+            cal,
+            None,
+            Some(2),
+            Direction::Long,
+        );
+        // Legacy raw-inner saved state should be accepted without error.
+        guardrail.restore(&serde_json::json!({})).unwrap();
+
+        let waiting = [OpenOrder {
+            client_order_id: "existing-exit".into(),
+            instrument: aapl.clone(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+            placed_ns: ts_ns,
+            by_volume: None,
+        }];
+        let end_intents = guardrail.on_bars_end(ts_ns, &waiting, &ctx);
+        assert!(
+            end_intents.is_empty(),
+            "expected waiting exit to suppress duplicate exit and MSFT entry to be blocked: {end_intents:?}"
+        );
+        assert!(
+            guardrail
+                .left_out()
+                .iter()
+                .any(|l| l.contains("exit_before_earnings_days")),
+            "unexpected left_out: {:?}",
+            guardrail.left_out()
+        );
+
+        let env = EventEnvelope::new(
+            MonotonicSeq(1),
+            ts_ns,
+            EventPriority::Market,
+            MarketEvent::Bar(Bar {
+                instrument: aapl,
+                open_ts_ns: ts_ns,
+                close_ts_ns: ts_ns + 6 * 3_600 * 1_000_000_000,
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                volume: dec!(10_000),
+            }),
+        );
+        let intents = guardrail.on_event(&env, &ctx);
+        assert_eq!(
+            intents.len(),
+            1,
+            "expected only pre-earnings exit, got {intents:?}"
+        );
+        assert_eq!(intents[0].client_order_id(), "cross-earn-exit-1");
     }
 }
