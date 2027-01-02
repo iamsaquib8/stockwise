@@ -118,6 +118,36 @@ pub fn has_limits(id: &InstrumentId) -> bool {
     id.is_indian_market() && !id.symbol().starts_with('^')
 }
 
+/// Count `(upper_locked, lower_locked)` sessions across the trailing `window` consecutive
+/// daily bar pairs (oldest first). Returns `(0, 0)` when `window == 0` or fewer than 2 bars
+/// are given.
+#[must_use]
+pub fn locked_days_in(bars: &[Bar], window: usize) -> (usize, usize) {
+    if window == 0 || bars.len() < 2 {
+        return (0, 0);
+    }
+    let start = bars.len().saturating_sub(window.saturating_add(1));
+    let mut upper = 0;
+    let mut lower = 0;
+    for pair in bars[start..].windows(2) {
+        let last_day = hours::session_day(&pair[0].instrument, pair[0].open_ts_ns);
+        match LimitDay::of(Some((pair[0].close.as_decimal(), last_day)), &pair[1]) {
+            LimitDay::Up => upper += 1,
+            LimitDay::Down => lower += 1,
+            LimitDay::Free | LimitDay::Unsure => {}
+        }
+    }
+    (upper, lower)
+}
+
+/// Total number of sessions locked at either the upper or lower price limit in the trailing
+/// `window` sessions.
+#[must_use]
+pub fn total_locked_days(bars: &[Bar], window: usize) -> usize {
+    let (up, down) = locked_days_in(bars, window);
+    up + down
+}
+
 /// Whether there is a weekday between two sessions. It can be a holiday or a day that is missing.
 fn is_day_between(before: NaiveDate, after: NaiveDate) -> bool {
     let between = before.iter_days().skip(1).take_while(|day| *day < after);
@@ -356,5 +386,28 @@ mod tests {
         assert_eq!(step("A.BO", "2023-02-28", dec!(99)), dec!(0.05));
         assert_eq!(step("BSE:A", "2023-03-01", dec!(99)), dec!(0.01));
         assert_eq!(step("A.BO", "2026-03-01", dec!(3000)), dec!(0.05));
+    }
+
+    #[test]
+    fn locked_days_counts_upper_and_lower_circuits_within_window() {
+        let days = [
+            ("2026-03-09", dec!(100)),
+            ("2026-03-10", dec!(105)),    // +5% up
+            ("2026-03-11", dec!(99.75)),  // -5% down
+            ("2026-03-12", dec!(104.74)), // ~+5% up
+            ("2026-03-13", dec!(104.74)), // flat (free)
+        ];
+        let bars: Vec<Bar> = days
+            .iter()
+            .map(|(day, px)| bar("500325.BO", day, [*px; 4]))
+            .collect();
+        assert_eq!(locked_days_in(&[], 20), (0, 0));
+        assert_eq!(locked_days_in(&bars[..1], 20), (0, 0));
+        assert_eq!(locked_days_in(&bars, 0), (0, 0));
+        assert_eq!(locked_days_in(&bars, 20), (2, 1));
+        assert_eq!(total_locked_days(&bars, 20), 3);
+        // Trailing 2 sessions: 2026-03-12 (up) and 2026-03-13 (free).
+        assert_eq!(locked_days_in(&bars, 2), (1, 0));
+        assert_eq!(total_locked_days(&bars, 2), 1);
     }
 }

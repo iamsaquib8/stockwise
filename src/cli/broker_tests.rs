@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::cli::portfolio;
-use crate::cli::runtime::watch_rows;
+use crate::cli::runtime::{finalize_watch, watch_rows};
 use chrono::Utc;
 use rust_decimal_macros::dec;
 use std::sync::Mutex;
@@ -133,9 +133,10 @@ async fn watch_shows_the_last_price_of_the_broker() {
     let (url, seen) = server(openalgo_server).await;
     // No free source answers, so the price can only be the broker's.
     let router = with_broker(GONE, &url);
-    let (rows, errors, _) = watch_rows(&router, &ids(&["RELIANCE.NS"]), None)
+    let fetched = watch_rows(&router, &ids(&["RELIANCE.NS"]), None)
         .await
         .unwrap();
+    let (rows, errors) = (fetched.rows, fetched.errors);
     assert!(errors.is_empty(), "{errors:?}");
     let row = serde_json::to_value(&rows[0]).unwrap();
     assert_eq!(row["last"], "1234.5");
@@ -162,9 +163,10 @@ async fn an_expired_login_is_told_and_the_free_source_is_used() {
     let (broker, asked) = server(logged_out).await;
     let (yahoo, _) = server(yahoo).await;
     let router = with_broker(&yahoo, &broker);
-    let (rows, errors, _) = watch_rows(&router, &ids(&["RELIANCE.NS", "INFY.NS"]), None)
+    let fetched = watch_rows(&router, &ids(&["RELIANCE.NS", "INFY.NS"]), None)
         .await
         .unwrap();
+    let (rows, errors) = (fetched.rows, fetched.errors);
     assert!(errors.is_empty(), "{errors:?}");
     for row in &rows {
         assert_eq!(
@@ -187,7 +189,10 @@ async fn an_expired_login_is_told_and_the_free_source_is_used() {
 async fn without_a_server_or_a_key_the_free_source_is_used() {
     let (yahoo, _) = server(yahoo).await;
     let away = with_broker(&yahoo, GONE);
-    let (rows, ..) = watch_rows(&away, &ids(&["INFY.NS"]), None).await.unwrap();
+    let rows = watch_rows(&away, &ids(&["INFY.NS"]), None)
+        .await
+        .unwrap()
+        .rows;
     assert_eq!(rows[0].source, "yahoo");
     let note = rows[0].source_note.as_deref().unwrap();
     assert!(note.starts_with("OpenAlgo could not be reached."), "{note}");
@@ -196,7 +201,10 @@ async fn without_a_server_or_a_key_the_free_source_is_used() {
     let why = opened.as_ref().unwrap_err().clone();
     assert!(why.contains("stockwise venue login openalgo"), "{why}");
     let router = free(&yahoo).with_broker(Arc::new(BrokerQuotes::new(opened)));
-    let (rows, ..) = watch_rows(&router, &ids(&["INFY.NS"]), None).await.unwrap();
+    let rows = watch_rows(&router, &ids(&["INFY.NS"]), None)
+        .await
+        .unwrap()
+        .rows;
     assert_eq!(rows[0].source, "yahoo");
     assert!(rows[0].source_note.as_deref().unwrap().starts_with(&why));
 }
@@ -254,14 +262,86 @@ async fn the_limit_of_the_server_is_kept() {
     let (busy, asked) = server(|_, _| (429, json!({ "message": "10 per 1 second" }))).await;
     let (yahoo, _) = server(yahoo).await;
     let router = with_broker(&yahoo, &busy);
-    let (rows, ..) = watch_rows(&router, &ids(&["INFY.NS", "TCS.NS", "LT.NS"]), None)
+    let rows = watch_rows(&router, &ids(&["INFY.NS", "TCS.NS", "LT.NS"]), None)
         .await
-        .unwrap();
+        .unwrap()
+        .rows;
     assert!(
         rows.iter()
             .all(|r| r.source == "yahoo" && r.source_note.is_some())
     );
     assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn watch_keeps_bse_listing_warning_separate_from_fetch_errors() {
+    let (yahoo_url, _) = server(|path, _| {
+        if path.contains("FAIL.NS") {
+            return (500, json!({ "error": "boom" }));
+        }
+        yahoo(path, "")
+    })
+    .await;
+    let router = free(&yahoo_url);
+
+    // Valid BSE symbol alone: live row retained, no fetch errors, BSE warning emitted.
+    let single_ids = ids(&["500325.BO"]);
+    let mut single = watch_rows(&router, &single_ids, None).await.unwrap();
+    assert!(single.errors.is_empty(), "{:?}", single.errors);
+    assert!(single.first_error.is_none());
+    assert_eq!(single.warnings.len(), 1, "{:?}", single.warnings);
+    assert!(
+        single.warnings[0].contains("500325.BO"),
+        "{:?}",
+        single.warnings
+    );
+
+    let (all_failed, warnings) = finalize_watch(
+        single_ids.len(),
+        &mut single.rows,
+        &mut single.errors,
+        single.warnings,
+        None,
+    );
+    assert!(!all_failed);
+    assert_eq!(single.rows.len(), 1);
+    assert_eq!(single.rows[0].last.as_deref(), Some("1111"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("BSE numeric scrip code"),
+        "{warnings:?}"
+    );
+
+    // Valid BSE symbol + failing symbol: valid row retained, error reported, warning preserved,
+    // and NOT treated as all_failed.
+    let mixed_ids = ids(&["500325.BO", "FAIL.NS"]);
+    let mut mixed = watch_rows(&router, &mixed_ids, None).await.unwrap();
+    assert_eq!(mixed.errors.len(), 1, "{:?}", mixed.errors);
+    assert_eq!(mixed.warnings.len(), 1, "{:?}", mixed.warnings);
+    assert!(mixed.first_error.is_some());
+
+    let (all_failed, warnings) = finalize_watch(
+        mixed_ids.len(),
+        &mut mixed.rows,
+        &mut mixed.errors,
+        mixed.warnings,
+        None,
+    );
+    assert!(!all_failed);
+    assert_eq!(mixed.rows.len(), 2);
+    assert_eq!(mixed.rows[0].last.as_deref(), Some("1111"));
+    assert!(mixed.rows[1].error.is_some());
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings.iter().any(|w| w.contains("FAIL.NS")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("500325.BO") && w.contains("BSE numeric scrip code")),
+        "{warnings:?}"
+    );
 }
 
 #[tokio::test]
