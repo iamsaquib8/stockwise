@@ -271,6 +271,7 @@ mod tests {
         ("dashboard", "json (once, then it exits); csv is refused"),
         ("holdings returns", "json; csv is refused"),
         ("holdings rebalance", "json; csv is refused"),
+        ("holdings risk", "json, csv"),
         #[cfg(feature = "personal")]
         ("holdings tax", "json, csv"),
         ("holdings income", "json, csv"),

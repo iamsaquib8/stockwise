@@ -370,6 +370,8 @@ impl App {
             paper: limits::account(&self.paper, &last.cfg, &last.rows, (self.now)()),
             also: limits::wanted(&self.paper),
             loading,
+            vault: Some(&self.vault),
+            holdings_dir: self.trades.as_deref().ok(),
             now: (self.now)(),
         });
         let mut numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
