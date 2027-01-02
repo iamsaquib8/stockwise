@@ -821,6 +821,22 @@ fn trades(seen: &Seen<'_>, kept: &Kept) -> String {
     out + "</section>"
 }
 
+/// Each reason once, in the order in which it first came. A basket has the same one at every rebalance.
+fn reasons(all: &[String]) -> String {
+    let mut each: Vec<(&str, usize)> = Vec::new();
+    for why in all {
+        match each.iter_mut().find(|(known, _)| known == why) {
+            Some((_, count)) => *count += 1,
+            None => each.push((why, 1)),
+        }
+    }
+    let each = each.into_iter().map(|(why, count)| match count {
+        1 => esc(why),
+        n => format!("{} ({n} times)", esc(why)),
+    });
+    each.collect::<Vec<_>>().join("; ")
+}
+
 fn trade(view: &View, row: &Row) -> String {
     let symbol = esc(&row.symbol);
     let share = view.shares.iter().find(|share| share.symbol == row.symbol);
@@ -859,12 +875,7 @@ fn trade(view: &View, row: &Row) -> String {
             format!("{}{pct}", change(result, row.of))
         },
     );
-    let mut why: String = row
-        .reasons
-        .iter()
-        .map(|why| esc(why))
-        .collect::<Vec<_>>()
-        .join("; ");
+    let mut why = reasons(&row.reasons);
     if why.is_empty() {
         why = DASH.into();
     }

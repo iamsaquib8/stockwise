@@ -253,6 +253,14 @@ async fn the_page_has_the_numbers_of_the_commands() {
     for page in &pages {
         assert!(page.contains("Paper money"), "{page}");
     }
+    // Each reason stands there once.
+    let rebalanced = pages[3].split("rebalance").skip(1);
+    assert!(
+        rebalanced
+            .clone()
+            .any(|rest| rest.starts_with(" (") && rest.contains(" times)"))
+    );
+    assert!(!pages[3].contains("rebalance; rebalance"), "{}", pages[3]);
     // A basket that chooses from a list belongs here too.
     assert!(
         pages[3].contains("A basket that chooses from a list of 2 symbols: INFY.NS, RELIANCE.NS.")
