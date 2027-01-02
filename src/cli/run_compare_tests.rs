@@ -804,6 +804,72 @@ async fn a_look_does_not_go_on_without_old_minutes() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn compare_applies_loaded_company_figures_to_strategy_rules() {
+    use chrono::NaiveDate;
+    use std::sync::Arc;
+    use stockwise_engine::{Figures, Item, Origin, ShareFigures};
+
+    let rule_text = r#"
+name = "roce_check"
+kind = "rules"
+order_qty = "1"
+entry = ["roce > 0.20"]
+exit = ["roce < 0.10"]
+"#;
+
+    let day_bars = bars([100, 101, 102, 103, 104]);
+    let spec: TomlStrategySpec = toml::from_str(rule_text).unwrap();
+    let risk = WorkspaceConfig::default().risk;
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let spec = spec.with_symbols(std::slice::from_ref(&id));
+    let start_settings = Settings::of(
+        day_bars[0].open_ts_ns - 1,
+        "roce_check",
+        Some(rule_text.to_string()),
+        None,
+        &spec,
+        "1d",
+        risk,
+    );
+    let stopped = Line::Stop {
+        at_ns: day_bars[4].close_ts_ns,
+    };
+    let chosen = Chosen {
+        starts: vec![past(start_settings, vec![stopped])],
+        notes: Vec::new(),
+        pauses: Vec::new(),
+    };
+    let acct = account(&[]);
+
+    // Without loaded figures, compare refuses the rule clearly.
+    let err = compare(&chosen, &acct, prices(day_bars.clone()), Currency::USD)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("roce"), "{err}");
+
+    // With empty figures, entry never triggers.
+    let mut empty_loaded = prices(day_bars.clone());
+    empty_loaded.figures = Some(Figures::default());
+    let without = compare(&chosen, &acct, empty_loaded, Currency::USD).unwrap();
+    assert_eq!(without.markets[0].only_backtest.len(), 0);
+
+    // With roce > 0.20 published well before bar 0, entry triggers in backtest.
+    let mut share = ShareFigures::without_dividends();
+    let origin = Arc::new(Origin {
+        source: "SEC EDGAR".into(),
+        period_end: NaiveDate::from_ymd_opt(2025, 12, 31),
+        published: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+    });
+    share.add(Item::Roce, Some(dec!(0.25)), &origin);
+    let mut figures = Figures::default();
+    figures.insert(id, share);
+    let mut loaded = prices(day_bars);
+    loaded.figures = Some(figures);
+    let with_figs = compare(&chosen, &acct, loaded, Currency::USD).unwrap();
+    assert_eq!(with_figs.markets[0].only_backtest.len(), 1);
+}
+
 /// A dividend that the paper account booked for `qty` shares on day `day`.
 fn booked(days: &[Bar], day: usize, qty: Decimal, amount: Decimal) -> PaperDividendRecord {
     PaperDividendRecord {
@@ -977,4 +1043,118 @@ fn the_difference_is_that_of_the_two_numbers_shown() {
         let last = line.and_then(|line| line.split_whitespace().last());
         assert_eq!(last, Some(want), "{text}");
     }
+}
+
+const PAYS: &str = r#"
+name = "pays"
+kind = "rules"
+order_qty = "10"
+entry = ["dividend_yield < 1"]
+exit = ["close < 1"]
+"#;
+
+/// The start of a strategy whose rules look at dividends.
+fn pays(started_ns: i64) -> Settings {
+    let spec: TomlStrategySpec = toml::from_str(PAYS).unwrap();
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let spec = spec.with_symbols(std::slice::from_ref(&id));
+    let risk = WorkspaceConfig::default().risk;
+    Settings::of(
+        started_ns,
+        "pays",
+        Some(PAYS.into()),
+        None,
+        &spec,
+        "1d",
+        risk,
+    )
+}
+
+/// Rules can look at the same dividends that the account books and the backtest pays.
+#[test]
+fn a_dividend_that_the_rules_look_at_is_counted_once() {
+    let days = bars([100; 10]);
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let see = |booked: Vec<PaperDividendRecord>| {
+        let paid: Vec<Dividend> = (booked.iter())
+            .map(|d| Dividend {
+                instrument: d.instrument.clone(),
+                ex_ns: d.ex_ns,
+                amount: d.amount,
+            })
+            .collect();
+        let order = "run-9-pays-1";
+        let mut account = account(&[fill(order, Side::Buy, 10, dec!(100), days[1].open_ts_ns)]);
+        let cash = account.ledger.cash.get_mut(&Currency::USD).unwrap();
+        cash.amount += booked.iter().map(|d| d.cash).sum::<Decimal>();
+        account.paper_dividends = booked;
+        let asked = vec![Asked {
+            id: order.into(),
+            symbol: "AAPL".into(),
+            side: Side::Buy,
+            reason: None,
+        }];
+        let stop = Line::Stop {
+            at_ns: days[9].close_ts_ns + 1,
+        };
+        let start = pays(days[0].open_ts_ns - 1);
+        let chosen = Chosen {
+            starts: vec![past(start, vec![seen(&days[0], asked), stop])],
+            notes: Vec::new(),
+            pauses: Vec::new(),
+        };
+        let mut figures = stockwise_engine::Figures::default();
+        figures.insert(
+            id.clone(),
+            stockwise_engine::ShareFigures::with_dividends(0, &paid),
+        );
+        let mut loaded = prices(days.clone());
+        loaded.prices[0].dividends = paid;
+        loaded.figures = Some(figures);
+        let mut found = compare(&chosen, &account, loaded, Currency::USD).unwrap();
+        found.markets.remove(0)
+    };
+    let without = see(Vec::new());
+    let with = see(vec![booked(&days, 5, dec!(10), dec!(0.5))]);
+    assert_eq!((with.in_both, with.backtest.trades), (1, 1));
+    assert_eq!(with.initial_cash, without.initial_cash);
+    let more = |of: fn(&Market) -> &Outcome| of(&with).final_value - of(&without).final_value;
+    assert_eq!(more(|m| &m.run), dec!(5));
+    assert_eq!(more(|m| &m.backtest), dec!(5));
+}
+
+/// Figures of a company are kept in files once they are loaded, and a page changes none.
+#[tokio::test]
+async fn a_look_loads_no_figures_of_a_company() {
+    let dir = std::env::temp_dir().join(format!("sw-look-figures-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let days = turn();
+    let (db, vault) = (dir.join("paper.db"), dir.join("vault"));
+    let history = run_log::dir_beside(&db);
+    std::fs::create_dir_all(&history).unwrap();
+    let lines = [
+        Line::Start(Box::new(pays(days[35].close_ts_ns + 1))),
+        Line::Stop {
+            at_ns: days[55].close_ts_ns + 1,
+        },
+    ];
+    let text: String = lines
+        .iter()
+        .map(|l| serde_json::to_string(l).unwrap() + "\n")
+        .collect();
+    std::fs::write(history.join("1.jsonl"), text).unwrap();
+    drop(Vault::open(&vault).unwrap());
+    let feed = Shelf {
+        bars: days,
+        dividends: Vec::new(),
+        asked: std::sync::Mutex::new(0),
+    };
+    let before = contents(&dir);
+    let cfg = WorkspaceConfig::default();
+    let why = look(&cfg, "pays", &db, &vault, &feed).await.unwrap_err();
+    let why = why.to_string();
+    assert!(why.contains("which this page does not load"), "{why}");
+    assert_eq!(*feed.asked.lock().unwrap(), 0);
+    assert_eq!(contents(&dir), before);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

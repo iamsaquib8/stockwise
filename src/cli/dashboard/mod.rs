@@ -6,6 +6,8 @@ mod limits;
 mod list;
 mod list_page;
 mod page;
+mod screens;
+mod screens_page;
 mod server;
 mod share;
 mod share_page;
@@ -89,6 +91,7 @@ struct App {
     /// Where daily prices are saved. Only read, and not made when it is not there.
     vault: PathBuf,
     signals: PathBuf,
+    screens_db: PathBuf,
     /// Folder with imported trades, or why it cannot be found.
     trades: Result<PathBuf, String>,
     past: AskPast,
@@ -150,6 +153,7 @@ impl App {
             paper: paper::db_path(),
             vault: stockwise_vault::Vault::default_dir(),
             signals: super::signals::log_path(),
+            screens_db: super::screens::log_path(),
             trades: holdings::folder().map_err(|err| format!("{err:#}")),
             past: Arc::new(|id, now| {
                 Box::pin(async move {
@@ -214,6 +218,14 @@ impl App {
     fn knows(&self, number: usize) -> bool {
         let numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
         (1..=numbers.len()).contains(&number)
+    }
+
+    async fn saved_screens(&self) -> screens::SavedScreens {
+        let path = self.screens_db.clone();
+        match tokio::task::spawn_blocking(move || screens::load(&path)).await {
+            Ok(loaded) => loaded,
+            Err(err) => screens::SavedScreens::Error(err.to_string()),
+        }
     }
 
     /// The page of a share in `view`, from what is known. What is not known yet is asked for behind it.

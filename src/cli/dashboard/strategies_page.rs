@@ -650,7 +650,7 @@ fn against_backtest(seen: &Seen<'_>, kept: &Kept) -> String {
         (Some(Err(why)), _) => {
             let _ = write!(
                 out,
-                "<p>Not compared: {}. This command loads and saves the prices it needs:</p>",
+                "<p>Not compared: {}. This command loads and saves what it needs:</p>",
                 code(why.trim_end_matches('.'), without_numbers)
             );
         }
