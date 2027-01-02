@@ -184,13 +184,26 @@ fn draw_search(frame: &mut Frame<'_>, area: Rect, search: &SearchLine, state: &D
 fn draw_watchlist_prompt(frame: &mut Frame<'_>, area: Rect, prompt: &WatchlistPrompt) {
     let label = format!(" {}", prompt.label());
     let width = usize::from(area.width);
-    let too_long = label.chars().count().saturating_sub(width);
-    let text = if prompt.input.is_empty() || too_long == 0 {
+    // A Chinese character takes two cells.
+    let cells = |text: &str| Span::raw(text.to_string()).width();
+    let text = if prompt.input.is_empty() || cells(&label) <= width {
         truncate(&label, width)
     } else {
         // The end is where the user types, so the start of what was typed goes.
         let (head, _) = label.split_at(label.len() - prompt.input.len() - '█'.len_utf8());
-        let typed: String = prompt.input.chars().skip(too_long + 1).collect();
+        let head = if cells(head) * 2 > width {
+            truncate(head, width / 2)
+        } else {
+            head.to_string()
+        };
+        let mut room = width.saturating_sub(cells(&head) + 2);
+        let fits = |c: &char| {
+            let left = room.checked_sub(cells(&c.to_string()));
+            room = left.unwrap_or(room);
+            left.is_some()
+        };
+        let end: Vec<char> = prompt.input.chars().rev().take_while(fits).collect();
+        let typed: String = end.into_iter().rev().collect();
         format!("{head}…{typed}█")
     };
     let line = Paragraph::new(text).style(Style::default().fg(ACCENT));

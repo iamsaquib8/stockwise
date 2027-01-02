@@ -551,6 +551,21 @@ mod tests {
             assert!(screen.contains("x end█"), "{width}:\n{screen}");
             assert!(screen.contains("Note on AAPL"), "{width}:\n{screen}");
         }
+        // Wide characters take two cells each, and the name can be longer than the window.
+        state.watchlist_prompt.as_mut().unwrap().input = format!("{}end", "界".repeat(100));
+        for width in [20, 40, 80, 81] {
+            let screen = crate::render_text(&state, width, 24);
+            assert!(screen.contains("end█"), "{width}:\n{screen}");
+        }
+        let mode = WatchlistMode::RenameName {
+            from: "a name that is rather long for it".into(),
+        };
+        state.watchlist_prompt = Some(WatchlistPrompt {
+            mode,
+            input: "the new name".into(),
+        });
+        let screen = crate::render_text(&state, 30, 24);
+        assert!(screen.contains("new name█"), "{screen}");
     }
 
     #[test]
