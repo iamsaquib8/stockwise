@@ -51,7 +51,8 @@ CREATE TABLE proposals (
     decided_ns           INTEGER,
     decision_reason      TEXT,
     execution_order_id   TEXT,
-    approval_attempt     INTEGER NOT NULL DEFAULT 0
+    approval_attempt     INTEGER NOT NULL DEFAULT 0,
+    order_id             TEXT
 );
 CREATE INDEX idx_proposals_status ON proposals(status, expires_ns);
 CREATE INDEX idx_proposals_dedup ON proposals(status, strategy, instrument, side, qty, order_type_json);
@@ -64,14 +65,14 @@ const SELECT_COLUMNS_EXTENDED: &str =
                         order_type_json, cost_model, charges_json, fees, exit_fees,
                         breakeven_price, risk_verdict_json, rationale, status,
                         created_ns, expires_ns, decided_ns, decision_reason, execution_order_id,
-                        quote_unit, approval_attempt";
+                        quote_unit, approval_attempt, order_id";
 
 const SELECT_COLUMNS_LEGACY: &str =
     "id, strategy, instrument, side, qty, reference_price, currency,
                         order_type_json, cost_model, charges_json, fees, exit_fees,
                         breakeven_price, risk_verdict_json, rationale, status,
                         created_ns, expires_ns, decided_ns, decision_reason, execution_order_id,
-                        NULL, 0";
+                        NULL, 0, NULL";
 
 /// Lifecycle state of a staged order proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +208,10 @@ pub struct Proposal {
     /// `client_order_id` instead of colliding with a persisted refused order.
     #[serde(default)]
     pub approval_attempt: u32,
+    /// The id under which `run` would have sent the order. The approved order gets it, so that it
+    /// counts as the strategy's own in its limits, in `compare` and in the reports.
+    #[serde(default, skip_serializing)]
+    pub order_id: Option<String>,
 }
 
 impl Proposal {
@@ -219,10 +224,12 @@ impl Proposal {
     /// Deterministic paper `client_order_id` for the current approval attempt.
     #[must_use]
     pub fn client_order_id(&self) -> String {
-        if self.approval_attempt == 0 {
-            format!("queue-{}", self.id)
-        } else {
-            format!("queue-{}-a{}", self.id, self.approval_attempt)
+        match (&self.order_id, self.approval_attempt) {
+            (Some(id), 0) => id.clone(),
+            // An id of `run` ends in the strategy's name and a number, and has to stay so.
+            (Some(id), attempt) => format!("{id}{attempt:09}"),
+            (None, 0) => format!("queue-{}", self.id),
+            (None, attempt) => format!("queue-{}-a{attempt}", self.id),
         }
     }
 }
@@ -314,7 +321,9 @@ impl ProposalQueue {
             return Ok(None);
         }
         let cols = table_columns(&conn)?;
-        let has_extended_cols = cols.contains("quote_unit") && cols.contains("approval_attempt");
+        let has_extended_cols = ["quote_unit", "approval_attempt", "order_id"]
+            .iter()
+            .all(|col| cols.contains(*col));
         Ok(Some(Self {
             conn,
             has_extended_cols,
@@ -355,6 +364,20 @@ impl ProposalQueue {
     /// Stage a new proposal, expiring stale entries first and suppressing an identical active
     /// pending proposal (`strategy`, `instrument`, `side`, `qty`, `order_type`).
     pub fn stage(&mut self, new: NewProposal) -> Result<StageOutcome, EngineError> {
+        self.stage_as(new, None)
+    }
+
+    /// [`Self::stage`] with the `order_id` that the order gets once it is approved.
+    ///
+    /// A strategy asks again on each bar while its order is not filled, each time with another
+    /// quantity or price. So a new proposal replaces the earlier pending ones of its strategy for
+    /// the same instrument, side and kind of order: approving all of them would trade too much.
+    /// Those of the same moment stay.
+    pub fn stage_as(
+        &mut self,
+        new: NewProposal,
+        order_id: Option<String>,
+    ) -> Result<StageOutcome, EngineError> {
         if new.qty <= Decimal::ZERO {
             return Err(EngineError::InvalidParameter {
                 name: "qty",
@@ -450,6 +473,27 @@ impl ProposalQueue {
             return Ok(StageOutcome::Duplicate(existing));
         }
 
+        let replaced = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {SELECT_COLUMNS_EXTENDED}
+                 FROM proposals
+                 WHERE status = 'pending'
+                   AND strategy = ?1
+                   AND COALESCE(canonical_instrument, instrument) = ?2
+                   AND side = ?3
+                   AND created_ns < ?4"
+            ))?;
+            let rows = stmt.query_map(
+                params![&new.strategy, &canonical_str, side_str, new.created_ns],
+                row_to_proposal,
+            )?;
+            let mut earlier = rows.collect::<Result<Vec<_>, _>>()?;
+            earlier.retain(|p| {
+                std::mem::discriminant(&p.order_type) == std::mem::discriminant(&new.order_type)
+            });
+            earlier
+        };
+
         let charges_json =
             serde_json::to_string(&new.charges).map_err(|e| EngineError::InvalidParameter {
                 name: "charges",
@@ -473,8 +517,8 @@ impl ProposalQueue {
                 id, strategy, instrument, canonical_instrument, quote_unit, side, qty, reference_price, currency,
                 order_type_json, cost_model, charges_json, fees, exit_fees,
                 breakeven_price, risk_verdict_json, rationale, status,
-                created_ns, expires_ns, approval_attempt
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'pending', ?18, ?19, 0)",
+                created_ns, expires_ns, approval_attempt, order_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'pending', ?18, ?19, 0, ?20)",
             params![
                 temp_id,
                 new.strategy,
@@ -495,6 +539,7 @@ impl ProposalQueue {
                 new.rationale,
                 new.created_ns,
                 new.expires_ns,
+                &order_id,
             ],
         )?;
         let seq = tx.last_insert_rowid();
@@ -503,6 +548,16 @@ impl ProposalQueue {
             "UPDATE proposals SET id = ?1 WHERE seq = ?2",
             params![&id, seq],
         )?;
+        for earlier in &replaced {
+            tx.execute(
+                "UPDATE proposals
+                 SET status = 'expired',
+                     decided_ns = ?1,
+                     decision_reason = ?2
+                 WHERE id = ?3 AND status = 'pending'",
+                params![new.created_ns, format!("replaced by {id}"), &earlier.id],
+            )?;
+        }
         tx.commit()?;
 
         Ok(StageOutcome::Staged(Proposal {
@@ -528,6 +583,7 @@ impl ProposalQueue {
             decision_reason: None,
             execution_order_id: None,
             approval_attempt: 0,
+            order_id,
         }))
     }
 
@@ -630,7 +686,7 @@ impl ProposalQueue {
         if p.status != ProposalStatus::Pending {
             return Err(EngineError::InvalidParameter {
                 name: "proposal",
-                detail: format!("proposal `{id}` is already {}", p.status),
+                detail: already(&p),
             });
         }
         if let RiskVerdict::Rejected { reason } = &p.risk_verdict {
@@ -793,7 +849,7 @@ impl ProposalQueue {
         if p.status != ProposalStatus::Pending {
             return Err(EngineError::InvalidParameter {
                 name: "proposal",
-                detail: format!("proposal `{id}` is already {}", p.status),
+                detail: already(&p),
             });
         }
         if let RiskVerdict::Rejected { reason } = &p.risk_verdict {
@@ -854,7 +910,7 @@ impl ProposalQueue {
         if p.status != ProposalStatus::Pending {
             return Err(EngineError::InvalidParameter {
                 name: "proposal",
-                detail: format!("proposal `{id}` is already {}", p.status),
+                detail: already(&p),
             });
         }
         let reason_text = reason.filter(|r| !r.trim().is_empty());
@@ -884,6 +940,14 @@ impl ProposalQueue {
     }
 }
 
+/// Why `p`, which is not pending, cannot be decided on.
+fn already(p: &Proposal) -> String {
+    let why = p.decision_reason.as_ref();
+    let why = why.filter(|_| p.status == ProposalStatus::Expired);
+    let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
+    format!("proposal `{}` is already {}{why}", p.id, p.status)
+}
+
 fn user_version(conn: &Connection) -> Result<i64, EngineError> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
@@ -901,7 +965,8 @@ fn ensure_migrated(conn: &mut Connection) -> Result<(), EngineError> {
     let needs_quote_unit = !cols.contains("quote_unit");
     let needs_canonical = !cols.contains("canonical_instrument");
     let needs_attempt = !cols.contains("approval_attempt");
-    if !needs_quote_unit && !needs_canonical && !needs_attempt {
+    let needs_order_id = !cols.contains("order_id");
+    if !needs_quote_unit && !needs_canonical && !needs_attempt && !needs_order_id {
         return Ok(());
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -916,6 +981,9 @@ fn ensure_migrated(conn: &mut Connection) -> Result<(), EngineError> {
         tx.execute_batch(
             "ALTER TABLE proposals ADD COLUMN approval_attempt INTEGER NOT NULL DEFAULT 0;",
         )?;
+    }
+    if !cols.contains("order_id") {
+        tx.execute_batch("ALTER TABLE proposals ADD COLUMN order_id TEXT;")?;
     }
     let pending_backfill: Vec<(i64, String)> = {
         let mut stmt = tx.prepare(
@@ -1046,6 +1114,7 @@ fn row_to_proposal(row: &rusqlite::Row<'_>) -> Result<Proposal, rusqlite::Error>
         decision_reason,
         execution_order_id,
         approval_attempt,
+        order_id: row.get(23)?,
     })
 }
 
@@ -1096,14 +1165,46 @@ mod tests {
         let second = q.stage(sample(2_000, 10_000)).unwrap();
         assert!(matches!(second, StageOutcome::Duplicate(p) if p.id == "prop-1"));
 
-        // Different quantity creates a new proposal.
+        // Another quantity is a new proposal, which replaces the earlier one.
         let mut bigger = sample(3_000, 10_000);
         bigger.qty = dec!(20);
         assert!(matches!(q.stage(bigger).unwrap(), StageOutcome::Staged(p) if p.id == "prop-2"));
-        assert_eq!(
-            q.list(Some(ProposalStatus::Pending), 3_000).unwrap().len(),
-            2
-        );
+        let pending = |q: &ProposalQueue| -> Vec<String> {
+            let found = q.list(Some(ProposalStatus::Pending), 3_000).unwrap();
+            found.into_iter().map(|p| p.id).collect()
+        };
+        assert_eq!(pending(&q), ["prop-2"]);
+        let why = q.begin_approval("prop-1", 3_001).unwrap_err().to_string();
+        assert!(why.contains("replaced by prop-2"), "{why}");
+
+        // Of the same moment, of another kind, side or strategy: each is an order of its own.
+        let limit = |price| OrderType::Limit {
+            price: stockwise_types::Price::try_new(price).unwrap(),
+        };
+        for (ts, side, order_type, strategy) in [
+            (4_000, Side::Buy, limit(dec!(1400)), "sma-cross"),
+            (4_000, Side::Buy, limit(dec!(1300)), "sma-cross"),
+            (5_000, Side::Sell, OrderType::Market, "sma-cross"),
+            (5_000, Side::Buy, OrderType::Market, "other"),
+        ] {
+            let mut new = sample(ts, 10_000);
+            (new.side, new.order_type, new.strategy) = (side, order_type, strategy.into());
+            q.stage(new).unwrap();
+        }
+        assert_eq!(pending(&q).len(), 5);
+    }
+
+    #[test]
+    fn an_approved_order_keeps_the_id_that_its_strategy_gave_it() {
+        let mut q = ProposalQueue::open_in_memory().unwrap();
+        let id = "run-5-sma-cross-7";
+        q.stage_as(sample(1_000, 10_000), Some(id.into())).unwrap();
+        let claimed = q.begin_approval("prop-1", 1_001).unwrap();
+        assert_eq!(claimed.client_order_id(), id);
+        // After a refusal the next try has a new id, which still ends in the name and a number.
+        q.abort_approval_and_advance("prop-1", None).unwrap();
+        let again = q.begin_approval("prop-1", 1_002).unwrap();
+        assert_eq!(again.client_order_id(), "run-5-sma-cross-7000000001");
     }
 
     #[test]

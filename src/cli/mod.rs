@@ -1507,7 +1507,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             OrderCommand::Account { action } => account::run(action, &cfg, format),
             OrderCommand::Check => kite_order::run(&cfg, format).await,
-            OrderCommand::Queue { action } => queue::execute(&cfg, action, format),
+            OrderCommand::Queue { action } => queue::execute(&cfg, action, format).await,
             OrderCommand::Confirm { id } => {
                 practice_order::run(&cfg, cli.config.as_deref(), id.as_deref(), format).await
             }
