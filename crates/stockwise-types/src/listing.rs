@@ -300,6 +300,8 @@ impl InstrumentId {
         match self.venue() {
             "BINANCE" => return binance_quote(symbol).ok_or(UNKNOWN),
             "COINBASE" => return coinbase_quote(symbol).ok_or(UNKNOWN),
+            #[cfg(feature = "personal")]
+            "AMFI" => return Ok("INR"),
             _ => {}
         }
         if let Some(suffix) = exchange_suffix(self.venue()) {

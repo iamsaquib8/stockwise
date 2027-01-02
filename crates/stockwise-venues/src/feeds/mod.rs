@@ -1,5 +1,7 @@
 //! Keyless instant market-data feeds (Binance, Coinbase, Yahoo) and auto-router.
 
+#[cfg(feature = "personal")]
+pub mod amfi;
 pub mod bhavcopy;
 pub mod binance;
 pub mod coinbase;
@@ -13,6 +15,8 @@ mod unit;
 pub mod yahoo;
 pub(crate) mod yahoo_stream;
 
+#[cfg(feature = "personal")]
+pub use amfi::{AMFI_ID, AMFI_NAV_URL, AMFI_VENUE, AmfiCatalog, AmfiFeed, AmfiScheme};
 pub use binance::BinanceFeed;
 pub use coinbase::CoinbaseFeed;
 pub use isin::IndianListing;

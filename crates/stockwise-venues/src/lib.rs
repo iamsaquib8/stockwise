@@ -32,6 +32,8 @@ pub use brokers::{
     openalgo_server_url,
 };
 pub use currency::with_currency;
+#[cfg(feature = "personal")]
+pub use feeds::{AMFI_ID, AMFI_NAV_URL, AMFI_VENUE, AmfiCatalog, AmfiFeed, AmfiScheme};
 pub use feeds::{
     BinanceFeed, CoinbaseFeed, IndianListing, KeylessRouter, Listing, LiveConfig, LiveFeed,
     MIN_POLL_INTERVAL, MassiveCredentials, MassiveFeed, SearchMatch, Source, SymbolState,

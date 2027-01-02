@@ -23,15 +23,25 @@ const SYMBOL_TOOLS: &[&str] = &[
     "stage_practice_order",
 ];
 
+#[cfg(not(feature = "personal"))]
+const FIND_SYMBOL_DESC: &str = "Only reads: searches Yahoo Finance for symbols matching a company name or ticker and returns up to 5 candidates with symbol, name, exchange and currency. Numeric BSE scrip codes are not mapped directly by Yahoo; search by company name or `.BO` ticker (e.g. RELIANCE.BO). Never picks one for you; pass the exact symbol to other tools.";
+#[cfg(feature = "personal")]
+const FIND_SYMBOL_DESC: &str = "Only reads: searches Yahoo Finance and AMFI Direct mutual fund schemes for symbols matching a company name, ticker, or scheme code and returns up to 5 candidates with symbol, name, exchange and currency. Numeric BSE scrip codes are not mapped directly by Yahoo; search by company name or `.BO` ticker (e.g. RELIANCE.BO). Never picks one for you; pass the exact symbol to other tools.";
+
+#[cfg(not(feature = "personal"))]
+const FIND_SYMBOL_QUERY_DESC: &str = "Company name or partial ticker to search (for example: Infosys, Tata Motors, RELIANCE.BO). Yahoo Finance does not map numeric BSE scrip codes directly.";
+#[cfg(feature = "personal")]
+const FIND_SYMBOL_QUERY_DESC: &str = "Company name, partial ticker, mutual fund name, or AMFI scheme code to search (for example: Infosys, RELIANCE.BO, 120503). Yahoo Finance does not map numeric BSE scrip codes directly.";
+
 pub(crate) fn tool_def() -> Tool {
     Tool::new(
         "find_symbol",
-        "Only reads: searches Yahoo Finance for symbols matching a company name or ticker and returns up to 5 candidates with symbol, name, exchange and currency. Numeric BSE scrip codes are not mapped directly by Yahoo; search by company name or `.BO` ticker (e.g. RELIANCE.BO). Never picks one for you; pass the exact symbol to other tools.",
+        FIND_SYMBOL_DESC,
         schema_obj(
             json!({
                 "query": {
                     "type": "string",
-                    "description": "Company name or partial ticker to search (for example: Infosys, Tata Motors, RELIANCE.BO). Yahoo Finance does not map numeric BSE scrip codes directly."
+                    "description": FIND_SYMBOL_QUERY_DESC
                 }
             }),
             &["query"],
@@ -130,40 +140,47 @@ pub(crate) async fn tool_find_symbol(
     })?;
     let bse_scrip = normalize_bse_scrip(query);
     let search_query = bse_scrip.as_deref().unwrap_or(query);
-    let found = match tokio::time::timeout(SEARCH_LIMIT, router.search_symbols(search_query)).await
-    {
-        Err(_) => {
-            return Err(ToolError::offline(
-                "symbol search timed out after 4 seconds",
-            ));
-        }
-        Ok(Err(err)) => {
-            let message = match &err {
-                VenueError::Disconnected(_) | VenueError::Timeout(_) => {
-                    format!("symbol search failed (no connection): {err}")
-                }
-                _ => {
-                    format!("symbol search failed: Yahoo search returned no usable answer: {err}")
-                }
-            };
-            return Err(ToolError::caused_by(&err, message));
-        }
-        Ok(Ok(found)) => found,
-    };
+    let (found, warning) =
+        match tokio::time::timeout(SEARCH_LIMIT, router.search_symbols_with_note(search_query))
+            .await
+        {
+            Err(_) => {
+                return Err(ToolError::offline(
+                    "symbol search timed out after 4 seconds",
+                ));
+            }
+            Ok(Err(err)) => {
+                let message = match &err {
+                    VenueError::Disconnected(_) | VenueError::Timeout(_) => {
+                        format!("symbol search failed (no connection): {err}")
+                    }
+                    _ => {
+                        format!(
+                            "symbol search failed: Yahoo search returned no usable answer: {err}"
+                        )
+                    }
+                };
+                return Err(ToolError::caused_by(&err, message));
+            }
+            Ok(Ok(result)) => result,
+        };
     let matches: Vec<Value> = found
         .into_iter()
         .filter_map(match_to_json)
         .take(MAX_TOOL_MATCHES)
         .collect();
-    let note = if matches.is_empty() {
+    let base_note = if matches.is_empty() {
         if looks_like_bse_scrip_query(query) {
             "No matching symbols were found on Yahoo search. Yahoo Finance does not map numeric BSE scrip codes directly; search by company name or use the company's `.BO` ticker (for example: `RELIANCE.BO`)."
-                .to_string()
         } else {
-            "No matching symbols were found. Try another name or check the spelling.".to_string()
+            "No matching symbols were found. Try another name or check the spelling."
         }
     } else {
-        "Pass an exact `symbol` to other tools. This tool never picks a match for you.".to_string()
+        "Pass an exact `symbol` to other tools. This tool never picks a match for you."
+    };
+    let note = match warning {
+        Some(warn) => format!("{warn} {base_note}"),
+        None => base_note.to_string(),
     };
     Ok(json!({
         "query": query,

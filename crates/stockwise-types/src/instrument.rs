@@ -161,6 +161,13 @@ impl InstrumentId {
             || self.is_indian_index()
     }
 
+    /// Return `true` when this instrument refers to an AMFI mutual fund scheme (`AMFI:<code_or_isin>`).
+    #[cfg(feature = "personal")]
+    #[must_use]
+    pub fn is_amfi_fund(&self) -> bool {
+        self.venue() == "AMFI"
+    }
+
     /// Whether the symbol is an NSE or BSE index (`^NSEI`, `^BSESN`, `^CNXIT`).
     pub(crate) fn is_indian_index(&self) -> bool {
         ["^NSE", "^BSE", "^CNX", "^INDIAVIX"]

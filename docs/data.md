@@ -250,3 +250,21 @@ date,open,high,low,close,volume
 Indian shares and indices such as `^NSEI` come from Yahoo, like US shares. Loading the daily files of NSE
 and BSE is off in this version while we check the exchanges' terms. Files that an earlier build
 downloaded stay in the vault folder.
+
+## Experimental: AMFI Direct Mutual Fund NAVs (`--features personal`)
+
+Opt-in builds compiled with `cargo build --features personal` (off in default public releases) can
+track Indian mutual funds using AMFI's official, zero-key daily `NAVAll.txt` feed
+(`https://portal.amfiindia.com/spages/NAVAll.txt`).
+
+- **Symbols and ISINs**: Use `AMFI:<scheme_code>` (for example `AMFI:120503`) or let `holdings import`
+  resolve `INF...` mutual fund ISINs automatically from the local AMFI catalog.
+- **Caching**: The parsed catalog is cached under `cache/amfi-nav.json` inside the StockWise data folder
+  and refreshed after AMFI's daily ~23:00 IST (17:30 UTC) publication window. Previous-day NAVs are
+  carried forward across refreshes so day's change is shown in `holdings`, `watch --portfolio`, and
+  `dashboard`.
+- **Precision and scope**: All NAVs are stored and valued as exact `Decimal` INR values with their NAV
+  date and age shown. Mutual funds are read-only valuation entries: `order` and `run` reject `AMFI:`
+  symbols as invalid input.
+- **Search**: When `personal` is enabled, symbol search (`find_symbol`) also searches AMFI schemes and
+  prioritizes Direct Plan Growth and IDCW options.

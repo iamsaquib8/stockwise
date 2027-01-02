@@ -29,7 +29,26 @@ fn mcpb_manifest_lists_the_server_tools() {
             (t.name.into_owned(), description.into_owned())
         })
         .collect();
+    #[cfg(not(feature = "personal"))]
     assert_eq!(listed, served);
+    #[cfg(feature = "personal")]
+    {
+        let listed_names: Vec<&str> = listed.iter().map(|(n, _)| n.as_str()).collect();
+        let served_names: Vec<&str> = served.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(listed_names, served_names);
+        for ((name, want), (_, got)) in listed.iter().zip(served.iter()) {
+            if name == "find_symbol" {
+                assert!(
+                    got.contains("Yahoo Finance")
+                        && got.contains("AMFI")
+                        && got.contains("Numeric BSE scrip codes are not mapped directly by Yahoo"),
+                    "{got}"
+                );
+            } else {
+                assert_eq!(want, got, "{name}");
+            }
+        }
+    }
 }
 
 #[test]

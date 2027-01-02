@@ -238,11 +238,21 @@ where
 {
     // The broker gets its requests one after the other, and when it fails a free source is still asked.
     let broker = feed.broker().map(|_| BrokerQuotes::extra_time(ids.len()));
-    let limit = FETCH_TIMEOUT + broker.unwrap_or_default();
+    let base_limit = FETCH_TIMEOUT + broker.unwrap_or_default();
     let tasks: Vec<_> = ids
         .iter()
         .map(|id| {
             let (feed, id) = (Arc::clone(feed), id.clone());
+            #[cfg(feature = "personal")]
+            let limit = if id.is_amfi_fund()
+                && stockwise_venues::feeds::amfi::cache_path().is_none_or(|p| !p.exists())
+            {
+                base_limit.max(Duration::from_secs(20))
+            } else {
+                base_limit
+            };
+            #[cfg(not(feature = "personal"))]
+            let limit = base_limit;
             tokio::spawn(async move {
                 tokio::time::timeout(limit, feed.fetch_quote_and_source(&id))
                     .await

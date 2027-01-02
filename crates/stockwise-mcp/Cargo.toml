@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 description = "Model Context Protocol (MCP) server and multi-client installer for StockWise."
 
+[features]
+default = []
+personal = ["stockwise-types/personal", "stockwise-venues/personal"]
+
 [dependencies]
 stockwise-types = { workspace = true }
 stockwise-bus = { workspace = true }

@@ -477,6 +477,24 @@ impl Found {
     }
 }
 
+fn is_amfi_symbol(s: &str) -> bool {
+    #[cfg(feature = "personal")]
+    {
+        stockwise_venues::feeds::amfi::parse_amfi_symbol(s).is_some()
+    }
+    #[cfg(not(feature = "personal"))]
+    {
+        let _ = s;
+        false
+    }
+}
+
+fn qualified(h: &groww::Held) -> Option<&str> {
+    h.symbol
+        .as_deref()
+        .filter(|s| s.ends_with(".NS") || s.ends_with(".BO") || is_amfi_symbol(s))
+}
+
 async fn look(
     feed: &YahooFeed,
     folder: &Path,
@@ -522,11 +540,6 @@ async fn look(
         .find(|(isin, _)| read.held.iter().all(|h| h.isin != *isin))
     {
         bail_invalid!("`--match {isin}=...`: this ISIN is not in the file");
-    }
-    fn qualified(h: &groww::Held) -> Option<&str> {
-        h.symbol
-            .as_deref()
-            .filter(|s| s.ends_with(".NS") || s.ends_with(".BO"))
     }
     let chosen = |isin: &str| matches.iter().any(|(given, _)| given == isin);
     // The symbol that is known for an ISIN goes before that of the file: the share can have a new one since.

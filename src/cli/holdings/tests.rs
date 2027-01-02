@@ -646,3 +646,31 @@ fn a_sheet_without_text_is_no_second_table() {
     assert_eq!(only_table(vec![blank]), Some(Vec::new()));
     assert_eq!(only_table(vec![full.clone(), full]), None);
 }
+
+#[test]
+fn qualified_accepts_nse_bse_and_valid_amfi_codes_only() {
+    let held = |symbol: &str| groww::Held {
+        isin: String::new(),
+        name: String::new(),
+        symbol: Some(symbol.into()),
+        quantity: dec!(1),
+        average_price: Some(dec!(10)),
+        unsure: None,
+    };
+    assert_eq!(qualified(&held("RELIANCE.NS")), Some("RELIANCE.NS"));
+    assert_eq!(qualified(&held("RELIANCE.BO")), Some("RELIANCE.BO"));
+    assert_eq!(qualified(&held("AAPL")), None);
+    assert_eq!(qualified(&held("NSE:RELIANCE")), None);
+    assert_eq!(qualified(&held("AMFI:abc")), None);
+    assert_eq!(qualified(&held("AMFI:")), None);
+    assert_eq!(qualified(&held("AMFI:12a3")), None);
+    #[cfg(feature = "personal")]
+    {
+        assert_eq!(qualified(&held("AMFI:120503")), Some("AMFI:120503"));
+        assert_eq!(qualified(&held("amfi:120503")), Some("amfi:120503"));
+    }
+    #[cfg(not(feature = "personal"))]
+    {
+        assert_eq!(qualified(&held("AMFI:120503")), None);
+    }
+}
