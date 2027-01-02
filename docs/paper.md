@@ -184,7 +184,7 @@ percent of what the shares cost.
 - **`--from` and `--to`** go by the last day of a trade, because that is when it earned something, and by the first
   day of one that is still open. Days are those at the exchange.
 - **Each currency has its own total.** They are never added together.
-- **Dividends are not in it**, because the paper account does not book them.
+- **Dividends are not in it.** The paper account books them as cash, and not as a part of a trade.
 - **It only reads.** It asks for no price, fills no waiting order and changes nothing, also while `run` is on. An account
   of an older version is shown without converting it.
 
@@ -808,7 +808,8 @@ the paper account.
   difference. An order that filled on only one side because a share was locked at its price limit has that as its
   reason. The strategy file and the risk limits are those of the last start; a limit that you changed while
   `run` was on is not known.
-- **The return** counts only what `run` traded itself. Both begin with what the account was worth at the first
+- **The return** counts only what `run` traded itself, with the dividends that the account booked for those shares. When
+  the account also had shares of others then, each gets its part. Both begin with what the account was worth at the first
   start, holdings at cost. Trades by hand or by another strategy change what `run` can do, and are counted
   in a note.
 - **Splits** are no difference: trades from before one are shown in new shares, and a note names it. A strategy

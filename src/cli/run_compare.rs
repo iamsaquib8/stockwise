@@ -6,6 +6,7 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
+use crate::cli::own_dividends::{own_part, paid_since};
 use crate::cli::pause::{PAUSED, Pause, Pauses};
 use crate::cli::report::short;
 use crate::cli::run_log::{self, Past, Seen};
@@ -225,6 +226,27 @@ impl Account {
             fill.fill_qty = Qty::new(qty);
         }
         Ok(account)
+    }
+
+    /// What the orders in `own` got of the dividends from `from_ns` up to `until_ns` of their share.
+    fn paid_to(
+        &self,
+        own: &BTreeSet<&str>,
+        currency: Currency,
+        from_ns: i64,
+        until_ns: impl Fn(&InstrumentId) -> i64,
+    ) -> Result<Decimal> {
+        let in_time = |d: &&PaperDividendRecord| {
+            d.currency == currency && (from_ns..=until_ns(&d.instrument)).contains(&d.ex_ns)
+        };
+        let mut sum = Decimal::ZERO;
+        for paid in self.paper_dividends.iter().filter(in_time) {
+            let part = own_part(paid, &self.ledger.fills, |id| own.contains(id))?;
+            sum = sum
+                .checked_add(part)
+                .context("the dividends of the paper account are too large")?;
+        }
+        Ok(sum)
     }
 
     /// Units of `id` held once the prices of `ts_ns` were in.
@@ -1348,15 +1370,20 @@ impl Test<'_> {
             return Ok(None);
         }
 
-        let initial = Money::new(
-            worth_before(
-                &self.account.ledger,
-                &self.account.starting_cash,
-                currency,
-                self.start_ns,
-            )?,
+        // The cash of the account has the dividends since then in it.
+        let worth = worth_before(
+            &self.account.ledger,
+            &self.account.starting_cash,
             currency,
-        );
+            self.start_ns,
+        )?
+        .checked_sub(paid_since(
+            &self.account.paper_dividends,
+            currency,
+            self.start_ns,
+        )?)
+        .context("the dividends of the paper account are too large")?;
+        let initial = Money::new(worth.round_dp(currency.minor_scale()), currency);
         if initial.amount <= Decimal::ZERO {
             bail_invalid!(
                 "the paper account had no money in {} when `run` started, so a backtest cannot begin with the same",
@@ -1399,7 +1426,14 @@ impl Test<'_> {
 
         let last: BTreeMap<InstrumentId, &Bar> =
             tested.iter().map(|b| (b.instrument.clone(), b)).collect();
-        let until_ns = |id: &InstrumentId| last.get(id).map_or(i64::MIN, |b| b.close_ts_ns);
+        let until_ns = |id: &InstrumentId| {
+            let bar = last.get(id).or_else(|| {
+                let mut same = last.iter();
+                let same = same.find(|(one, _)| one.canonical() == id.canonical());
+                same.map(|(_, bar)| bar)
+            });
+            bar.map_or(i64::MIN, |b| b.close_ts_ns)
+        };
         let side = Pair {
             frame: self.frame,
             basket: self.spec.kind == StrategyKind::Rebalance,
@@ -1417,14 +1451,18 @@ impl Test<'_> {
         let by_test = trades(&noted.asked, &backtest.fills, self.frame, until_ns)?;
         let (only_run, only_backtest, in_both, different_quantity) = side.split(&by_run, &by_test);
 
-        let own: BTreeSet<&str> = by_run.iter().map(|t| t.decision.id.as_str()).collect();
+        let own_ids: BTreeSet<&str> = by_run.iter().map(|t| t.decision.id.as_str()).collect();
         let own: Vec<Fill> = (ledger.fills.iter())
-            .filter(|f| own.contains(f.client_order_id.as_str()))
+            .filter(|f| own_ids.contains(f.client_order_id.as_str()))
             .filter(|f| f.ts_ns <= until_ns(&f.instrument))
             .cloned()
             .collect();
         let closes = last.iter().map(|(id, b)| (id.clone(), b.close)).collect();
         let (value, foreign) = run_value(&own, initial, &closes)?;
+        let paid = (self.account).paid_to(&own_ids, currency, self.start_ns, until_ns)?;
+        let value = value
+            .checked_add(paid)
+            .context("the dividends of the paper account are too large")?;
         for (id, qty) in foreign {
             notes.push(format!(
                 "`run` also sold {} {} that it had not bought itself. They are not in its return.",
@@ -1442,36 +1480,22 @@ impl Test<'_> {
                 ));
             }
         }
-        if !backtest.total_dividends.is_zero() {
-            let scoped_ids: BTreeSet<InstrumentId> =
-                ids.iter().map(InstrumentId::canonical).collect();
-            let paper_div = self
-                .account
-                .paper_dividends
-                .iter()
-                .filter(|d| {
-                    d.currency == currency
-                        && d.ex_ns >= self.start_ns
-                        && d.ex_ns <= end_ns
-                        && scoped_ids.contains(&d.instrument.canonical())
-                })
-                .try_fold(Decimal::ZERO, |sum, d| sum.checked_add(d.cash))
-                .context("overflow summing paper dividends")?;
-            if paper_div.is_zero() {
-                notes.push(format!(
-                    "The return of the backtest includes {} {} of dividends. None were recorded in the paper account for this period.",
-                    display_money(backtest.total_dividends, currency),
-                    currency.code()
-                ));
+        let tested = backtest.total_dividends;
+        if !paid.is_zero() || !tested.is_zero() {
+            let text = |amount| format!("{} {}", display_money(amount, currency), currency.code());
+            notes.push(if paid.is_zero() {
+                format!(
+                    "The return of the backtest includes {} of dividends. The paper account booked none for the \
+                     shares of `run` in this time.",
+                    text(tested)
+                )
             } else {
-                notes.push(format!(
-                    "Dividends: backtest included {} {}, paper account recorded {} {}.",
-                    display_money(backtest.total_dividends, currency),
-                    currency.code(),
-                    display_money(paper_div, currency),
-                    currency.code()
-                ));
-            }
+                format!(
+                    "The returns include dividends: {} for `run` and {} for the backtest.",
+                    text(paid),
+                    text(tested)
+                )
+            });
         }
         if !backtest.volume.cut.is_empty() {
             notes.push(format!(
