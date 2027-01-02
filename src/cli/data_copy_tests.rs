@@ -213,6 +213,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
             ("holdings", 1),
             ("watchlists", 1),
             ("tested", 1),
+            ("tested_curves", 1),
             ("reports", 1),
             ("settings", 1),
             ("own_prices", 1),
