@@ -160,7 +160,8 @@ means that the price closes back below the level it broke. `examples/strategies/
 
 **`at entry`** is the value of a price or an indicator on the bar that gave the signal to buy. `highest(55)` alone rises with the price after the
 purchase; `highest(55) at entry` stays. It works in `exit` of `kind = "rules"`, also behind `[m]`, `on` and `of`. It is unknown, and so no
-reason to sell, for a position that you opened yourself or that is older than the prices `run` loads at its start. Keep another exit beside it.
+reason to sell, for a position that you opened yourself, that you approved from the queue of `run --propose`, or that is older than the prices
+`run` loads at its start. Keep another exit beside it.
 
 `breakout` has the first part of the first guard as a setting: `max_extension_atr = 3.0`.
 

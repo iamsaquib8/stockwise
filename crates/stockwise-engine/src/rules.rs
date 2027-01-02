@@ -2078,10 +2078,14 @@ impl Strategy for RulesStrategy {
                 self.pending_entries.remove(client_order_id);
             }
             ExecutionEvent::Filled(fill) => {
-                if let Some((instrument, snapshot)) =
-                    self.pending_entries.remove(&fill.client_order_id)
-                    && instrument == fill.instrument
-                    && fill.side == self.direction.entry()
+                // After a restart, an old fill of another share can have the id of a new order.
+                let own = self
+                    .pending_entries
+                    .get(&fill.client_order_id)
+                    .is_some_and(|(instrument, _)| *instrument == fill.instrument)
+                    && fill.side == self.direction.entry();
+                if own
+                    && let Some((_, snapshot)) = self.pending_entries.remove(&fill.client_order_id)
                     && self.direction.held(ctx, &fill.instrument) > Decimal::ZERO
                     && opened_by_order(ctx, self.direction, fill)
                 {
@@ -3756,5 +3760,89 @@ exit = ["close < highest(2) at entry"]
                 ..
             } if qty.as_decimal() == dec!(10)
         ));
+    }
+
+    /// After a restart an old fill of another share can have the id of a new order.
+    #[test]
+    fn a_fill_of_another_share_with_the_same_id_leaves_the_entry_snapshot() {
+        use crate::ledger::PortfolioLedger;
+        use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
+        use stockwise_types::Fill;
+
+        let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+        let envelope = |day: i64, event: MarketEvent| {
+            EventEnvelope::new(
+                MonotonicSeq(day as u64),
+                day * DAY,
+                EventPriority::Market,
+                event,
+            )
+        };
+        let bar = |day: i64, high: i64, low: i64, close: i64| {
+            let bar = Bar {
+                instrument: "AAPL".parse().unwrap(),
+                open_ts_ns: day * DAY,
+                close_ts_ns: day * DAY + DAY / 2,
+                open: px(close),
+                high: px(high),
+                low: px(low),
+                close: px(close),
+                volume: dec!(1_000),
+            };
+            envelope(day, MarketEvent::Bar(bar))
+        };
+        let mut strat = TomlStrategySpec::from_toml(
+            r#"
+name = "level"
+kind = "rules"
+order_qty = "10"
+entry = ["close > highest(2)"]
+exit = ["close < highest(2) at entry"]
+"#,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let mut ledger = PortfolioLedger::new();
+        ledger.set_cash(Money::new(dec!(100_000), Currency::USD));
+        let prices = BTreeMap::new();
+        let clock = SimulatedClock::new(0);
+        let mut intents = Vec::new();
+        for event in [
+            bar(0, 100, 99, 100),
+            bar(1, 100, 99, 100),
+            bar(2, 102, 100, 102),
+        ] {
+            let ctx = StrategyContext::new(&clock, &ledger, &prices);
+            intents.extend(strat.on_event(&event, &ctx));
+        }
+        assert_eq!(intents.len(), 1);
+
+        for symbol in ["MSFT", "AAPL"] {
+            let fill = Fill {
+                client_order_id: intents[0].client_order_id().into(),
+                venue_order_id: "v".into(),
+                instrument: symbol.parse().unwrap(),
+                side: Side::Buy,
+                fill_price: px(101),
+                fill_qty: Qty::new(dec!(10)),
+                fee: Money::new(dec!(0), Currency::USD),
+                ts_ns: 3 * DAY,
+            };
+            ledger
+                .apply_fill(&fill, Currency::USD, Decimal::ONE)
+                .unwrap();
+            let ctx = StrategyContext::new(&clock, &ledger, &prices);
+            let filled = EventEnvelope::new(
+                MonotonicSeq(10),
+                3 * DAY,
+                EventPriority::Execution,
+                ExecutionEvent::Filled(fill),
+            );
+            strat.on_execution(&filled, &ctx);
+        }
+
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+        assert_eq!(strat.on_event(&bar(3, 101, 98, 99), &ctx).len(), 1);
     }
 }
