@@ -9,7 +9,7 @@ use anyhow::Result;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use stockwise_engine::screen_log::{Change, SavedRow, SavedScreen};
-use stockwise_engine::{KeptAs, Status, TomlStrategySpec};
+use stockwise_engine::{KeptAs, Status, TomlStrategySpec, extension_text};
 
 /// Lists up to this length are shown whole.
 const SHORT_LIST: usize = 25;
@@ -110,6 +110,14 @@ fn status(row: &SavedRow, holding: bool) -> &'static str {
     }
 }
 
+/// Why it has its result, and for one that is chosen how far its price has run.
+fn why(row: &SavedRow) -> String {
+    match row.extension_atr.filter(|_| row.status.is_held()) {
+        Some(atrs) => format!("{}; extension: {}", row.why, extension_text(atrs)),
+        None => row.why.clone(),
+    }
+}
+
 pub(super) fn days(row: &SavedRow) -> String {
     match row.days_to_sell {
         None => "-".into(),
@@ -158,7 +166,7 @@ fn table(one: &Screened, spec: &TomlStrategySpec, all: bool) -> String {
                 status(row, holding).into(),
                 row.rank.map_or_else(|| "-".into(), super::number),
                 days(row),
-                row.why.clone(),
+                why(row),
             ]
         })
         .collect();
@@ -279,6 +287,7 @@ pub(super) fn csv<'a>(
         "source",
         "price_day",
         "official_close",
+        "extension_atr",
     ];
     let mut out = format!("{}\n", head.map(csv_escape).join(","));
     for screen in screens {
@@ -300,6 +309,7 @@ pub(super) fn csv<'a>(
                 json!(row.source),
                 json!(row.day),
                 json!(row.official_close),
+                json!(row.extension_atr),
             ]));
         }
     }

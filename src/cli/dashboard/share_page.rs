@@ -9,6 +9,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use stockwise_engine::extension_text;
 use stockwise_engine::insights::{money, share_text};
 use stockwise_types::{Side, fmt_age};
 
@@ -157,9 +158,12 @@ fn rules(story: &Story) -> String {
         let since = said
             .since
             .map_or_else(String::new, |d| format!("<small>since {}</small>", long(d)));
+        let run = said.extension.map_or_else(String::new, |atrs| {
+            format!("<small>extension: {}</small>", extension_text(atrs))
+        });
         let _ = write!(
             out,
-            "<tr><td><a class=\"stay\" href=\"{}\"{}>{}</a></td><td><span class=\"say\">{mark} {}</span>{since}</td><td>{}</td></tr>",
+            "<tr><td><a class=\"stay\" href=\"{}\"{}>{}</a></td><td><span class=\"say\">{mark} {}</span>{since}{run}</td><td>{}</td></tr>",
             esc(&asked.address()),
             if here { " aria-current=\"true\"" } else { "" },
             esc(&said.title),

@@ -285,6 +285,7 @@ fn saved_screens_count_once_in_a_period_and_from_when_they_were_made() {
         change: None,
         figures: Vec::new(),
         parts: Vec::new(),
+        extension_atr: None,
     };
     let screen = |day: &str, made_at_ns| SavedScreen {
         format: 1,

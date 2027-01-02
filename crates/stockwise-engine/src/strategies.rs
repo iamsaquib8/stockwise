@@ -1,5 +1,6 @@
 //! Deterministic built-in trading strategies implementing [`Strategy`].
 
+use crate::extension::ExtensionState;
 use crate::indicators::{RsiState, SmaState};
 use crate::reason::{Reasons, of_signal};
 use crate::short::Direction;
@@ -323,6 +324,7 @@ impl Strategy for RsiReversionStrategy {
 struct BreakoutWindow {
     highs: VecDeque<Decimal>,
     lows: VecDeque<Decimal>,
+    extension: ExtensionState,
 }
 
 /// Donchian-style channel breakout strategy with zero lookahead.
@@ -330,6 +332,7 @@ struct BreakoutWindow {
 pub struct BreakoutStrategy {
     name: String,
     lookback: usize,
+    max_extension: Option<f64>,
     order_qty: Qty,
     direction: Direction,
     seq: u64,
@@ -344,6 +347,7 @@ impl BreakoutStrategy {
         Self {
             name: name.into(),
             lookback,
+            max_extension: None,
             order_qty,
             direction: Direction::Long,
             seq: 0,
@@ -377,6 +381,14 @@ impl BreakoutStrategy {
     #[must_use]
     pub const fn with_direction(mut self, direction: Direction) -> Self {
         self.direction = direction;
+        self
+    }
+
+    /// Open no position while the close is more than `atrs` `atr(14)` beyond `sma(50)`, on the side of the breakout.
+    /// Until both are known it opens none.
+    #[must_use]
+    pub const fn with_max_extension(mut self, atrs: f64) -> Self {
+        self.max_extension = Some(atrs);
         self
     }
 
@@ -415,7 +427,11 @@ impl Strategy for BreakoutStrategy {
             .or_insert_with(|| BreakoutWindow {
                 highs: VecDeque::with_capacity(self.lookback),
                 lows: VecDeque::with_capacity(self.lookback),
+                extension: ExtensionState::new(),
             });
+        let prices = high.to_f64().zip(low.to_f64()).zip(close.to_f64());
+        let extension =
+            prices.and_then(|((high, low), close)| win.extension.update(high, low, close));
 
         // Evaluate strictly against prior lookback bars before inserting the current bar.
         let (up, down) = if win.highs.len() == self.lookback {
@@ -436,6 +452,17 @@ impl Strategy for BreakoutStrategy {
         }
         win.highs.push_back(high);
         win.lows.push_back(low);
+        // Only the signal that opens a position is held back. The other one always closes it.
+        let near = self.max_extension.is_none_or(|max| {
+            extension.is_some_and(|atrs| match self.direction {
+                Direction::Long => atrs <= max,
+                Direction::Short => -atrs <= max,
+            })
+        });
+        let (up, down) = match self.direction {
+            Direction::Long => (up && near, down),
+            Direction::Short => (up, down && near),
+        };
         self.act(up, down, inst, ctx)
     }
 }

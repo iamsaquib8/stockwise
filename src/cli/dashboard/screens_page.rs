@@ -258,6 +258,7 @@ mod tests {
                 close: Some(dec!(190.5)),
                 official_close: Some(true),
                 days_to_sell: Some(0.3),
+                extension_atr: None,
                 source: "yahoo".into(),
                 change: Some(Change::New),
                 figures: vec![SavedFigure {

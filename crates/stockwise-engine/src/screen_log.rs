@@ -114,6 +114,9 @@ pub struct SavedRow {
     /// With a score, its place among those that passed in each part, from 0 to 100.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<SavedPart>,
+    /// How many ATRs the close is above the 50-day average, from [`crate::extension()`]. `None` when that is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_atr: Option<f64>,
 }
 
 /// One part of a score in a saved screen.
@@ -458,6 +461,7 @@ mod tests {
             change: None,
             figures: Vec::new(),
             parts: Vec::new(),
+            extension_atr: Some(1.5),
         }
     }
 

@@ -137,3 +137,36 @@ async fn nothing_more_is_proposed_while_an_approved_order_waits() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].execution_order_id.as_deref(), Some("run-1-three-1"));
 }
+
+/// The strategy hears of a proposal as of a refused order, and forgets what it saw on that bar. A new
+/// start finds the order in the account again. `docs/backtesting.md` says so.
+#[tokio::test(start_paused = true)]
+async fn the_entry_level_of_an_approved_position_is_known_only_after_a_new_start() {
+    let days = us_days(25);
+    let (from, to) = (after(&days, 4), after(&days, 9));
+    let sides = |db: &Db| -> Vec<Side> { db.fills().iter().map(|fill| fill.side).collect() };
+    let plain = Db::new("propose-level-plain");
+    Session1::daily(&days)
+        .run(&plain, back_below_the_level(), from, to)
+        .await;
+    assert_eq!(sides(&plain), [Side::Buy, Side::Sell]);
+
+    for (restart, want) in [
+        (None, vec![Side::Buy]),
+        (Some(7), vec![Side::Buy, Side::Sell]),
+    ] {
+        let db = Db::new(&format!("propose-level-{restart:?}"));
+        let mut session = Session1::daily(&days);
+        session.propose = Some(false);
+        session.meanwhile = Some(approving(&db));
+        let mut start = from;
+        if let Some(n) = restart {
+            let stop = after(&days, n);
+            session.run(&db, back_below_the_level(), from, stop).await;
+            assert_eq!(sides(&db), [Side::Buy]);
+            start = stop;
+        }
+        let said = session.run(&db, back_below_the_level(), start, to).await;
+        assert_eq!(sides(&db), want, "{restart:?} {said:#?}");
+    }
+}
