@@ -143,10 +143,29 @@ pub(super) fn content(view: &View) -> String {
         out += &broker(held);
     }
     out += &paper(view);
+    if !view.upcoming_dividends.is_empty() {
+        out += &upcoming_dividends_html(&view.upcoming_dividends);
+    }
     if let Some(tested) = &view.test {
         out += &strategy(tested);
     }
     out += &next(view.state, &view.next);
+    out
+}
+
+fn upcoming_dividends_html(upcoming: &[super::facts::UpcomingExDate]) -> String {
+    let mut out = String::from("<section class=\"card\"><h2>Upcoming ex-dividend dates</h2><ul>");
+    for item in upcoming.iter().take(5) {
+        let _ = write!(
+            out,
+            "<li>{} &mdash; {} ({} {} / unit)</li>",
+            esc(&item.ex_date.to_string()),
+            esc(&item.symbol),
+            esc(&item.amount.normalize().to_string()),
+            esc(item.currency.code()),
+        );
+    }
+    out.push_str("</ul></section>");
     out
 }
 

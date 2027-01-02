@@ -116,7 +116,7 @@ const DAMAGED: &str = "the file is damaged; download it again";
 
 /// RFC 4180: a field in quotes may hold commas, line breaks and doubled quotes. Quotes anywhere else are
 /// refused: `"10"0` must not become 100.
-fn csv(text: &str) -> Result<Vec<Row>, String> {
+pub(super) fn csv(text: &str) -> Result<Vec<Row>, String> {
     #[derive(PartialEq)]
     enum Field {
         Plain,

@@ -23,6 +23,7 @@ pub mod loss_limit;
 pub mod money_weighted;
 pub mod paper;
 mod paper_copy;
+pub mod paper_dividends;
 mod paper_notes;
 mod paper_rename;
 mod paper_splits;
@@ -82,6 +83,7 @@ pub use loss_limit::{
 };
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing, opening_buys};
 pub use paper_copy::copy_database;
+pub use paper_dividends::PaperDividendRecord;
 pub use paper_notes::{LONGEST_NOTE, OrderNote, clean_note};
 pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};
 pub use paper_trades::{RoundTrip, TripState};

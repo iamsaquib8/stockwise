@@ -22,8 +22,8 @@ use stockwise_bus::EventEnvelope;
 use stockwise_engine::loss_limit::LOST_TOO_MUCH;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, LossLimit, OpenOrder,
-    OrderTerms, PaperBackplane, PortfolioLedger, PriceList, Reason, Reasons, ReplayConfig,
-    ReplayResult, Strategy, StrategyContext, StrategyKind, TomlStrategySpec,
+    OrderTerms, PaperBackplane, PaperDividendRecord, PortfolioLedger, PriceList, Reason, Reasons,
+    ReplayConfig, ReplayResult, Strategy, StrategyContext, StrategyKind, TomlStrategySpec,
     benchmark::display_money, resolve_strategy_spec, run_replay_on,
 };
 use stockwise_mcp::{CompareRun, Notes};
@@ -174,6 +174,8 @@ pub(super) struct Account {
     pub(super) waiting: BTreeSet<String>,
     /// What a currency that it does not have yet begins with.
     pub(super) starting_cash: StartingCash,
+    /// Dividends recorded in the paper account.
+    pub(super) paper_dividends: Vec<PaperDividendRecord>,
 }
 
 impl Account {
@@ -185,11 +187,13 @@ impl Account {
             let waiting = paper.open_orders()?.into_iter();
             let mut made = paper.recent_fills(usize::MAX >> 1)?;
             made.reverse();
+            let paper_dividends = paper.recorded_dividends()?;
             let read = Self {
                 ledger: paper.ledger().clone(),
                 made,
                 waiting: waiting.map(|o| o.client_order_id).collect(),
                 starting_cash: StartingCash::default(),
+                paper_dividends,
             };
             if paper.is_current() {
                 return Ok(read);
@@ -1381,7 +1385,7 @@ impl Test<'_> {
         notes: &mut Vec<String>,
     ) -> Result<Option<Market>> {
         let ids: Vec<InstrumentId> = prices.iter().map(|p| p.id.clone()).collect();
-        // Paper trading pays no dividends, but `backtest` does.
+        // Paper trading now credits ex-date dividends, matching `backtest`.
         let mut dividends = DividendSet::new(true);
         let mut bars = Vec::new();
         for one in prices {
@@ -1501,11 +1505,35 @@ impl Test<'_> {
             }
         }
         if !backtest.total_dividends.is_zero() {
-            notes.push(format!(
-                "The return of the backtest includes {} {} of dividends. Paper trading pays none.",
-                display_money(backtest.total_dividends, currency),
-                currency.code()
-            ));
+            let scoped_ids: BTreeSet<InstrumentId> =
+                ids.iter().map(InstrumentId::canonical).collect();
+            let paper_div = self
+                .account
+                .paper_dividends
+                .iter()
+                .filter(|d| {
+                    d.currency == currency
+                        && d.ex_ns >= self.start_ns
+                        && d.ex_ns <= end_ns
+                        && scoped_ids.contains(&d.instrument.canonical())
+                })
+                .try_fold(Decimal::ZERO, |sum, d| sum.checked_add(d.cash))
+                .context("overflow summing paper dividends")?;
+            if paper_div.is_zero() {
+                notes.push(format!(
+                    "The return of the backtest includes {} {} of dividends. None were recorded in the paper account for this period.",
+                    display_money(backtest.total_dividends, currency),
+                    currency.code()
+                ));
+            } else {
+                notes.push(format!(
+                    "Dividends: backtest included {} {}, paper account recorded {} {}.",
+                    display_money(backtest.total_dividends, currency),
+                    currency.code(),
+                    display_money(paper_div, currency),
+                    currency.code()
+                ));
+            }
         }
         if !backtest.volume.cut.is_empty() {
             notes.push(format!(

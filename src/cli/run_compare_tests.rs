@@ -52,6 +52,7 @@ fn account(fills: &[Fill]) -> Account {
         made: fills.to_vec(),
         waiting: BTreeSet::new(),
         starting_cash: Default::default(),
+        paper_dividends: Vec::new(),
     }
 }
 

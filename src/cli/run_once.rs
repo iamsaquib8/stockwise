@@ -726,6 +726,7 @@ impl Runner<'_> {
             let mut fetched = self.fetch_due().await;
             self.after_sleep().await?;
             self.look_for_splits(&mut fetched).await?;
+            self.credit_due_dividends().await?;
             if self.split {
                 let traded = self.tracks.iter().filter(|t| !t.reference);
                 let decided = traded.map(|t| (t.id.clone(), t.last_open_ns)).collect();
