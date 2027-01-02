@@ -1,5 +1,6 @@
 //! Multi-venue `MarketFeed` and `ExecutionVenue` traits, OS keyring secrets, and connectors.
 
+pub mod actions;
 pub mod backup;
 pub mod broker_quotes;
 pub mod brokers;

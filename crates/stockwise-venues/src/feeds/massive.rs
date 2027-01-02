@@ -182,12 +182,16 @@ fn parse_dividends(body: &str, instrument: &InstrumentId) -> Result<Vec<Dividend
 /// Spreads requests, so that no `window` has more than [`REQUESTS_A_MINUTE`]. The times are in a file,
 /// because the next command counts for the same key.
 #[derive(Debug, Clone)]
-struct Pace {
-    file: PathBuf,
-    window: Duration,
+pub(crate) struct Pace {
+    pub(crate) file: PathBuf,
+    pub(crate) window: Duration,
 }
 
 impl Pace {
+    pub(crate) fn new(file: PathBuf, window: Duration) -> Self {
+        Self { file, window }
+    }
+
     fn open(&self) -> std::io::Result<(File, Vec<i64>)> {
         if let Some(folder) = self.file.parent() {
             private_fs::create_dir_all(folder)?;
@@ -233,7 +237,7 @@ impl Pace {
     }
 
     /// Take the next free place, and wait for it.
-    async fn turn(&self) -> std::io::Result<()> {
+    pub(crate) async fn turn(&self) -> std::io::Result<()> {
         let now = Utc::now().timestamp_millis();
         let at = {
             let (mut file, taken) = self.open()?;

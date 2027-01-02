@@ -61,6 +61,21 @@ pub struct Company {
     pub symbol: String,
 }
 
+/// A Form `8-K` (or `8-K/A`) filing returned from the SEC submissions endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filing8k {
+    /// SEC accession number (with hyphens, e.g. `"0000320193-26-000001"`).
+    pub accession_number: String,
+    /// Date filed with the SEC.
+    pub filing_date: NaiveDate,
+    /// Item numbers listed on the filing (e.g. `["3.03", "5.03", "8.01"]`).
+    pub items: Vec<String>,
+    /// Primary document filename (e.g. `"aapl-20260115.htm"`).
+    pub primary_document: String,
+    /// Official EDGAR archive URL for this filing.
+    pub url: String,
+}
+
 /// What kind of filer stands behind a symbol, and what it filed last.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filer {
@@ -243,6 +258,18 @@ impl Edgar {
         ))
     }
 
+    /// Recent Form `8-K` (and `8-K/A`) filings for `cik`, with official archive URLs.
+    pub async fn filings_8k(&self, cik: u64) -> Result<Vec<Filing8k>, VenueError> {
+        match self
+            .get(format!("{}/submissions/CIK{cik:010}.json", self.data))
+            .await
+        {
+            Ok(answer) => Ok(filings_8k(cik, &answer)),
+            Err(VenueError::NotFound(_)) => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Everything that `cik` reported, by filing. Empty for one that never reported figures.
     pub async fn reports(&self, cik: u64) -> Result<Vec<Report>, VenueError> {
         match self
@@ -323,6 +350,88 @@ fn is_report(form: &str) -> bool {
     ["10-Q", "10-K", "20-F", "40-F"]
         .iter()
         .any(|kind| form.starts_with(kind))
+}
+
+fn parse_8k_items(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        Value::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn filings_8k(cik: u64, answer: &Value) -> Vec<Filing8k> {
+    let recent = &answer["filings"]["recent"];
+    let Some(forms) = recent["form"].as_array() else {
+        return Vec::new();
+    };
+    let accessions = recent["accessionNumber"].as_array();
+    let dates = recent["filingDate"].as_array();
+    let items_col = recent["items"].as_array();
+    let docs = recent["primaryDocument"].as_array();
+
+    let mut out = Vec::new();
+    for (idx, form) in forms.iter().enumerate() {
+        let Some(form) = form.as_str() else {
+            continue;
+        };
+        if !matches!(form, "8-K" | "8-K/A") {
+            continue;
+        }
+        let Some(filing_date) = dates
+            .and_then(|a| a.get(idx))
+            .and_then(Value::as_str)
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        else {
+            continue;
+        };
+        let Some(accession_number) = accessions
+            .and_then(|a| a.get(idx))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let primary_document = docs
+            .and_then(|a| a.get(idx))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let items = items_col
+            .and_then(|a| a.get(idx))
+            .map(parse_8k_items)
+            .unwrap_or_default();
+        let acc_no_dashes = accession_number.replace('-', "");
+        let url = if primary_document.is_empty() {
+            format!(
+                "https://www.sec.gov/Archives/edgar/data/{cik}/{acc_no_dashes}/{accession_number}-index.htm"
+            )
+        } else {
+            format!(
+                "https://www.sec.gov/Archives/edgar/data/{cik}/{acc_no_dashes}/{primary_document}"
+            )
+        };
+        out.push(Filing8k {
+            accession_number: accession_number.to_string(),
+            filing_date,
+            items,
+            primary_document,
+            url,
+        });
+    }
+    out
 }
 
 /// One figure for one period.
