@@ -518,7 +518,12 @@ impl Running {
                         returns.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / (n - 1.0);
                     var.sqrt()
                 };
-                if !risk.is_finite() || risk <= 0.0 {
+                let floor = if *sortino {
+                    0.0
+                } else {
+                    1e-12 * mean.abs().max(1.0)
+                };
+                if !risk.is_finite() || risk <= floor {
                     return None;
                 }
                 let ratio = mean / risk;
@@ -3125,6 +3130,24 @@ mod tests {
             };
             assert_eq!(flat_s.update("sharpe", &sample), None);
             assert_eq!(flat_d.update("sortino", &sample), None);
+        }
+
+        // Constant non-zero compounding returns (+10% each bar) also yield None
+        // despite floating-point rounding in the sample deviation.
+        let mut const_s = Running::new(&sharpe_ind);
+        let mut const_d = Running::new(&sortino_ind);
+        for close in [100.0, 110.0, 121.0, 133.1] {
+            let sample = Sample {
+                open_ns: 0,
+                end_ns: 0,
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: Some(1.0),
+            };
+            assert_eq!(const_s.update("sharpe", &sample), None);
+            assert_eq!(const_d.update("sortino", &sample), None);
         }
     }
 

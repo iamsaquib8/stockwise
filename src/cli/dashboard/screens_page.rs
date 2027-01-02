@@ -37,10 +37,10 @@ pub(super) fn screens(view: &View, saved: &SavedScreens, ask: ScreenAsk) -> Stri
         }
         SavedScreens::Ready(list) => {
             let idx = ask
-                .screen
-                .saturating_sub(1)
-                .min(list.len().saturating_sub(1));
-            let selected = &list[idx];
+                .id
+                .and_then(|id| list.iter().position(|(row_id, _)| *row_id == id))
+                .unwrap_or(0);
+            let (_, selected) = &list[idx];
             let sum = summarize(selected);
             let headline = format!(
                 "{} chose {} of {} from {}.",
@@ -71,20 +71,15 @@ pub(super) fn screens(view: &View, saved: &SavedScreens, ask: ScreenAsk) -> Stri
     }
 }
 
-fn history_table(list: &[SavedScreen], selected_idx: usize) -> String {
+fn history_table(list: &[(i64, SavedScreen)], selected_idx: usize) -> String {
     let mut out = String::from(
         "<section class=\"wrap piece\"><h2>Saved screens</h2>\
          <table><thead><tr><th>Day</th><th>Strategy</th><th>List</th><th>Currency</th>\
          <th>Chosen</th><th>Passed</th><th>No answer</th><th>Changes</th><th>Version</th></tr></thead><tbody>",
     );
-    for (i, one) in list.iter().enumerate() {
+    for (i, (id, one)) in list.iter().enumerate() {
         let sum = summarize(one);
-        let n = i + 1;
-        let href = if n == 1 {
-            "screens".into()
-        } else {
-            format!("screens?s={n}")
-        };
+        let href = format!("screens?s={id}");
         let here = if i == selected_idx {
             " aria-current=\"page\""
         } else {
@@ -279,7 +274,7 @@ mod tests {
         };
         let html = screens(
             &view,
-            &SavedScreens::Ready(vec![screen]),
+            &SavedScreens::Ready(vec![(1, screen)]),
             ScreenAsk::default(),
         );
         assert!(!html.contains("<b>bad</b>"));
@@ -287,6 +282,58 @@ mod tests {
         assert!(html.contains("chosen (new)"));
         assert!(html.contains("SEC EDGAR, yahoo"));
         assert!(html.contains("top 5, keep 10"));
+        assert!(html.contains("screens?s=1"));
         assert!(html.contains("Output of rules you chose. Not advice."));
+    }
+
+    #[test]
+    fn explicit_selection_stays_pinned_when_newer_screen_is_saved() {
+        let view = sample_view();
+        let make = |day: (i32, u32, u32), strategy: &str| SavedScreen {
+            format: 1,
+            day: NaiveDate::from_ymd_opt(day.0, day.1, day.2).unwrap(),
+            made_at_ns: 1,
+            list: "list.txt".into(),
+            list_kind: ListKind::File,
+            currency: Currency::USD,
+            strategy: strategy.into(),
+            settings: "k".into(),
+            settings_hash: "h".into(),
+            version: "0.9.0".into(),
+            amount: None,
+            top: None,
+            keep: None,
+            rows: Vec::new(),
+        };
+        let a = (1, make((2027, 1, 1), "alpha"));
+        let b = (2, make((2027, 1, 2), "beta"));
+        let c = (3, make((2027, 1, 3), "gamma"));
+
+        let pinned = ScreenAsk { id: Some(1) };
+        let before = screens(
+            &view,
+            &SavedScreens::Ready(vec![b.clone(), a.clone()]),
+            pinned,
+        );
+        let after = screens(
+            &view,
+            &SavedScreens::Ready(vec![c.clone(), b.clone(), a.clone()]),
+            pinned,
+        );
+        assert!(before.contains("<h1>alpha chose 0 of 0 symbols from list.txt.</h1>"));
+        assert!(after.contains("<h1>alpha chose 0 of 0 symbols from list.txt.</h1>"));
+
+        let default_before = screens(
+            &view,
+            &SavedScreens::Ready(vec![b.clone(), a.clone()]),
+            ScreenAsk::default(),
+        );
+        let default_after = screens(
+            &view,
+            &SavedScreens::Ready(vec![c, b, a]),
+            ScreenAsk::default(),
+        );
+        assert!(default_before.contains("<h1>beta chose 0 of 0 symbols from list.txt.</h1>"));
+        assert!(default_after.contains("<h1>gamma chose 0 of 0 symbols from list.txt.</h1>"));
     }
 }

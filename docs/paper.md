@@ -614,7 +614,7 @@ stockwise run my-growth.toml --file my-list.txt --account growth --once
 
 It needs `--once`, as do rules on [dividends](backtesting.md#rules-on-dividends) and [company figures](backtesting.md#rules-on-company-figures): a `run` that stays on would
 not hear of a new figure. `screen = true` changes no backtest. A backtest knows the price that was late on paper, so the two can choose differently on such a day, and
-[`compare`](#compare-run-with-its-backtest) shows it. `compare` does not work for rules on dividends and company figures yet. Paper money only: nothing here sends an order to
+[`compare`](#compare-run-with-its-backtest) shows it, including for rules on dividends and company figures. Paper money only: nothing here sends an order to
 a broker.
 
 #### Is it still running?

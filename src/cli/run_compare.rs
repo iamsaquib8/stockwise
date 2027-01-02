@@ -282,13 +282,20 @@ async fn comparison(
             "It is not known when the strategy was paused, so a trade can be missing without a reason: {why:#}"
         )),
     }
+    let spec = chosen.last().settings.spec()?;
+    let own = if !spec.figure_names()?.is_empty() {
+        let ids = chosen.last().settings.ids()?;
+        let own = figures::Own::needed_by([&spec])?;
+        figures::check(&spec, &ids, cfg.sec_contact.as_deref(), &own)?;
+        Some(own)
+    } else {
+        None
+    };
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
     let mut loaded = load(&feed, &vault, &chosen, report).await?;
-    let spec = chosen.last().settings.spec()?;
-    if !spec.figure_names()?.is_empty() {
+    if let Some(own) = own {
         let frame = chosen.frame()?;
-        let own = figures::Own::needed_by([&spec])?;
         let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
         let sources = figures::Sources {
             feed: &feed,

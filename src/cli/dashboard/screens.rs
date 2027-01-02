@@ -3,40 +3,37 @@
 use std::path::Path;
 use stockwise_engine::{Change, SavedScreen, ScreenLog, Status};
 
-/// What `/screens?s=<n>` asks for. `screen` is 1-indexed (newest first); 0 means default (latest).
+/// What `/screens?s=<id>` asks for. `id` is the stable saved-screen row ID; `None` follows the latest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct ScreenAsk {
-    pub screen: usize,
+    pub id: Option<i64>,
 }
 
 impl ScreenAsk {
     /// From what follows the `?`. `None` unless every part is known and given once.
     pub(super) fn parse(query: &str) -> Option<Self> {
-        let mut screen = None;
+        let mut id = None;
         for part in query.split('&') {
             let (name, value) = part.split_once('=')?;
             match name {
                 "s" => {
-                    let short = (1..=6).contains(&value.len());
+                    let short = (1..=18).contains(&value.len());
                     let digits = value.bytes().all(|b| b.is_ascii_digit());
-                    let n: usize = (short && digits).then(|| value.parse().ok())??;
-                    if n == 0 || screen.replace(n).is_some() {
+                    let n: i64 = (short && digits).then(|| value.parse().ok())??;
+                    if n <= 0 || id.replace(n).is_some() {
                         return None;
                     }
                 }
                 _ => return None,
             }
         }
-        Some(Self {
-            screen: screen.unwrap_or(1),
-        })
+        Some(Self { id })
     }
 
     pub(super) fn address(self) -> String {
-        if self.screen <= 1 {
-            "screens".into()
-        } else {
-            format!("screens?s={}", self.screen)
+        match self.id {
+            None => "screens".into(),
+            Some(id) => format!("screens?s={id}"),
         }
     }
 }
@@ -46,7 +43,7 @@ impl ScreenAsk {
 pub(super) enum SavedScreens {
     Missing,
     Empty,
-    Ready(Vec<SavedScreen>),
+    Ready(Vec<(i64, SavedScreen)>),
     Error(String),
 }
 
@@ -79,7 +76,7 @@ impl Summary {
 pub(super) fn load(path: &Path) -> SavedScreens {
     match ScreenLog::open_existing(path) {
         Ok(None) => SavedScreens::Missing,
-        Ok(Some(log)) => match log.screens() {
+        Ok(Some(log)) => match log.screens_with_id() {
             Ok(list) if list.is_empty() => SavedScreens::Empty,
             Ok(list) => SavedScreens::Ready(list),
             Err(err) => SavedScreens::Error(err.to_string()),
@@ -190,14 +187,14 @@ mod tests {
 
     #[test]
     fn screen_ask_parses_only_positive_single_s_param() {
-        assert_eq!(ScreenAsk::parse("s=1"), Some(ScreenAsk { screen: 1 }));
-        assert_eq!(ScreenAsk::parse("s=12"), Some(ScreenAsk { screen: 12 }));
+        assert_eq!(ScreenAsk::parse("s=1"), Some(ScreenAsk { id: Some(1) }));
+        assert_eq!(ScreenAsk::parse("s=12"), Some(ScreenAsk { id: Some(12) }));
         assert_eq!(ScreenAsk::parse("s=0"), None);
         assert_eq!(ScreenAsk::parse("s=abc"), None);
         assert_eq!(ScreenAsk::parse("s=1&s=2"), None);
         assert_eq!(ScreenAsk::parse("foo=1"), None);
-        assert_eq!(ScreenAsk { screen: 1 }.address(), "screens");
-        assert_eq!(ScreenAsk { screen: 3 }.address(), "screens?s=3");
+        assert_eq!(ScreenAsk { id: None }.address(), "screens");
+        assert_eq!(ScreenAsk { id: Some(3) }.address(), "screens?s=3");
     }
 
     #[test]
@@ -216,7 +213,8 @@ mod tests {
         match load(&db) {
             SavedScreens::Ready(list) => {
                 assert_eq!(list.len(), 1);
-                let sum = summarize(&list[0]);
+                assert!(list[0].0 > 0);
+                let sum = summarize(&list[0].1);
                 assert_eq!(
                     (
                         sum.total,
