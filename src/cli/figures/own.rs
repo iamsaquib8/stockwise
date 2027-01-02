@@ -153,6 +153,18 @@ impl Own {
         saved.with_context(|| format!("cannot save `{}`", path.display()))
     }
 
+    /// Open the user's company figures file for read-only inspection (e.g. IPO peer matching).
+    #[cfg(feature = "personal")]
+    pub(in crate::cli) fn load_all() -> Result<Self> {
+        Self::open(&path())
+    }
+
+    /// Read-only view of all shares loaded in `figures.json`.
+    #[cfg(feature = "personal")]
+    pub(in crate::cli) fn shares(&self) -> &BTreeMap<InstrumentId, Share> {
+        &self.shares
+    }
+
     pub(super) fn of(&self, id: &InstrumentId) -> Option<&Share> {
         self.shares.get(id)
     }

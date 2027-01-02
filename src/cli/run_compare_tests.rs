@@ -649,3 +649,158 @@ exit = ["roce < 0.10"]
     let with_figs = compare(&chosen, &acct, loaded, Currency::USD).unwrap();
     assert_eq!(with_figs.markets[0].only_backtest.len(), 1);
 }
+
+/// A dividend that the paper account booked for `qty` shares on day `day`.
+fn booked(days: &[Bar], day: usize, qty: Decimal, amount: Decimal) -> PaperDividendRecord {
+    PaperDividendRecord {
+        instrument: "AAPL".parse().unwrap(),
+        ex_ns: days[day].open_ts_ns,
+        qty,
+        amount,
+        cash: qty * amount,
+        currency: Currency::USD,
+        booked_ns: days[day].close_ts_ns,
+    }
+}
+
+/// What `run` made that bought 10 shares for 100 each on day 42, next to a backtest whose source knows `paid`. The
+/// account also has `others`, and the cash of what it `booked`.
+fn with_dividends(
+    days: &[Bar],
+    others: &[Fill],
+    booked: Vec<PaperDividendRecord>,
+    splits: Vec<Split>,
+) -> Comparison {
+    let id = "run-9-sma-cross-1";
+    let mut fills = others.to_vec();
+    fills.push(fill(id, Side::Buy, 10, dec!(100), days[42].open_ts_ns));
+    fills.sort_by_key(|f| f.ts_ns);
+    let mut account = account(&fills);
+    let cash = account.ledger.cash.get_mut(&Currency::USD).unwrap();
+    cash.amount += booked.iter().map(|d| d.cash).sum::<Decimal>();
+    let order = Asked {
+        id: id.into(),
+        symbol: "AAPL".into(),
+        side: Side::Buy,
+        reason: None,
+    };
+    let lines = vec![
+        seen(&days[41], vec![order]),
+        Line::Stop {
+            at_ns: days[59].close_ts_ns + 1,
+        },
+    ];
+    let start = days[35].close_ts_ns + 1;
+    let chosen = Chosen {
+        pauses: Vec::new(),
+        starts: vec![past(settings("sma-cross", start, None), lines)],
+        notes: Vec::new(),
+    };
+    let mut loaded = prices(days.to_vec());
+    loaded.splits = splits;
+    loaded.prices[0].dividends = booked
+        .iter()
+        .map(|d| Dividend {
+            instrument: d.instrument.clone(),
+            ex_ns: d.ex_ns,
+            amount: d.amount,
+        })
+        .collect();
+    account.paper_dividends = booked;
+    compare(&chosen, &account, loaded, Currency::USD).unwrap()
+}
+
+/// The account has the money of its dividends, and both begin with what it had before them.
+#[test]
+fn a_dividend_is_in_the_return_of_run_and_not_in_what_it_began_with() {
+    let days = turn();
+    let without = with_dividends(&days, &[], Vec::new(), Vec::new());
+    let (begun, made) = (without.markets[0].initial_cash, &without.markets[0].run);
+    assert_eq!(begun, dec!(100000));
+
+    let paid = vec![booked(&days, 50, dec!(10), dec!(50))];
+    let with = with_dividends(&days, &[], paid, Vec::new());
+    let market = &with.markets[0];
+    assert_eq!(market.initial_cash, begun);
+    assert_eq!(market.run.final_value, made.final_value + dec!(500));
+    assert!((market.run.return_pct - made.return_pct - 0.5).abs() < 1e-9);
+    let note = with.notes.join("\n");
+    assert!(
+        note.contains(
+            "The returns include dividends: 500.00 USD for `run` and 50.00 USD for the backtest."
+        ),
+        "{note}"
+    );
+}
+
+/// One from before the first start was there already. One after the last bar compared is in neither number.
+#[test]
+fn only_dividends_of_the_days_compared_count() {
+    let days = turn();
+    let plain = with_dividends(&days, &[], Vec::new(), Vec::new());
+    let before = booked(&days, 20, dec!(4), dec!(25));
+    let with = with_dividends(&days, &[], vec![before], Vec::new());
+    assert_eq!(with.markets[0].initial_cash, dec!(100100));
+    let gain = |c: &Comparison| c.markets[0].run.final_value - c.markets[0].initial_cash;
+    assert_eq!(gain(&with), gain(&plain));
+
+    let mut after = booked(&days, 50, dec!(10), dec!(50));
+    after.ex_ns = days[59].close_ts_ns + 2 * DAY;
+    let with = with_dividends(&days, &[], vec![after], Vec::new());
+    assert_eq!(with.markets[0].initial_cash, dec!(100000));
+    assert_eq!(gain(&with), gain(&plain));
+}
+
+/// The account books one amount for a share, whoever bought it. Those of `run` get their part.
+#[test]
+fn shares_bought_by_hand_keep_their_own_dividend() {
+    let days = turn();
+    let by_hand = |day: usize, side| fill("cli-1", side, 30, dec!(100), days[day].open_ts_ns);
+    let hand = [by_hand(44, Side::Buy)];
+    let plain = with_dividends(&days, &hand, Vec::new(), Vec::new());
+    let paid = vec![booked(&days, 50, dec!(40), dec!(2))];
+    let with = with_dividends(&days, &hand, paid, Vec::new());
+    assert_eq!(with.markets[0].initial_cash, dec!(100000));
+    let run = |c: &Comparison| c.markets[0].run.final_value;
+    assert_eq!(run(&with), run(&plain) + dec!(20));
+    // Bought on the day itself, they get none: all of it is for the shares bought by hand.
+    let hand = [by_hand(36, Side::Buy)];
+    let plain = with_dividends(&days, &hand, Vec::new(), Vec::new());
+    let paid = vec![booked(&days, 42, dec!(30), dec!(2))];
+    let with = with_dividends(&days, &hand, paid, Vec::new());
+    assert_eq!(run(&with), run(&plain));
+    let note = with.notes.join("\n");
+    assert!(!note.contains("returns include"), "{note}");
+}
+
+/// The booked quantity is that of the day, and the fills are counted in new shares after a split.
+#[test]
+fn a_later_split_does_not_change_a_booked_dividend() {
+    let days = turn();
+    let split = Split {
+        instrument: "AAPL".parse().unwrap(),
+        ex_ns: days[55].open_ts_ns,
+        ratio: stockwise_types::SplitRatio::try_new(dec!(2), dec!(1)),
+    };
+    let plain = with_dividends(&days, &[], Vec::new(), vec![split.clone()]);
+    let paid = vec![booked(&days, 50, dec!(10), dec!(50))];
+    let with = with_dividends(&days, &[], paid, vec![split]);
+    let run = |c: &Comparison| c.markets[0].run.final_value;
+    assert_eq!(run(&with), run(&plain) + dec!(500));
+}
+
+/// Somebody sold shares of `run` by hand and then bought some for itself. Those are not of `run` again.
+#[test]
+fn shares_of_run_that_somebody_else_sold_get_no_dividend() {
+    let days = turn();
+    let by_hand = |id: &str, day: usize, side| fill(id, side, 10, dec!(100), days[day].open_ts_ns);
+    let hand = [
+        by_hand("cli-1", 44, Side::Sell),
+        by_hand("cli-2", 46, Side::Buy),
+    ];
+    let plain = with_dividends(&days, &hand, Vec::new(), Vec::new());
+    let paid = vec![booked(&days, 50, dec!(10), dec!(2))];
+    let with = with_dividends(&days, &hand, paid, Vec::new());
+    let run = |c: &Comparison| (c.markets[0].initial_cash, c.markets[0].run.final_value);
+    assert_eq!(run(&with), run(&plain));
+}

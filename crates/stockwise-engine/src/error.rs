@@ -149,6 +149,10 @@ pub enum EngineError {
     #[error("invalid strategy spec: {0}")]
     InvalidStrategySpec(String),
 
+    /// Corporate-event calendar file or entry failed validation.
+    #[error("invalid corporate events: {0}")]
+    InvalidCorporateEvents(String),
+
     /// Inline TOML strategy parsing failure.
     #[error("failed to parse TOML strategy: {0}")]
     TomlInlineParse(#[from] toml::de::Error),

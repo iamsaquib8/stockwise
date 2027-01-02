@@ -2,14 +2,20 @@
 
 use crate::ToolError;
 use crate::server::{DISCLAIMER, McpContext, read_only_local, required_str, schema_obj};
+use crate::tool_error::saying;
 use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use stockwise_types::InstrumentId;
 use stockwise_types::watchlists::{
     self, Changed, SavedWatchlists, Watchlist, WatchlistError, change,
 };
-use stockwise_venues::MarketFeed;
+use stockwise_venues::{MarketFeed, VenueError};
+use tokio::task::JoinSet;
+
+/// How many symbols are looked up at the same time.
+const MOST_AT_ONCE: usize = 8;
 
 /// Canonical names of the watchlist tools.
 pub const TOOL_NAMES: &[&str] = &[
@@ -258,16 +264,45 @@ fn parse_symbols_arg(
     Ok(InstrumentId::one_per_listing(ids))
 }
 
+/// Ask the venues for a price of each of `ids`. Only their answer that there is no such symbol speaks against a
+/// symbol. After any other failure nothing is known about the rest, so that is said at once.
 async fn validate_live(ctx: &McpContext, ids: &[InstrumentId]) -> Result<(), ToolError> {
     let Some(router) = ctx.router.as_ref() else {
         return Ok(());
     };
-    let mut bad = Vec::new();
-    for id in ids {
-        if let Err(err) = router.fetch_quote(id).await {
-            bad.push(format!("`{}`: {err}", shown(id)));
+    let mut bad = BTreeMap::new();
+    let mut waiting = ids.iter().cloned().enumerate();
+    let mut checks = JoinSet::new();
+    loop {
+        while checks.len() < MOST_AT_ONCE
+            && let Some((n, id)) = waiting.next()
+        {
+            let router = router.clone();
+            checks.spawn(async move {
+                let answer = router.fetch_quote(&id).await;
+                (n, id, answer)
+            });
+        }
+        let Some(done) = checks.join_next().await else {
+            break;
+        };
+        let (n, id, answer) =
+            done.map_err(|e| ToolError::new("error", format!("no watchlist was changed: {e}")))?;
+        match answer {
+            Ok(_) => {}
+            Err(err @ (VenueError::NotFound(_) | VenueError::Unsupported(_))) => {
+                bad.insert(n, format!("`{}`: {err}", shown(&id)));
+            }
+            Err(err) => {
+                let what = format!(
+                    "no watchlist was changed, because `{}` could not be checked; try again later",
+                    shown(&id)
+                );
+                return Err(saying(what)(err));
+            }
         }
     }
+    let bad: Vec<String> = bad.into_values().collect();
     if !bad.is_empty() {
         return Err(ToolError::invalid(format!(
             "no watchlist was changed; unrecognized symbols: {}",
@@ -392,7 +427,13 @@ fn delete(store: &WatchlistStore, args: &Map<String, Value>) -> Result<Value, To
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use stockwise_types::{Currency, RiskLimits};
+    use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn scratch_store(name: &str, settings: Vec<Watchlist>) -> WatchlistStore {
         let dir = std::env::temp_dir().join(format!(
@@ -557,5 +598,98 @@ mod tests {
         assert_eq!(err.code, "invalid_input");
         assert!(err.message.contains("201"), "{}", err.message);
         let _ = std::fs::remove_dir_all(store.path.parent().unwrap());
+    }
+
+    /// `ctx` with prices from a local venue that answers every request with `status`, after a while. Also the
+    /// number of requests, and the most that were open at once.
+    async fn with_venue(
+        mut ctx: McpContext,
+        status: &'static str,
+    ) -> (McpContext, Arc<[AtomicUsize; 3]>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let counts = Arc::new([const { AtomicUsize::new(0) }; 3]);
+        let shared = counts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let counts = shared.clone();
+                tokio::spawn(async move {
+                    let [all, open, most] = &*counts;
+                    let _ = sock.read(&mut [0_u8; 4096]).await;
+                    all.fetch_add(1, Ordering::SeqCst);
+                    most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    let body = if status.starts_with("200") {
+                        r#"{"chart":{"result":[{"meta":{"regularMarketPrice":5},"timestamp":[],"indicators":{"quote":[{}]}}]}}"#
+                    } else {
+                        r#"{"chart":{"result":null,"error":{"code":"Not Found"}}}"#
+                    };
+                    let message = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(message.as_bytes()).await;
+                });
+            }
+        });
+        ctx.router = Some(KeylessRouter::from_feeds(
+            BinanceFeed::with_base_url(&url).unwrap(),
+            CoinbaseFeed::with_base_url(&url).unwrap(),
+            YahooFeed::with_base_url(&url).unwrap(),
+        ));
+        (ctx, counts)
+    }
+
+    async fn create_of(
+        status: &'static str,
+        count: usize,
+    ) -> (Result<Value, ToolError>, usize, usize) {
+        let store = scratch_store(&format!("venue-{}-{count}", &status[..3]), vec![]);
+        let (ctx, counts) = with_venue(offline_ctx(&store), status).await;
+        let symbols: Vec<String> = (0..count).map(|n| format!("S{n}")).collect();
+        let args = map(json!({ "name": "new", "symbols": symbols }));
+        let answer = call(&ctx, &store, "create_watchlist", &args).await;
+        assert_eq!(store.path.exists(), answer.is_ok());
+        let _ = std::fs::remove_dir_all(store.path.parent().unwrap());
+        let [all, _, most] = &*counts;
+        (
+            answer,
+            all.load(Ordering::SeqCst),
+            most.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_symbol_that_the_venue_does_not_have_is_named() {
+        let err = create_of("404 Not Found", 2).await.0.unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        for text in ["unrecognized symbols", "`S0`", "`S1`"] {
+            assert!(err.message.contains(text), "{}", err.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_venue_that_does_not_answer_says_nothing_about_the_symbols() {
+        let (answer, asked, _) = create_of("500 Internal Server Error", 100).await;
+        let err = answer.unwrap_err();
+        assert_ne!(err.code, "invalid_input", "{}", err.message);
+        assert!(!err.message.contains("unrecognized"), "{}", err.message);
+        assert!(
+            err.message.contains("no watchlist was changed"),
+            "{}",
+            err.message
+        );
+        assert!(asked < 100, "{asked} requests to a venue that fails");
+    }
+
+    #[tokio::test]
+    async fn a_long_list_is_checked_a_few_symbols_at_a_time() {
+        let (answer, _, most) = create_of("200 OK", 40).await;
+        assert_eq!(answer.unwrap()["symbols"].as_array().unwrap().len(), 40);
+        assert!(
+            (2..=MOST_AT_ONCE).contains(&most),
+            "{most} requests at once"
+        );
     }
 }
