@@ -24,12 +24,16 @@ pub(super) enum Place {
     Screens,
     /// One of the holdings.
     Share,
+    Paper,
+    /// One of the paper strategies.
+    Strategy,
 }
 
-const PLACES: [(Place, &str, &str); 3] = [
+const PLACES: [(Place, &str, &str); 4] = [
     (Place::Today, "./", "Today"),
     (Place::Holdings, "holdings", "Holdings"),
     (Place::Screens, "screens", "Screens"),
+    (Place::Paper, "paper", "Paper"),
 ];
 
 /// The first page.
@@ -42,7 +46,9 @@ pub(super) fn shell(place: Place, from: &str, view: &View, content: &str) -> Str
     let mut nav = String::new();
     for (i, (each, address, name)) in PLACES.iter().enumerate() {
         let here = match (each, place) {
-            (Place::Holdings, Place::Share) => " aria-current=\"true\"",
+            (Place::Holdings, Place::Share) | (Place::Paper, Place::Strategy) => {
+                " aria-current=\"true\""
+            }
             _ if *each == place => " aria-current=\"page\"",
             _ => "",
         };
@@ -84,13 +90,13 @@ pub(super) fn shell(place: Place, from: &str, view: &View, content: &str) -> Str
          <dialog id=\"finder\" aria-label=\"Find\"><input type=\"search\" aria-label=\"Find a share or a view\" \
          placeholder=\"A share or a view\"><ul>{found}</ul><p hidden>Nothing fits.</p></dialog>\n\
          <dialog id=\"keys\" aria-label=\"Keys\"><h2>Keys</h2><dl class=\"facts\">\
-         <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
+         <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
          <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>move down and up, <kbd>Enter</kbd> opens</dd>\
          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>shorter or longer period of a share</dd>\
          <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>read a chart that has the focus</dd>\
          <dt><kbd>h</kbd></dt><dd>hide your amounts, to show the screen to others</dd>\
          <dt><kbd>t</kbd></dt><dd>light or dark</dd><dt><kbd>r</kbd></dt><dd>refresh</dd>\
-         <dt><kbd>Esc</kbd></dt><dd>close this, or from a share back to Holdings</dd></dl>\
+         <dt><kbd>Esc</kbd></dt><dd>close this, or go back from a share or a strategy</dd></dl>\
          <button type=\"button\" class=\"copy\">Close</button></dialog>\n</body>\n</html>\n",
         esc(from),
     )
@@ -596,7 +602,10 @@ fn paper_open(paper: &Paper) -> String {
             held.value
                 .as_deref()
                 .map_or_else(|| "waiting".into(), hidden),
-            gain.map_or_else(String::new, |(amount, text)| signed(*amount, &hidden(text)))
+            gain.map_or_else(String::new, |(amount, text)| {
+                let text = signed(*amount, &esc(text));
+                format!("<span class=\"m\"><i>{text}</i></span>")
+            })
         );
     }
     let _ = write!(
@@ -793,6 +802,31 @@ pub(super) fn told(raw: &str) -> String {
 /// `text`, which the reader can hide.
 pub(super) fn hidden(text: &str) -> String {
     format!("<span class=\"m\"><i>{}</i></span>", esc(text))
+}
+
+/// A gain or a loss, which the reader can hide. Its arrow goes away too: next to a price it tells whether the cost
+/// was higher.
+pub(super) fn change(amount: Decimal, currency: Currency) -> String {
+    let text = signed(amount, &esc(&money(amount.abs(), currency)));
+    format!("<span class=\"m\"><i>{text}</i></span>")
+}
+
+/// `raw` with every number hidden except days and percents, because a reason can name numbers of shares.
+pub(super) fn without_numbers(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
+        let (before, from) = rest.split_at(at);
+        out += &esc(before);
+        let part_of_number = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | ':');
+        let end = from.find(|c| !part_of_number(c)).unwrap_or(from.len());
+        let number = from[..end].trim_end_matches(['.', ',', '-', ':']);
+        rest = &from[number.len()..];
+        let in_name = before.ends_with(|c: char| c.is_alphanumeric());
+        let stays = in_name || rest.starts_with('%') || number.parse::<NaiveDate>().is_ok();
+        out += &if stays { esc(number) } else { hidden(number) };
+    }
+    out + &esc(rest)
 }
 
 /// The length of an amount such as `₹5,096` or `AUD 12`, or of the number in `10 shares`, at the start of `text`.

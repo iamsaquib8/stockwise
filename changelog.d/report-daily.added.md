@@ -1,0 +1,1 @@
+- `report --json --daily` also has what each paper strategy and its index were worth on each day.

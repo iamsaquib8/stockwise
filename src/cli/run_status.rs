@@ -154,7 +154,7 @@ fn minute(ns: i64) -> String {
     time.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 
-fn is_on(past: &Past, now_ns: i64) -> bool {
+pub(super) fn is_on(past: &Past, now_ns: i64) -> bool {
     past.stopped_ns.is_none() && now_ns - past.last_ns <= SILENT_NS
 }
 

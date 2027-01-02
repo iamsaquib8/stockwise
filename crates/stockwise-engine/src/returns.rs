@@ -923,6 +923,30 @@ pub fn measure_set_aside(
     measure_from(trades, histories, index, left_out, Some(begun), None, as_of)
 }
 
+/// [`measure_set_aside`], and the value at the end of each day on which the index or a traded share has a price. The
+/// money was all there on the first day, so the growth of the last day is the profit of the whole time.
+pub fn measure_set_aside_daily(
+    trades: &[DatedTrade],
+    histories: &BTreeMap<InstrumentId, ShareHistory>,
+    index: Option<&ShareHistory>,
+    left_out: Vec<LeftOut>,
+    begun: NaiveDate,
+    as_of: NaiveDate,
+) -> Result<(Returns, Daily), EngineError> {
+    let mut daily = Daily::default();
+    let returns = measure_with(
+        trades,
+        histories,
+        index,
+        left_out,
+        Some(begun),
+        None,
+        as_of,
+        Some(&mut daily),
+    )?;
+    Ok((returns, daily))
+}
+
 /// Measure `trades` from the start of `from` through the end of `as_of`, next to `fund`.
 ///
 /// Shares held before `from` count at their closing price of the trading day before (within ten days), as if that
