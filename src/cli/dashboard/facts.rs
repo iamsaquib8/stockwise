@@ -93,6 +93,18 @@ pub(super) struct View {
     /// Portfolio concentration, sector exposure, and benchmark beta/correlation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk: Option<stockwise_engine::risk_radar::RiskReport>,
+    /// Upcoming ex-dividend dates known from cached feeds or overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upcoming_dividends: Vec<UpcomingExDate>,
+}
+
+/// One upcoming ex-dividend entry displayed on the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct UpcomingExDate {
+    pub symbol: String,
+    pub ex_date: NaiveDate,
+    pub amount: Decimal,
+    pub currency: Currency,
 }
 
 /// One share as the pages show it. The numbers are those of `watch --portfolio`.
@@ -393,6 +405,7 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         groups: groups(&shares, cfg),
         total: report.total.map(|sum| (sum.currency, sum.value)),
         risk,
+        upcoming_dividends: Vec::new(),
         shares,
     }
 }

@@ -95,6 +95,8 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         others: Vec::new(),
         walkforward: false,
         cpcv: true,
+        grid: None,
+        max_pbo: None,
         monte_carlo: None,
         fill_timing: FillTiming::SameClose,
         fill_model: FillModel::Fixed,

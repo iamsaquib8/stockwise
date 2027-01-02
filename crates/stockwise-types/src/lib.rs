@@ -14,6 +14,7 @@ pub mod private_fs;
 pub mod quote_unit;
 pub mod risk;
 pub mod split;
+pub mod watchlists;
 
 pub use dividend::*;
 pub use error::*;

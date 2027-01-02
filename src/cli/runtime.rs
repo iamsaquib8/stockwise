@@ -4,7 +4,7 @@
 use crate::cli::account;
 use crate::cli::compare::{self, Comparison};
 use crate::cli::config::WorkspaceConfig;
-use crate::cli::error::bail_invalid;
+use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::local_date;
 use crate::cli::figures;
 use crate::cli::history;
@@ -723,6 +723,111 @@ async fn backtest(
         }
     }
     let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    // Handle parameter grid search (`--grid` or `[grid]` block in TOML strategy).
+    let active_grid = if args.others.is_empty() {
+        match &args.grid {
+            Some(raw) => Some(
+                stockwise_engine::GridSpec::parse(raw).context("invalid `--grid` specification")?,
+            ),
+            None => specs[0].grid.clone(),
+        }
+    } else if args.grid.is_some() {
+        bail_invalid!("`--grid` sweeps one strategy at a time; leave out extra strategies");
+    } else {
+        None
+    };
+    if let Some(grid_spec) = active_grid {
+        let base_spec = &specs[0];
+        if let Some(threshold) = args.max_pbo
+            && (!threshold.is_finite() || !(0.0..=1.0).contains(&threshold))
+        {
+            bail_invalid!("`--max-pbo` must be between 0.0 and 1.0; got {threshold}");
+        }
+        let grid_cfg = stockwise_engine::GridConfig {
+            cpcv: true,
+            max_pbo: args.max_pbo,
+            max_combinations: stockwise_engine::DEFAULT_MAX_GRID_COMBINATIONS,
+            walkforward: args.walkforward,
+        };
+        let eval = stockwise_engine::run_grid_search(
+            base_spec,
+            &grid_spec,
+            &earlier,
+            &events,
+            &replay_cfg,
+            &grid_cfg,
+            |done, total| {
+                if format == OutputFormat::Human && (done == total || done.is_multiple_of(10)) {
+                    eprint!("\rgrid: {done}/{total} combinations evaluated...");
+                }
+            },
+        )
+        .with_context(|| format!("grid search failed for `{}`", base_spec.name))?;
+        if format == OutputFormat::Human {
+            eprintln!();
+        }
+        let now = chrono::Utc::now().timestamp();
+        let yearly = bars_per_year(&events).sqrt();
+        let config = base_spec.config(&replay_cfg)?;
+        let run = report::Run::new(args, ids.clone(), base_spec.clone(), config, frame, &events);
+        let source = report::source_name(query, &ids, &instead);
+        let last_bar = report::last_bar(frame, &events);
+        let mut warnings = not_adjusted.clone();
+        warnings.extend(about_references.into_iter().next().unwrap_or_default());
+        let best_idx = eval.report.best_luck_adjusted_index;
+        let assessment = assess(
+            &eval.runs[best_idx].1,
+            &events,
+            &replay_cfg,
+            index,
+            base_spec.warmup_bars(),
+            ready,
+            warnings.clone(),
+        )?;
+        let shared_warmup = eval
+            .runs
+            .iter()
+            .map(|(s, _)| s.warmup_bars())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(ready);
+        let tested_before = super::grid::note_default(
+            cfg.test_log,
+            &eval.runs,
+            &run,
+            super::grid::GridLogMeta {
+                kept: kept[0],
+                assessment: &assessment,
+                source: &source,
+                cold: shared_warmup,
+                yearly,
+                now,
+            },
+        );
+        let output = super::grid::GridOutput {
+            strategy: base_spec.name.clone(),
+            symbol: symbols.join(","),
+            source,
+            last_bar,
+            report: eval.report,
+            tested_before,
+            warnings,
+        };
+        // In `--json` mode, stdout carries the single JSON report (with `rejected: true`)
+        // and stderr carries only the `{"error":{"code":"rejected",...}}` object on exit 1.
+        super::grid::emit(&output, &run, format, args.report.as_deref())?;
+        if output.report.rejected {
+            bail_rejected!(
+                "{}",
+                output
+                    .report
+                    .rejection_reason
+                    .as_deref()
+                    .unwrap_or("grid PBO exceeded --max-pbo")
+            );
+        }
+        return Ok(());
+    }
     let mut outputs = Vec::with_capacity(specs.len());
     for ((spec, name), about) in specs.iter().zip(args.strategies()).zip(about_references) {
         let ground = (&earlier[..], &events[..], &replay_cfg);
@@ -1003,21 +1108,24 @@ pub async fn run_venue_test(
     Ok(())
 }
 
+/// Settings for launching the live terminal desk.
+pub struct Desk<'a> {
+    /// `--config` path, whose risk limits are read again while the desk is open.
+    pub config: Option<&'a std::path::Path>,
+    /// Effective symbols resolved from `-w` or the merged watchlists.
+    pub symbols: &'a [String],
+    /// `[[groups]]` from `stockwise.toml`, before `watchlists.json` is merged.
+    pub settings_lists: Vec<stockwise_types::watchlists::Watchlist>,
+}
+
 /// Launch the live terminal desk.
-///
-/// `config` is the `--config` file, whose risk limits are read again while the desk is open.
-pub async fn run_tui(
-    cfg: &WorkspaceConfig,
-    config: Option<&std::path::Path>,
-    symbols: &[String],
-    changes: Vec<String>,
-) -> Result<()> {
+pub async fn run_tui(cfg: &WorkspaceConfig, desk: Desk<'_>, changes: Vec<String>) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         bail_invalid!(
             "the desk needs an interactive terminal; use `stockwise watch` to print quotes"
         );
     }
-    let mut state = desk_state(cfg, symbols)?;
+    let mut state = desk_state(cfg, desk.symbols)?;
     // One line is all there is. The other command lists the rest.
     let mut held_note = changes.first().map(|first| match changes.len() {
         1 => first.clone(),
@@ -1039,8 +1147,20 @@ pub async fn run_tui(
     state.account = account::label();
     // Ensure default paper cash is seeded before opening the desk.
     let _ = paper::open_account(cfg)?;
-    let risk = super::risk::live(cfg, config);
-    stockwise_tui::run_desk(state, router, risk, paper_path, cfg.starting_cash.clone()).await
+    let risk = super::risk::live(cfg, desk.config);
+    let watchlists = Some(stockwise_tui::WatchlistSource {
+        path: stockwise_types::watchlists::path(),
+        settings: desk.settings_lists,
+    });
+    stockwise_tui::run_desk(
+        state,
+        router,
+        risk,
+        paper_path,
+        cfg.starting_cash.clone(),
+        watchlists,
+    )
+    .await
 }
 
 /// Give the chart the imported trades and the names of the strategies. A damaged file must not keep the desk
@@ -1122,6 +1242,7 @@ pub async fn run_mcp(
     cfg: &WorkspaceConfig,
     (config, real): (Option<&std::path::Path>, Option<std::path::PathBuf>),
     watch: &[String],
+    settings_lists: Vec<stockwise_types::watchlists::Watchlist>,
     transport: &str,
     port: Option<u16>,
     read_only: bool,
@@ -1146,6 +1267,10 @@ pub async fn run_mcp(
         })
     };
     let mut server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))
+        .with_watchlists(stockwise_mcp::WatchlistStore::new(
+            stockwise_types::watchlists::path(),
+            settings_lists,
+        ))
         .comparing_runs(std::sync::Arc::new(compare))
         .reading_signals(std::sync::Arc::new(signals))
         .in_account(account::label())

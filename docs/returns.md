@@ -12,7 +12,8 @@ stockwise holdings returns --from 2026-04-01 --to 2026-12-31
 
 It needs your trades with their dates, [imported from your broker's file](commands.md#dated-trades). A list of
 holdings is not enough, because it does not say when you bought. Import that too, so that missing trades are
-noticed. Shares in India only, in rupees.
+noticed. Shares in India only, in rupees. Password-protected `.xlsx` broker files are decrypted in memory
+during import with a hidden prompt, `--password-stdin`, or `--password-keyring <PROFILE>`.
 
 ## Your return
 
@@ -98,7 +99,7 @@ together, and a strategy is measured in another way:
 - **Its index** is the fund above for shares in India, and the S&P 500 with dividends (`^SP500TR`, without costs) for
   shares in the United States. Other markets and crypto have none, and the report says so.
 - **Each currency is a part of its own** when a strategy trades in two.
-- **Dividends are added,** because the index has them. The paper account itself does not book them.
+- **Dividends are added,** because the index has them. Paper accounts now also credit ex-date cash dividends during `stockwise run` and `run --once`.
 - **Days on which it was off are named.** A day counts as on when the strategy could trade on at least one bar of it, for
   each share it ran with.
 - **A share that somebody else sold is left out.** The paper account keeps one position for all strategies and for your own

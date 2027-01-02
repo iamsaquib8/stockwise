@@ -1,7 +1,7 @@
 # Commands
 
-Eighteen commands: `tui`, `watch`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
-`tested`, `signal`, `run`, `pause`, `resume`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and
+Twenty commands: `tui`, `watch`, `watchlist`, `alert`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`,
+`tested`, `signal`, `screen`, `run`, `pause`, `resume`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and
 `folder`, which shows where your data is. `stockwise <command> --help` is the
 full reference.
 
@@ -76,6 +76,7 @@ quotes once instead.
 | `Tab` / `Shift+Tab` | Next or previous watch group |
 | `j` `k`, arrows | Move |
 | `/` | [Find a share](#find-a-share) by typing |
+| `w` | Manage [watchlists](#watchlist) (`c` create, `a` add symbol, `r` rename, `d` delete group, `x` remove symbol, `<`/`>` move) |
 | `Enter` | Chart for the selected symbol |
 | `s` | Change sort order |
 | `o` | Paper order ticket (`Esc` closes it). Needs a live price |
@@ -153,6 +154,33 @@ without a price or a current exchange rate is named and left out of the total. I
 Prices of NSE and BSE shares can come from [your own broker](brokers.md#quotes-from-your-broker), and `--portfolio` and
 `dashboard` can also show [what your broker holds](brokers.md#holdings-at-your-broker), apart from your own holdings.
 Both need a setting.
+
+## watchlist
+
+```bash
+stockwise watchlist ls
+stockwise watchlist create bse-smallcaps SHILCTECH.BO NETWEB.BO
+stockwise watchlist add bse-smallcaps SHILCTECH.BO,NETWEB.BO
+stockwise watchlist remove bse-smallcaps NETWEB.BO
+stockwise watchlist delete bse-smallcaps
+stockwise watchlist rename core india
+stockwise watchlist move bse-smallcaps 1
+```
+
+Manage the watchlists shared between the desk, the CLI and AI apps. The `[[groups]]` of `stockwise.toml`
+are where lists start. The first change copies every list into `watchlists.json` in the data folder, which
+then decides their symbols, names and order; `stockwise.toml` is never modified. An open desk reloads
+changes automatically. All subcommands support `--json` and `--csv`.
+
+| Subcommand | Action |
+|---|---|
+| `ls` | List the watchlists and their symbols |
+| `create <NAME> [SYMBOLS...]` | Start a watchlist after the others (spaces or commas between symbols) |
+| `add <NAME> <SYMBOLS...>` | Add symbols to the end of a watchlist (spaces or commas between symbols) |
+| `remove <NAME> <SYMBOLS...>` | Take symbols out of a watchlist (spaces or commas between symbols) |
+| `delete <NAME>` | Delete a watchlist (`stockwise.toml` is unchanged) |
+| `rename <NAME> <NEW_NAME>` | Give a watchlist another name |
+| `move <NAME> <PLACE>` | Put a watchlist in another place on the desk (from `1` for the first group) |
 
 ## Alerts
 
@@ -417,6 +445,7 @@ stockwise holdings trades trades.csv --broker csv
 stockwise holdings returns
 stockwise holdings rebalance --max-weight 20%
 stockwise holdings risk --max-single 20 --max-sector 35
+stockwise holdings income --overrides distributions.toml
 ```
 
 `risk` checks concentration cap breaches, sector exposure, and rolling beta/correlation against
@@ -432,8 +461,9 @@ broker. There is no login, no key and no order.
 
 1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks. In Zerodha's Console, open
    Portfolio, Holdings, and [download the XLSX file](https://support.zerodha.com/category/console/portfolio/articles/holding-report).
-2. If the file asks for a password, open it in a spreadsheet program (Groww's help says the password is
-   your PAN in capitals) and save a copy without one.
+2. If the `.xlsx` file is password-protected (Groww's help says the password is your PAN in capitals),
+   StockWise decrypts it in memory without writing a plaintext copy to disk: it asks with a hidden
+   prompt in a terminal, or accepts `--password-stdin` or `--password-keyring <PROFILE>`.
 3. Run the command. It shows what it found and asks before it saves anything. Without a terminal it saves
    only with `--yes`.
 
@@ -441,6 +471,8 @@ broker. There is no login, no key and no order.
 |---|---|
 | `--broker <NAME>` | Broker the file is from: `groww`, `zerodha` or `csv` |
 | `--match <ISIN=SYMBOL>` | Symbol of a share that was left out. Repeatable |
+| `--password-stdin` | Read the password for an encrypted `.xlsx` file from stdin (one line) |
+| `--password-keyring <PROFILE>` | Read the password for an encrypted `.xlsx` file from the OS keyring (`holdings-password:<PROFILE>`) |
 | `--yes` | Save without asking |
 
 The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show these shares.
@@ -491,7 +523,7 @@ from Groww's "Stocks Order History":
 [Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history),
 or from Zerodha's tradebook for shares, as CSV or `.xlsx`:
 [Console, Reports, Tradebook](https://support.zerodha.com/category/console/reports/articles/where-can-i-see-all-the-trades-i-ve-taken-for-a-particular-period).
-It shows a summary and asks before it saves. `--broker` and `--yes` work as for `import`.
+It shows a summary and asks before it saves. `--broker`, `--yes`, `--password-stdin` and `--password-keyring` work as for `import`.
 
 - **No charges.** Neither file has any, so StockWise says that they are not known. It does not count them
   as zero and does not estimate them here; [`holdings returns`](returns.md#your-return) does, with the broker's price
@@ -584,6 +616,27 @@ With `--daily`, `--json` also has `days`, and `index_profit` for each share: wha
 prints one row for each day. A day has `day`, `value`, `index_value`, `growth_pct` and `index_growth_pct`. Growth is what one
 rupee that was in from the first day became, in percent, so money that you put in or take out does not change it. A day on which
 a price is missing is left out.
+
+### Passive income & yield
+
+```bash
+stockwise holdings income
+stockwise holdings income --overrides distributions.toml
+stockwise holdings income --as-of 2026-12-31 --days-ahead 90
+```
+
+`holdings income` reports trailing 12-month (TTM) dividends and distributions, yield-on-cost (from imported holdings
+and typed `[[lots]]` cost basis), current yield, monthly payout breakdown, and upcoming ex-dividend dates, separated
+by currency. All cash amounts and payouts use exact `Decimal` math; only yield ratios use `f64`.
+
+| Option | Meaning |
+|---|---|
+| `--overrides <FILE>` | CSV or TOML file with distribution overrides (e.g. Indian REIT/InvIT payouts split into `dividend`, `interest`, and `capital_return`). Auto-loads `distributions.toml` or `distributions.csv` from the holdings folder when present |
+| `--as-of <DATE>` | Reference date (`YYYY-MM-DD`) for the trailing 12-month window. Default: today (UTC) |
+| `--days-ahead <DAYS>` | Days ahead to include in the upcoming ex-dividend calendar. Default: `90` |
+
+When OpenAlgo is configured in `stockwise.toml`, `holdings income` falls back to OpenAlgo automatically if Yahoo
+Finance quotes for `.NS` / `.BO` REITs or InvITs are stale (older than 3 days) or fail.
 
 ### What it takes to reach your weights
 
@@ -680,6 +733,8 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--own-prices` | Prices you loaded with `vault import`, without dividends. Downloaded ones are not used |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
 | `--walkforward`, `--monte-carlo <N>`, `--cpcv` | [Checks for luck](backtesting.md#checking-for-luck) |
+| `--grid <SPEC>` | Sweep parameter combinations in parallel (for example `fast=10,20,30;slow=50,100,200`) with automatic CPCV/PBO, DSR and `tested` logging. A `[grid]` table in a strategy TOML works the same way |
+| `--max-pbo <THRESHOLD>` | Flag combos and reject a grid whose PBO exceeds `<THRESHOLD>` (between `0.0` and `1.0`) |
 
 ## tested
 
