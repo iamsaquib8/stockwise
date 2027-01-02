@@ -10,8 +10,8 @@ See the `stockwise` skill for symbols, currencies and config.
 
 ## MCP Tools
 
-- Only read: `get_quote`, `get_bars`, `get_orderbook`, `find_symbol`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`
-- Change local data: `vault_pull`
+- Only read: `get_quote`, `get_bars`, `get_orderbook`, `find_symbol`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_watchlists`
+- Change local data: `vault_pull`, `create_watchlist`, `add_to_watchlist`, `remove_from_watchlist`, `delete_watchlist`
 
 `get_bars` answers questions about prices. Give `from` and `to` (`YYYY-MM-DD`) for
 certain days, and `summary: true` for a long period, such as "the high of 2024".

@@ -783,6 +783,7 @@ pub async fn run_desk(
     mut risk: LiveRisk,
     paper_db_path: PathBuf,
     starting_cash: StartingCash,
+    watchlists: Option<crate::watchlists::WatchlistSource>,
 ) -> Result<()> {
     let mut paper = PaperBackplane::open(&paper_db_path)?;
     paper.set_starting_cash(starting_cash);
@@ -799,6 +800,9 @@ pub async fn run_desk(
 
     read_limits(&mut state, &mut risk);
     let mut limits_read = Instant::now();
+    let mut watchlists_stamp = watchlists
+        .as_ref()
+        .and_then(|src| stockwise_types::watchlists::changed_at(&src.path));
 
     // `ratatui::init` would panic without a terminal.
     let _guard = RestoreGuard;
@@ -849,6 +853,16 @@ pub async fn run_desk(
         }
         if limits_read.elapsed() >= LIMITS_REFRESH {
             dirty |= read_limits(&mut state, &mut risk);
+            if let Some(src) = &watchlists {
+                let stamp = stockwise_types::watchlists::changed_at(&src.path);
+                if stamp != watchlists_stamp {
+                    watchlists_stamp = stamp;
+                    if reload_watchlists(&mut state, src) {
+                        feeds.restart();
+                        dirty = true;
+                    }
+                }
+            }
             limits_read = Instant::now();
         }
         let warnings = notice::take_warnings();
@@ -903,6 +917,20 @@ pub async fn run_desk(
                     detail.shown = None;
                 }
                 Some(DeskCommand::LookUp(id)) => look_up.ask(id),
+                Some(DeskCommand::Watchlist(action)) => {
+                    if let Some(src) = &watchlists {
+                        let outcome = apply_watchlist_action(&mut state, src, action);
+                        if outcome.saved {
+                            watchlists_stamp = stockwise_types::watchlists::changed_at(&src.path);
+                        }
+                        if outcome.modified {
+                            feeds.restart();
+                        }
+                    } else {
+                        state.status_line =
+                            "Watchlist editing is unavailable for this desk session".into();
+                    }
+                }
                 Some(DeskCommand::KillSwitchToggled(true)) => {
                     let message = "kill switch turned on at the desk: paper orders are refused";
                     notice::send(Notice::new(Kind::KillSwitch, "desk", message));
@@ -918,6 +946,114 @@ pub async fn run_desk(
     }
 
     Ok(())
+}
+
+fn reload_watchlists(state: &mut DeskState, src: &crate::watchlists::WatchlistSource) -> bool {
+    match stockwise_types::watchlists::SavedWatchlists::load(&src.path) {
+        Ok(saved) => {
+            state.apply_watchlists(saved.merged(&src.settings));
+            state.status_line = "Watchlists reloaded".into();
+            true
+        }
+        Err(err) => {
+            state.status_line = format!("Could not reload watchlists: {err}");
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WatchlistOutcome {
+    /// Whether `watchlists.json` was written (so the poll stamp should advance).
+    saved: bool,
+    /// Whether watchlists actually changed (so feeds should restart).
+    modified: bool,
+}
+
+fn apply_watchlist_action(
+    state: &mut DeskState,
+    src: &crate::watchlists::WatchlistSource,
+    action: crate::watchlists::WatchlistAction,
+) -> WatchlistOutcome {
+    use crate::watchlists::{WatchlistAction, shown};
+    use stockwise_types::watchlists::{SavedWatchlists, change};
+
+    let result: Result<(String, bool), stockwise_types::watchlists::WatchlistError> =
+        change(&src.path, |saved| match action {
+            WatchlistAction::Create { name } => {
+                saved.create(&src.settings, &name, Vec::new())?;
+                Ok((format!("Created watchlist `{name}`"), true))
+            }
+            WatchlistAction::Rename { from, to } => {
+                let old = saved.rename(&src.settings, &from, &to)?;
+                Ok((format!("Renamed `{old}` to `{to}`"), true))
+            }
+            WatchlistAction::Delete { name } => {
+                let removed = saved.delete(&src.settings, &name)?;
+                Ok((
+                    format!(
+                        "Deleted watchlist `{}` ({} symbols)",
+                        removed.name,
+                        removed.symbols.len()
+                    ),
+                    true,
+                ))
+            }
+            WatchlistAction::Shift { name, by } => {
+                let place = saved.shift(&src.settings, &name, by)?;
+                Ok((format!("Moved `{name}` to group {}", place + 1), true))
+            }
+            WatchlistAction::AddSymbol { name, symbol } => {
+                let (saved_name, changed) =
+                    saved.add(&src.settings, &name, std::slice::from_ref(&symbol))?;
+                if changed.done.is_empty() {
+                    Ok((
+                        format!("`{}` is already in `{saved_name}`", shown(&symbol)),
+                        false,
+                    ))
+                } else {
+                    Ok((
+                        format!("Added `{}` to `{saved_name}`", shown(&symbol)),
+                        true,
+                    ))
+                }
+            }
+            WatchlistAction::RemoveSymbol { name, symbol } => {
+                let (saved_name, changed) =
+                    saved.remove(&src.settings, &name, std::slice::from_ref(&symbol))?;
+                if changed.done.is_empty() {
+                    Ok((
+                        format!("`{}` was not in `{saved_name}`", shown(&symbol)),
+                        false,
+                    ))
+                } else {
+                    Ok((
+                        format!("Removed `{}` from `{saved_name}`", shown(&symbol)),
+                        true,
+                    ))
+                }
+            }
+        });
+
+    match result {
+        Ok((msg, modified)) => {
+            if modified && let Ok(saved) = SavedWatchlists::load(&src.path) {
+                state.apply_watchlists(saved.merged(&src.settings));
+            }
+            state.status_line = msg;
+            WatchlistOutcome {
+                saved: true,
+                modified,
+            }
+        }
+        Err(err) => {
+            state.status_line = format!("Watchlist unchanged: {err}");
+            WatchlistOutcome {
+                saved: false,
+                modified: false,
+            }
+        }
+    }
 }
 
 fn sync_paper_state(state: &mut DeskState, paper: &mut PaperBackplane) -> Result<()> {

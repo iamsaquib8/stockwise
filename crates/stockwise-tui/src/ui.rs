@@ -5,6 +5,7 @@ use crate::fit::{self, Col, truncate};
 use crate::marks::{Mark, Marks};
 use crate::search::SearchLine;
 use crate::totals::Total;
+use crate::watchlists::WatchlistPrompt;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::cmp::Ordering;
@@ -46,7 +47,8 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
             Constraint::Length(u16::from(
                 !state.status_line.is_empty()
                     || state.persistent_note.is_some()
-                    || state.search.is_some(),
+                    || state.search.is_some()
+                    || state.watchlist_prompt.is_some(),
             )),
             Constraint::Length(1),
         ])
@@ -61,9 +63,10 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         DeskTab::Execution => draw_execution_tab(frame, chunks[1], state),
     }
 
-    match &state.search {
-        Some(search) => draw_search(frame, chunks[2], search, state),
-        None => draw_status(frame, chunks[2], state),
+    match (&state.search, &state.watchlist_prompt) {
+        (Some(search), _) => draw_search(frame, chunks[2], search, state),
+        (None, Some(prompt)) => draw_watchlist_prompt(frame, chunks[2], prompt),
+        (None, None) => draw_status(frame, chunks[2], state),
     }
     draw_footer(frame, chunks[3], state);
 
@@ -165,15 +168,23 @@ fn draw_search(frame: &mut Frame<'_>, area: Rect, search: &SearchLine, state: &D
     frame.render_widget(Paragraph::new(line), area);
 }
 
+fn draw_watchlist_prompt(frame: &mut Frame<'_>, area: Rect, prompt: &WatchlistPrompt) {
+    let text = truncate(&format!(" {}", prompt.label()), usize::from(area.width));
+    let line = Paragraph::new(text).style(Style::default().fg(ACCENT));
+    frame.render_widget(line, area);
+}
+
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let text = if state.search.is_some() {
         " Enter Stay there   Esc Go back   Every letter goes into the line above"
+    } else if state.watchlist_prompt.is_some() {
+        " Enter Confirm   Esc Cancel   Use the keys shown above"
     } else if state.tab == DeskTab::Chart {
-        " 1-4 Tabs m Marks a Paper/Own j/k Move / Find o Order ! Halt r Refresh q Quit"
+        " 1-4 Tabs m Marks a Paper/Own j/k Move / Find w Lists o Order ! Halt r Refresh q Quit"
     } else if area.width >= 136 {
-        " 1-4 Tabs  Tab Group  a Account  j/k Move  / Find  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
+        " 1-4 Tabs  Tab Group  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
     } else {
-        " 1-4 Tabs Tab Group a Acct j/k Move / Find s Sort o Order ! Halt r Reload q Quit"
+        " 1-4 Tabs Tab Grp a Acct j/k / Find w List s Sort o Order ! Halt r Load q Quit"
     };
     let footer = Paragraph::new(text).style(Style::default().fg(TEXT_MUTED).bg(BG_BAR));
     frame.render_widget(footer, area);

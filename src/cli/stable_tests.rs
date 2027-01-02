@@ -83,6 +83,13 @@ const EXCLUDED_COMMANDS: &[&str] = &[
     "screen score",
     "screen figures import",
     "screen figures list",
+    "watchlist ls",
+    "watchlist create",
+    "watchlist add",
+    "watchlist remove",
+    "watchlist delete",
+    "watchlist rename",
+    "watchlist move",
 ];
 
 /// Options on stable commands that are intentionally excluded (experimental, deprecated, or hidden).
