@@ -11,6 +11,7 @@ mod own;
 mod rebalance;
 pub(super) mod risk;
 mod splits;
+mod sync;
 mod table;
 #[cfg(feature = "personal")]
 pub(super) mod tax;
@@ -136,6 +137,19 @@ pub enum HoldingsCommand {
         yes: bool,
         #[command(flatten)]
         password: PasswordArgs,
+    },
+    /// Sync delivery holdings from your broker API into `holdings/<broker>.json` (read-only).
+    ///
+    /// Shows a preview and diff against any saved snapshot, and saves only after you agree.
+    /// Never places orders.
+    #[command(after_help = "Example: stockwise holdings sync --broker zerodha --yes")]
+    Sync {
+        /// Broker to sync from.
+        #[arg(long, value_enum)]
+        broker: Broker,
+        /// Save without asking.
+        #[arg(long)]
+        yes: bool,
     },
     /// Show what your imported trades earned after charges, next to the same money in a Nifty 50 fund.
     ///
@@ -760,6 +774,9 @@ pub(super) async fn run(
             password,
         } => {
             return trades::run(file, *broker, *yes, password, format).await;
+        }
+        HoldingsCommand::Sync { broker, yes } => {
+            return sync::run(*broker, *yes, format).await;
         }
         HoldingsCommand::Returns { from, to, daily } => {
             let charges = super::returns::named_price_list(cfg.charges);

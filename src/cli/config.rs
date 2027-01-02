@@ -323,6 +323,8 @@ pub struct WorkspaceConfig {
     pub broker_quotes: bool,
     /// `[brokers.openalgo] holdings`: show what the broker holds, apart from the user's own holdings.
     pub broker_holdings: bool,
+    /// `[brokers.zerodha] holdings`: show what Zerodha holds, apart from the user's own holdings.
+    pub zerodha_holdings: bool,
     /// Whether AI apps may prepare orders for the user's Alpaca practice account.
     pub practice_orders: PracticeOrders,
     /// What AI apps may read. Use [`Self::shows_real_holdings`].
@@ -398,6 +400,7 @@ impl Default for WorkspaceConfig {
             openalgo_url: None,
             broker_quotes: false,
             broker_holdings: false,
+            zerodha_holdings: false,
             practice_orders: PracticeOrders::default(),
             ai_apps: AiApps::default(),
             test_log: true,
@@ -497,7 +500,9 @@ impl WorkspaceConfig {
                 _ => return Err(ConfigError::InvalidQuotes(source)),
             },
         };
-        let openalgo = raw.brokers.and_then(|b| b.openalgo);
+        let brokers = raw.brokers;
+        let openalgo = brokers.as_ref().and_then(|b| b.openalgo.clone());
+        let zerodha = brokers.and_then(|b| b.zerodha);
 
         let sort = match raw.sort {
             None => defaults.sort,
@@ -630,6 +635,7 @@ impl WorkspaceConfig {
             notify: raw.notify,
             broker_quotes,
             broker_holdings: openalgo.as_ref().is_some_and(|o| o.holdings),
+            zerodha_holdings: zerodha.as_ref().is_some_and(|z| z.holdings),
             openalgo_url: openalgo.map(|o| o.url),
             practice_orders: raw.practice_orders,
             ai_apps: raw.ai_apps,
@@ -996,12 +1002,20 @@ struct RawHoliday {
 #[serde(deny_unknown_fields)]
 struct RawBrokers {
     openalgo: Option<RawOpenAlgo>,
+    zerodha: Option<RawZerodha>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawOpenAlgo {
     url: String,
+    #[serde(default)]
+    holdings: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawZerodha {
     #[serde(default)]
     holdings: bool,
 }

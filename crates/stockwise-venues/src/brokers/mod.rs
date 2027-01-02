@@ -21,7 +21,11 @@ pub use openalgo::{
     OpenAlgoVenue, server_url as openalgo_server_url,
 };
 pub use upstox::{UpstoxCredentials, UpstoxVenue};
-pub use zerodha::{ZerodhaCredentials, ZerodhaVenue, kite_checksum};
+pub use zerodha::{
+    KiteGst, KiteGttTrigger, KiteMfHolding, KiteMfSip, KiteTrade, OrderChargeBreakdown,
+    OrderChargeRequest, ZerodhaCredentials, ZerodhaSession, ZerodhaVenue, exchange_request_token,
+    exchange_request_token_at, kite_checksum,
+};
 
 use crate::secrets::{SecretBackend, venue_account_key};
 use crate::traits::{ExecutionVenue, VenueError};

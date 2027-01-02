@@ -932,7 +932,11 @@ pub enum OrderCommand {
     ///
     /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
     #[command(after_help = "Example: stockwise order check")]
-    Check,
+    Check {
+        /// Compare calculated charges against Zerodha's `POST /charges/orders` API (read-only, uses OS keyring).
+        #[arg(long)]
+        verify_kite: bool,
+    },
     /// Inspect, approve, or reject staged proposals from `stockwise run --propose`.
     #[command(after_help = "Example: stockwise order queue list --status pending")]
     Queue {
@@ -962,6 +966,9 @@ pub enum VenueCommand {
     Login {
         /// Venue identifier.
         venue: String,
+        /// Exchange a Zerodha Kite `request_token` for a daily `access_token` (JSON from stdin).
+        #[arg(long)]
+        exchange: bool,
     },
     /// Show whether keys are saved.
     #[command(after_help = "Example: stockwise venue status alpaca")]
@@ -1509,7 +1516,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 rename::run(&cfg, old, new, *yes, format).await
             }
             OrderCommand::Account { action } => account::run(action, &cfg, format),
-            OrderCommand::Check => kite_order::run(&cfg, format).await,
+            OrderCommand::Check { verify_kite } => {
+                kite_order::run(&cfg, *verify_kite, format).await
+            }
             OrderCommand::Queue { action } => queue::execute(&cfg, action, format).await,
             OrderCommand::Confirm { id } => {
                 practice_order::run(&cfg, cli.config.as_deref(), id.as_deref(), format).await
@@ -1519,9 +1528,13 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             VenueCommand::Ls | VenueCommand::Status { .. } => {
                 unreachable!("handled before loading config")
             }
-            VenueCommand::Login { venue } => {
+            VenueCommand::Login { venue, exchange } => {
                 ensure_known_venue(venue)?;
-                runtime::run_venue_login(venue, cli.config.as_deref(), format)
+                if *exchange {
+                    runtime::run_venue_login_exchange(venue, format).await
+                } else {
+                    runtime::run_venue_login(venue, cli.config.as_deref(), format)
+                }
             }
             VenueCommand::Test { venue } => {
                 ensure_known_venue(venue)?;
@@ -1761,6 +1774,12 @@ fn format_venues_human(statuses: &[VenueStatus]) -> String {
             "\nThe login state is read from what you saved; the broker was not asked.\n\
              These broker connectors have not been checked against real accounts.\n",
         );
+    }
+    if statuses
+        .iter()
+        .any(|s| s.id == "zerodha" && s.login.is_some())
+    {
+        out.push_str(&format!("{}.\n", session::ZERODHA_FLUSH_WINDOW));
     }
     out
 }

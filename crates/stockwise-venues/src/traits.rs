@@ -8,6 +8,7 @@ use crate::secrets::SecretError;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use stockwise_types::{
     Bar, Dividend, ExecutionEvent, InstrumentId, Money, OrderBookL2, OrderIntent, Position, Price,
@@ -385,4 +386,62 @@ pub trait ExecutionVenue: Send + Sync {
 
     /// Fetch available account cash balances reported by the venue.
     async fn balances(&self) -> Result<Vec<Money>, VenueError>;
+}
+
+/// Common read-only delivery holding representation shared across broker connectors
+/// (OpenAlgo, Zerodha, Groww, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerHolding {
+    /// Exchange trading symbol (e.g. `"INFY"`, `"RELIANCE"`).
+    pub symbol: String,
+    /// Exchange code (e.g. `"NSE"`, `"BSE"`).
+    pub exchange: String,
+    /// Optional ISIN identifier when supplied by the broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isin: Option<String>,
+    /// Settled/available demat quantity.
+    pub qty: Decimal,
+    /// Unsettled T+1 quantity included in the account.
+    #[serde(default)]
+    pub t1_qty: Decimal,
+    /// Pledged/collateral quantity.
+    #[serde(default)]
+    pub collateral_qty: Decimal,
+    /// Average buy price per share when reliably provided by the broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_price: Option<Decimal>,
+    /// Last traded price reported by the broker snapshot, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_price: Option<Decimal>,
+}
+
+impl BrokerHolding {
+    /// Total quantity held (`qty + t1_qty + collateral_qty`).
+    #[must_use]
+    pub fn total_qty(&self) -> Decimal {
+        self.qty + self.t1_qty + self.collateral_qty
+    }
+
+    /// Parse this holding's exchange and symbol as a canonical [`InstrumentId`].
+    pub fn instrument(&self) -> Result<InstrumentId, VenueError> {
+        InstrumentId::try_new(&self.exchange, &self.symbol).map_err(|e| {
+            VenueError::Parse(format!(
+                "invalid holding instrument '{}:{}': {e}",
+                self.exchange, self.symbol
+            ))
+        })
+    }
+}
+
+/// Read-only broker portfolio abstraction shared by live display and `holdings sync`.
+#[async_trait]
+pub trait BrokerPortfolio: Send + Sync {
+    /// Canonical lowercase broker identifier (e.g. `"openalgo"`, `"zerodha"`, `"groww"`).
+    fn id(&self) -> &str;
+
+    /// Human-readable broker display name (e.g. `"OpenAlgo"`, `"Zerodha"`, `"Groww"`).
+    fn name(&self) -> &str;
+
+    /// Fetch current delivery holdings with exact `Decimal` quantities and prices.
+    async fn fetch_holdings(&self) -> Result<Vec<BrokerHolding>, VenueError>;
 }

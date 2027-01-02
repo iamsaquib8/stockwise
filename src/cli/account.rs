@@ -219,7 +219,7 @@ fn uses_account(command: Option<&Command>) -> bool {
         Some(Command::Order { action }) => !matches!(
             action,
             OrderCommand::Rename { .. }
-                | OrderCommand::Check
+                | OrderCommand::Check { .. }
                 | OrderCommand::Confirm { .. }
                 | OrderCommand::Account { .. }
         ),

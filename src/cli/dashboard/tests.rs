@@ -495,7 +495,10 @@ async fn what_the_broker_holds_is_apart_and_asked_for_once_a_minute() {
                     price: Some(("openalgo".into(), NOW * 1_000_000_000)),
                 };
                 Some(Held {
+                    source: "openalgo".into(),
+                    name: "OpenAlgo".into(),
                     shares: Ok(vec![share]),
+                    overlap_warning: None,
                 })
             })
         }),

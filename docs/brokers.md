@@ -11,7 +11,7 @@ experimental.
 |---|---|---|---|
 | `alpaca` | US | Orders, open orders, positions, balances; practice account only | `api_key`, `api_secret` |
 | `ibkr` | Global | Connects to TWS or IB Gateway only; orders, positions and balances are not implemented | `host`, `port`, `client_id` |
-| `zerodha` | India | Orders, positions, balances | `api_key`, `access_token`, optional `api_secret` |
+| `zerodha` | India | Read-only Personal tier: holdings, MF holdings/SIPs, GTT triggers, trades, order charges, session token exchange; experimental library-only order methods | `api_key`, `access_token`, optional `api_secret` |
 | `angel` | India | Orders, positions, balances | `api_key`, `jwt_token` |
 | `upstox` | India | Orders, positions, balances | `access_token` |
 | `dhan` | India | Orders, positions, balances | `client_id`, `access_token` |
@@ -38,6 +38,38 @@ them.
 `venue status` shows whether a saved Zerodha, Angel One, Upstox, Dhan or Fyers login is active, about
 to expire, expired or unknown. It reads what you saved and does not ask the broker, which can end a
 session earlier.
+
+## Zerodha Personal (read-only)
+
+Zerodha's free **Personal** tier (₹0/month) gives read-only access to holdings, mutual fund
+holdings and SIPs, GTT triggers, today's trades, virtual contract note charges, and session token
+exchange. Public StockWise commands remain strictly read-only; experimental order placement stays
+library-only.
+
+```bash
+# Exchange a daily request_token (JSON on stdin, never argv) and save in OS keyring:
+echo '{"api_key":"...","request_token":"...","api_secret":"..."}' \
+  | stockwise venue login zerodha --exchange
+
+# Sync delivery holdings into holdings/zerodha.json (shows preview + diff first):
+stockwise holdings sync --broker zerodha [--yes] [--json]
+
+# Compare order check's modeled charges against POST /charges/orders:
+kite --json orders place ... | stockwise order check --verify-kite
+```
+
+- **Morning flush window**: Kite access tokens expire at `06:00 IST` and Zerodha may flush tokens
+  between `06:00–08:30 IST`. `venue status` reminds you of this window when a Zerodha login is
+  configured.
+- **No Yahoo ISIN round-trip**: `holdings sync --broker zerodha` uses the `tradingsymbol`,
+  `exchange`, and `isin` returned directly by Kite Connect.
+- **Ephemeral live display & double-counting guard**: add `[brokers.zerodha]` with
+  `holdings = true` in `stockwise.toml` to show live Zerodha holdings in `watch --portfolio` and
+  `dashboard`. If a saved `holdings/zerodha.json` snapshot also exists, StockWise shows a clear
+  banner with the snapshot age noting that both are shown separately and are **not** double-counted
+  in totals.
+- **MCP exclusion**: no Zerodha live holdings, mutual funds, GTT triggers, or credentials are
+  exposed over MCP.
 
 ## OpenAlgo
 

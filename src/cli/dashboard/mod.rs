@@ -411,7 +411,8 @@ impl App {
                 return;
             }
             let known = |t| (0..HELD_SECS).contains(&(now - t));
-            let read = last.cfg.broker_holdings && !last.held_at.is_some_and(known);
+            let read = (last.cfg.broker_holdings || last.cfg.zerodha_holdings)
+                && !last.held_at.is_some_and(known);
             (last.ids.clone(), last.cfg.clone(), read)
         };
         let held = async {
@@ -422,7 +423,7 @@ impl App {
         };
         let (answer, held) = tokio::join!((self.fetch)(cfg.clone(), ids.clone(), now), held);
         let mut last = self.last.lock().await;
-        if let Some(held) = held.filter(|_| last.cfg.broker_holdings) {
+        if let Some(held) = held.filter(|_| last.cfg.broker_holdings || last.cfg.zerodha_holdings) {
             last.held = held;
             last.held_at = Some(now);
         }
@@ -453,7 +454,7 @@ impl App {
             }
             Err(err) => last.config_error = Some(format!("{err:#}")),
         }
-        if !last.cfg.broker_holdings {
+        if !(last.cfg.broker_holdings || last.cfg.zerodha_holdings) {
             (last.held, last.held_at) = (None, None);
         }
         let ids = wanted(&last.cfg, limits::wanted(&self.paper));
