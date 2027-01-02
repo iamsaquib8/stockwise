@@ -48,6 +48,11 @@ fn word(token: &str) -> bool {
     !token.is_empty() && token.chars().all(|c| c.is_ascii_lowercase())
 }
 
+/// Commands gated behind optional Cargo features (e.g. `personal`).
+fn feature_gated_disabled(first: &str, second: &str) -> bool {
+    !cfg!(feature = "personal") && first == "holdings" && second == "tax"
+}
+
 fn unknown_commands(text: &str, top: &BTreeSet<String>) -> Vec<String> {
     let mut bad = Vec::new();
     for snippet in code(text) {
@@ -65,6 +70,7 @@ fn unknown_commands(text: &str, top: &BTreeSet<String>) -> Vec<String> {
                 bad.push(format!("stockwise {first}"));
             } else if GROUPS.contains(&first)
                 && let Some(&second) = tokens.get(i + 2).filter(|t| word(t))
+                && !feature_gated_disabled(first, second)
                 && !subcommands(&[first]).contains(second)
             {
                 bad.push(format!("stockwise {first} {second}"));
@@ -142,6 +148,9 @@ fn unknown_flags(text: &str, top: &BTreeSet<String>) -> Vec<String> {
         let mut command = vec![first];
         if GROUPS.contains(&first) {
             command.extend(tokens.next_if(|t| word(t)));
+        }
+        if command.len() == 2 && feature_gated_disabled(command[0], command[1]) {
+            continue;
         }
         let name = command.join(" ");
         let (known, needs_a_value) = cache

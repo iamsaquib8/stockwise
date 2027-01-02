@@ -274,7 +274,7 @@ def run_with_stand_ins(tmp, command, stand_ins, **env):
 
 @unittest.skipIf(sys.platform == "win32", "needs a Unix shell")
 class CratesPublishTest(unittest.TestCase):
-    CRATES = [f"stockwise-{name}" for name in ["types", "bus", "vault", "engine", "venues", "tui", "mcp"]] + ["stockwise"]
+    CRATES = [f"stockwise-{name}" for name in ["types", "bus", "vault", "engine", "venues", "tui", "mcp", "personal"]] + ["stockwise"]
     # crates.io as two files: `there` has the published paths, `limit` the number of refusals to come.
     CURL = 'for url; do :; done\ngrep -qx "${url#*/crates/}" there && printf 200 || printf "${MISSING:-404}"'
     CARGO = '''echo "publish $3" >> log
@@ -310,18 +310,19 @@ printf '%s\\n%s/1.2.3\\n' "$3" "$3" >> there'''
     def test_the_first_release_waits_after_five_new_names(self):
         code, log = self.publish(["stockwise", "stockwise/0.8.2"])
         steps = [f"publish {name}" for name in self.CRATES]
-        self.assertEqual((code, log), (0, [*steps[:5], "sleep 620", steps[5], "sleep 620", *steps[6:]]))
+        self.assertEqual((code, log), (0, [*steps[:5], "sleep 620", steps[5], "sleep 620", steps[6], "sleep 620", *steps[7:]]))
 
     def test_known_names_need_no_wait(self):
         self.assertEqual(self.publish(self.CRATES), (0, [f"publish {name}" for name in self.CRATES]))
 
     def test_published_versions_are_skipped(self):
-        done = [path for name in self.CRATES[:6] for path in (name, f"{name}/1.2.3")]
-        self.assertEqual(self.publish([*done, "stockwise"]), (0, ["publish stockwise-mcp", "publish stockwise"]))
+        done = [path for name in self.CRATES[:-2] for path in (name, f"{name}/1.2.3")]
+        self.assertEqual(self.publish([*done, "stockwise"]),
+                         (0, [f"publish {name}" for name in self.CRATES[-2:]]))
         self.assertEqual(self.publish([f"{name}/1.2.3" for name in self.CRATES]), (0, []))
 
     def test_a_used_up_limit_is_waited_for_and_other_errors_stop(self):
-        there = [f"{name}/1.2.3" for name in self.CRATES[:7]] + ["stockwise"]
+        there = [f"{name}/1.2.3" for name in self.CRATES[:-1]] + ["stockwise"]
         again = ["publish stockwise", "sleep 620"]
         self.assertEqual(self.publish(there, limit=2), (0, [*again, *again, "publish stockwise"]))
         self.assertEqual(self.publish(there, limit=9), (1, [*again, *again, "publish stockwise"]))

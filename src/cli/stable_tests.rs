@@ -84,6 +84,8 @@ const STABLE: &[(&str, &str)] = &[
 const EXCLUDED_COMMANDS: &[&str] = &[
     "order confirm",
     "holdings rebalance",
+    #[cfg(feature = "personal")]
+    "holdings tax",
     "holdings income",
     "screen check",
     "screen list",

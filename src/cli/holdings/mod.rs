@@ -11,6 +11,8 @@ mod own;
 mod rebalance;
 mod splits;
 mod table;
+#[cfg(feature = "personal")]
+pub(super) mod tax;
 pub(super) mod trades;
 mod zerodha;
 
@@ -155,6 +157,10 @@ pub enum HoldingsCommand {
     /// gives no advice.
     #[command(after_help = "Example: stockwise holdings rebalance --max-weight 20%")]
     Rebalance(rebalance::RebalanceArgs),
+    /// Experimental personal tax-lot & STCL/LTCG harvest awareness (educational math only, not tax advice).
+    #[cfg(feature = "personal")]
+    #[command(after_help = "Example: stockwise holdings tax --fy 2026-27")]
+    Tax(tax::TaxArgs),
     /// Show trailing 12-month dividends, yield-on-cost, current yield, and upcoming ex-dividend dates.
     ///
     /// Uses your imported holdings and typed `[[lots]]`, separated by currency.
@@ -754,6 +760,8 @@ pub(super) async fn run(
             return super::returns::run(&folder()?, from, to, *daily, charges, format).await;
         }
         HoldingsCommand::Rebalance(args) => return rebalance::run(args, cfg, format).await,
+        #[cfg(feature = "personal")]
+        HoldingsCommand::Tax(args) => return tax::run(args, format).await,
         HoldingsCommand::Income {
             overrides,
             as_of,

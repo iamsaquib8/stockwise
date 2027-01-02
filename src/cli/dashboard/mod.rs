@@ -396,6 +396,13 @@ impl App {
                 age: String::new(),
                 detail: said.clone(),
             }));
+        #[cfg(feature = "personal")]
+        if let Ok(folder) = &self.trades {
+            let today = holdings::trades::india((self.now)().saturating_mul(NS_PER_SEC));
+            if let Some(note) = holdings::tax::fy_close_note(folder, today) {
+                view.source_notes.push(note);
+            }
+        }
         view
     }
 }
