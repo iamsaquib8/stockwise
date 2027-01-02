@@ -42,7 +42,7 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `fast`, `slow` | `sma_cross` | Window lengths, `fast < slow` |
 | `period`, `oversold`, `overbought` | `rsi_reversion` | RSI window and thresholds |
 | `lookback` | `breakout` | Channel length |
-| `max_extension_atr` | `breakout` | Buy nothing while the close is more than this many `atr(14)` [above its 50-day average](#breakouts-that-have-run-too-far), such as `3.0`. Not set by default |
+| `max_extension_atr` | `breakout` | Buy nothing while the close is more than this many `atr(14)` [above its 50-bar average](#breakouts-that-have-run-too-far) (50 days on daily bars), such as `3.0`. Not set by default |
 | `trailing_stop_pct` | all but baskets | Sell when a close is this far below the highest close since entry |
 | `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
 | `stop_loss_pct` | all but baskets | Sell when a close is this far or more below the price you paid, such as `"8"` |

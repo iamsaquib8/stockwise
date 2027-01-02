@@ -4226,6 +4226,73 @@ async fn propose_checks_working_orders_and_uses_staging_cash_without_mutating_pa
     );
 }
 
+#[tokio::test]
+async fn submit_keeps_committed_order_when_signal_write_fails() {
+    let db = Db::new("signal-write-fails");
+    let paper_path = db.0.join("paper.db");
+    let mut paper = PaperBackplane::open(&paper_path).unwrap();
+    paper.begin_currency(Currency::USD).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&paper_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS order_signals (
+                client_order_id TEXT PRIMARY KEY,
+                signal_ns       INTEGER NOT NULL
+            );
+            CREATE TRIGGER fail_order_signal_insert
+            BEFORE INSERT ON order_signals
+            BEGIN
+                SELECT RAISE(ABORT, 'signal table locked');
+            END;",
+        )
+        .unwrap();
+    }
+
+    let aapl = inst(AAPL);
+    let px = Price::try_new(dec!(100)).unwrap();
+    let mut broker = RunBroker::new(
+        paper,
+        fixed(limits()),
+        Currency::USD,
+        "run-1".into(),
+        ("level", db.pauses()),
+        false,
+    );
+    broker.trading = true;
+    broker.prices.insert(aapl.clone(), px);
+
+    let intent = OrderIntent::Submit {
+        client_order_id: "ord-1".into(),
+        instrument: aapl,
+        side: Side::Buy,
+        qty: Qty::new(dec!(1)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    let events = broker.submit(&intent, at("2026-12-18T15:00:00Z")).unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        matches!(
+            &events[0],
+            ExecutionEvent::Accepted {
+                client_order_id,
+                ..
+            } if client_order_id == "ord-1"
+        ),
+        "{events:?}"
+    );
+    assert_eq!(broker.paper.open_orders().unwrap().len(), 1);
+    assert!(broker.paper.order_signals().unwrap().is_empty());
+    assert!(
+        broker
+            .risk_notes
+            .iter()
+            .any(|note| note.contains("warning:") && note.contains("signal time")),
+        "{:?}",
+        broker.risk_notes
+    );
+}
+
 #[path = "run_once_tests.rs"]
 mod once_tests;
 
