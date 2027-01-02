@@ -5,6 +5,7 @@
 
 use super::facts::Share;
 use super::list::Later;
+use crate::cli::exchange_time::local_date;
 use crate::cli::signals::Rules;
 use chrono::{Datelike, Days, Months, NaiveDate};
 use rust_decimal::Decimal;
@@ -14,7 +15,7 @@ use std::path::Path;
 use stockwise_bus::hours::session_date;
 use stockwise_engine::indicators::SmaState;
 use stockwise_engine::insights::price;
-use stockwise_engine::{Answer, LogEntry, PaperBackplane, SignalLog};
+use stockwise_engine::{Answer, LogEntry, PaperBackplane, SignalLog, extension};
 use stockwise_tui::ChartTrade;
 use stockwise_types::{Bar, Currency, InstrumentId, Side, Split};
 use stockwise_vault::{SegmentKind, Vault};
@@ -205,13 +206,15 @@ pub(super) struct Chart {
 }
 
 /// What a rule said last of this share.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Said {
     pub title: String,
     pub answer: Answer,
     pub since: Option<NaiveDate>,
     /// The day of the check.
     pub day: NaiveDate,
+    /// With a signal to buy: how many ATRs the close of that day was above the 50-day average.
+    pub extension: Option<f64>,
 }
 
 /// Everything on the page of a share.
@@ -290,7 +293,7 @@ pub(super) fn story(
     // The names are made from the whole log, so that they are those of `signal list`.
     let all = std::mem::take(&mut signals);
     let names = Rules::of(&all);
-    let (rules, by_rule) = said(&all, &names, &share.id);
+    let (rules, by_rule) = said(&all, &names, &share.id, &bars);
 
     let mut notes = from.notes.unwrap_or_else(|why| {
         or_say("Your notes cannot be read", &why);
@@ -332,6 +335,7 @@ fn said<'a>(
     all: &'a [LogEntry],
     names: &Rules<'_>,
     id: &InstrumentId,
+    bars: &[Bar],
 ) -> (Vec<Said>, Vec<Vec<&'a LogEntry>>) {
     let mut by_rule: Vec<Vec<&LogEntry>> = Vec::new();
     for entry in all.iter().filter(|e| e.instrument == *id) {
@@ -348,8 +352,16 @@ fn said<'a>(
         answer: rule[0].answer.clone(),
         since: rule[0].since,
         day: rule[0].day,
+        extension: extension_on(bars, rule[0]),
     });
     (newest.collect(), by_rule)
+}
+
+/// How far the price had run on the day of a signal to buy. `None` for other answers, and without the bar of that day.
+fn extension_on(bars: &[Bar], entry: &LogEntry) -> Option<f64> {
+    let day = |bar: &Bar| local_date(&bar.instrument, bar.open_ts_ns);
+    let end = bars.iter().rposition(|bar| day(bar) == entry.day)?;
+    extension(&bars[..=end]).filter(|_| entry.answer == Answer::Enter)
 }
 
 /// An order that waits is ENTER or EXIT on several days, since the same one. It is one signal.

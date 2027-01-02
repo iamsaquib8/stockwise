@@ -1136,6 +1136,8 @@ struct RunBroker {
     untold: BTreeMap<InstrumentId, Vec<Untold>>,
     /// How many fills of each order, by its id in the account, the strategy has heard of.
     told_fills: BTreeMap<String, usize>,
+    /// Maps stored account order ids to the strategy order ids generated during warm-up.
+    replayed_ids: BTreeMap<String, String>,
     /// Instruments of the bars last given to [`Self::show_together`], until the strategy sees the
     /// first of them and hears of the fills of all.
     closed: Vec<InstrumentId>,
@@ -1278,6 +1280,7 @@ impl RunBroker {
             holiday_open: BTreeSet::new(),
             untold: BTreeMap::new(),
             told_fills: BTreeMap::new(),
+            replayed_ids: BTreeMap::new(),
             closed: Vec::new(),
             trading: false,
             late: BTreeSet::new(),
@@ -1305,7 +1308,11 @@ impl RunBroker {
             if matches!(event, ExecutionEvent::Cancelled { .. }) {
                 self.told_cancelled.insert(event.client_order_id().into());
             }
-            if let Some(id) = waiting::strategy_order_id(event.client_order_id())
+            if let Some(id) = self
+                .replayed_ids
+                .get(event.client_order_id())
+                .map(String::as_str)
+                .or_else(|| waiting::strategy_order_id(event.client_order_id()))
                 && let Some(about) = about.get(event.client_order_id())
             {
                 let untold = Untold::new(&event, id);
@@ -1953,6 +1960,23 @@ impl Broker for RunBroker {
                 reason: format!("{e:#}"),
             },
         };
+        if matches!(intent, OrderIntent::Submit { .. })
+            && matches!(
+                answer,
+                ExecutionEvent::Accepted { .. } | ExecutionEvent::Filled(_)
+            )
+            && let Err(e) = self
+                .paper
+                .record_order_signal(answer.client_order_id(), now_ns)
+        {
+            // The order is already committed; failing here would make the runner retry the bar
+            // and risk submitting a duplicate order. On restart warm-up falls back to next-bar
+            // matching when no signal timestamp is recorded.
+            self.risk_notes.push(format!(
+                "warning: could not record the signal time for {}: {e}",
+                answer.client_order_id()
+            ));
+        }
         let told = with_id(&answer, id);
         self.signals
             .push((intent.clone(), Some(answer.clone()), None));
@@ -2003,13 +2027,38 @@ struct WarmUp {
     ledger: PortfolioLedger,
     prices: BTreeMap<InstrumentId, Price>,
     fills: BTreeMap<InstrumentId, VecDeque<Fill>>,
+    /// Close timestamps remaining in warm-up history per instrument.
+    bar_closes: BTreeMap<InstrumentId, VecDeque<i64>>,
+    /// Resting orders from the account when warming up a continuous `run`.
+    open_orders: Vec<OpenOrder>,
+    /// Persisted mapping from stored account order id to its originating signal-bar close time.
+    order_signals: BTreeMap<String, i64>,
+    /// Name of the strategy being warmed up, used to recognize its own historical fills.
+    strategy_name: String,
+    known_strategies: BTreeSet<String>,
+    /// True for continuous `run` (no `restore()` follows warm-up).
+    remap_pending: bool,
+    /// Maps stored account order ids to the strategy order ids generated during warm-up.
+    replayed_ids: BTreeMap<String, String>,
     /// Bar time of the last exit the strategy asked for and did not get, until the next fill.
     exits: BTreeMap<InstrumentId, i64>,
 }
 
-fn told_fill(fill: &Fill) -> Option<ExecutionEvent> {
-    let id = waiting::strategy_order_id(&fill.client_order_id)?.to_string();
-    Some(with_id(&ExecutionEvent::Filled(fill.clone()), &id))
+impl WarmUp {
+    fn told_fill(&self, fill: &Fill) -> Option<ExecutionEvent> {
+        let id = self
+            .replayed_ids
+            .get(&fill.client_order_id)
+            .map(String::as_str)
+            .or_else(|| waiting::strategy_order_id(&fill.client_order_id))?;
+        Some(with_id(&ExecutionEvent::Filled(fill.clone()), id))
+    }
+
+    fn is_own_order(&self, stored_id: &str) -> bool {
+        !self.strategy_name.is_empty()
+            && waiting::strategy_of(stored_id, &self.known_strategies)
+                == Some(self.strategy_name.as_str())
+    }
 }
 
 impl Broker for WarmUp {
@@ -2019,7 +2068,10 @@ impl Broker for WarmUp {
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         let id = event.instrument();
-        let mut told = Vec::new();
+        if let Some(closes) = self.bar_closes.get_mut(id) {
+            closes.pop_front();
+        }
+        let mut ready = Vec::new();
         if let Some(fills) = self.fills.get_mut(id) {
             while fills.front().is_some_and(|f| f.ts_ns <= now_ns)
                 && let Some(fill) = fills.pop_front()
@@ -2027,9 +2079,13 @@ impl Broker for WarmUp {
                 self.ledger
                     .apply_fill(&fill, fill.fee.currency, Decimal::ONE)?;
                 self.exits.remove(id);
-                told.extend(told_fill(&fill));
+                ready.push(fill);
             }
         }
+        let told: Vec<_> = ready
+            .iter()
+            .filter_map(|fill| self.told_fill(fill))
+            .collect();
         if let MarketEvent::Bar(bar) = event {
             self.prices.insert(id.clone(), bar.close);
         }
@@ -2042,14 +2098,66 @@ impl Broker for WarmUp {
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         if let OrderIntent::Submit {
-            instrument, side, ..
+            client_order_id,
+            instrument,
+            side,
+            ..
         } = intent
-            && self
+        {
+            let closes = self
                 .ledger
                 .position(instrument)
-                .is_some_and(|p| p.closable_qty(*side) > Decimal::ZERO)
-        {
-            self.exits.insert(instrument.clone(), now_ns);
+                .is_some_and(|p| p.closable_qty(*side) > Decimal::ZERO);
+            if closes {
+                self.exits.insert(instrument.clone(), now_ns);
+            } else {
+                let next_close = self
+                    .bar_closes
+                    .get(instrument)
+                    .and_then(VecDeque::front)
+                    .copied();
+                let matches_recorded_signal = |stored_id: &str| {
+                    self.order_signals
+                        .get(stored_id)
+                        .map(|&signal_ns| signal_ns == now_ns)
+                };
+                let matched_fill = self.fills.get(instrument).and_then(|fills| {
+                    fills.iter().find(|f| {
+                        f.side == *side
+                            && f.ts_ns > now_ns
+                            && self.is_own_order(&f.client_order_id)
+                            && !self.replayed_ids.contains_key(&f.client_order_id)
+                            && matches_recorded_signal(&f.client_order_id).unwrap_or_else(|| {
+                                next_close.map_or(self.remap_pending, |next_ns| f.ts_ns <= next_ns)
+                            })
+                    })
+                });
+                if let Some(fill) = matched_fill {
+                    self.replayed_ids
+                        .insert(fill.client_order_id.clone(), client_order_id.clone());
+                    return Ok(vec![ExecutionEvent::Accepted {
+                        client_order_id: client_order_id.clone(),
+                        venue_order_id: fill.venue_order_id.clone(),
+                    }]);
+                }
+                if self.remap_pending
+                    && let Some(order) = self.open_orders.iter().find(|o| {
+                        o.instrument == *instrument
+                            && o.side == *side
+                            && self.is_own_order(&o.client_order_id)
+                            && !self.replayed_ids.contains_key(&o.client_order_id)
+                            && matches_recorded_signal(&o.client_order_id)
+                                .unwrap_or_else(|| next_close.is_none() && o.placed_ns >= now_ns)
+                    })
+                {
+                    self.replayed_ids
+                        .insert(order.client_order_id.clone(), client_order_id.clone());
+                    return Ok(vec![ExecutionEvent::Accepted {
+                        client_order_id: client_order_id.clone(),
+                        venue_order_id: order.client_order_id.clone(),
+                    }]);
+                }
+            }
         }
         Ok(not_placed(intent))
     }
@@ -2624,7 +2732,13 @@ impl Runner<'_> {
             }
         });
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
-        let mut broker = WarmUp::default();
+        let strategy_name = self.strategy.name().to_string();
+        let mut broker = WarmUp {
+            known_strategies: std::iter::once(strategy_name.clone()).collect(),
+            strategy_name,
+            remap_pending: self.settings.once.is_none(),
+            ..WarmUp::default()
+        };
         // A basket only fills its indicators here. Without money its first rebalance stays due.
         if !self.settings.basket {
             for id in &self.settings.symbols {
@@ -2642,6 +2756,10 @@ impl Runner<'_> {
                     queue.push_back(fill);
                 }
             }
+            if broker.remap_pending {
+                broker.open_orders = self.broker.paper.open_orders()?;
+                broker.order_signals = self.broker.paper.order_signals()?;
+            }
         }
         // The queue holds the fills now, including those of the catch-up just before.
         self.broker.untold.clear();
@@ -2652,6 +2770,13 @@ impl Runner<'_> {
             .map(|b| (b.instrument.clone(), (b.open_ts_ns, b.close_ts_ns)));
         let mut gaps = Vec::new();
         let history: Vec<_> = history.into_iter().map(MarketEvent::Bar).collect();
+        for event in &history {
+            broker
+                .bar_closes
+                .entry(event.instrument().clone())
+                .or_default()
+                .push_back(event.ts_ns());
+        }
         let ends = ends_of_time(&history);
         for (event, last) in history.into_iter().zip(ends) {
             let MarketEvent::Bar(bar) = &event else {
@@ -2672,10 +2797,18 @@ impl Runner<'_> {
             }
         }
         // Fills since the last bar are told with the next one.
+        if broker.remap_pending {
+            self.broker.replayed_ids = broker.replayed_ids;
+        }
         for (id, fills) in &broker.fills {
             let untold = fills.iter().filter_map(|fill| {
-                let id = waiting::strategy_order_id(&fill.client_order_id)?;
-                Some(Untold::new(&ExecutionEvent::Filled(fill.clone()), id))
+                let own = self
+                    .broker
+                    .replayed_ids
+                    .get(&fill.client_order_id)
+                    .map(String::as_str)
+                    .or_else(|| waiting::strategy_order_id(&fill.client_order_id))?;
+                Some(Untold::new(&ExecutionEvent::Filled(fill.clone()), own))
             });
             let untold: Vec<_> = untold.collect();
             if !untold.is_empty() {
