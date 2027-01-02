@@ -1,12 +1,13 @@
 //! Automatic keyless feed router across Binance, Coinbase, and Yahoo Finance.
 
 use crate::backup::Backup;
-use crate::broker_quotes::{BrokerQuotes, Quoted};
+use crate::broker_quotes::{BrokerQuotes, Quoted, STALE_QUOTE_NS, is_stale_quote};
 use crate::brokers::openalgo;
 #[cfg(feature = "personal")]
 use crate::feeds::amfi::{self, AmfiFeed};
 use crate::feeds::listing::{self, Listing};
 use crate::feeds::{BinanceFeed, CoinbaseFeed, SearchMatch, YahooFeed, massive};
+use crate::http::now_ts_ns;
 use crate::traits::{History, MarketFeed, OddBar, VenueError};
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -150,6 +151,7 @@ pub struct KeylessRouter {
     amfi: Option<AmfiFeed>,
     backup: Option<Arc<Backup>>,
     broker: Option<Arc<BrokerQuotes>>,
+    broker_fallback: Option<Arc<BrokerQuotes>>,
 }
 
 impl KeylessRouter {
@@ -163,6 +165,7 @@ impl KeylessRouter {
             amfi: Some(AmfiFeed::new()?),
             backup: None,
             broker: None,
+            broker_fallback: None,
         })
     }
 
@@ -196,6 +199,72 @@ impl KeylessRouter {
         self
     }
 
+    /// Ask `broker` as a fallback when Yahoo fails or returns a stale `.NS`/`.BO` quote
+    /// (such as for Indian REITs and InvITs).
+    #[must_use]
+    pub fn with_broker_fallback(mut self, broker: Arc<BrokerQuotes>) -> Self {
+        self.broker_fallback = Some(broker);
+        self
+    }
+
+    /// Fetch a quote from the keyless source, falling back to `broker` when `instrument` is
+    /// served by the broker and Yahoo fails or its quote is older than `max_age_ns` relative to
+    /// `now_ns`.
+    pub async fn fetch_quote_with_stale_fallback(
+        &self,
+        instrument: &InstrumentId,
+        broker: Option<&BrokerQuotes>,
+        now_ns: i64,
+        max_age_ns: i64,
+    ) -> Result<Quoted, VenueError> {
+        let source = route_venue(instrument);
+        let fallback_ok = source == "yahoo" && broker.is_some_and(|b| b.serves(instrument));
+        match self.fetch_quote_with_prev_close(instrument).await {
+            Ok((tick, prev)) => {
+                if fallback_ok
+                    && is_stale_quote(&tick, now_ns, max_age_ns)
+                    && let Some(b) = broker
+                    && let Ok((btick, bprev)) = b.quote(instrument).await
+                {
+                    return Ok(Quoted {
+                        tick: btick,
+                        prev: bprev,
+                        source: openalgo::ID.into(),
+                        note: Some(format!(
+                            "{} quote was stale; using {}",
+                            venue_label(source),
+                            openalgo::NAME
+                        )),
+                    });
+                }
+                Ok(Quoted {
+                    tick,
+                    prev,
+                    source: source.into(),
+                    note: None,
+                })
+            }
+            Err(err) => {
+                if fallback_ok
+                    && let Some(b) = broker
+                    && let Ok((btick, bprev)) = b.quote(instrument).await
+                {
+                    return Ok(Quoted {
+                        tick: btick,
+                        prev: bprev,
+                        source: openalgo::ID.into(),
+                        note: Some(format!(
+                            "{} quote failed; using {}",
+                            venue_label(source),
+                            openalgo::NAME
+                        )),
+                    });
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Construct a router from explicitly configured feeds (useful for offline tests).
     #[must_use]
     pub const fn from_feeds(
@@ -211,6 +280,7 @@ impl KeylessRouter {
             amfi: None,
             backup: None,
             broker: None,
+            broker_fallback: None,
         }
     }
 
@@ -349,6 +419,16 @@ impl MarketFeed for KeylessRouter {
             },
             None => None,
         };
+        if let Some(fallback) = self.broker_fallback.as_deref() {
+            return self
+                .fetch_quote_with_stale_fallback(
+                    instrument,
+                    Some(fallback),
+                    now_ts_ns(),
+                    STALE_QUOTE_NS,
+                )
+                .await;
+        }
         let (tick, prev) = self.fetch_quote_with_prev_close(instrument).await?;
         let source = route_venue(instrument);
         Ok(Quoted {

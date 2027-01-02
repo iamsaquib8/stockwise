@@ -9,6 +9,7 @@ mod search;
 mod status;
 pub mod totals;
 pub mod ui;
+pub mod watchlists;
 
 pub use app::{DeskCommand, DeskState, DeskTab, OrderTicket, SortOrder, WatchGroupState, WatchRow};
 pub use marks::ChartTrade;
@@ -16,6 +17,7 @@ pub use runner::{handle_submit_order, run_desk};
 pub use search::SearchLine;
 pub use totals::{FxRates, Total, Totals};
 pub use ui::draw;
+pub use watchlists::{WatchlistAction, WatchlistMode, WatchlistPrompt, WatchlistSource};
 
 use anyhow::{Context, Result, bail};
 

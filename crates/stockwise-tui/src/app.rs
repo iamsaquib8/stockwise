@@ -3,6 +3,7 @@
 use crate::marks::ChartTrade;
 use crate::search::SearchLine;
 use crate::totals::{FxRates, Totals, comparable_values};
+use crate::watchlists::{WatchlistAction, WatchlistPrompt};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -87,7 +88,7 @@ impl Account {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerGroup {
     /// Where it is among the groups.
-    index: usize,
+    pub(crate) index: usize,
     /// How many of each share.
     held: BTreeMap<InstrumentId, Decimal>,
 }
@@ -498,6 +499,8 @@ pub enum DeskCommand {
     RefreshNow,
     /// Ask whether this share exists. The answer goes to [`DeskState::looked_up`].
     LookUp(InstrumentId),
+    /// Save a change to the shared `watchlists.json`.
+    Watchlist(WatchlistAction),
 }
 
 /// Complete state snapshot rendered by `crate::ui::draw`.
@@ -552,6 +555,8 @@ pub struct DeskState {
     pub paper_positions: Vec<Position>,
     /// Paper orders waiting for a price, whose symbols need live quotes too.
     pub waiting_orders: Vec<OpenOrder>,
+    /// Upcoming ex-dividend dates formatted for display in the desk header/footer.
+    pub upcoming_dividends: Vec<String>,
     /// The last split of each share that was booked when the holdings on screen were read.
     pub(crate) known_splits: BTreeMap<InstrumentId, (i64, SplitRatio)>,
     /// Holdings the user declared with `[[lots]]`, shown instead of the paper positions.
@@ -594,6 +599,8 @@ pub struct DeskState {
     pub(crate) looking_for: Option<InstrumentId>,
     /// The group with the shares that were looked up.
     pub(crate) found_group: Option<usize>,
+    /// The in-TUI watchlist manager bar, while it is open.
+    pub watchlist_prompt: Option<WatchlistPrompt>,
     /// Signal for the runner event loop to exit cleanly.
     pub should_quit: bool,
 }
@@ -648,7 +655,9 @@ impl DeskState {
             last_search: String::new(),
             looking_for: None,
             found_group: None,
+            watchlist_prompt: None,
             should_quit: false,
+            upcoming_dividends: Vec::new(),
         }
     }
 
@@ -1193,6 +1202,9 @@ impl DeskState {
         if self.search.is_some() {
             return self.handle_search_key(key);
         }
+        if self.watchlist_prompt.is_some() {
+            return self.handle_watchlist_key(key);
+        }
         // What was said about the last key does not belong to this one.
         self.status_line.clear();
 
@@ -1277,6 +1289,10 @@ impl DeskState {
             }
             KeyCode::Char('/') => {
                 self.open_search();
+                None
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                self.open_watchlist_manager();
                 None
             }
             KeyCode::Char('!') => {

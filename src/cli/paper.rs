@@ -577,6 +577,9 @@ pub(super) async fn order_at(
         if let Some(note) = short_note(When::DryRun, side, qty_dec, had, selling, &id) {
             eprintln!("{note}");
         }
+        if let Some(note) = stockwise_venues::symbols::bse_listing_warning(&id, None, intraday) {
+            eprintln!("note: {note}");
+        }
         return Ok(Some(preview));
     }
 

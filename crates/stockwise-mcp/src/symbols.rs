@@ -6,8 +6,8 @@ use rmcp::model::Tool;
 use serde_json::{Map, Value, json};
 use stockwise_types::{Currency, InstrumentId};
 use stockwise_venues::symbols::{
-    MOST_MATCHES, Match, SEARCH_LIMIT, did_you_mean, find_alias, name_of, names_no_market,
-    table_matches, table_matches_for_name,
+    MOST_MATCHES, Match, SEARCH_LIMIT, bse_scrip_code, did_you_mean, find_alias, is_bse_listing,
+    name_of, names_no_market, normalize_bse_scrip, table_matches, table_matches_for_name,
 };
 use stockwise_venues::{SearchMatch, VenueError, route_venue};
 
@@ -24,9 +24,14 @@ const SYMBOL_TOOLS: &[&str] = &[
 ];
 
 #[cfg(not(feature = "personal"))]
-const FIND_SYMBOL_DESC: &str = "Only reads: searches Yahoo Finance for symbols matching a company name and returns up to 5 candidates with symbol, name, exchange and currency. Never picks one for you; pass the exact symbol to other tools.";
+const FIND_SYMBOL_DESC: &str = "Only reads: searches Yahoo Finance for symbols matching a company name or ticker and returns up to 5 candidates with symbol, name, exchange and currency. Numeric BSE scrip codes are not mapped directly by Yahoo; search by company name or `.BO` ticker (e.g. RELIANCE.BO). Never picks one for you; pass the exact symbol to other tools.";
 #[cfg(feature = "personal")]
-const FIND_SYMBOL_DESC: &str = "Only reads: searches Yahoo Finance and AMFI Direct mutual fund schemes for symbols matching a name or scheme code and returns up to 5 candidates with symbol, name, exchange and currency. Never picks one for you; pass the exact symbol to other tools.";
+const FIND_SYMBOL_DESC: &str = "Only reads: searches Yahoo Finance and AMFI Direct mutual fund schemes for symbols matching a company name, ticker, or scheme code and returns up to 5 candidates with symbol, name, exchange and currency. Numeric BSE scrip codes are not mapped directly by Yahoo; search by company name or `.BO` ticker (e.g. RELIANCE.BO). Never picks one for you; pass the exact symbol to other tools.";
+
+#[cfg(not(feature = "personal"))]
+const FIND_SYMBOL_QUERY_DESC: &str = "Company name or partial ticker to search (for example: Infosys, Tata Motors, RELIANCE.BO). Yahoo Finance does not map numeric BSE scrip codes directly.";
+#[cfg(feature = "personal")]
+const FIND_SYMBOL_QUERY_DESC: &str = "Company name, partial ticker, mutual fund name, or AMFI scheme code to search (for example: Infosys, RELIANCE.BO, 120503). Yahoo Finance does not map numeric BSE scrip codes directly.";
 
 pub(crate) fn tool_def() -> Tool {
     Tool::new(
@@ -36,7 +41,7 @@ pub(crate) fn tool_def() -> Tool {
             json!({
                 "query": {
                     "type": "string",
-                    "description": "Company name, partial ticker, or (with personal feature) mutual fund name or AMFI scheme code to search."
+                    "description": FIND_SYMBOL_QUERY_DESC
                 }
             }),
             &["query"],
@@ -89,13 +94,38 @@ fn match_to_json(found: SearchMatch) -> Option<Value> {
             ),
         },
     };
-    Some(json!({
+    let mut obj = json!({
         "symbol": found.symbol,
         "name": found.name,
         "exchange": found.exchange,
         "currency": currency,
         "currency_note": currency_note,
-    }))
+    });
+    if is_bse_listing(&id)
+        && let Some(map) = obj.as_object_mut()
+    {
+        if let Some(scrip) = bse_scrip_code(&id) {
+            map.insert("bse_scrip_code".to_string(), json!(scrip));
+        }
+        map.insert(
+            "bse_note".to_string(),
+            json!("BSE listing: verify group (T/XT/Z are delivery-only), price band (5%/10% circuits), and daily turnover before trading."),
+        );
+    }
+    Some(obj)
+}
+
+fn looks_like_bse_scrip_query(query: &str) -> bool {
+    if normalize_bse_scrip(query).is_some() {
+        return true;
+    }
+    let upper = query.trim().to_ascii_uppercase();
+    let without_prefix = upper
+        .strip_prefix("BSE:")
+        .or_else(|| upper.strip_prefix("BSE_EQ:"))
+        .unwrap_or(&upper);
+    let stem = without_prefix.strip_suffix(".BO").unwrap_or(without_prefix);
+    matches!(stem.len(), 5 | 6) && stem.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub(crate) async fn tool_find_symbol(
@@ -108,8 +138,12 @@ pub(crate) async fn tool_find_symbol(
             "cannot search symbols without a connection: live keyless router is not enabled (offline mode)",
         )
     })?;
+    let bse_scrip = normalize_bse_scrip(query);
+    let search_query = bse_scrip.as_deref().unwrap_or(query);
     let (found, warning) =
-        match tokio::time::timeout(SEARCH_LIMIT, router.search_symbols_with_note(query)).await {
+        match tokio::time::timeout(SEARCH_LIMIT, router.search_symbols_with_note(search_query))
+            .await
+        {
             Err(_) => {
                 return Err(ToolError::offline(
                     "symbol search timed out after 4 seconds",
@@ -136,7 +170,11 @@ pub(crate) async fn tool_find_symbol(
         .take(MAX_TOOL_MATCHES)
         .collect();
     let base_note = if matches.is_empty() {
-        "No matching symbols were found. Try another name or check the spelling."
+        if looks_like_bse_scrip_query(query) {
+            "No matching symbols were found on Yahoo search. Yahoo Finance does not map numeric BSE scrip codes directly; search by company name or use the company's `.BO` ticker (for example: `RELIANCE.BO`)."
+        } else {
+            "No matching symbols were found. Try another name or check the spelling."
+        }
     } else {
         "Pass an exact `symbol` to other tools. This tool never picks a match for you."
     };

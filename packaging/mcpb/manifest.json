@@ -41,7 +41,7 @@
     },
     {
       "name": "find_symbol",
-      "description": "Only reads: searches Yahoo Finance for symbols matching a company name and returns up to 5 candidates with symbol, name, exchange and currency. Never picks one for you; pass the exact symbol to other tools."
+      "description": "Only reads: searches Yahoo Finance for symbols matching a company name or ticker and returns up to 5 candidates with symbol, name, exchange and currency. Numeric BSE scrip codes are not mapped directly by Yahoo; search by company name or `.BO` ticker (e.g. RELIANCE.BO). Never picks one for you; pass the exact symbol to other tools."
     },
     {
       "name": "list_venues",
@@ -106,6 +106,26 @@
     {
       "name": "cancel_paper_order",
       "description": "Changes local data: cancels a waiting PAPER order, after first checking whether it already filled."
+    },
+    {
+      "name": "list_watchlists",
+      "description": "Only reads: returns all watchlist names and their symbols (from watchlists.json merged with [[groups]] in stockwise.toml). Works with --read-only."
+    },
+    {
+      "name": "create_watchlist",
+      "description": "Changes local data: creates a new named watchlist in watchlists.json, optionally with initial symbols. Validates symbols first; does not modify stockwise.toml."
+    },
+    {
+      "name": "add_to_watchlist",
+      "description": "Changes local data: validates and adds symbols to the end of an existing watchlist in watchlists.json. Returns clear per-symbol errors if any symbol is unrecognized and leaves the watchlist unchanged."
+    },
+    {
+      "name": "remove_from_watchlist",
+      "description": "Changes local data: removes symbols from an existing watchlist in watchlists.json."
+    },
+    {
+      "name": "delete_watchlist",
+      "description": "Changes local data: deletes a watchlist from watchlists.json. Does not modify stockwise.toml."
     }
   ],
   "tools_generated": false,

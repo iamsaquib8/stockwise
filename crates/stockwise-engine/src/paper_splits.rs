@@ -245,12 +245,24 @@ pub(crate) fn in_new_shares(
     conn: &Connection,
     fills: &mut Vec<StoredFill>,
 ) -> Result<(), EngineError> {
+    in_shares_as_of(conn, fills, None)
+}
+
+/// Restate fills applying only booked splits with `ex_ns <= as_of_ns` (or all splits when `None`).
+pub(crate) fn in_shares_as_of(
+    conn: &Connection,
+    fills: &mut Vec<StoredFill>,
+    as_of_ns: Option<i64>,
+) -> Result<(), EngineError> {
     let mut stmt = conn.prepare("SELECT DISTINCT instrument FROM splits")?;
     let split = stmt.query_map([], |r| r.get::<_, String>(0))?;
     for name in split {
         let name = name?;
         let instrument: InstrumentId = name.parse()?;
         for split in booked(conn, &name)? {
+            if as_of_ns.is_some_and(|cutoff| split.ex_ns > cutoff) {
+                continue;
+            }
             let mut held = Decimal::ZERO;
             for (id, fill, _) in &mut *fills {
                 let old = *id <= split.after_fill && fill.ts_ns < split.ex_ns;

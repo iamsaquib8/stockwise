@@ -134,11 +134,13 @@ fn pick(share: &Share<'_>, listings: &[IndianListing]) -> Result<String, String>
 }
 
 /// What Yahoo has for `isin`. For some shares that is the BSE listing alone, although they are on NSE
-/// too, so the same ticker is then looked for there.
+/// too, so the same ticker is then looked for there — unless the BSE ticker is a numeric scrip code
+/// (e.g. `543210.BO`), which never shares digits with an NSE ticker.
 async fn ask(feed: &YahooFeed, isin: &str) -> Result<Vec<IndianListing>, VenueError> {
     let mut listings = feed.indian_listings(isin).await?;
     if let [bse] = listings.as_slice()
         && let Some(stem) = bse.ticker.strip_suffix(".BO")
+        && !stockwise_venues::symbols::is_bse_scrip_code(stem)
     {
         let nse = format!("{stem}.NS");
         let same = |l: &IndianListing| {
@@ -356,6 +358,17 @@ mod tests {
         let by_symbol = |symbol| pick(&share(symbol, Some(symbol)), &state_bank);
         assert_eq!(by_symbol("SBIN").unwrap(), "SBIN.NS");
         assert!(by_symbol("STATE").unwrap_err().contains("SBIN.NS"));
+
+        // A BSE-only numeric scrip code is accepted without requiring an NSE listing.
+        let bse_only = [listing("543210.BO", &["MICRO CAP LTD"])];
+        assert_eq!(
+            pick(&share("MICRO CAP LIMITED", None), &bse_only).unwrap(),
+            "543210.BO"
+        );
+        assert_eq!(
+            pick(&share("MICRO CAP LIMITED", Some("543210")), &bse_only).unwrap(),
+            "543210.BO"
+        );
     }
 
     #[test]

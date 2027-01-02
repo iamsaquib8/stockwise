@@ -13,8 +13,14 @@ const STABLE: &[(&str, &str)] = &[
     ("dashboard", "--port= --no-open"),
     ("report", "--month= --no-open"),
     ("statusbar", "--format= --pct-only --portfolio --paper"),
-    ("holdings import", "--broker= --match= --yes"),
-    ("holdings trades", "--broker= --yes"),
+    (
+        "holdings import",
+        "--broker= --match= --yes --password-stdin --password-keyring=",
+    ),
+    (
+        "holdings trades",
+        "--broker= --yes --password-stdin --password-keyring=",
+    ),
     ("holdings returns", "--from= --to= --daily"),
     ("vault pull", "--file= --resolution= --from= --to="),
     ("vault record", "--duration-secs="),
@@ -78,17 +84,25 @@ const STABLE: &[(&str, &str)] = &[
 const EXCLUDED_COMMANDS: &[&str] = &[
     "order confirm",
     "holdings rebalance",
+    "holdings income",
     "screen check",
     "screen list",
     "screen score",
     "screen figures import",
     "screen figures list",
+    "watchlist ls",
+    "watchlist create",
+    "watchlist add",
+    "watchlist remove",
+    "watchlist delete",
+    "watchlist rename",
+    "watchlist move",
 ];
 
 /// Options on stable commands that are intentionally excluded (experimental, deprecated, or hidden).
 const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     ("vault pull", "--source= --market="),
-    ("backtest", "--source="),
+    ("backtest", "--source= --grid= --max-pbo="),
     ("run", "--live --yes-live --headless"),
 ];
 
