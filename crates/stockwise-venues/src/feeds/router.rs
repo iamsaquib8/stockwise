@@ -155,7 +155,8 @@ impl KeylessRouter {
         self
     }
 
-    /// Ask `broker` first in [`MarketFeed::fetch_quote_and_source`]. Nothing else asks it.
+    /// Ask `broker` first in [`MarketFeed::fetch_quote_and_source`] and [`MarketFeed::fetch_book`]
+    /// (for NSE and BSE shares). Nothing else asks it.
     #[must_use]
     pub fn with_broker(mut self, broker: Arc<BrokerQuotes>) -> Self {
         self.broker = Some(broker);
@@ -400,6 +401,10 @@ impl MarketFeed for KeylessRouter {
         instrument: &InstrumentId,
         depth: usize,
     ) -> Result<OrderBookL2, VenueError> {
+        ensure_supported(instrument)?;
+        if let Some(broker) = self.broker.as_ref().filter(|b| b.serves(instrument)) {
+            return broker.book(instrument, depth).await;
+        }
         self.select(instrument)?.fetch_book(instrument, depth).await
     }
 }

@@ -1,8 +1,10 @@
 //! Quotes from the user's own broker, with the free sources behind it. OpenAlgo is the first broker.
 //!
-//! Only [`MarketFeed::fetch_quote_and_source`](crate::MarketFeed::fetch_quote_and_source) uses them, which
-//! commands that show prices call. Orders, `run` and the desk ask the free sources as before: OpenAlgo does
-//! not say when a price was made, so nothing could tell that it is too old.
+//! Only [`MarketFeed::fetch_quote_and_source`](crate::MarketFeed::fetch_quote_and_source) and
+//! [`MarketFeed::fetch_book`](crate::MarketFeed::fetch_book) (for NSE and BSE shares) use them,
+//! which commands that show prices or depth call. Orders, `run` and the desk ask the free sources
+//! as before: OpenAlgo does not say when a price or book was made, so nothing could tell that it
+//! is too old.
 
 use crate::brokers::openalgo::{self, OpenAlgoVenue};
 use crate::instruments::exchange_and_ticker;
@@ -13,7 +15,7 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use stockwise_bus::TzRule;
-use stockwise_types::{InstrumentId, Price, Tick};
+use stockwise_types::{InstrumentId, OrderBookL2, Price, Tick};
 
 /// Between the starts of two requests. OpenAlgo allows 10, 50 or 100 a second, depending on its version
 /// and settings, and this keeps to the smallest with some room.
@@ -139,22 +141,52 @@ impl BrokerQuotes {
         answer
     }
 
-    async fn ask(
+    /// The broker's Level-2 order book for an NSE or BSE share. Never caches or returns stale levels.
+    pub(crate) async fn book(
         &self,
         instrument: &InstrumentId,
-    ) -> Result<(Tick, Option<Price>), Option<String>> {
-        let server = self.server.as_ref().map_err(|why| Some(why.clone()))?;
+        depth: usize,
+    ) -> Result<OrderBookL2, VenueError> {
+        let server = self.server.as_ref().map_err(|why| {
+            self.state().problem = Some(why.clone());
+            VenueError::Rejected {
+                venue: openalgo::ID.into(),
+                reason: why.clone(),
+            }
+        })?;
+        if let Err(why) = self.wait_turn().await {
+            self.state().problem = Some(why.clone());
+            return Err(VenueError::Disconnected(why));
+        }
+        let asked = tokio::time::timeout(PATIENCE, server.depth(instrument, depth)).await;
+        let error = match asked {
+            Ok(Ok(book)) => return Ok(book),
+            Ok(Err(error)) => error,
+            Err(_) => VenueError::Timeout(openalgo::ID.into()),
+        };
+        if sources::failed(&error) {
+            let why = openalgo::plain(&error);
+            let mut state = self.state();
+            state.problem = Some(why.clone());
+            if openalgo::is_down(&error) {
+                state.down = Some((Instant::now() + PAUSE, why));
+            }
+        }
+        Err(error)
+    }
+
+    async fn wait_turn(&self) -> Result<(), String> {
         let down = |state: &State| {
-            let down = state
+            state
                 .down
                 .as_ref()
-                .filter(|(until, _)| Instant::now() < *until);
-            down.map(|(_, why)| why.clone())
+                .filter(|(until, _)| Instant::now() < *until)
+                .map(|(_, why)| why.clone())
         };
         let wait = {
             let mut state = self.state();
             if let Some(why) = down(&state) {
-                return Err(Some(why));
+                return Err(why);
             }
             let now = Instant::now();
             let turn = state.next.map_or(now, |next| next.max(now));
@@ -164,8 +196,17 @@ impl BrokerQuotes {
         tokio::time::sleep(wait).await;
         // It can have failed for another share meanwhile.
         if let Some(why) = down(&self.state()) {
-            return Err(Some(why));
+            return Err(why);
         }
+        Ok(())
+    }
+
+    async fn ask(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<(Tick, Option<Price>), Option<String>> {
+        let server = self.server.as_ref().map_err(|why| Some(why.clone()))?;
+        self.wait_turn().await.map_err(Some)?;
         let asked = tokio::time::timeout(PATIENCE, server.quote(instrument)).await;
         let error = match asked {
             Ok(Ok((mut tick, prev))) => {

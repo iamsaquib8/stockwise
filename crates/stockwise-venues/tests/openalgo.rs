@@ -10,7 +10,8 @@ use stockwise_types::{
     Currency, InstrumentId, Money, OrderIntent, OrderType, Qty, Side, TimeInForce,
 };
 use stockwise_venues::{
-    ExecutionVenue, OpenAlgoCredentials, OpenAlgoOrderStatus, OpenAlgoVenue, Secret, VenueError,
+    BinanceFeed, BrokerQuotes, CoinbaseFeed, ExecutionVenue, KeylessRouter, MarketFeed,
+    OpenAlgoCredentials, OpenAlgoOrderStatus, OpenAlgoVenue, Secret, VenueError, YahooFeed,
     openalgo_server_url,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,6 +23,7 @@ const KEY: &str = "test-key-123";
 #[derive(Clone)]
 enum Reply {
     Json(u16, Value),
+    JsonWithRetryAfter(u16, &'static str, Value),
     Text(u16, &'static str),
 }
 
@@ -97,12 +99,15 @@ impl Server {
                             queue[0].clone()
                         }
                     };
-                    let (status, body) = match reply {
-                        Reply::Json(status, body) => (status, body.to_string()),
-                        Reply::Text(status, body) => (status, body.to_string()),
+                    let (status, extra_header, body) = match reply {
+                        Reply::Json(status, body) => (status, String::new(), body.to_string()),
+                        Reply::JsonWithRetryAfter(status, secs, body) => {
+                            (status, format!("Retry-After: {secs}\r\n"), body.to_string())
+                        }
+                        Reply::Text(status, body) => (status, String::new(), body.to_string()),
                     };
                     let answer = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra_header}\
                          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
@@ -389,4 +394,294 @@ fn the_key_is_not_sent_unprotected() {
     ] {
         assert!(openalgo_server_url(url).is_err(), "{url}");
     }
+}
+
+fn five_level_depth() -> Value {
+    json!({
+        "status": "success",
+        "data": {
+            "open": 760.0,
+            "high": 774.0,
+            "low": 758.15,
+            "ltp": 769.6,
+            "ltq": 205,
+            "prev_close": 746.9,
+            "volume": 9362799,
+            "oi": 161265750,
+            "totalbuyqty": 591351,
+            "totalsellqty": 835701,
+            "asks": [
+                {"price": 769.8, "quantity": 430},
+                {"price": "769.6", "quantity": "767"},
+                {"price": 769.75, "quantity": 1121},
+                {"price": 769.65, "quantity": 115},
+                {"price": 769.7, "quantity": 162}
+            ],
+            "bids": [
+                {"price": 769.2, "quantity": 399},
+                {"price": "769.4", "quantity": "886"},
+                {"price": 769.3, "quantity": 351},
+                {"price": 769.35, "quantity": 212},
+                {"price": 769.25, "quantity": 343}
+            ]
+        }
+    })
+}
+
+fn dead_router() -> KeylessRouter {
+    let dead = "http://127.0.0.1:1";
+    KeylessRouter::from_feeds(
+        BinanceFeed::with_base_url(dead).unwrap(),
+        CoinbaseFeed::with_base_url(dead).unwrap(),
+        YahooFeed::with_base_url(dead).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn depth_returns_exact_sorted_levels_and_maps_exchanges() {
+    let server = Server::default();
+    server.on("depth", ok(five_level_depth()));
+    let venue = server.start().await;
+
+    let before = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    let nse_book = venue.depth(&id("SBIN.NS"), 10).await.unwrap();
+    let after = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+
+    assert_eq!(nse_book.instrument, id("SBIN.NS"));
+    assert!(nse_book.ts_ns >= before && nse_book.ts_ns <= after);
+    assert_eq!(nse_book.bids.len(), 5);
+    assert_eq!(nse_book.asks.len(), 5);
+    assert_eq!(nse_book.bids[0].price.as_decimal(), dec!(769.4));
+    assert_eq!(nse_book.bids[0].qty.as_decimal(), dec!(886));
+    assert_eq!(nse_book.bids[4].price.as_decimal(), dec!(769.2));
+    assert_eq!(nse_book.asks[0].price.as_decimal(), dec!(769.6));
+    assert_eq!(nse_book.asks[0].qty.as_decimal(), dec!(767));
+    assert_eq!(nse_book.asks[4].price.as_decimal(), dec!(769.8));
+    assert_eq!(nse_book.spread(), Some(dec!(0.2)));
+
+    // Truncates to requested depth after sorting best levels first.
+    let top3 = venue.depth(&id("TCS.BO"), 3).await.unwrap();
+    assert_eq!(top3.bids.len(), 3);
+    assert_eq!(top3.asks.len(), 3);
+    assert_eq!(top3.bids[0].price.as_decimal(), dec!(769.4));
+    assert_eq!(top3.asks[0].price.as_decimal(), dec!(769.6));
+
+    // depth == 0 keeps every level returned by the server.
+    let all = venue.depth(&id("NSE:INFY"), 0).await.unwrap();
+    assert_eq!(all.bids.len(), 5);
+    assert_eq!(all.asks.len(), 5);
+
+    assert_eq!(
+        server.sent("depth"),
+        [
+            json!({"apikey": KEY, "symbol": "SBIN", "exchange": "NSE"}),
+            json!({"apikey": KEY, "symbol": "TCS", "exchange": "BSE"}),
+            json!({"apikey": KEY, "symbol": "INFY", "exchange": "NSE"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn depth_handles_empty_and_zero_padded_after_hours_books() {
+    let server = Server::default();
+    server
+        .on(
+            "depth",
+            ok(json!({"status": "success", "data": {"bids": [], "asks": []}})),
+        )
+        .on(
+            "depth",
+            ok(json!({
+                "status": "success",
+                "data": {
+                    "bids": [{"price": 0, "quantity": 0}, {"price": 0.0, "quantity": 0}],
+                    "asks": [{"price": 0, "quantity": 0}]
+                }
+            })),
+        )
+        .on(
+            "depth",
+            ok(json!({
+                "status": "success",
+                "data": {
+                    "bids": [{"price": 100.5, "quantity": 10}, {"price": 0, "quantity": 0}],
+                    "asks": [{"price": 101.0, "quantity": 5}, {"price": 0, "quantity": 0}]
+                }
+            })),
+        );
+    let venue = server.start().await;
+
+    let empty = venue.depth(&id("SBIN.NS"), 5).await.unwrap();
+    assert!(empty.bids.is_empty());
+    assert!(empty.asks.is_empty());
+    assert!(empty.ts_ns > 0);
+
+    let padded = venue.depth(&id("SBIN.NS"), 5).await.unwrap();
+    assert!(padded.bids.is_empty());
+    assert!(padded.asks.is_empty());
+
+    let partial = venue.depth(&id("SBIN.NS"), 5).await.unwrap();
+    assert_eq!(partial.bids.len(), 1);
+    assert_eq!(partial.asks.len(), 1);
+    assert_eq!(partial.best_bid().unwrap().as_decimal(), dec!(100.5));
+    assert_eq!(partial.best_ask().unwrap().as_decimal(), dec!(101.0));
+}
+
+#[tokio::test]
+async fn depth_rejects_malformed_crossed_and_bad_symbol_responses() {
+    let level = |px: Value, qty: Value| json!({"price": px, "quantity": qty});
+    let book = |bids: Value, asks: Value| {
+        ok(json!({"status": "success", "data": {"bids": bids, "asks": asks}}))
+    };
+    let bad = [
+        ok(json!({"status": "success"})),
+        ok(json!({"status": "success", "data": null})),
+        ok(json!({"status": "success", "data": {"bids": []}})),
+        ok(json!({"status": "success", "data": {"asks": []}})),
+        ok(json!({"status": "success", "data": {"bids": null, "asks": []}})),
+        // Crossed book (best bid > best ask).
+        book(
+            json!([level(json!(102), json!(1))]),
+            json!([level(json!(101), json!(1))]),
+        ),
+        // Negative price / negative quantity / zero price with positive quantity / fractional share qty.
+        book(json!([level(json!(-10), json!(1))]), json!([])),
+        book(json!([level(json!(10), json!(-1))]), json!([])),
+        book(json!([level(json!(0), json!(5))]), json!([])),
+        book(json!([level(json!(10), json!("1.5"))]), json!([])),
+        // Missing / non-numeric fields.
+        book(json!([{"price": 10}]), json!([])),
+        book(json!([level(json!("abc"), json!(1))]), json!([])),
+        // Empty body, invalid JSON, HTTP 500.
+        Reply::Text(200, ""),
+        Reply::Text(200, "<html>not json</html>"),
+        Reply::Json(500, json!({"status": "error", "message": "broker down"})),
+    ];
+    let server = Server::default();
+    for reply in &bad {
+        server.on("depth", reply.clone());
+    }
+    server.on(
+        "depth",
+        Reply::Json(
+            403,
+            json!({"status": "error", "message": format!("bad key {KEY}")}),
+        ),
+    );
+    server.on(
+        "depth",
+        Reply::JsonWithRetryAfter(429, "5", json!({"status": "error", "message": "slow down"})),
+    );
+    server.on(
+        "depth",
+        Reply::Json(
+            429,
+            json!({"status": "error", "message": "Rate limit exceeded", "retry_after": 60}),
+        ),
+    );
+    let venue = server.start().await;
+
+    // Non-Indian or ambiguous symbols are rejected before any request is sent.
+    for raw in ["AAPL", "SBIN", "NSE:SBIN.BO", "NASDAQ:AAPL"] {
+        assert!(venue.depth(&id(raw), 5).await.is_err(), "{raw}");
+    }
+    assert!(server.sent("depth").is_empty());
+
+    for n in 0..bad.len() {
+        assert!(venue.depth(&id("SBIN.NS"), 5).await.is_err(), "answer {n}");
+    }
+
+    let auth_err = venue
+        .depth(&id("SBIN.NS"), 5)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(auth_err.contains("HTTP 403"), "{auth_err}");
+    assert!(!auth_err.contains(KEY), "{auth_err}");
+
+    let header_rl = venue.depth(&id("SBIN.NS"), 5).await.unwrap_err();
+    assert!(
+        matches!(
+            header_rl,
+            VenueError::RateLimited {
+                retry_after_ms: Some(5_000),
+                ..
+            }
+        ),
+        "{header_rl:?}"
+    );
+    let body_rl = venue.depth(&id("SBIN.NS"), 5).await.unwrap_err();
+    assert!(
+        matches!(
+            body_rl,
+            VenueError::RateLimited {
+                retry_after_ms: Some(60_000),
+                ..
+            }
+        ),
+        "{body_rl:?}"
+    );
+}
+
+#[tokio::test]
+async fn router_fetch_book_uses_openalgo_without_stale_fallback() {
+    // Without a broker connection, NSE/BSE depth remains unsupported (keeping the existing TUI message).
+    let no_broker = dead_router();
+    assert!(matches!(
+        no_broker.fetch_book(&id("SBIN.NS"), 5).await,
+        Err(VenueError::Unsupported(_))
+    ));
+
+    // With a broker connection, a healthy depth response succeeds and a subsequent failure is returned
+    // directly rather than filled with the previous levels.
+    let server = Server::default();
+    server
+        .on("depth", ok(five_level_depth()))
+        .on(
+            "depth",
+            Reply::Json(
+                500,
+                json!({"status": "error", "message": "upstream failure"}),
+            ),
+        )
+        .on(
+            "depth",
+            Reply::Json(
+                429,
+                json!({"status": "error", "message": "too many requests"}),
+            ),
+        );
+    let venue = server.start().await;
+    let router = dead_router().with_broker(Arc::new(BrokerQuotes::new(Ok(venue))));
+
+    let first = router.fetch_book(&id("SBIN.NS"), 10).await.unwrap();
+    assert_eq!(first.bids.len(), 5);
+    assert_eq!(first.asks.len(), 5);
+    assert_eq!(first.best_bid().unwrap().as_decimal(), dec!(769.4));
+
+    // HTTP 500 returns an explicit error, never the previous book.
+    let failed = router.fetch_book(&id("SBIN.NS"), 10).await.unwrap_err();
+    assert!(matches!(failed, VenueError::Rejected { .. }), "{failed:?}");
+    assert!(router.broker().unwrap().problem().is_some());
+
+    // HTTP 429 triggers cooldown: next request fails fast without hitting the server.
+    let limited = router.fetch_book(&id("SBIN.NS"), 10).await.unwrap_err();
+    assert!(
+        matches!(limited, VenueError::RateLimited { .. }),
+        "{limited:?}"
+    );
+    let sent_after_limit = server.sent("depth").len();
+    let cooling = router.fetch_book(&id("SBIN.NS"), 10).await.unwrap_err();
+    assert!(
+        matches!(cooling, VenueError::Disconnected(_)),
+        "{cooling:?}"
+    );
+    assert_eq!(server.sent("depth").len(), sent_after_limit);
+
+    // Non-Indian shares and indices never hit OpenAlgo.
+    for raw in ["AAPL", "^NSEI"] {
+        let err = router.fetch_book(&id(raw), 5).await.unwrap_err();
+        assert!(matches!(err, VenueError::Unsupported(_)), "{raw}: {err:?}");
+    }
+    assert_eq!(server.sent("depth").len(), sent_after_limit);
 }
