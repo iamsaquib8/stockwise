@@ -826,9 +826,11 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 stockwise tested --symbols AAPL
 ```
 
-Lists the backtests you have made, newest first: the settings, period, costs, return, holding, largest fall, Sharpe ratio and
-number of trades of each, what `--cpcv` found, how many settings you tried on the same symbols in an overlapping period, and the
-command to run it again. It has no prices and no single trades. Tests of an older version have no largest fall.
+Lists the backtests you have made, newest first: the settings, period, costs, return, holding (and whether it beat, lost to, or
+tied holding), market index return, largest fall, Sharpe ratio and number of trades of each, whether it was one of a basket, what
+`--cpcv` found, how many settings you tried on the same symbols in an overlapping period, and the command to run it again. It has
+no prices and no single trades. Tests of an older version have no largest fall or index. A symbol without a saved test says
+`not tested`.
 
 | Option | Meaning |
 |---|---|

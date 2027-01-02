@@ -238,6 +238,20 @@ fn the_list_has_no_prices_and_repeats_each_test() {
         (&result["sharpe"], &result["trades"])
     );
     assert_eq!(
+        (&test["index_symbol"], &test["index_return_pct"]),
+        (&made["index"]["symbol"], &made["index"]["total_return_pct"])
+    );
+    assert!(test["vs_holding"].is_string(), "{test}");
+    let aapl_text = home.run(&["tested", "--symbols", "AAPL"]);
+    assert!(
+        aapl_text.contains("S&P 500 without dividends")
+            && aapl_text.contains("(lost to holding)")
+            && aapl_text.contains("one of a basket of 2"),
+        "{aapl_text}"
+    );
+    let missing_text = home.run(&["tested", "--symbols", "NVDA"]);
+    assert_eq!(missing_text, "NVDA: not tested.\n");
+    assert_eq!(
         (&test["from"], &test["by"]),
         (&"2023-10-01".into(), &"cli".into())
     );

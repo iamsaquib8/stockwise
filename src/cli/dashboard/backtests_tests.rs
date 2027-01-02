@@ -210,7 +210,7 @@ fn the_list_has_the_numbers_of_the_command() {
     assert_eq!(rows.len(), 3);
     // The newest first, whatever it returned.
     for (row, entry) in rows.iter().zip(entries.iter().rev()) {
-        let results = entry.results.unwrap();
+        let results = entry.results.as_ref().unwrap();
         assert!(row[0].contains(&entry.strategy), "{row:?}");
         for (cell, value) in [
             (&row[1], results.return_pct),
@@ -229,14 +229,14 @@ fn the_list_has_the_numbers_of_the_command() {
         );
         assert!(row[5].contains(&results.trades.to_string()), "{row:?}");
     }
-    let pbo = entries[0].results.unwrap().pbo.unwrap();
+    let pbo = entries[0].results.as_ref().unwrap().pbo.unwrap();
     assert!(
         rows[2][6].contains(&format!("{:.0}%", pbo * 100.0)),
         "{rows:?}"
     );
     assert!(rows[1][6].contains("not checked"), "{rows:?}");
     let beat = entries.iter().filter(|entry| {
-        let results = entry.results.unwrap();
+        let results = entry.results.as_ref().unwrap();
         apart(results.return_pct, results.hold_pct.unwrap()) > dec!(0)
     });
     let words = text(&html);
@@ -273,7 +273,7 @@ fn an_open_test_says_first_whether_it_beat_holding_and_what_luck_can_do() {
         assert!(at(what) < chart, "{what}");
     }
     // The chart ends at the return, and its table has the day of the largest fall.
-    let results = entries[0].results.unwrap();
+    let results = entries[0].results.as_ref().unwrap();
     for value in [results.return_pct, -results.drawdown_pct.unwrap()] {
         let value = plain(value);
         let tables = html.split("class=\"as-table\"").skip(1);
@@ -358,7 +358,7 @@ fn a_test_without_a_curve_shows_its_numbers_and_the_command() {
         "{words}"
     );
     assert!(!words.contains("invested on average"), "{words}");
-    assert!(words.contains(&entries[0].results.unwrap().trades.to_string()));
+    assert!(words.contains(&entries[0].results.as_ref().unwrap().trades.to_string()));
 }
 
 #[test]

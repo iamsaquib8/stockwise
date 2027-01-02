@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use stockwise_engine::breakdown::YearReturns;
 use stockwise_engine::insights::{LUCK_PBO, TestFact, judge};
-use stockwise_engine::{TestCurve, TestCurves, TestResults};
+use stockwise_engine::{SavedTest, TestCurve, TestCurves, TestResults};
 use stockwise_venues::backup::NOT_KEPT;
 
 const EXAMPLE: &str = "stockwise backtest sma-cross --symbols AAPL";
@@ -80,7 +80,7 @@ pub(super) fn gone(view: &View) -> String {
 const BACK: &str = "<p class=\"back\"><a href=\"backtests\">Backtests</a></p>";
 
 /// The return and that of holding, where the test bought something and both are known.
-fn both(results: Option<TestResults>) -> Option<(f64, f64)> {
+fn both(results: Option<&TestResults>) -> Option<(f64, f64)> {
     let results = results.filter(|results| results.sharpe.is_some())?;
     Some((results.return_pct, results.hold_pct?))
 }
@@ -106,7 +106,7 @@ fn headline(shelf: &Shelf) -> (String, String) {
         .flat_map(|line| line.iter());
     let single: Vec<&Test> = single.collect();
     let known: Vec<(f64, f64)> = (single.iter())
-        .filter_map(|test| both(test.entry.results))
+        .filter_map(|test| both(test.entry.results.as_ref()))
         .collect();
     let beat = known
         .iter()
@@ -182,26 +182,32 @@ fn open_lead(shelf: &Shelf) -> String {
 /// The test in the words of the first page. What is not known is left out.
 fn fact(test: &Test, curves: Option<&TestCurves>) -> TestFact {
     let entry = &test.entry;
-    let results = entry.results;
+    let summary = SavedTest::from_entry(entry);
     let falls = |curves: &TestCurves| {
         let holding = curves.holding.as_ref()?;
         Some((curves.strategy.fall_pct, holding.fall_pct))
     };
+    let index = summary
+        .index
+        .map(|idx| (idx.name, idx.return_pct))
+        .or_else(|| {
+            curves
+                .and_then(|curves| curves.index.as_ref())
+                .map(|index| (index.name.clone(), index.return_pct))
+        });
     TestFact {
-        strategy: entry.strategy.clone(),
+        strategy: summary.strategy,
         symbols: vec![test.on()],
-        from: entry.from.clone(),
-        to: entry.to.clone(),
-        tested_at: entry.tested_at,
-        return_pct: results.map_or(0.0, |r| r.return_pct),
-        hold_pct: results.and_then(|r| r.hold_pct),
-        index: curves
-            .and_then(|curves| curves.index.as_ref())
-            .map(|index| (index.name.clone(), index.return_pct)),
+        from: summary.from,
+        to: summary.to,
+        tested_at: summary.tested_at,
+        return_pct: summary.return_pct.unwrap_or(0.0),
+        hold_pct: summary.hold_pct,
+        index,
         invested_pct: curves.map(|curves| curves.invested_pct),
         // As on the first page: of several symbols the two are not counted on the same prices.
-        falls_pct: curves.filter(|_| entry.symbols.len() == 1).and_then(falls),
-        pbo: results.and_then(|r| r.pbo),
+        falls_pct: curves.filter(|_| !summary.is_basket).and_then(falls),
+        pbo: summary.pbo,
         no_trades: curves.and_then(|curves| {
             curves
                 .no_trades
@@ -287,7 +293,10 @@ fn words(test: &Test, curves: Option<&TestCurves>, two: bool) -> String {
     let _ = write!(out, "<p>{}</p>", told(&verdict.compare));
     if !verdict.luck.is_empty() {
         // An older line does not say whether it was checked.
-        let checked = entry.results.is_some_and(|r| r.drawdown_pct.is_some());
+        let checked = entry
+            .results
+            .as_ref()
+            .is_some_and(|r| r.drawdown_pct.is_some());
         let luck = if checked {
             &verdict.luck
         } else {
@@ -485,7 +494,7 @@ fn numbers(test: &Test, curves: Option<&TestCurves>) -> String {
     let mut row = |name: &str, html: String| {
         let _ = write!(out, "<dt>{name}</dt><dd>{html}</dd>");
     };
-    if let Some(results) = entry.results {
+    if let Some(results) = &entry.results {
         row("Trades closed", results.trades.to_string());
         if let Some(sharpe) = results.sharpe {
             row("Sharpe ratio", esc(&format!("{sharpe:.2}")));
@@ -631,7 +640,7 @@ fn one_line(test: &Test, beside: Option<usize>) -> String {
     } else {
         format!("<a href=\"{}\">{name}</a>", esc(&open.address()))
     };
-    let cells = match entry.results {
+    let cells = match &entry.results {
         None => "<td colspan=\"6\" class=\"sums\">results not kept</td>".into(),
         Some(results) => {
             let gap = results.hold_pct.map_or_else(
@@ -656,7 +665,7 @@ fn one_line(test: &Test, beside: Option<usize>) -> String {
     format!("<tr><td>{link}{}</td>{cells}</tr>", about(test))
 }
 
-fn luck(results: TestResults) -> String {
+fn luck(results: &TestResults) -> String {
     match results.pbo {
         Some(pbo) if pbo >= LUCK_PBO => format!("{:.0}%, probably luck", pbo * 100.0),
         Some(pbo) => format!("{:.0}%", pbo * 100.0),
@@ -674,11 +683,11 @@ fn grid_line(tests: &[Test]) -> String {
         .iter()
         .map(|t| t.entry.settings_hash.as_str())
         .collect();
-    let returns = tests.iter().filter_map(|t| t.entry.results);
+    let returns = tests.iter().filter_map(|t| t.entry.results.as_ref());
     let returns: Vec<f64> = returns.map(|r| r.return_pct).collect();
     let low = returns.iter().copied().reduce(f64::min);
     let high = returns.iter().copied().reduce(f64::max);
-    let hold = entry.results.and_then(|r| r.hold_pct);
+    let hold = entry.results.as_ref().and_then(|r| r.hold_pct);
     let range = low.zip(high).map_or_else(
         || "results not kept".into(),
         |(low, high)| format!("{} to<br>{}", percent(low), percent(high)),

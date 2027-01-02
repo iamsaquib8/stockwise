@@ -836,7 +836,7 @@ fn a_test_with_prices_of_massive_is_listed_without_results() {
         assert!((end - pct).abs() < 0.0001, "{end} {pct}");
     }
     assert_eq!(curves.years, outputs[0].breakdown.years);
-    let drawdown = saved[0].results.unwrap().drawdown_pct;
+    let drawdown = saved[0].results.as_ref().unwrap().drawdown_pct;
     assert_eq!(drawdown, Some(result.max_drawdown_pct));
     assert_eq!(saved[0].settings_hash, saved[1].settings_hash);
     let _ = std::fs::remove_dir_all(&folder);
