@@ -389,3 +389,15 @@ pub async fn audit_entries(
     }))
     .into_response()
 }
+
+/// `GET /api/v2/ws/status` — live WebSocket multiplexer client, budget, and staleness telemetry.
+pub async fn ws_status(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
+    let started = Instant::now();
+    let _id = match auth_v2(&state, &headers, "GET", "/api/v2/ws/status", started) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let snap = state.ws.status_snapshot(now_ns);
+    Json(snap).into_response()
+}

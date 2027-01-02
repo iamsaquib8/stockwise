@@ -3,6 +3,7 @@
 
 use crate::audit::AuditLog;
 use crate::auth::AuthManager;
+use crate::ws::EventHub;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -242,6 +243,7 @@ pub struct GatewayState {
     pub quotes: Arc<dyn QuoteProvider>,
     pub audit: Arc<AuditLog>,
     pub auth: Arc<AuthManager>,
+    pub ws: Arc<EventHub>,
     pub default_broker_profile: Option<String>,
     pub data_dir: Option<PathBuf>,
     /// Counter for deterministic unique client order ids within a gateway session.
@@ -249,7 +251,7 @@ pub struct GatewayState {
 }
 
 impl GatewayState {
-    /// Construct a new `GatewayState`.
+    /// Construct a new `GatewayState` using the default WebSocket [`EventHub`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         mode: GatewayMode,
@@ -262,6 +264,34 @@ impl GatewayState {
         default_broker_profile: Option<String>,
         data_dir: Option<PathBuf>,
     ) -> Arc<Self> {
+        Self::new_with_ws(
+            mode,
+            paper,
+            risk,
+            price_list,
+            quotes,
+            audit,
+            auth,
+            EventHub::default_hub(),
+            default_broker_profile,
+            data_dir,
+        )
+    }
+
+    /// Construct a new `GatewayState` with an explicit WebSocket [`EventHub`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ws(
+        mode: GatewayMode,
+        paper: PaperBackplane,
+        risk: RiskLimits,
+        price_list: PriceList,
+        quotes: Arc<dyn QuoteProvider>,
+        audit: Arc<AuditLog>,
+        auth: Arc<AuthManager>,
+        ws: Arc<EventHub>,
+        default_broker_profile: Option<String>,
+        data_dir: Option<PathBuf>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             started_at: Utc::now(),
             mode: RwLock::new(mode),
@@ -271,6 +301,7 @@ impl GatewayState {
             quotes,
             audit,
             auth,
+            ws,
             default_broker_profile,
             data_dir,
             order_seq: Mutex::new(0),

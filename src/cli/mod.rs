@@ -659,6 +659,15 @@ pub enum Command {
         /// HTTP listen port.
         #[arg(long, default_value_t = 5000)]
         port: u16,
+        /// WebSocket multiplexer listen port (`0` picks an ephemeral port).
+        #[arg(long, default_value_t = 8765)]
+        ws_port: u16,
+        /// Maximum upstream WebSocket symbol subscriptions before demoting lower tiers to REST polling.
+        #[arg(long, default_value_t = 500)]
+        ws_max_symbols: usize,
+        /// Seconds of silence before a streamed tick is marked stale and refused for execution.
+        #[arg(long, default_value_t = 30)]
+        stale_after_secs: u64,
         /// Execution mode (`analyze`, `propose`, `shadow_live`, or `sandbox`; `live` is refused).
         #[arg(long, default_value = "analyze")]
         mode: String,
@@ -1530,9 +1539,24 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             action: None,
             host,
             port,
+            ws_port,
+            ws_max_symbols,
+            stale_after_secs,
             mode,
             trust_proxy,
-        }) => serve::run_server(&cfg, host, *port, mode, trust_proxy).await,
+        }) => {
+            serve::run_server(
+                &cfg,
+                host,
+                *port,
+                *ws_port,
+                *ws_max_symbols,
+                *stale_after_secs,
+                mode,
+                trust_proxy,
+            )
+            .await
+        }
         Some(Command::Connect { .. } | Command::Folder { .. }) => {
             unreachable!("handled before loading config")
         }

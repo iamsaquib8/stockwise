@@ -2964,6 +2964,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "futures-util",
  "getrandom 0.4.3",
  "reqwest",
  "rusqlite",
@@ -2979,6 +2980,7 @@ dependencies = [
  "stockwise-venues",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

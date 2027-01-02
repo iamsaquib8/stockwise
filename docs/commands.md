@@ -1399,3 +1399,8 @@ stockwise serve status
 - Analyzer/Paper mode (`--mode analyze`) is the default; real-money live mode is refused both at
   startup and over `/api/v1/analyzer/toggle`.
 - `gateway.lock` and `gateway-audit.db` live inside your StockWise data folder (`STOCKWISE_DATA_DIR`).
+- A unified WebSocket multiplexer runs alongside HTTP (`--ws-port 8765`, `--ws-max-symbols 500`,
+  `--stale-after-secs 30`) with authenticated OpenAlgo-compatible market streams (`LTP`, `QUOTE`,
+  `DEPTH`), native system channels (`order_update`, `risk`, `webhooks`, `proposals`, `sync`,
+  `workspace`), priority-tiered budget protection (`P0` execution symbols are never evicted), and
+  automatic stale-feed refusal on order execution.
