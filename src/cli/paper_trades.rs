@@ -62,37 +62,37 @@ impl Filter {
 
 /// One round trip, or what is still held.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-struct Row {
-    symbol: String,
+pub(super) struct Row {
+    pub(super) symbol: String,
     /// `closed`, `part_closed` for what was sold of an open position, or `open`.
-    status: &'static str,
+    pub(super) status: &'static str,
     /// `long`, or `short` for one that began with a sale.
-    side: &'static str,
+    pub(super) side: &'static str,
     /// Names of the strategies, and `you`.
     traded_by: Vec<String>,
     /// More than one traded it, so nobody knows whose the shares were.
-    shared: bool,
+    pub(super) shared: bool,
     /// Days at the exchange of the share.
-    first_day: NaiveDate,
-    last_day: Option<NaiveDate>,
+    pub(super) first_day: NaiveDate,
+    pub(super) last_day: Option<NaiveDate>,
     first_time: String,
     last_time: Option<String>,
     days_held: Option<i64>,
-    quantity: Decimal,
-    entry_price: Option<Decimal>,
-    exit_price: Option<Decimal>,
+    pub(super) quantity: Decimal,
+    pub(super) entry_price: Option<Decimal>,
+    pub(super) exit_price: Option<Decimal>,
     entry_value: Decimal,
     exit_value: Option<Decimal>,
     charges: Decimal,
-    result: Option<Decimal>,
-    result_pct: Option<Decimal>,
+    pub(super) result: Option<Decimal>,
+    pub(super) result_pct: Option<Decimal>,
     currency: String,
     /// Notes on its orders, by the ids of the orders.
-    notes: Vec<String>,
+    pub(super) notes: Vec<String>,
     /// Why a strategy sent them.
-    reasons: Vec<String>,
+    pub(super) reasons: Vec<String>,
     #[serde(skip)]
-    of: Currency,
+    pub(super) of: Currency,
 }
 
 /// What the rows with a result add up to in one currency.
@@ -130,6 +130,20 @@ fn average(price: Decimal) -> Decimal {
 }
 
 impl Row {
+    /// The strategies that traded it, without `you`.
+    pub(super) fn strategies(&self) -> impl Iterator<Item = &str> {
+        self.traded_by
+            .iter()
+            .map(String::as_str)
+            .filter(|by| *by != YOU)
+    }
+
+    /// Changes with every fill.
+    pub(super) fn state(&self) -> String {
+        let (last, qty) = (self.last_time.as_deref(), self.quantity);
+        format!("{} {} {last:?} {qty};", self.symbol, self.first_time)
+    }
+
     fn of(trip: &RoundTrip, known: &BTreeSet<String>, notes: &Notes) -> Self {
         let written = |of: fn(&OrderNote) -> Option<&String>| -> Vec<String> {
             let own = trip.order_ids.iter().filter_map(|id| notes.get(id));
@@ -388,6 +402,11 @@ fn read(path: &Path, filter: &Filter) -> Result<Option<Trades>> {
         .map(|run| run.settings.name.trim().to_string());
     let about = (&known.collect(), &paper.order_notes()?);
     list(&paper.round_trips()?, about, filter).map(Some)
+}
+
+/// Every trade of the account at `path`, the oldest first, for a page that only reads.
+pub(super) fn all(path: &Path) -> Result<Vec<Row>> {
+    Ok(read(path, &Filter::default())?.unwrap_or_default().trades)
 }
 
 /// Execute `stockwise order trades`.

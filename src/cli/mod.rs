@@ -415,6 +415,9 @@ pub enum Command {
         /// Save the page without opening the browser.
         #[arg(long)]
         no_open: bool,
+        /// With `--json`: also what each paper strategy and its index were worth on each day.
+        #[arg(long)]
+        daily: bool,
     },
     /// Print one short line of prices for a terminal status bar.
     #[command(after_help = "Example: stockwise statusbar --format tmux")]
@@ -1507,7 +1510,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             OrderCommand::Account { action } => account::run(action, &cfg, format),
             OrderCommand::Check => kite_order::run(&cfg, format).await,
-            OrderCommand::Queue { action } => queue::execute(&cfg, action, format),
+            OrderCommand::Queue { action } => queue::execute(&cfg, action, format).await,
             OrderCommand::Confirm { id } => {
                 practice_order::run(&cfg, cli.config.as_deref(), id.as_deref(), format).await
             }
@@ -1525,9 +1528,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 runtime::run_venue_test(venue, cli.config.as_deref(), format).await
             }
         },
-        Some(Command::Report { month, no_open }) => {
-            monthly::run(month.as_deref(), !no_open, &cfg, format).await
-        }
+        Some(Command::Report {
+            month,
+            no_open,
+            daily,
+        }) => monthly::run(month.as_deref(), !no_open, *daily, &cfg, format).await,
         Some(Command::Dashboard { port, no_open }) => {
             dashboard::run(cli.config.as_deref(), cfg, *port, !no_open, format).await
         }

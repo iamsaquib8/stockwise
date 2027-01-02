@@ -6,7 +6,7 @@
 use super::list::Listed;
 use super::screens::ScreenAsk;
 use super::share::Asked;
-use super::{App, list_page, page, screens_page, share_page};
+use super::{App, list_page, page, screens_page, share_page, strategies, strategies_page};
 use crate::cli::error::bail_invalid;
 use anyhow::{Context, Result};
 use axum::Router;
@@ -140,6 +140,7 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
     let query = request.uri.query();
     let (mut asked, mut listed, mut screen_ask) =
         (Asked::default(), Listed::default(), ScreenAsk::default());
+    let mut strategy = None;
     let understood = match rest {
         "/share" | "/content/share" => query
             .and_then(Asked::parse)
@@ -153,6 +154,10 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
                 .map(|read| screen_ask = read)
                 .is_some()
         }),
+        "/paper" | "/content/paper" => {
+            strategy = query.and_then(strategies::parse);
+            query.is_none() || strategy.is_some()
+        }
         _ => query.is_none(),
     };
     if !understood {
@@ -210,6 +215,51 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
                 html(page::shell(page::Place::Share, &from, &view, &share))
             } else {
                 html(share)
+            }
+        }
+        "/paper" | "/content/paper" => {
+            let whole = rest == "/paper";
+            let view = if whole {
+                Arc::clone(app).at_once().await
+            } else {
+                app.current().await
+            };
+            let desk = app.desk().await;
+            let (studied, older) = app.studied(&desk).await;
+            let seen = strategies_page::Seen {
+                view: &view,
+                desk: &desk,
+                studied: &studied,
+                older: older.as_deref(),
+                today: app.today(),
+            };
+            let all = desk
+                .as_ref()
+                .as_ref()
+                .map_or(&[][..], |desk| &desk.strategies);
+            let (place, from, content) = match strategy {
+                None => (
+                    page::Place::Paper,
+                    "content/paper".into(),
+                    strategies_page::list(&seen),
+                ),
+                Some(number) => {
+                    let content = match all.iter().find(|kept| kept.number == number) {
+                        Some(kept) => strategies_page::one(&seen, kept),
+                        None if app.knows_strategy(number) => strategies_page::gone(&view),
+                        None => return nothing(),
+                    };
+                    (
+                        page::Place::Strategy,
+                        format!("content/paper?n={number}"),
+                        content,
+                    )
+                }
+            };
+            if whole {
+                html(page::shell(place, &from, &view, &content))
+            } else {
+                html(content)
             }
         }
         "/app.css" => typed("text/css; charset=utf-8", CSS.into()),

@@ -1,5 +1,6 @@
 //! Pure application state, sorting, exact `Decimal` P&L helpers, and key handling for the TUI desk.
 
+use crate::auto::{Answers, Auto, AutoKind};
 use crate::marks::ChartTrade;
 use crate::search::SearchLine;
 use crate::split::OtherList;
@@ -314,6 +315,8 @@ pub struct WatchGroupState {
     /// One row per symbol, there from the start. Private to the crate, so that a group can
     /// only be made by [`Self::new`].
     pub(crate) rows: Vec<WatchRow>,
+    /// It fills itself, and can only be read.
+    pub(crate) auto: Option<Auto>,
 }
 
 impl WatchGroupState {
@@ -325,6 +328,7 @@ impl WatchGroupState {
             name: name.into(),
             rows: symbols.iter().cloned().map(WatchRow::new).collect(),
             symbols,
+            auto: None,
         }
     }
 }
@@ -564,8 +568,8 @@ pub struct DeskState {
     pub persistent_note: Option<String>,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
     pub last_updated: Option<String>,
-    /// Rows for paper positions in symbols that no group lists, so that they are priced too.
-    pub(crate) unlisted: Vec<WatchRow>,
+    /// What saved signals and screens say, for the lists made of them.
+    pub(crate) answers: Answers,
     /// The name of the paper account, when there are several.
     pub account: Option<String>,
     /// Paper holdings whose newest price is in another unit than they were booked in, and why that
@@ -595,8 +599,6 @@ pub struct DeskState {
     pub declared_positions: Vec<Position>,
     /// The user asked for the paper account although holdings are declared.
     pub show_paper: bool,
-    /// The group made for declared symbols that no other group lists.
-    pub holdings_group: Option<usize>,
     /// The group with the symbols that the user typed for this desk, or the examples of a new user. It is
     /// no saved watchlist.
     pub typed_group: Option<usize>,
@@ -670,7 +672,7 @@ impl DeskState {
             status_line: String::new(),
             persistent_note: None,
             last_updated: None,
-            unlisted: Vec::new(),
+            answers: Answers::default(),
             account: None,
             changed_units: BTreeMap::new(),
             bars_note: String::new(),
@@ -684,7 +686,6 @@ impl DeskState {
             known_splits: BTreeMap::new(),
             declared_positions: Vec::new(),
             show_paper: false,
-            holdings_group: None,
             typed_group: None,
             broker: None,
             recent_fills: Vec::new(),
@@ -738,7 +739,7 @@ impl DeskState {
     pub fn holder(&self) -> &str {
         match self.active_group_state().filter(|_| self.at_broker()) {
             Some(group) => &group.name,
-            None => self.account().label(),
+            None => self.account_of(self.active_group).label(),
         }
     }
 
@@ -799,18 +800,10 @@ impl DeskState {
         self.group_rows(self.active_group)
     }
 
-    /// Rows of the group at `index`. The holdings group lists what the account on screen holds,
-    /// so on paper that includes paper positions that no group lists.
+    /// Rows of the group at `index`.
     fn group_rows(&self, index: usize) -> Vec<&WatchRow> {
-        let Some(group) = self.groups.get(index) else {
-            return Vec::new();
-        };
-        if self.holdings_group == Some(index) && self.account() == Account::Paper {
-            let held = group.rows.iter().filter(|r| r.held);
-            held.chain(&self.unlisted).collect()
-        } else {
-            group.rows.iter().collect()
-        }
+        let group = self.groups.get(index);
+        group.map_or_else(Vec::new, |group| group.rows.iter().collect())
     }
 
     /// Switch between the declared holdings and the paper account.
@@ -821,9 +814,32 @@ impl DeskState {
             return None;
         }
         let selected = self.selected_instrument();
-        self.show_paper = !self.show_paper;
+        let list = self.other_account_list();
+        let mut switched_pane = false;
+        if let Some(kind) = list {
+            // These lists always show one account, so the other one is another list.
+            let Some(index) = self.auto_list(kind) else {
+                self.status_line = match kind {
+                    AutoKind::Paper => "No open paper positions".into(),
+                    _ => "No holdings typed or imported".into(),
+                };
+                return None;
+            };
+            self.show_paper = kind == AutoKind::Paper;
+            if let Some(other) = self.split.as_ref().filter(|other| other.group == index) {
+                let left = other.on_left;
+                self.focus_list(left);
+                switched_pane = true;
+            } else {
+                self.active_group = index;
+            }
+        } else {
+            self.show_paper = !self.show_paper;
+        }
         self.sync_positions();
-        self.select(selected.as_ref());
+        if !switched_pane {
+            self.select(selected.as_ref());
+        }
         self.status_line = format!("Showing: {}", self.account().label());
         let now = self.selected_instrument();
         now.filter(|id| Some(id) != selected.as_ref())
@@ -935,24 +951,25 @@ impl DeskState {
     /// rates arrive the same way.
     pub fn apply_quote(&mut self, tick: &Tick) {
         self.fx.record(tick, self.now_ns);
-        let held = self.holding(&tick.instrument);
-        let unusable = self.unusable().contains(&tick.instrument);
-        for row in self.rows_mut() {
-            if row.instrument == tick.instrument {
-                row.apply_tick(tick);
-                row.apply_position(held.as_ref());
-                if unusable {
-                    row.leave_unvalued();
+        let id = &tick.instrument;
+        let held = [Account::Holdings, Account::Paper].map(|of| self.holding(of, id));
+        let unusable = self.changed_units.contains_key(id);
+        for index in 0..self.groups.len() {
+            let account = self.account_of(index);
+            let [holdings, paper] = &held;
+            let (held, unusable) = match account {
+                Account::Holdings => (holdings, false),
+                Account::Paper => (paper, unusable),
+            };
+            for row in &mut self.groups[index].rows {
+                if row.instrument == *id {
+                    row.apply_tick(tick);
+                    row.apply_position(held.as_ref());
+                    if unusable {
+                        row.leave_unvalued();
+                    }
                 }
             }
-        }
-    }
-
-    /// Holdings on screen that their newest price does not value.
-    fn unusable(&self) -> BTreeSet<InstrumentId> {
-        match self.account() {
-            Account::Paper => self.changed_units.keys().cloned().collect(),
-            Account::Holdings => BTreeSet::new(),
         }
     }
 
@@ -1049,15 +1066,11 @@ impl DeskState {
     }
 
     pub(crate) fn rows(&self) -> impl Iterator<Item = &WatchRow> {
-        self.groups
-            .iter()
-            .flat_map(|g| &g.rows)
-            .chain(&self.unlisted)
+        self.groups.iter().flat_map(|g| &g.rows)
     }
 
-    fn rows_mut(&mut self) -> impl Iterator<Item = &mut WatchRow> {
-        let listed = self.groups.iter_mut().flat_map(|g| &mut g.rows);
-        listed.chain(&mut self.unlisted)
+    pub(crate) fn rows_mut(&mut self) -> impl Iterator<Item = &mut WatchRow> {
+        self.groups.iter_mut().flat_map(|g| &mut g.rows)
     }
 
     fn is_open(&self, instrument: &InstrumentId) -> bool {
@@ -1075,9 +1088,9 @@ impl DeskState {
         }
     }
 
-    /// What the account on screen holds of `instrument`.
-    fn holding(&self, instrument: &InstrumentId) -> Option<Position> {
-        let positions = match self.account() {
+    /// What `account` holds of `instrument`.
+    fn holding(&self, account: Account, instrument: &InstrumentId) -> Option<Position> {
+        let positions = match account {
             Account::Holdings => &self.declared_positions,
             Account::Paper => &self.paper_positions,
         };
@@ -1097,33 +1110,17 @@ impl DeskState {
     pub fn sync_positions(&mut self) {
         // A new holding can sort its row to another place.
         let selected = self.selected_instrument();
-        let mut unlisted = std::mem::take(&mut self.unlisted);
-        unlisted.retain(|row| self.is_open(&row.instrument));
-        for position in &self.paper_positions {
-            let id = &position.instrument;
-            let broker = self.broker.as_ref().map(|b| b.index);
-            let own = self.groups.iter().enumerate();
-            let mut own = own
-                .filter(|(n, _)| Some(*n) != broker)
-                .map(|(_, group)| group);
-            let known = own.any(|g| g.symbols.contains(id))
-                || unlisted.iter().any(|row| row.instrument == *id);
-            if !known && self.is_open(id) {
-                unlisted.push(WatchRow::new(id.clone()));
+        self.sync_auto_lists();
+        for index in 0..self.groups.len() {
+            let account = self.account_of(index);
+            let mut rows = std::mem::take(&mut self.groups[index].rows);
+            for row in &mut rows {
+                row.apply_position(self.holding(account, &row.instrument).as_ref());
+                if account == Account::Paper && self.changed_units.contains_key(&row.instrument) {
+                    row.leave_unvalued();
+                }
             }
-        }
-        self.unlisted = unlisted;
-
-        let held: BTreeMap<InstrumentId, Position> = self
-            .rows()
-            .filter_map(|row| Some((row.instrument.clone(), self.holding(&row.instrument)?)))
-            .collect();
-        let unusable = self.unusable();
-        for row in self.rows_mut() {
-            row.apply_position(held.get(&row.instrument));
-            if unusable.contains(&row.instrument) {
-                row.leave_unvalued();
-            }
+            self.groups[index].rows = rows;
         }
         if let Some(broker) = &self.broker
             && let Some(group) = self.groups.get_mut(broker.index)
@@ -1643,7 +1640,8 @@ mod tests {
         assert!(state.sorted_rows().iter().all(|row| !row.held));
         assert!(state.declared_positions.is_empty());
         assert_eq!(state.paper_positions[0].net_qty(), dec!(1));
-        assert_eq!(state.unlisted.len(), 1, "the paper share is still listed");
+        let listed = state.groups[2].rows[0].instrument.symbol();
+        assert_eq!(listed, "INFY.NS", "the paper share is still listed");
 
         state.active_group = 1;
         assert_eq!(state.holder(), "OpenAlgo");
@@ -1673,16 +1671,15 @@ mod tests {
     fn holdings_and_paper_are_never_added_together() {
         let group =
             |name: &str, symbol: &str| WatchGroupState::new(name, vec![symbol.parse().unwrap()]);
-        let groups = vec![group("us", "NVDA"), group("holdings", "AAPL")];
+        let groups = vec![group("us", "NVDA")];
         let mut state = DeskState::new(groups, Currency::USD, 1_000);
-        state.holdings_group = Some(1);
-        state.active_group = 1;
         state.declared_positions = vec![position("AAPL", dec!(15), dec!(150))];
         state.paper_positions = vec![
             position("AAPL", dec!(20), dec!(180)),
             position("MSFT", dec!(5), dec!(90)),
         ];
         state.sync_positions();
+        state.active_group = 1;
         for (symbol, last) in [("AAPL", dec!(200)), ("MSFT", dec!(100))] {
             let id: InstrumentId = symbol.parse().unwrap();
             for row in state.rows_mut().filter(|r| r.instrument == id) {

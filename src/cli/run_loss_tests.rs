@@ -617,3 +617,167 @@ async fn a_dividend_of_others_does_not_delay_the_limit() {
         assert!(evening.contains(&pauses[0].from_ns), "{once}: {said:#?}");
     }
 }
+
+/// `bars` at 1,000 before the one at `ex`, and at 930 from there on: 9 shares lose 630, 0.63% of the account, and with a
+/// dividend of 70 they get 630.
+fn falling(bars: Vec<Bar>, ex: usize) -> Vec<Bar> {
+    let one = |(n, bar): (usize, Bar)| {
+        let price = px(if n < ex { dec!(1000) } else { dec!(930) });
+        Bar {
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            ..bar
+        }
+    };
+    bars.into_iter().enumerate().map(one).collect()
+}
+
+/// An account with 100,000 in the currency of `bars`, where the strategy has all its money.
+fn account_for(tag: &str, bars: &[Bar]) -> Db {
+    let db = Db::new(tag);
+    let currency = bars[0].instrument.infer_currency(Currency::USD);
+    let cash = Money::new(dec!(100000), currency);
+    db.open().ensure_currency_cash(cash).unwrap();
+    db
+}
+
+/// The dividend was booked once, within `hours` after the open of its ex-date, and nothing was stopped for it.
+fn assert_booked(db: &Db, said: &[String], hours: i64) {
+    let paid = db.open().recorded_dividends().unwrap();
+    assert_eq!(paid.len(), 1, "{said:#?}");
+    assert_eq!(paid[0].cash, dec!(630));
+    let after_ns = paid[0].booked_ns - paid[0].ex_ns;
+    assert!((0..hours * HOUR_NS).contains(&after_ns), "{after_ns}");
+    assert!(told(said).is_empty(), "{:#?}", told(said));
+}
+
+/// On the ex-date the price opens lower by the dividend, and that is no loss.
+#[tokio::test(start_paused = true)]
+async fn a_fall_by_the_dividend_is_no_loss_on_the_same_day() {
+    for (market, days) in [("us", us_days(13)), ("india", indian_days(13))] {
+        let days = falling(days, 9);
+        for once in [true, false] {
+            let db = account_for(&format!("loss-ex-date-{market}-{once}"), &days);
+            let mut session = Session1::daily(&days);
+            session.dividends = vec![pays(&days, 9, dec!(70))];
+            let said = all_days(&db, &mut session, once).await;
+            assert_booked(&db, &said, 9);
+            // A few times a day, and not in every round.
+            let asked = session.paying.asked_ns.lock().unwrap();
+            let day = days[9].open_ts_ns..days[10].open_ts_ns;
+            let count = asked.iter().filter(|at_ns| day.contains(at_ns)).count();
+            assert!((1..=4).contains(&count), "{market} {once}: {count}");
+        }
+    }
+}
+
+/// The source names the dividend 20 minutes after the open, or does not answer for a while. It is asked again on the same
+/// day, and not in every round.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_is_late_with_a_dividend_is_asked_again_on_the_same_day() {
+    let days = falling(us_days(13), 9);
+    let open = days[9].open_ts_ns;
+    let late = Paying {
+        late_ns: 20 * MINUTE_NS,
+        ..Paying::default()
+    };
+    let down = Paying {
+        down: Some((open, open + 2 * HOUR_NS)),
+        ..Paying::default()
+    };
+    for (what, paying, most) in [("late", late, 4), ("down", down, 16)] {
+        let db = account_for(&format!("loss-ex-date-{what}"), &days);
+        let mut session = Session1::daily(&days);
+        session.dividends = vec![pays(&days, 9, dec!(70))];
+        session.paying = paying;
+        let said = all_days(&db, &mut session, false).await;
+        assert_booked(&db, &said, 7);
+        let asked = session.paying.asked_ns.lock().unwrap();
+        let day = open..days[10].open_ts_ns;
+        let count = asked.iter().filter(|at_ns| day.contains(at_ns)).count();
+        assert!((2..=most).contains(&count), "{what}: {count}");
+    }
+}
+
+/// With bars of a minute the limit is looked at all day long.
+#[tokio::test(start_paused = true)]
+async fn a_dividend_is_there_before_the_first_minute_is_judged() {
+    let days = [at("2026-06-02T13:30:00Z"), at("2026-06-03T13:30:00Z")];
+    let opens = days
+        .into_iter()
+        .flat_map(|day| (0..60).map(move |m| day + m * MINUTE_NS));
+    let bars = falling(walk(AAPL, 3, opens, MINUTE_NS), 60);
+    let mut session = Session1::daily(&bars);
+    session.kind = SegmentKind::Bars1m;
+    let daily = (-3..2).map(|d| days[0] + d * DAY_NS);
+    session.daily = falling(walk(AAPL, 1, daily, HOUR_NS), 4);
+    session.dividends = vec![pays(&bars, 60, dec!(70))];
+    let db = account_for("loss-ex-date-minutes", &bars);
+    let from = bars[4].close_ts_ns + 2 * SECOND_NS;
+    let to = bars[119].close_ts_ns + MINUTE_NS;
+    let strategy = keeping().build().unwrap();
+    let said = session.run(&db, strategy, from, to).await;
+    assert_booked(&db, &said, 1);
+    let asked = session.paying.asked_ns.lock().unwrap();
+    let count = asked.iter().filter(|at_ns| **at_ns >= days[1]).count();
+    assert!((1..=3).contains(&count), "{count}");
+}
+
+/// A start in the middle of the ex-date books it, and those after that do not book it again.
+#[tokio::test(start_paused = true)]
+async fn a_start_on_the_ex_date_books_the_dividend_once() {
+    let days = falling(us_days(13), 9);
+    let db = account_for("loss-ex-date-start", &days);
+    let mut session = Session1::daily(&days);
+    session.dividends = vec![pays(&days, 9, dec!(70))];
+    let noon = days[9].open_ts_ns + 3 * HOUR_NS;
+    let mut said = Vec::new();
+    for (once, from, to) in [
+        (false, after(&days, 4), after(&days, 8)),
+        (false, noon, noon + HOUR_NS),
+        (
+            true,
+            after(&days, 9) + HOUR_NS,
+            after(&days, 9) + 3 * HOUR_NS,
+        ),
+        (false, after(&days, 10), after(&days, 12)),
+    ] {
+        session.once = once;
+        let strategy = keeping().build().unwrap();
+        said.extend(session.run(&db, strategy, from, to).await);
+    }
+    assert_booked(&db, &said, 4);
+}
+
+#[test]
+fn dividends_are_asked_for_after_the_open_and_after_the_close() {
+    let due = |id: &str, now: &str| {
+        let none = ExtraDays::default();
+        let due_ns = super::super::dividends_due_ns(&inst(id), at(now), &none);
+        let time = chrono::DateTime::from_timestamp_nanos(due_ns);
+        (due_ns > i64::MIN).then(|| time.format("%d %H:%M").to_string())
+    };
+    for (id, now, want) in [
+        // Winter in New York: 14:30 to 21:00 in UTC. Before the open the evening before counts.
+        ("AAPL", "2026-01-14T14:29:00Z", "13 21:00"),
+        ("AAPL", "2026-01-14T14:30:00Z", "14 14:30"),
+        ("AAPL", "2026-01-14T14:45:00Z", "14 14:45"),
+        ("AAPL", "2026-01-14T20:59:00Z", "14 15:30"),
+        ("AAPL", "2026-01-14T23:00:00Z", "14 21:00"),
+        // Mumbai: 03:45 to 10:00, and the official close comes half an hour later.
+        ("TCS.NS", "2026-01-14T03:44:00Z", "13 10:30"),
+        ("TCS.NS", "2026-01-14T03:46:00Z", "14 03:45"),
+        ("TCS.NS", "2026-01-14T10:29:00Z", "14 04:45"),
+        ("TCS.NS", "2026-01-14T10:31:00Z", "14 10:30"),
+        // Sydney opens on the evening before, and closes with an auction at 16:12.
+        ("BHP.AX", "2026-01-13T22:59:00Z", "13 05:12"),
+        ("BHP.AX", "2026-01-13T23:30:00Z", "13 23:15"),
+        // Nobody trades on a weekend.
+        ("AAPL", "2026-01-17T20:00:00Z", "16 21:00"),
+    ] {
+        assert_eq!(due(id, now).as_deref(), Some(want), "{id} {now}");
+    }
+    assert_eq!(due("AAPL", "2026-01-18T20:00:00Z"), None);
+}

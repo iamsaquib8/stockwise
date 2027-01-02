@@ -93,9 +93,21 @@ struct Venue {
     meanwhile: Option<Meanwhile>,
     /// Listed from the open of the ex-date on.
     dividends: Vec<Dividend>,
+    paying: Paying,
 }
 
 type Meanwhile = Arc<dyn Fn() + Send + Sync>;
+
+/// How the venue answers about dividends.
+#[derive(Clone, Default)]
+struct Paying {
+    /// So long after the open it names a new one.
+    late_ns: i64,
+    /// Between these times it does not answer about them.
+    down: Option<(i64, i64)>,
+    /// When it was asked.
+    asked_ns: Arc<std::sync::Mutex<Vec<i64>>>,
+}
 
 /// Asked for the history of a share after a point in time, the venue does not answer the `times` given,
 /// counted from 0: it gives the bar, and says nothing about splits.
@@ -276,10 +288,16 @@ impl MarketFeed for Venue {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+        let now = self.clock.now_ns();
+        self.paying.asked_ns.lock().unwrap().push(now);
+        let down = self.paying.down;
+        if down.is_some_and(|(from, to)| (from..to).contains(&now)) {
+            return Err(VenueError::Disconnected("test".into()));
+        }
         let bars = self
             .fetch_bars_between(id, resolution, from_ns, to_ns)
             .await?;
-        let listed = from_ns..=to_ns.min(self.clock.now_ns());
+        let listed = from_ns..=to_ns.min(now - self.paying.late_ns);
         let paid = self.dividends.iter();
         let paid = paid.filter(|d| d.instrument == *id && listed.contains(&d.ex_ns));
         Ok((bars, paid.cloned().collect()))
@@ -590,9 +608,12 @@ struct Session1 {
     meanwhile: Option<Meanwhile>,
     /// Listed from the open of the ex-date on.
     dividends: Vec<Dividend>,
+    paying: Paying,
     charges: PriceList,
     /// User-added holidays and special sessions for tests.
     holidays: ExtraDays,
+    /// Ask in the approval queue, in an account without cash if the value says so.
+    propose: Option<bool>,
     /// What `compare` would find.
     kept: std::cell::RefCell<Vec<Line>>,
 }
@@ -639,8 +660,10 @@ impl Session1 {
             post_market: false,
             meanwhile: None,
             dividends: Vec::new(),
+            paying: Paying::default(),
             charges: PriceList::default(),
             holidays: ExtraDays::default(),
+            propose: None,
             kept: Default::default(),
         }
     }
@@ -707,6 +730,7 @@ impl Session1 {
             post_market: self.post_market,
             meanwhile: self.meanwhile.clone(),
             dividends: self.dividends.clone(),
+            paying: self.paying.clone(),
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -736,9 +760,11 @@ impl Session1 {
             *bars = self.built(std::mem::take(bars), from_ns);
         }
         let mut account = db.open();
-        account
-            .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
-            .unwrap();
+        if self.propose != Some(true) {
+            account
+                .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
+                .unwrap();
+        }
         let folder = db.0.join("run-days");
         let days = if self.once {
             Days::claim(&folder, strategy.name(), &symbols).unwrap()
@@ -788,7 +814,9 @@ impl Session1 {
             once,
             charges: self.charges,
             basket: self.basket,
-            propose_queue: None,
+            propose_queue: self
+                .propose
+                .map(|_| stockwise_engine::proposal_queue::path_beside(&db.0.join("paper.db"))),
             starting_cash: StartingCash::default(),
             screen: self.screen.as_ref().map(|(spec, listed)| {
                 let cash = stockwise_types::StartingCash::default();
@@ -2979,6 +3007,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         post_market: false,
         meanwhile: None,
         dividends: Vec::new(),
+        paying: Paying::default(),
     };
     // In the prices of old shares, before a split and before the smallest reverse split there is.
     let before = |new: i64, old: i64, bar: &Bar| {
@@ -4011,3 +4040,6 @@ mod renamed_meanwhile;
 
 #[path = "run_loop_compare_tests.rs"]
 mod compared;
+
+#[path = "run_propose_tests.rs"]
+mod propose_tests;

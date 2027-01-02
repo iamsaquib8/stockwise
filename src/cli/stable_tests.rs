@@ -11,7 +11,7 @@ const STABLE: &[(&str, &str)] = &[
     ("tui", "--size="),
     ("watch", "--stream --alert= --notify= --portfolio --paper"),
     ("dashboard", "--port= --no-open"),
-    ("report", "--month= --no-open"),
+    ("report", "--month= --no-open --daily"),
     ("statusbar", "--format= --pct-only --portfolio --paper"),
     (
         "holdings import",

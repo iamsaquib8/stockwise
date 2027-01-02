@@ -778,7 +778,10 @@ number counts. There is no limit unless you set one.
 - **It stays paused until you type `stockwise resume`.** Then the best day begins anew, so it can lose 15% again.
 - **It survives restarts.** The best day is in `best-days.json` beside `paper.db`. When that file cannot be read, a
   strategy with a limit buys nothing until it can.
-- **A split that Yahoo names late can look like a loss** and pause the strategy. Check what you hold, then `resume`.
+- **A split or a dividend that Yahoo names late can look like a loss** and pause the strategy. `run` asks for dividends at the
+  open, 15 minutes and an hour after it, and at the official close, each time before it looks at the loss. If Yahoo does
+  not know a dividend by then, or does not answer, the fall of the price counts as a loss until the dividend is booked.
+  A strategy that was paused for it stays paused. Check what you hold, then `resume`.
 - **A changed number counts from the next start of `run`.** The other limits are read again before each order.
 
 It is one more limit. The kill switch, the daily loss and the order limits are as before.
@@ -887,7 +890,15 @@ stockwise order queue reject prop-1
   estimated itemized broker charges (Groww / Zerodha / US / UK), break-even price, pre-trade
   risk-gate verdict, signal rationale, and expiry timestamp (24 hours by default).
 - Duplicate identical pending proposals are suppressed until the existing one is approved, rejected,
-  or expires.
+  or expires. When the strategy asks again on a later bar with another quantity or price, the new
+  proposal replaces the earlier one, so that one signal is not bought twice.
+- While an approved order waits for its price, the strategy proposes no second one like it.
+- An approved order counts as the strategy's own, in `max_drawdown_pct`, `compare` and `report`. One
+  that the paper account first refused and you approved again is not in `compare`.
+- An approved order fills whole at the fixed slippage, like one you type yourself. The orders that `run`
+  sends by itself also pay for their size when it is large next to the traded volume.
+- `order queue approve` asks for the current prices of your other holdings before it buys, as
+  `order buy` does.
 - Proposals rejected by the risk gate cannot be approved.
 - Pending proposals appear in the `Queue` tab (`5`) of `stockwise tui` (with `[a]` approve and `[x]`
   reject confirmation prompts), as read-only attention cards in `stockwise dashboard`, and through the

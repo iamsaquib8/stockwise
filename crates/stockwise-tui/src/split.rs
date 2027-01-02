@@ -36,9 +36,12 @@ impl DeskState {
             return;
         }
         let group = (self.active_group + 1) % self.groups.len();
+        // The symbol, so that a new price does not put the cursor on another one.
+        let first = self.rows_in_order(group, self.sort);
+        let first = first.first().map(|row| row.instrument.clone());
         self.split = Some(OtherList {
             group,
-            selected: None,
+            selected: first,
             sort: self.sort,
             on_left: false,
         });
@@ -73,10 +76,8 @@ impl DeskState {
         (rows, row.unwrap_or(0))
     }
 
-    /// Find the other list again after the groups changed: by `name`, or at its old place.
-    /// `on_typed` is true when the other list was the typed `-w` group at index `0`, so a saved
-    /// watchlist with the same name is not confused with it.
-    pub(crate) fn keep_split(&mut self, name: Option<&str>, on_typed: bool) {
+    /// The groups changed: the other list is at `found` now, or gone, and then the one at its place is shown.
+    pub(crate) fn keep_split(&mut self, found: Option<usize>) {
         let count = self.groups.len();
         if count < 2 {
             self.split = None;
@@ -84,9 +85,6 @@ impl DeskState {
         let Some(other) = &mut self.split else {
             return;
         };
-        let lists_from = usize::from(self.typed_group.is_some() && !on_typed);
-        let found =
-            name.and_then(|name| (lists_from..count).find(|&i| self.groups[i].name == name));
         other.group = found.unwrap_or(other.group).min(count - 1);
         if other.group == self.active_group {
             other.group = (other.group + 1) % count;
@@ -218,6 +216,17 @@ mod tests {
         );
         let screen = render_text(&state, 120, 30);
         assert!(has_line(&screen, "> India", "US"), "{screen}");
+    }
+
+    #[test]
+    fn a_list_that_never_had_the_focus_keeps_its_cursor_too() {
+        let mut state = desk();
+        state.sort = SortOrder::ChangePct;
+        quote(&mut state, "BTC-USD", dec!(100), dec!(120));
+        press(&mut state, 'W');
+        quote(&mut state, "ETH-USD", dec!(100), dec!(150));
+        press(&mut state, 'L');
+        assert_eq!(at(&state), "BTC-USD");
     }
 
     #[test]

@@ -94,6 +94,14 @@ fn prices(bars: Vec<Bar>) -> Loaded {
     }
 }
 
+fn saving<'a>(feed: &'a dyn MarketFeed, vault: &'a Vault) -> PriceSource<'a> {
+    PriceSource {
+        feed,
+        vault,
+        saves: true,
+    }
+}
+
 fn seen(bar: &Bar, orders: Vec<Asked>) -> Line {
     Line::Bar(Seen {
         symbol: bar.instrument.to_string(),
@@ -420,7 +428,7 @@ async fn saved_prices_are_enough_without_internet_and_the_account_is_not_changed
         starts: vec![past(settings("sma-cross", start, None), lines)],
         notes: Vec::new(),
     };
-    let loaded = load(&Down, &vault, &chosen, &history::Terminal)
+    let loaded = load(saving(&Down, &vault), &chosen, &history::Terminal)
         .await
         .unwrap();
     let out = compare(&chosen, &Account::read(&db).unwrap(), loaded, Currency::USD).unwrap();
@@ -470,7 +478,7 @@ async fn a_symbol_that_is_gone_is_no_wrong_name() {
         let feed = crate::cli::references::tests::Nothing;
         let text = format!(
             "{:#}",
-            load(&feed, &vault, &chosen, &history::Terminal)
+            load(saving(&feed, &vault), &chosen, &history::Terminal)
                 .await
                 .unwrap_err()
         );
@@ -582,6 +590,218 @@ async fn a_strategy_in_several_accounts_needs_the_name_of_one() {
         "{why}"
     );
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Gives its bars by their time, and says what was asked.
+struct Shelf {
+    bars: Vec<Bar>,
+    dividends: Vec<Dividend>,
+    asked: std::sync::Mutex<usize>,
+}
+
+#[async_trait]
+impl MarketFeed for Shelf {
+    fn id(&self) -> &str {
+        "shelf"
+    }
+    fn has_dividends(&self, _: &InstrumentId) -> bool {
+        true
+    }
+    async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        Err(VenueError::NotFound(id.to_string()))
+    }
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        Ok(Vec::new())
+    }
+    async fn fetch_history(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<stockwise_venues::History, VenueError> {
+        *self.asked.lock().unwrap() += 1;
+        let (bars, dividends) = (self.bars.iter(), self.dividends.iter());
+        let asked = from..=to;
+        Ok(stockwise_venues::History {
+            bars: bars
+                .filter(|b| asked.contains(&b.open_ts_ns))
+                .cloned()
+                .collect(),
+            dividends: dividends
+                .filter(|d| asked.contains(&d.ex_ns))
+                .cloned()
+                .collect(),
+            ..Default::default()
+        })
+    }
+}
+
+/// Every file below `dir` with what is in it. SQLite keeps notes of its own beside a database.
+pub(crate) fn contents(dir: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.to_string_lossy().to_string();
+        if path.is_dir() {
+            out.extend(contents(&path));
+        } else if !name.ends_with("-wal") && !name.ends_with("-shm") {
+            out.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    out
+}
+
+/// A page looks at the same comparison as `compare` prints, also when the newest prices are not saved, and saves
+/// nothing.
+#[tokio::test]
+async fn a_look_has_the_numbers_of_compare_and_saves_nothing() {
+    for saved in [0, 30, 50, 60] {
+        let dir = std::env::temp_dir().join(format!("sw-look-{saved}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let days = turn();
+        let (db, vault) = (dir.join("paper.db"), dir.join("vault"));
+        let start = days[35].close_ts_ns + 1;
+        let order = "run-9-sma-cross-1";
+        let mut paper = PaperBackplane::open(&db).unwrap();
+        paper
+            .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
+            .unwrap();
+        drop(paper);
+        let asked = vec![Asked {
+            id: order.into(),
+            symbol: "AAPL".into(),
+            side: Side::Buy,
+            reason: None,
+        }];
+        let lines = [
+            Line::Start(Box::new(settings("sma-cross", start, None))),
+            seen(&days[40], asked),
+            Line::Stop {
+                at_ns: days[55].close_ts_ns + 1,
+            },
+        ];
+        let text: String = lines
+            .iter()
+            .map(|l| serde_json::to_string(l).unwrap() + "\n")
+            .collect();
+        let history = run_log::dir_beside(&db);
+        std::fs::create_dir_all(&history).unwrap();
+        std::fs::write(history.join("1.jsonl"), text).unwrap();
+        let store = Vault::open(&vault).unwrap();
+        let id = &days[0].instrument;
+        if saved > 0 {
+            let own = &days[..saved.min(days.len())];
+            let last = own.last().unwrap().open_ts_ns;
+            store.write_bars(id, SegmentKind::Bars1d, own).unwrap();
+            store
+                .add_coverage(id, SegmentKind::Bars1d, own[0].open_ts_ns, last)
+                .unwrap();
+        }
+        let feed = Shelf {
+            dividends: vec![Dividend {
+                instrument: id.clone(),
+                ex_ns: days[50].open_ts_ns,
+                amount: dec!(0.5),
+            }],
+            bars: days,
+            asked: std::sync::Mutex::new(0),
+        };
+        drop(store);
+        let cfg = WorkspaceConfig::default();
+        let before = contents(&dir);
+        let (looked, notes) = look(&cfg, "sma-cross", &db, &vault, &feed).await.unwrap();
+        assert_eq!(contents(&dir), before, "{saved}");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(*feed.asked.lock().unwrap() > 1);
+
+        let store = Vault::open(&vault).unwrap();
+        let args = args("sma-cross");
+        let typed = comparison_in(&cfg, &args, &db, saving(&feed, &store), &history::Terminal)
+            .await
+            .unwrap();
+        let [looked, typed] = [looked, typed].map(|c| serde_json::to_value(c).unwrap());
+        assert_eq!(looked, typed, "{saved}");
+        assert_eq!(typed["bars"], 20);
+        assert_eq!(typed["markets"][0]["backtest"]["trades"], 1);
+        assert_eq!(
+            contents(&dir) != before,
+            saved < 60,
+            "`compare` saves what it loads"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// After a split the saved prices are in old shares. `compare` loads them all again, and a page does not guess.
+#[tokio::test]
+async fn a_look_refuses_saved_prices_that_no_longer_fit() {
+    let dir = std::env::temp_dir().join(format!("sw-look-split-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let days = turn();
+    let store = Vault::open(&dir).unwrap();
+    let id = &days[0].instrument;
+    let daily = SegmentKind::Bars1d;
+    store.write_bars(id, daily, &days[..50]).unwrap();
+    store
+        .add_coverage(id, daily, days[0].open_ts_ns, days[49].open_ts_ns)
+        .unwrap();
+    let half = |price: Price| Price::try_new(price.as_decimal() / dec!(2)).unwrap();
+    let feed = Shelf {
+        bars: days
+            .iter()
+            .map(|b| Bar {
+                open: half(b.open),
+                high: half(b.high),
+                low: half(b.low),
+                close: half(b.close),
+                ..b.clone()
+            })
+            .collect(),
+        dividends: Vec::new(),
+        asked: std::sync::Mutex::new(0),
+    };
+    let to = days[59].close_ts_ns;
+    let see = async |feed: &dyn MarketFeed| {
+        look::look(feed, &store, id, TimeFrame::D1, to, &history::Terminal).await
+    };
+    let why = see(&feed).await.unwrap_err().to_string();
+    assert!(why.contains("no longer those of the price source"), "{why}");
+    // Without an answer the saved ones are what there is.
+    let saved = see(&Down).await.unwrap();
+    assert_eq!(saved.bars.len(), 50);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The source has minutes for four weeks only. Without them the numbers would be others than those of `compare`.
+#[tokio::test]
+async fn a_look_does_not_go_on_without_old_minutes() {
+    let dir = std::env::temp_dir().join(format!("sw-look-minutes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Vault::open(&dir).unwrap();
+    let feed = Shelf {
+        bars: Vec::new(),
+        dividends: Vec::new(),
+        asked: std::sync::Mutex::new(0),
+    };
+    let (id, to) = ("AAPL".parse().unwrap(), MONDAY + DAY);
+    let hours = TimeFrame::parse("1h").unwrap();
+    let seen = look::look(&feed, &store, &id, hours, to, &history::Terminal).await;
+    let why = seen.unwrap_err().to_string();
+    assert!(
+        why.contains("more than four weeks ago are not saved"),
+        "{why}"
+    );
+    assert_eq!(*feed.asked.lock().unwrap(), 0);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -803,4 +1023,138 @@ fn shares_of_run_that_somebody_else_sold_get_no_dividend() {
     let with = with_dividends(&days, &hand, paid, Vec::new());
     let run = |c: &Comparison| (c.markets[0].initial_cash, c.markets[0].run.final_value);
     assert_eq!(run(&with), run(&plain));
+}
+
+/// 9.474 and 9.265 are 0.209 apart. A reader sees 9.47 and 9.27, which are 0.20 apart.
+#[test]
+fn the_difference_is_that_of_the_two_numbers_shown() {
+    let days = turn();
+    let mut found = with_dividends(&days, &[], Vec::new(), Vec::new());
+    for (run, tested, want) in [
+        (9.474, 9.265, "+0.20"),
+        (9.265, 9.474, "-0.20"),
+        (1.004, 0.996, "0.00"),
+        (-0.001, 0.0, "0.00"),
+    ] {
+        let market = &mut found.markets[0];
+        (market.run.return_pct, market.backtest.return_pct) = (run, tested);
+        let text = human(&found);
+        let line = text.lines().find(|line| line.contains("Return  "));
+        let last = line.and_then(|line| line.split_whitespace().last());
+        assert_eq!(last, Some(want), "{text}");
+    }
+}
+
+const PAYS: &str = r#"
+name = "pays"
+kind = "rules"
+order_qty = "10"
+entry = ["dividend_yield < 1"]
+exit = ["close < 1"]
+"#;
+
+/// The start of a strategy whose rules look at dividends.
+fn pays(started_ns: i64) -> Settings {
+    let spec: TomlStrategySpec = toml::from_str(PAYS).unwrap();
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let spec = spec.with_symbols(std::slice::from_ref(&id));
+    let risk = WorkspaceConfig::default().risk;
+    Settings::of(
+        started_ns,
+        "pays",
+        Some(PAYS.into()),
+        None,
+        &spec,
+        "1d",
+        risk,
+    )
+}
+
+/// Rules can look at the same dividends that the account books and the backtest pays.
+#[test]
+fn a_dividend_that_the_rules_look_at_is_counted_once() {
+    let days = bars([100; 10]);
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let see = |booked: Vec<PaperDividendRecord>| {
+        let paid: Vec<Dividend> = (booked.iter())
+            .map(|d| Dividend {
+                instrument: d.instrument.clone(),
+                ex_ns: d.ex_ns,
+                amount: d.amount,
+            })
+            .collect();
+        let order = "run-9-pays-1";
+        let mut account = account(&[fill(order, Side::Buy, 10, dec!(100), days[1].open_ts_ns)]);
+        let cash = account.ledger.cash.get_mut(&Currency::USD).unwrap();
+        cash.amount += booked.iter().map(|d| d.cash).sum::<Decimal>();
+        account.paper_dividends = booked;
+        let asked = vec![Asked {
+            id: order.into(),
+            symbol: "AAPL".into(),
+            side: Side::Buy,
+            reason: None,
+        }];
+        let stop = Line::Stop {
+            at_ns: days[9].close_ts_ns + 1,
+        };
+        let start = pays(days[0].open_ts_ns - 1);
+        let chosen = Chosen {
+            starts: vec![past(start, vec![seen(&days[0], asked), stop])],
+            notes: Vec::new(),
+            pauses: Vec::new(),
+        };
+        let mut figures = stockwise_engine::Figures::default();
+        figures.insert(
+            id.clone(),
+            stockwise_engine::ShareFigures::with_dividends(0, &paid),
+        );
+        let mut loaded = prices(days.clone());
+        loaded.prices[0].dividends = paid;
+        loaded.figures = Some(figures);
+        let mut found = compare(&chosen, &account, loaded, Currency::USD).unwrap();
+        found.markets.remove(0)
+    };
+    let without = see(Vec::new());
+    let with = see(vec![booked(&days, 5, dec!(10), dec!(0.5))]);
+    assert_eq!((with.in_both, with.backtest.trades), (1, 1));
+    assert_eq!(with.initial_cash, without.initial_cash);
+    let more = |of: fn(&Market) -> &Outcome| of(&with).final_value - of(&without).final_value;
+    assert_eq!(more(|m| &m.run), dec!(5));
+    assert_eq!(more(|m| &m.backtest), dec!(5));
+}
+
+/// Figures of a company are kept in files once they are loaded, and a page changes none.
+#[tokio::test]
+async fn a_look_loads_no_figures_of_a_company() {
+    let dir = std::env::temp_dir().join(format!("sw-look-figures-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let days = turn();
+    let (db, vault) = (dir.join("paper.db"), dir.join("vault"));
+    let history = run_log::dir_beside(&db);
+    std::fs::create_dir_all(&history).unwrap();
+    let lines = [
+        Line::Start(Box::new(pays(days[35].close_ts_ns + 1))),
+        Line::Stop {
+            at_ns: days[55].close_ts_ns + 1,
+        },
+    ];
+    let text: String = lines
+        .iter()
+        .map(|l| serde_json::to_string(l).unwrap() + "\n")
+        .collect();
+    std::fs::write(history.join("1.jsonl"), text).unwrap();
+    drop(Vault::open(&vault).unwrap());
+    let feed = Shelf {
+        bars: days,
+        dividends: Vec::new(),
+        asked: std::sync::Mutex::new(0),
+    };
+    let before = contents(&dir);
+    let cfg = WorkspaceConfig::default();
+    let why = look(&cfg, "pays", &db, &vault, &feed).await.unwrap_err();
+    let why = why.to_string();
+    assert!(why.contains("which this page does not load"), "{why}");
+    assert_eq!(*feed.asked.lock().unwrap(), 0);
+    assert_eq!(contents(&dir), before);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

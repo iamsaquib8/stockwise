@@ -22,7 +22,8 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use stockwise_bus::holidays::{
-    DayStatus, ExtraDays, closed_holiday, day_status, list_ended_notes, session_window_ns,
+    DayStatus, ExtraDays, closed_holiday, day_status, is_trading_day, list_ended_notes,
+    session_window_ns,
 };
 use stockwise_bus::hours::{self, Hours, session_day};
 use stockwise_bus::notice::{self, Kind, Notice};
@@ -706,6 +707,41 @@ enum Ended {
     },
 }
 
+/// How long after the open `run` asks for the dividends of the day. The price falls by them at the open, and the source can
+/// name them a little later.
+const DIVIDENDS_AFTER_OPEN_NS: [i64; 3] = [0, 15 * MINUTE_NS, HOUR_NS];
+
+/// The pause after a source that did not answer about dividends.
+const DIVIDENDS_RETRY_NS: i64 = 10 * MINUTE_NS;
+
+/// The newest time up to `now_ns` from which on the source can name a dividend of `id` that it did not name before: some
+/// times after the open, and the official close, when the losses of the day are looked at. An answer from before that
+/// does not count for the day. Where the hours are not known, every four hours.
+fn dividends_due_ns(id: &InstrumentId, now_ns: i64, holidays: &ExtraDays) -> i64 {
+    let today = now_ns.div_euclid(DAY_NS);
+    if hours::session_ns(id, today).is_none() {
+        return now_ns.div_euclid(4 * HOUR_NS) * 4 * HOUR_NS;
+    }
+    let traded = |day: &i64| {
+        let date = i32::try_from(*day)
+            .ok()
+            .and_then(NaiveDate::from_epoch_days);
+        date.is_some_and(|date| is_trading_day(id, date, holidays))
+    };
+    // The day at the exchange can be the one before or after.
+    let sessions = (today - 1..=today + 1).filter(traded);
+    let sessions = sessions.filter_map(|day| hours::session_ns(id, day));
+    let times = sessions.flat_map(|session| {
+        let closed_ns = hours::close_final_ns(id, session.start, session.end);
+        let opened = DIVIDENDS_AFTER_OPEN_NS.map(|after_ns| session.start + after_ns);
+        opened.into_iter().chain([closed_ns])
+    });
+    times
+        .filter(|at_ns| *at_ns <= now_ns)
+        .max()
+        .unwrap_or(i64::MIN)
+}
+
 /// Put before the ids of all orders of the run whose bars were loaded at `loaded_ns`.
 fn order_prefix(loaded_ns: i64) -> String {
     format!("run-{loaded_ns}")
@@ -742,6 +778,7 @@ struct Decided {
 fn is_proposal_note(reason: &str) -> bool {
     reason.starts_with("staged for approval as ")
         || reason.starts_with("duplicate pending proposal ")
+        || reason.starts_with("already approved as ")
 }
 
 impl Report<'_> {
@@ -1126,8 +1163,11 @@ struct RunBroker {
     propose_queue: Option<std::path::PathBuf>,
     /// Configured starting cash per currency for read-only staging views under `--propose`.
     staging_cash: StartingCash,
-    /// In-memory ledger snapshot with missing currencies seeded from `staging_cash` so sizing
-    /// under `--propose` never sees zero equity while `paper.db` stays untouched.
+    /// The currencies of the symbols, each of which the strategy needs cash in to size an order.
+    staging_currencies: BTreeSet<Currency>,
+    /// The account with cash from `staging_cash` in the currencies it lacks, so that sizing under
+    /// `--propose` never sees zero equity while `paper.db` stays untouched. Made anew by
+    /// [`RunBroker::refresh_staging`] before the strategy looks at it.
     staging_ledger: Option<PortfolioLedger>,
     /// Clock reading captured just before strategy callbacks so staged proposals anchor expiry
     /// to wall time (or the deterministic test clock) instead of a stale bar close.
@@ -1252,6 +1292,7 @@ impl RunBroker {
             no_money: PortfolioLedger::default(),
             propose_queue: None,
             staging_cash: StartingCash::default(),
+            staging_currencies: BTreeSet::new(),
             staging_ledger: None,
             staged_at_ns: None,
         }
@@ -1697,6 +1738,23 @@ impl RunBroker {
         Ok(answer?)
     }
 
+    /// Take the account as it is now into the strategy's view of it. An approved order fills while
+    /// `run` goes on.
+    fn refresh_staging(&mut self) {
+        let account = self.paper.ledger();
+        let mut missing = self.staging_currencies.iter();
+        let lacks = missing.any(|code| !account.cash.contains_key(code));
+        self.staging_ledger = (self.propose_queue.is_some() && lacks).then(|| {
+            let mut view = account.clone();
+            for currency in &self.staging_currencies {
+                if !view.cash.contains_key(currency) {
+                    view.set_cash(self.staging_cash.of(*currency));
+                }
+            }
+            view
+        });
+    }
+
     fn staging_ledger_for(&self, currency: Currency) -> PortfolioLedger {
         let mut ledger = self.paper.ledger().clone();
         if !ledger.cash.contains_key(&currency) {
@@ -1752,6 +1810,22 @@ impl RunBroker {
                     .ok_or(EngineError::Overflow("working signed exposure"))?;
             }
         }
+        let known = BTreeSet::from([self.name.clone()]);
+        let approved = open_orders.iter().find(|order| {
+            order.instrument == *instrument
+                && order.side == *side
+                && std::mem::discriminant(&order.order_type) == std::mem::discriminant(order_type)
+                && waiting::strategy_of(&order.client_order_id, &known) == Some(self.name.as_str())
+        });
+        if let Some(order) = approved {
+            return Ok(ExecutionEvent::Rejected {
+                client_order_id: client_order_id.clone(),
+                reason: format!(
+                    "already approved as {}, which waits for its price",
+                    order.client_order_id
+                ),
+            });
+        }
         let ledger_view = self.staging_ledger_for(currency);
         let mut gate = stockwise_engine::RiskGate::new(self.risk.gate());
         let risk_verdict = match gate.check_order_with_working(
@@ -1773,7 +1847,7 @@ impl RunBroker {
         let mut queue = stockwise_engine::ProposalQueue::open(queue_path)?;
         let rationale = format!("{} signal on finished bar", self.name);
         let anchor_ns = decided_ns.max(self.staged_at_ns.unwrap_or(decided_ns));
-        let outcome = queue.stage(stockwise_engine::NewProposal {
+        let proposal = stockwise_engine::NewProposal {
             strategy: self.name.clone(),
             instrument: instrument.clone(),
             side: *side,
@@ -1790,7 +1864,8 @@ impl RunBroker {
             rationale,
             created_ns: anchor_ns,
             expires_ns: anchor_ns.saturating_add(stockwise_engine::DEFAULT_TTL_NS),
-        })?;
+        };
+        let outcome = queue.stage_as(proposal, Some(client_order_id.clone()))?;
         let (proposal, duplicate) = match outcome {
             stockwise_engine::StageOutcome::Staged(p) => (p, false),
             stockwise_engine::StageOutcome::Duplicate(p) => (p, true),
@@ -1834,6 +1909,7 @@ impl Broker for RunBroker {
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         self.price(event, now_ns)?;
+        self.refresh_staging();
         if let MarketEvent::Bar(bar) = event {
             // The day whose close was decided on: the last one of a week.
             let day_ns = if is_long(bar) {
@@ -2042,8 +2118,10 @@ struct Runner<'a> {
     volume_due: BTreeMap<InstrumentId, (i64, u32)>,
     /// A share the strategy trades or looks at was split.
     split: bool,
-    /// UTC day index on which dividends were last checked for each held instrument.
-    dividend_checked_day: BTreeMap<InstrumentId, i64>,
+    /// When the source last answered which dividends each held instrument has paid.
+    dividends_asked_ns: BTreeMap<InstrumentId, i64>,
+    /// When it did not answer that.
+    dividends_failed_ns: BTreeMap<InstrumentId, i64>,
     /// Days of an instrument that the user knows were left out.
     left_out: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Listed holidays already checked and treated as closed (no regular price found).
@@ -2149,7 +2227,8 @@ async fn run(
         split_retry: BTreeMap::new(),
         volume_due: BTreeMap::new(),
         split: false,
-        dividend_checked_day: BTreeMap::new(),
+        dividends_asked_ns: BTreeMap::new(),
+        dividends_failed_ns: BTreeMap::new(),
         left_out: BTreeSet::new(),
         holiday_closed: BTreeSet::new(),
         holiday_look_ns: BTreeMap::new(),
@@ -2417,16 +2496,11 @@ impl Runner<'_> {
         }
         self.catch_up().await?;
         if self.broker.propose_queue.is_some() {
-            let mut view = self.broker.paper.ledger().clone();
-            let mut seeded_any = false;
-            for id in &self.settings.symbols {
-                let currency = id.infer_currency(self.settings.fallback);
-                if !view.cash.contains_key(&currency) {
-                    view.set_cash(self.settings.starting_cash.of(currency));
-                    seeded_any = true;
-                }
-            }
-            self.broker.staging_ledger = seeded_any.then_some(view);
+            let symbols = self.settings.symbols.iter();
+            self.broker.staging_currencies = symbols
+                .map(|id| id.infer_currency(self.settings.fallback))
+                .collect();
+            self.broker.refresh_staging();
         }
         if !self.settings.current && self.saved_before_a_split(&history)? {
             self.split = true;
@@ -3468,6 +3542,7 @@ impl Runner<'_> {
         self.broker.after_session = !self.settings.frame.is_intraday();
         let (strategy, broker) = (self.strategy.as_mut(), &mut self.broker);
         broker.staged_at_ns = Some(self.clock.now_ns());
+        broker.refresh_staging();
         if let Err(e) = end_bars(strategy, broker, now_ns, self.clock, &mut self.seq) {
             self.note(format!("warning: the paper account is not available: {e}"));
         }
@@ -3763,11 +3838,10 @@ impl Runner<'_> {
     }
 
     /// Check held or recently traded non-crypto positions for due ex-date dividends and credit them
-    /// into the paper account (at most once per UTC day per instrument after a successful fetch, and
-    /// each `(instrument, ex_day)` once ever).
+    /// into the paper account. The source is asked a few times a day for each instrument, see [`dividends_due_ns`],
+    /// and each `(instrument, ex_day)` is credited once ever.
     pub(super) async fn credit_due_dividends(&mut self) -> Result<()> {
         let now_ns = self.clock.now_ns();
-        let today = now_ns.div_euclid(86_400 * 1_000_000_000);
         let from_ns = now_ns.saturating_sub(45 * 86_400 * 1_000_000_000);
         let candidates: Vec<(InstrumentId, Currency)> = {
             let ledger = self.broker.paper.ledger();
@@ -3792,7 +3866,12 @@ impl Runner<'_> {
                 .collect()
         };
         for (instrument, currency) in candidates {
-            if self.dividend_checked_day.get(&instrument) == Some(&today) {
+            let due_ns = dividends_due_ns(&instrument, now_ns, &self.settings.holidays);
+            let asked = self.dividends_asked_ns.get(&instrument);
+            let failed = self.dividends_failed_ns.get(&instrument);
+            if asked.is_some_and(|asked_ns| *asked_ns >= due_ns)
+                || failed.is_some_and(|failed_ns| now_ns - failed_ns < DIVIDENDS_RETRY_NS)
+            {
                 continue;
             }
             let Ok((_, dividends)) = self
@@ -3800,9 +3879,10 @@ impl Runner<'_> {
                 .fetch_history_between(&instrument, "1d", from_ns, now_ns)
                 .await
             else {
+                self.dividends_failed_ns.insert(instrument, now_ns);
                 continue;
             };
-            self.dividend_checked_day.insert(instrument.clone(), today);
+            self.dividends_asked_ns.insert(instrument.clone(), now_ns);
             for dividend in &dividends {
                 if let Some(paid) = self
                     .broker

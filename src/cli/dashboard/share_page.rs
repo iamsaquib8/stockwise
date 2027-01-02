@@ -2,7 +2,7 @@
 
 use super::chart::{BOTTOM, Line, Scale, as_table, frame, key};
 use super::facts::{Share, View};
-use super::page::{esc, hidden, markets, signed, told};
+use super::page::{change, esc, hidden, markets, signed, told};
 use super::share::{Asked, Chart, Mark, Period, Point, Step, Story, What, date, own_words, shown};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -117,7 +117,7 @@ fn own(share: &Share) -> String {
     };
     let gain = own.gain.zip(share.currency).map_or_else(
         || DASH.to_string(),
-        |(gain, currency)| signed(gain, &hidden(&money(gain.abs(), currency))),
+        |(gain, currency)| change(gain, currency),
     );
     format!(
         "<div><h2>What you have</h2><dl class=\"facts\"><dt>Shares</dt><dd>{}</dd><dt>Worth</dt><dd>{}</dd>\

@@ -1,0 +1,1 @@
+- `dashboard` hides the arrow and the sign of a gain together with the amount, also on the first view and on the page of a share.
