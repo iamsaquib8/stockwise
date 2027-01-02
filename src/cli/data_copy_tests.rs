@@ -147,6 +147,8 @@ fn full(tag: &str) -> Home {
     home.write("data/run-history/draft.new", "half");
     home.write("data/run-history/renames.log", RENAMED);
     home.write("data/tested.jsonl", "{}\n");
+    home.write("data/tested-curves/0a.json", "{}");
+    home.write("data/tested-curves/0a.7.tmp", "half");
     home.write("data/watchlists.json", "{}");
     home.write("data/watchlists.json.lock", "");
     home.write("data/paused.json", "{}");
@@ -242,6 +244,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
         "run-history/1-1.jsonl",
         "run-history/renames.log",
         "signals.db",
+        "tested-curves/0a.json",
         "tested.jsonl",
         "watchlists.json",
     ];

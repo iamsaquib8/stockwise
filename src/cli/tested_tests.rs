@@ -18,7 +18,9 @@ fn text(entries: Vec<TestEntry>, all: bool, is_on: bool) -> String {
         entries,
         unreadable: 0,
     };
-    let shown: Vec<&TestEntry> = saved.entries.iter().rev().collect();
+    let tried = settings_tried(&saved.entries);
+    let mut shown: Vec<One<'_>> = saved.entries.iter().zip(tried).collect();
+    shown.reverse();
     human(&saved, &shown, all, is_on)
 }
 
@@ -87,7 +89,7 @@ fn a_test_without_results_is_listed_and_shows_none() {
         "{shown}"
     );
     let entries = kept_back();
-    let row = json(&[&entries[0]]);
+    let row = json(&[(&entries[0], 1)]);
     for key in [
         "total_return_pct",
         "buy_hold_return_pct",
@@ -104,7 +106,7 @@ fn a_test_says_whether_orders_filled_at_a_price_limit() {
         let mut one = test("x");
         one.symbols = vec![symbol.into()];
         one.fill_model = model;
-        let row = json(&[&one])["tests"][0]["price_limits"].clone();
+        let row = json(&[(&one, 1)])["tests"][0]["price_limits"].clone();
         let shown = text(vec![one], false, true);
         (row, shown.split_whitespace().collect::<Vec<_>>().join(" "))
     };
@@ -124,4 +126,33 @@ fn a_test_says_whether_orders_filled_at_a_price_limit() {
         assert_eq!(found, row, "{symbol} {model:?}");
         assert_eq!(shown.contains(told), is_told, "{symbol} {model:?}: {shown}");
     }
+}
+
+#[test]
+fn what_was_found_about_falls_and_luck_is_listed_when_it_is_known() {
+    // A line of an older version has neither.
+    let old = text(vec![test("x")], false, true);
+    assert!(!old.contains("fall") && !old.contains("Luck"), "{old}");
+    assert!(!old.contains("Tried"), "{old}");
+    let mut new = test("y");
+    new.settings_hash = "other".into();
+    let results = new.results.as_mut().unwrap();
+    (results.drawdown_pct, results.pbo) = (Some(8.765), Some(0.57));
+    let entries = [test("x"), new];
+    let tried = settings_tried(&entries);
+    assert_eq!(tried, [2, 2]);
+    let shown = block((&entries[1], tried[1]));
+    let flat = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    for words in [
+        "return 12.35%, largest fall 8.77%, 3 trades closed",
+        "Luck : in 57% of the checks",
+        "Tried : one of 2 settings on these symbols",
+    ] {
+        assert!(flat.contains(words), "{words} is not in\n{shown}");
+    }
+    let rows = json(&[(&entries[0], 2), (&entries[1], 2)]);
+    assert!(rows["tests"][0]["max_drawdown_pct"].is_null());
+    assert_eq!(rows["tests"][1]["max_drawdown_pct"], 8.765);
+    assert_eq!(rows["tests"][1]["pbo"], 0.57);
+    assert_eq!(rows["tests"][1]["settings_tried"], 2);
 }

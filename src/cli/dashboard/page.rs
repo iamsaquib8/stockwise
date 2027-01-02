@@ -27,13 +27,15 @@ pub(super) enum Place {
     Paper,
     /// One of the paper strategies.
     Strategy,
+    Backtests,
 }
 
-const PLACES: [(Place, &str, &str); 4] = [
+const PLACES: [(Place, &str, &str); 5] = [
     (Place::Today, "./", "Today"),
     (Place::Holdings, "holdings", "Holdings"),
     (Place::Screens, "screens", "Screens"),
     (Place::Paper, "paper", "Paper"),
+    (Place::Backtests, "backtests", "Backtests"),
 ];
 
 /// The first page.
@@ -90,13 +92,13 @@ pub(super) fn shell(place: Place, from: &str, view: &View, content: &str) -> Str
          <dialog id=\"finder\" aria-label=\"Find\"><input type=\"search\" aria-label=\"Find a share or a view\" \
          placeholder=\"A share or a view\"><ul>{found}</ul><p hidden>Nothing fits.</p></dialog>\n\
          <dialog id=\"keys\" aria-label=\"Keys\"><h2>Keys</h2><dl class=\"facts\">\
-         <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
+         <dt><kbd>1</kbd> to <kbd>5</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
          <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>move down and up, <kbd>Enter</kbd> opens</dd>\
          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>shorter or longer period of a share</dd>\
          <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>read a chart that has the focus</dd>\
          <dt><kbd>h</kbd></dt><dd>hide your amounts, to show the screen to others</dd>\
          <dt><kbd>t</kbd></dt><dd>light or dark</dd><dt><kbd>r</kbd></dt><dd>refresh</dd>\
-         <dt><kbd>Esc</kbd></dt><dd>close this, or go back from a share or a strategy</dd></dl>\
+         <dt><kbd>Esc</kbd></dt><dd>close this, or go back from a share, a strategy or a backtest</dd></dl>\
          <button type=\"button\" class=\"copy\">Close</button></dialog>\n</body>\n</html>\n",
         esc(from),
     )
@@ -651,7 +653,7 @@ fn strategy(tested: &Tested) -> String {
     let _ = write!(
         out,
         "<p class=\"small\">Tested {} with past prices, not real trades. \
-         <a href=\"{LIMITS}\" rel=\"noreferrer\" target=\"_blank\">What a backtest cannot show</a></p></div>",
+         <a href=\"{LIMITS}\" rel=\"noreferrer\" target=\"_blank\">What a backtest cannot show</a></p><p class=\"small\"><a href=\"backtests\">All saved backtests</a></p></div>",
         esc(&tested.when)
     );
     out += &chart(&tested.fact.curves);

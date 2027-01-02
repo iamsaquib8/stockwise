@@ -2,16 +2,17 @@
 
 use crate::cli::report::{BacktestOutput, Run, short};
 use crate::cli::signals::{csv_line, wrapped};
-use crate::cli::{OutputFormat, account, symbols};
+use crate::cli::{OutputFormat, account, last_test, symbols};
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat};
 use clap::Args;
 use serde_json::{Value, json};
 use stockwise_engine::{
-    FillModel, FillTiming, ONLY_THIS_LOG, SavedTests, TestEntry, TestLog, TestResults, TestedAs,
-    TestedBefore, TomlStrategySpec, different, price_limit, share, tested_before,
+    FillModel, FillTiming, ONLY_THIS_LOG, SavedTests, TestCurves, TestEntry, TestLog, TestResults,
+    TestedAs, TestedBefore, TomlStrategySpec, different, price_limit, settings_tried, share,
+    tested_before,
 };
-use stockwise_types::StartingCash;
+use stockwise_types::{MarketEvent, StartingCash};
 use stockwise_venues::backup::NOT_KEPT;
 
 /// How many tests the text shows without `--all`.
@@ -36,17 +37,27 @@ pub(super) fn log() -> TestLog {
     TestLog::beside(&account::shared("paper.db"))
 }
 
-/// Note the finished tests `outputs` of `specs` in `log`, and count the earlier ones. The first `cold`
-/// periods are left out of the Sharpe ratios. Where `kept` is false, the line has no results. A backtest
-/// must not fail because of this, so a problem is a warning.
+/// What the tests of one `backtest` share.
+pub(super) struct Ground<'a> {
+    pub events: &'a [MarketEvent],
+    /// How many periods of the start are left out of the Sharpe ratios.
+    pub cold: usize,
+    /// Turns a Sharpe ratio of one period into one by the year.
+    pub yearly: f64,
+    /// Unix time in seconds.
+    pub now: i64,
+}
+
+/// Note the finished tests `outputs` of `specs` in `log` with their curves, and count the earlier ones. Where `kept`
+/// is false, the line has no results and there are no curves. A backtest must not fail because of this, so a problem
+/// is a warning.
 pub(super) fn note(
     log: &TestLog,
     specs: &[TomlStrategySpec],
     outputs: &[BacktestOutput],
     kept: &[bool],
     run: &Run,
-    (cold, yearly): (usize, f64),
-    now: i64,
+    ground: &Ground<'_>,
 ) -> Option<TestedBefore> {
     let tests: Vec<TestEntry> = specs
         .iter()
@@ -55,7 +66,7 @@ pub(super) fn note(
         .zip(kept)
         .map(|(((spec, output), typed), kept)| {
             let tested = TestedAs {
-                at: now,
+                at: ground.now,
                 by: "cli",
                 symbols: &run.ids,
                 period: run.period(),
@@ -64,7 +75,8 @@ pub(super) fn note(
                 command: Some(run.command_for(typed.trim().into())),
             };
             let (result, assessment) = (&output.result, &output.assessment);
-            let entry = TestEntry::new(spec, result, assessment, &run.config, tested);
+            let entry = TestEntry::new(spec, result, assessment, &run.config, tested)
+                .with_pbo(output.cpcv.as_ref().map(|c| c.pbo.pbo));
             if *kept {
                 entry
             } else {
@@ -77,17 +89,31 @@ pub(super) fn note(
         .map(|o| {
             o.result
                 .period_returns()
-                .get(cold..)
+                .get(ground.cold..)
                 .unwrap_or_default()
                 .to_vec()
         })
         .collect();
     let counted = log
         .read()
-        .map(|saved| tested_before(&saved.entries, &tests, &returns, yearly));
+        .map(|saved| tested_before(&saved.entries, &tests, &returns, ground.yearly));
     let added = counted.and_then(|before| log.add(&tests).map(|()| before));
     if added.is_ok() && kept.contains(&false) {
         eprintln!("note: `stockwise tested` lists this backtest without its results, {NOT_KEPT}");
+    }
+    if added.is_ok() {
+        let all = tests.iter().zip(outputs).zip(kept);
+        for ((entry, output), _) in all.filter(|(_, kept)| **kept) {
+            let notes = last_test::notes(output);
+            let curves = TestCurves::new(&output.result, &output.assessment, ground.events, notes);
+            if let Err(err) = log.save_curves(entry, &curves) {
+                let folder = log.curves_dir();
+                let folder = folder.display();
+                eprintln!(
+                    "warning: the dashboard will have no curve of this backtest: {folder}: {err}"
+                );
+            }
+        }
     }
     added
         .map_err(|err| {
@@ -117,11 +143,12 @@ pub(super) fn run(args: &TestedArgs, is_on: bool, format: OutputFormat) -> Resul
         );
     }
     let name = args.strategy.as_deref().map(str::trim);
-    let wanted = |e: &&TestEntry| {
+    let wanted = |(e, _): &One<'_>| {
         (ids.is_empty() || e.symbols.iter().any(|s| ids.contains(s)))
             && name.is_none_or(|name| e.strategy.trim() == name)
     };
-    let mut shown: Vec<&TestEntry> = saved.entries.iter().filter(wanted).collect();
+    let tried = settings_tried(&saved.entries);
+    let mut shown: Vec<One<'_>> = saved.entries.iter().zip(tried).filter(wanted).collect();
     shown.reverse();
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&json(&shown))?),
@@ -131,7 +158,14 @@ pub(super) fn run(args: &TestedArgs, is_on: bool, format: OutputFormat) -> Resul
     Ok(())
 }
 
-fn human(saved: &SavedTests, shown: &[&TestEntry], all: bool, is_on: bool) -> String {
+/// A test, and how many settings were tried on its symbols in an overlapping time, whether or not they are shown.
+type One<'a> = (&'a TestEntry, usize);
+
+fn tests_of<'a>(shown: &[One<'a>]) -> Vec<&'a TestEntry> {
+    shown.iter().map(|one| one.0).collect()
+}
+
+fn human(saved: &SavedTests, shown: &[One<'_>], all: bool, is_on: bool) -> String {
     let mut out = String::new();
     if !is_on {
         out.push_str(
@@ -153,13 +187,13 @@ fn human(saved: &SavedTests, shown: &[&TestEntry], all: bool, is_on: bool) -> St
         &format!(
             "{}, {}. The more you try, the better the best one looks by luck. {ONLY_THIS_LOG}",
             count(shown.len(), "backtest"),
-            count(different(shown), "different setting"),
+            count(different(&tests_of(shown)), "different setting"),
         ),
     ));
     let most = if all { shown.len() } else { SHOWN };
-    for test in shown.iter().take(most) {
+    for one in shown.iter().take(most) {
         out.push('\n');
-        out.push_str(&block(test));
+        out.push_str(&block(*one));
     }
     if let Some(left @ 1..) = shown.len().checked_sub(most) {
         out.push_str(&format!("\nNot shown: {left} older. `--all` shows them.\n"));
@@ -167,7 +201,7 @@ fn human(saved: &SavedTests, shown: &[&TestEntry], all: bool, is_on: bool) -> St
     out
 }
 
-fn block(test: &TestEntry) -> String {
+fn block((test, tried): One<'_>) -> String {
     let made = DateTime::from_timestamp(test.tested_at, 0).unwrap_or_default();
     let by = if test.by == "mcp" {
         ", by an AI app"
@@ -184,6 +218,17 @@ fn block(test: &TestEntry) -> String {
         ),
     );
     out.push_str(&wrapped("  Result   : ", &result_text(test.results)));
+    if let Some(pbo) = test.results.and_then(|results| results.pbo) {
+        let found = format!(
+            "in {:.0}% of the checks, the settings that looked best did no better than average",
+            pbo * 100.0
+        );
+        out.push_str(&wrapped("  Luck     : ", &found));
+    }
+    if tried > 1 {
+        let found = format!("one of {tried} settings on these symbols in an overlapping period");
+        out.push_str(&wrapped("  Tried    : ", &found));
+    }
     out.push_str(&wrapped(
         "  Period   : ",
         &format!("{} to {}, {} bars", test.from, test.to, test.resolution),
@@ -195,7 +240,8 @@ fn block(test: &TestEntry) -> String {
         "  Settings : ",
         &format!("{settings}; size {}", test.size),
     ));
-    out.push_str(&wrapped("  Costs    : ", &costs(test)));
+    let cash = cash(test).map_or_else(String::new, |cash| format!("; started with {cash}"));
+    out.push_str(&wrapped("  Costs    : ", &(costs(test) + &cash)));
     // On one line, so that it can be copied.
     out.push_str(&match &test.command {
         Some(command) => format!("  Again    : {}\n", one_line(command)),
@@ -210,15 +256,18 @@ fn result_text(results: Option<TestResults>) -> String {
     };
     let hold = results.hold_pct;
     let hold = hold.map_or(String::new(), |pct| format!(", buy and hold {pct:.2}%"));
+    let fall = results.drawdown_pct;
+    let fall = fall.map_or(String::new(), |pct| format!(", largest fall {pct:.2}%"));
     let sharpe = results.sharpe;
     let sharpe = sharpe.map_or(String::new(), |ratio| format!(", Sharpe {ratio:.2}"));
     format!(
-        "return {:.2}%{hold}{sharpe}, {} trades closed",
+        "return {:.2}%{hold}{fall}{sharpe}, {} trades closed",
         results.return_pct, results.trades
     )
 }
 
-fn costs(test: &TestEntry) -> String {
+/// What orders cost and when they filled.
+pub(super) fn costs(test: &TestEntry) -> String {
     let mut text = format!("{} charges, ", test.charges);
     text.push_str(&match test.fill_model {
         FillModel::Fixed => "fixed slippage".to_string(),
@@ -236,15 +285,18 @@ fn costs(test: &TestEntry) -> String {
     if !test.dividends {
         text.push_str(", without dividends");
     }
-    let start = stockwise_engine::benchmark::display_money;
-    let cash = test.initial_cash.parse().ok();
-    if let Some(cash) = cash.filter(|cash| *cash != StartingCash::DEFAULT) {
-        let currency = &test.currency;
-        let cash = currency.parse().map(|code| start(cash, code));
-        let cash = cash.unwrap_or_else(|_| test.initial_cash.clone());
-        text.push_str(&format!("; started with {cash} {currency}"));
-    }
     text
+}
+
+/// The cash a test started with, when it was not the usual one.
+pub(super) fn cash(test: &TestEntry) -> Option<String> {
+    let cash = test.initial_cash.parse().ok();
+    let cash = cash.filter(|cash| *cash != StartingCash::DEFAULT)?;
+    let currency = &test.currency;
+    let code = currency.parse();
+    let cash = code.map(|code| stockwise_engine::benchmark::display_money(cash, code));
+    let cash = cash.unwrap_or_else(|_| test.initial_cash.clone());
+    Some(format!("{cash} {currency}"))
 }
 
 /// Whether orders did not fill while a share was locked at its price limit. `None` when that means nothing: only
@@ -266,7 +318,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// The keys of a test in JSON, which are the columns in CSV.
-const KEYS: [&str; 24] = [
+const KEYS: [&str; 27] = [
     "tested_at",
     "by",
     "strategy",
@@ -291,9 +343,12 @@ const KEYS: [&str; 24] = [
     "sharpe",
     "trades",
     "command",
+    "max_drawdown_pct",
+    "pbo",
+    "settings_tried",
 ];
 
-fn values(test: &TestEntry) -> [Value; 24] {
+fn values((test, tried): One<'_>) -> [Value; 27] {
     let made = DateTime::from_timestamp(test.tested_at, 0).unwrap_or_default();
     [
         json!(made.to_rfc3339_opts(SecondsFormat::Secs, true)),
@@ -323,23 +378,26 @@ fn values(test: &TestEntry) -> [Value; 24] {
         json!(test.results.and_then(|r| r.sharpe)),
         json!(test.results.map(|r| r.trades)),
         json!(test.command),
+        json!(test.results.and_then(|r| r.drawdown_pct)),
+        json!(test.results.and_then(|r| r.pbo)),
+        json!(tried),
     ]
 }
 
-fn json(shown: &[&TestEntry]) -> Value {
+fn json(shown: &[One<'_>]) -> Value {
     let tests = shown.iter().map(|test| {
-        let fields = KEYS.map(String::from).into_iter().zip(values(test));
+        let fields = KEYS.map(String::from).into_iter().zip(values(*test));
         fields.collect()
     });
     json!({
         "tests": tests.collect::<Vec<Value>>(),
-        "different_settings": different(shown),
+        "different_settings": different(&tests_of(shown)),
         "note": ONLY_THIS_LOG,
     })
 }
 
-fn csv(shown: &[&TestEntry]) -> String {
-    let lines = shown.iter().map(|test| csv_line(&values(test)));
+fn csv(shown: &[One<'_>]) -> String {
+    let lines = shown.iter().map(|test| csv_line(&values(*test)));
     format!("{}\n{}", KEYS.join(","), lines.collect::<String>())
 }
 

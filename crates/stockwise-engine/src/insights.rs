@@ -1109,7 +1109,7 @@ fn group_digits(number: &str, indian: bool) -> String {
 /// Below this share of the account invested, a return says more about size than about the rules.
 const TOO_SMALL_PCT: f64 = 10.0;
 /// Probability of overfitting from which a good result is called luck.
-const LUCK_PBO: f64 = 0.5;
+pub const LUCK_PBO: f64 = 0.5;
 
 /// A finished backtest, as much of it as it takes to judge it again later.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1126,8 +1126,9 @@ pub struct TestFact {
     pub hold_pct: Option<f64>,
     /// Name and return of the market index.
     pub index: Option<(String, f64)>,
-    /// Average share of the account in positions.
-    pub invested_pct: f64,
+    /// Average share of the account in positions. `None` when that was not kept.
+    #[serde(default)]
+    pub invested_pct: Option<f64>,
     /// Largest falls of the strategy and of holding; for one symbol only.
     pub falls_pct: Option<(f64, f64)>,
     /// Probability of overfitting, when it was checked.
@@ -1174,11 +1175,12 @@ pub fn judge(test: &TestFact) -> Verdict {
             too_small: false,
         };
     }
-    let too_small = test.invested_pct < TOO_SMALL_PCT;
+    let little = test.invested_pct.filter(|pct| *pct < TOO_SMALL_PCT);
+    let too_small = little.is_some();
     let answer = match test.hold_pct.map(|hold| test.return_pct - hold) {
         _ if too_small => format!(
             "Too small to compare: {name} invested {:.1}% of the account.",
-            test.invested_pct
+            little.unwrap_or_default()
         ),
         None => format!("There is nothing to compare {name} with."),
         Some(ahead) if ahead.abs() < 0.05 => {
@@ -1202,11 +1204,8 @@ pub fn judge(test: &TestFact) -> Verdict {
         compare += &format!(" against {}", against.join(" and "));
     }
     compare += &format!(", from {} to {}.", test.from, test.to);
-    if !too_small {
-        compare += &format!(
-            " It had {:.0}% of the account invested on average.",
-            test.invested_pct
-        );
+    if let Some(pct) = test.invested_pct.filter(|_| !too_small) {
+        compare += &format!(" It had {pct:.0}% of the account invested on average.");
     }
     if let Some((own, hold)) = test.falls_pct {
         compare += &format!(

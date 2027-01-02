@@ -387,7 +387,7 @@ fn save_test(path: &Path, now: i64) {
         return_pct: end(0),
         hold_pct: Some(end(1)),
         index: Some(("Nifty 50".into(), end(2))),
-        invested_pct: 48.0,
+        invested_pct: Some(48.0),
         falls_pct: Some((-11.6, -25.5)),
         pbo: Some(0.57),
         no_trades: None,
@@ -397,6 +397,55 @@ fn save_test(path: &Path, now: i64) {
         curves,
     };
     std::fs::write(path, serde_json::to_vec(&fact).unwrap()).unwrap();
+}
+
+/// Backtests that really ran, on made-up prices of five years.
+fn save_tests(log: &TestLog, now: i64) {
+    use backtests_page::tests::{cross, make};
+    let feed = |name: &str| -> Vec<Bar> {
+        let id: InstrumentId = name.parse().unwrap();
+        let bars = history(&id, now).bars;
+        bars[bars.len() - 1_250..].to_vec()
+    };
+    let all = |names: &[&str]| names.iter().map(|name| feed(name)).collect::<Vec<_>>();
+    // The index of these prices is a share under another name.
+    let index = || {
+        let mut bars = feed("MALABAR.NS");
+        for bar in &mut bars {
+            bar.instrument = "^NSEI".parse().unwrap();
+        }
+        Some(bars)
+    };
+    let dips = "name = \"dip-buyer\"\nkind = \"rsi_reversion\"\nperiod = 14\noversold = 32.0\noverbought = 55.0\nsize = \"30%\"\n";
+    let high = "name = \"new-high\"\nkind = \"breakout\"\nlookback = 50\nsize = \"95%\"\n";
+    let hour = 3_600;
+    let days = |n: i64| now - n * DAY;
+    make(log, high, &all(&["DECCANST.NS"]), index(), false, days(11));
+    let grid = make(
+        log,
+        &cross("trend", 20, 100, "size = \"30%\""),
+        &all(&["KONKAN.NS"]),
+        index(),
+        false,
+        days(9),
+    );
+    let others: Vec<_> = (1..27)
+        .map(|n| {
+            let mut one = grid.clone();
+            one.settings_hash = format!("grid {n}");
+            one.results.as_mut().unwrap().return_pct += f64::from(n) * 1.7 - 24.0;
+            one
+        })
+        .collect();
+    log.add(&others).unwrap();
+    make(log, high, &all(&["KONKAN.NS"]), index(), true, days(4));
+    let three = all(&["MALABAR.NS", "DECCANST.NS", "KONKAN.NS"]);
+    make(log, dips, &three, index(), true, days(3));
+    let three = all(&["KAVPAINT.NS", "NILGTEA.NS", "SAHYADRI.NS"]);
+    let slow = cross("trend", 20, 100, "size = \"30%\"");
+    make(log, &slow, &three, index(), false, now - 22 * hour);
+    let fast = cross("trend", 10, 30, "size = \"30%\"");
+    make(log, &fast, &three, index(), true, now - 21 * hour);
 }
 
 #[tokio::test]
@@ -420,12 +469,14 @@ async fn a_page_to_look_at() {
     save_strategies(&dir.join("paper.db"), &dir.join("vault"), time);
     save_paper(&dir.join("paper.db"));
     save_test(&dir.join("last-backtest.json"), time);
+    save_tests(&TestLog::beside(&dir.join("paper.db")), time);
     tests::save_proposals(&dir.join("paper.db"), time);
     let app = App {
         fetch: Arc::new(|_, _, now| Box::pin(async move { Ok(quotes(now)) })),
         look: Arc::new(|_| Box::pin(async {})),
         saved: Arc::new(|_| Vec::new()),
         last_test: dir.join("last-backtest.json"),
+        tested: TestLog::beside(&dir.join("paper.db")),
         paper: dir.join("paper.db"),
         vault: dir.join("vault"),
         signals: dir.join("signals.db"),

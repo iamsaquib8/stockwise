@@ -55,7 +55,12 @@ Each view begins with a sentence that answers its question.
 - **Order, group and line of the list** are in its address as known words and numbers. What is typed into its search stays in the
   page, because it can be the name of a share.
 - **A largest share of real holdings** will be a line on the page that is forgotten when it closes, not a setting.
-- **Each new backtest will keep a small curve,** so that older ones can be opened too.
+- **Each new backtest keeps a small curve,** so that older ones can be opened too: one file in `tested-curves/` for each line of
+  `tested.jsonl`, with its return, holding and the index on up to about 200 days and the return by month. Its name is worked out
+  from the line, so nothing in an address or in the list can name a file. Without the file the page shows the numbers and the command.
+  Those of a grid keep none and are one line, because a list of its best settings would only show luck.
+- **Two backtests side by side** have the same scale, in days and in percent. When their symbols or days differ, the page says that their
+  returns do not tell which rules did better.
 - **Notes on real shares** are left out. The page shows those on paper orders.
 
 ## Checks

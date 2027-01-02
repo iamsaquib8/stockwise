@@ -6,8 +6,8 @@ use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::benchmark::Assessment;
 use stockwise_engine::calendar::bars_per_year;
 use stockwise_engine::{
-    ReplayConfig, ReplayResult, TestCommand, TestEntry, TestLog, TestedAs, TestedBefore,
-    TomlStrategySpec, tested_before,
+    ReplayConfig, ReplayResult, TestCommand, TestCurves, TestEntry, TestLog, TestedAs,
+    TestedBefore, TomlStrategySpec, tested_before,
 };
 use stockwise_types::{InstrumentId, MarketEvent, StartingCash};
 use stockwise_venues::references::name;
@@ -23,6 +23,8 @@ pub(crate) struct Finished<'a> {
     pub(crate) cold: usize,
     /// The options that were given. The strategy, symbols and tested days are filled in here.
     pub(crate) options: TestCommand,
+    /// What `cpcv` found, for a strategy that was tested alone.
+    pub(crate) pbo: Option<f64>,
     /// `qty`, which sets the size of a built-in strategy only.
     pub(crate) qty: Option<&'a str>,
 }
@@ -81,7 +83,7 @@ pub(crate) fn note(
                 source: &source,
                 command,
             };
-            TestEntry::new(spec, result, assessment, finished.config, tested)
+            TestEntry::new(spec, result, assessment, finished.config, tested).with_pbo(finished.pbo)
         })
         .collect();
     let returns: Vec<Vec<f64>> = tests
@@ -94,6 +96,14 @@ pub(crate) fn note(
     let yearly = bars_per_year(finished.events).sqrt();
     let before = tested_before(&log.read()?.entries, &entries, &returns, yearly);
     log.add(&entries)?;
+    for (entry, (_, _, result, assessment)) in entries.iter().zip(tests) {
+        let notes = assessment.warnings.iter();
+        let notes = notes.filter(|w| Some(*w) != assessment.no_trades_reason.as_ref());
+        let notes = notes.map(|text| text.replace("AUTO:", "")).collect();
+        let curves = TestCurves::new(result, assessment, finished.events, notes);
+        // The test counts without them, and the page says that it has none.
+        let _ = log.save_curves(entry, &curves);
+    }
     Ok(before)
 }
 

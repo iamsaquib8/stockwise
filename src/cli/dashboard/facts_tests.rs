@@ -417,7 +417,7 @@ fn the_last_test_decides_the_next_step() {
         return_pct: 0.06,
         hold_pct: Some(94.33),
         index: None,
-        invested_pct: 0.1,
+        invested_pct: Some(0.1),
         falls_pct: None,
         pbo: None,
         no_trades: None,
@@ -452,12 +452,12 @@ fn the_last_test_decides_the_next_step() {
             .any(|(title, copy)| title.contains("larger size") && copy == "larger")
     );
     let unchecked = steps(TestFact {
-        invested_pct: 50.0,
+        invested_pct: Some(50.0),
         ..fact.clone()
     });
     assert!(unchecked.iter().any(|(_, copy)| copy == "again"));
     let done = steps(TestFact {
-        invested_pct: 50.0,
+        invested_pct: Some(50.0),
         pbo: Some(0.2),
         ..fact
     });

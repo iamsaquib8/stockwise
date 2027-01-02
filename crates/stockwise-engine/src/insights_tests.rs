@@ -528,7 +528,7 @@ pub(crate) fn tested() -> TestFact {
         return_pct: 26.07,
         hold_pct: Some(94.33),
         index: Some(("S&P 500".into(), 56.23)),
-        invested_pct: 54.4,
+        invested_pct: Some(54.4),
         falls_pct: Some((27.19, 33.42)),
         pbo: Some(0.9),
         no_trades: None,
@@ -560,7 +560,7 @@ fn a_strategy_behind_holding_gets_a_plain_no() {
 fn a_tiny_test_is_called_too_small_to_compare() {
     let with = |invested_pct| {
         judge(&TestFact {
-            invested_pct,
+            invested_pct: Some(invested_pct),
             ..tested()
         })
     };

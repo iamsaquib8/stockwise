@@ -21,6 +21,7 @@ in any release, and the changelog will say so.
 | `screens.db` (saved screens) | A newer StockWise opens a file written since 1.0, converting it if needed. A saved screen never changes | The tables inside. Use `screen list --json`, whose keys are [documented](commands.md#saved-screens) |
 | `alerts.db` (alerts told) | A newer StockWise opens a file written since 1.0, converting it if needed | The tables inside. Use `alert check`, not SQL |
 | `tested.jsonl` (your backtests) | A newer StockWise reads a list written since 1.0 | The keys inside. Use `tested --json`. A line that cannot be read is left out, with a warning |
+| `tested-curves/*.json` (their curves) | Nothing. They can be deleted, and a new test makes a new one | Everything. The dashboard shows a test without a curve when it cannot read one |
 | `holdings/*.json`, `holdings/*-trades.json`, `paused.json`, `best-days.json`, `figures.json`, `watchlists.json` | A newer StockWise reads files written since 1.0 | The keys inside. Use `holdings`, `pause`, `resume` and `watchlist`, not the files directly |
 | TOML strategy files | A file that works keeps loading and means the same | New optional settings. An older StockWise refuses a file that uses them |
 | `stockwise.toml` | Same as strategy files | Same as strategy files |
@@ -53,7 +54,7 @@ The `venue` commands stay. What they say about a broker is as experimental as it
 
 Each of these has a number, which goes up only when something changes that older readers would get
 wrong. Adding something does not raise it. **A file with a higher number than your StockWise knows is refused,
-unchanged, with a message to update** (except `tested.jsonl`, which leaves out lines from a newer version with a warning).
+unchanged, with a message to update** (except `tested.jsonl`, which leaves out lines from a newer version with a warning, and its curves, which are then not shown).
 
 | What | Where the number is | Without a number |
 |---|---|---|
@@ -64,6 +65,7 @@ unchanged, with a message to update** (except `tested.jsonl`, which leaves out l
 | `signals.db` | SQLite's `user_version` | An empty log |
 | `screens.db` | SQLite's `user_version` | No screen was saved yet |
 | `tested.jsonl` | `format` in each line | Left out |
+| `tested-curves/*.json` | `format` in the JSON object | No curve is shown |
 | `alerts.db` | SQLite's `user_version` | No alert was checked yet |
 | `paper.db` | SQLite's `user_version`, already higher than 1 | [Converted after a copy is saved](paper.md#going-back-to-an-older-version) |
 | `watchlists.json` | `format_version` in the JSON object | Read as format 1 |

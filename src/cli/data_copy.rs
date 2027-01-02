@@ -312,6 +312,9 @@ impl Draft {
         let log = TestLog::beside(&places.account);
         let log = self.file(log.path(), Path::new("tested.jsonl"))?;
         self.add("tested", usize::from(log));
+        let curves = TestLog::beside(&places.account).curves_dir();
+        let curves = self.files(&curves, Path::new("tested-curves"), "json")?;
+        self.add("tested_curves", curves);
         let reports = places.account.with_file_name("reports");
         let reports = self.files(&reports, Path::new("reports"), "html")?;
         self.add("reports", reports);
@@ -498,6 +501,7 @@ fn human(report: &Report) -> String {
             "holdings" => ("imported holdings and trades", "files"),
             "watchlists" => ("watchlists", ""),
             "tested" => ("list of your backtests", ""),
+            "tested_curves" => ("curves of your backtests", "files"),
             "reports" => ("reports", "files"),
             "settings" => ("settings", ""),
             "own_prices" => ("prices from your own files", "series"),

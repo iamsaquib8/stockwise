@@ -899,8 +899,13 @@ async fn backtest(
     let config = specs[0].config(&replay_cfg)?;
     let run = report::Run::new(args, ids, specs[0].clone(), config, frame, &events);
     let note = |outputs: &[BacktestOutput], cold| {
-        let scale = (cold, yearly);
-        let noted = || tested::note(&tested::log(), &specs, outputs, &kept, &run, scale, now);
+        let ground = tested::Ground {
+            events: &events,
+            cold,
+            yearly,
+            now,
+        };
+        let noted = || tested::note(&tested::log(), &specs, outputs, &kept, &run, &ground);
         cfg.test_log.then(noted).flatten()
     };
     if !args.others.is_empty() {
