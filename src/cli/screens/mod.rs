@@ -546,11 +546,13 @@ async fn screen(
         if !stockwise_venues::symbols::is_bse_listing(&loaded.id) {
             continue;
         }
-        let (up, down) = stockwise_engine::price_limit::locked_days_in(&loaded.bars, 20);
+        const LIMIT_WINDOW: usize = 20;
+        let (up, down) = stockwise_engine::price_limit::locked_days_in(&loaded.bars, LIMIT_WINDOW);
         let total = up + down;
         if total >= 2 {
+            let checked = loaded.bars.len().saturating_sub(1).min(LIMIT_WINDOW);
             warnings.push(format!(
-                "{} (BSE): locked at price limit on {total} of the last 20 sessions ({up} up, {down} down); check circuit band and liquidity",
+                "{} (BSE): locked at price limit on {total} of the last {checked} sessions ({up} up, {down} down); check circuit band and liquidity",
                 short(&id.to_string())
             ));
         }

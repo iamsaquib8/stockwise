@@ -355,16 +355,15 @@ pub fn is_bse_scrip_code(raw: &str) -> bool {
     trimmed.len() == 6 && trimmed.starts_with('5') && trimmed.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Normalize a BSE numeric scrip code (`500325`, `500325.BO`, or `BSE:500325`) to `500325.BO`.
+/// Normalize a BSE numeric scrip code (`500325`, `500325.BO`, `BSE:500325`, or `BSE:500325.BO`) to `500325.BO`.
 #[must_use]
 pub fn normalize_bse_scrip(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    let stem = upper
+    let upper = raw.trim().to_ascii_uppercase();
+    let without_prefix = upper
         .strip_prefix("BSE:")
         .or_else(|| upper.strip_prefix("BSE_EQ:"))
-        .or_else(|| upper.strip_suffix(".BO"))
         .unwrap_or(&upper);
+    let stem = without_prefix.strip_suffix(".BO").unwrap_or(without_prefix);
     is_bse_scrip_code(stem).then(|| format!("{stem}.BO"))
 }
 
@@ -447,6 +446,14 @@ mod tests {
         );
         assert_eq!(
             normalize_bse_scrip("BSE:500325").as_deref(),
+            Some("500325.BO")
+        );
+        assert_eq!(
+            normalize_bse_scrip("BSE:500325.BO").as_deref(),
+            Some("500325.BO")
+        );
+        assert_eq!(
+            normalize_bse_scrip("bse_eq:500325.bo").as_deref(),
             Some("500325.BO")
         );
         assert_eq!(normalize_bse_scrip("INFY.NS"), None);
