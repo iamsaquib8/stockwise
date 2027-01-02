@@ -39,6 +39,7 @@ for pkg in \
   stockwise-venues \
   stockwise-tui \
   stockwise-mcp \
+  stockwise-personal \
   stockwise; do
   if on_crates_io "$pkg/$version"; then
     echo "$pkg $version is already published"

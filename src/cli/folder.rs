@@ -7,7 +7,7 @@ use super::{
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use stockwise_types::folders;
+use stockwise_types::{folders, watchlists};
 
 /// The variable of version 0.8.2 and before. Its folder had other files in it.
 const OLD_VARIABLE: &str = "STOCKWISE_HOME";
@@ -37,13 +37,14 @@ pub(super) fn choose(option: Option<&Path>) -> Result<()> {
 pub(super) fn show(config: Option<&Path>, format: OutputFormat) -> Result<()> {
     let settings =
         WorkspaceConfig::path_in_use(config).context("cannot look for the settings file")?;
-    let places: [(&str, &str, Option<PathBuf>); 9] = [
+    let places: [(&str, &str, Option<PathBuf>); 10] = [
         ("settings", "Settings", settings),
         ("paper_account", "Paper account", Some(paper::db_path())),
         ("saved_prices", "Saved prices", Some(paper::vault_dir())),
         ("signal_log", "Saved signals", Some(signals::log_path())),
         ("screens", "Saved screens", Some(screens::log_path())),
         ("company_figures", "Your figures", Some(figures::own_path())),
+        ("watchlists", "Watchlists", Some(watchlists::path())),
         ("alert_notes", "Alerts told", Some(alerts::notes_path())),
         ("holdings", "Your holdings", holdings::folder().ok()),
         ("cache", "Cache", folders::cache_dir()),

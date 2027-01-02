@@ -6,7 +6,7 @@ use crate::cli::runtime::emit_segments;
 use crate::cli::statusbar::{self, Row};
 use crate::cli::{OutputFormat, symbols};
 use anyhow::{Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -265,6 +265,14 @@ pub(super) async fn record(
     Ok(())
 }
 
+fn take_bse_listing_warning(
+    warned: &mut BTreeSet<InstrumentId>,
+    id: &InstrumentId,
+) -> Option<String> {
+    let note = stockwise_venues::symbols::bse_listing_warning(id, None, false)?;
+    warned.insert(id.clone()).then_some(note)
+}
+
 /// Whether asking again cannot help.
 fn is_permanent(err: &VenueError) -> bool {
     matches!(err, VenueError::NotFound(_) | VenueError::Unsupported(_))
@@ -306,6 +314,7 @@ pub(super) async fn watch_stream(
     });
     let mut quoted = false;
     let mut first = true;
+    let mut bse_warned = BTreeSet::new();
     let mut next_keep = Instant::now();
     loop {
         // Often enough for a price to show when the source fails, without writing at every redraw.
@@ -328,6 +337,9 @@ pub(super) async fn watch_stream(
             } else if let Some(tick) = state.latest {
                 let prev = close_for(&tick, closes.borrow().get(id).copied());
                 rows.push(quote_row(id, &tick, prev));
+                if let Some(note) = take_bse_listing_warning(&mut bse_warned, id) {
+                    warnings.push(note);
+                }
                 if keep {
                     let now = chrono::Utc::now().timestamp();
                     statusbar::keep_quote(id, &tick, prev, now);
@@ -395,6 +407,22 @@ mod tests {
         assert_eq!(close_for(&tick, quoted(1)), Some(close));
         // Just after the open, with a quote from before it: its close is a day too old.
         assert_eq!(close_for(&tick, quoted(17)), None);
+    }
+
+    #[test]
+    fn bse_listing_warning_is_emitted_once_per_symbol() {
+        let mut warned = BTreeSet::new();
+        let bse: InstrumentId = "RELIANCE.BO".parse().unwrap();
+        let other_bse: InstrumentId = "TCS.BO".parse().unwrap();
+        let nse: InstrumentId = "INFY.NS".parse().unwrap();
+
+        assert!(take_bse_listing_warning(&mut warned, &nse).is_none());
+        let first = take_bse_listing_warning(&mut warned, &bse).unwrap();
+        assert!(first.contains("RELIANCE.BO"), "{first}");
+        assert!(take_bse_listing_warning(&mut warned, &bse).is_none());
+        let second = take_bse_listing_warning(&mut warned, &other_bse).unwrap();
+        assert!(second.contains("TCS.BO"), "{second}");
+        assert!(take_bse_listing_warning(&mut warned, &other_bse).is_none());
     }
 
     #[test]

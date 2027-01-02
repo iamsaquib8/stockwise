@@ -1,0 +1,21 @@
+[package]
+name = "stockwise-personal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Experimental opt-in personal portfolio tools for StockWise (tax-lot math and harvest awareness; not tax advice)."
+
+[dependencies]
+stockwise-engine = { workspace = true }
+stockwise-types = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
