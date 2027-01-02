@@ -32,6 +32,7 @@ pub(super) fn own_part(
     own: impl Fn(&str) -> bool,
 ) -> Result<Decimal> {
     // As when it was booked: what was bought on the day itself gets nothing, and what was sold then still does.
+    // Note: `Fill` carries only `ts_ns` (not `booked_ns`), so this cannot match `#713`'s `COALESCE(booked_ns, ts_ns)`.
     let day_ns = paid.ex_ns.div_euclid(DAY_NS) * DAY_NS;
     let id = paid.instrument.canonical();
     let mut before: Vec<&Fill> = (fills.iter())
@@ -41,16 +42,19 @@ pub(super) fn own_part(
     let (mut held, mut all) = (Decimal::ZERO, Decimal::ZERO);
     for fill in before {
         let qty = fill.fill_qty.as_decimal();
-        all += fill.side.sign() * qty;
+        let signed = fill.side.sign().checked_mul(qty).context(TOO_LARGE)?;
+        all = all.checked_add(signed).context(TOO_LARGE)?;
         held = match (own(&fill.client_order_id), fill.side) {
-            (true, Side::Buy) => held + qty,
-            (true, Side::Sell) => (held - qty).max(Decimal::ZERO),
-            (false, _) => held.min(all.max(Decimal::ZERO)),
-        };
+            (true, Side::Buy) => held.checked_add(qty).context(TOO_LARGE)?,
+            (true, Side::Sell) => held.checked_sub(qty).context(TOO_LARGE)?.max(Decimal::ZERO),
+            (false, _) => held,
+        }
+        .min(all.max(Decimal::ZERO));
     }
-    if held <= Decimal::ZERO {
+    if all <= Decimal::ZERO || held <= Decimal::ZERO {
         return Ok(Decimal::ZERO);
     }
+    let held = held.min(all);
     // All of it is the booked amount, to the last digit.
     if held == all {
         return Ok(paid.cash);
@@ -83,18 +87,23 @@ mod tests {
         }
     }
 
-    /// The part of `a` in a dividend of 60 for all shares.
-    fn part(fills: &[Fill]) -> Decimal {
+    /// The part of `a` in a dividend of `cash` for all shares.
+    fn part_of(cash: Decimal, fills: &[Fill]) -> Decimal {
         let paid = PaperDividendRecord {
             instrument: "AAPL".parse().unwrap(),
             ex_ns: EX_DAY * DAY_NS + DAY_NS / 2,
             qty: dec!(1),
-            amount: dec!(60),
-            cash: dec!(60),
+            amount: cash,
+            cash,
             currency: Currency::USD,
             booked_ns: EX_DAY * DAY_NS + DAY_NS / 2,
         };
         own_part(&paid, fills, |id| id == "a").unwrap()
+    }
+
+    /// The part of `a` in a dividend of 60 for all shares.
+    fn part(fills: &[Fill]) -> Decimal {
+        part_of(dec!(60), fills)
     }
 
     #[test]
@@ -161,5 +170,29 @@ mod tests {
             fill("a", Buy, 10, EX_DAY - 2),
         ];
         assert_eq!(part(&all), dec!(20));
+    }
+
+    #[test]
+    fn manual_short_does_not_misallocate_dividends() {
+        use Side::{Buy, Sell};
+        // Manual short 10 + strategy buy 5 => net short 5, booked cash -10 => strategy gets 0.
+        let net_short = [
+            fill("b", Sell, 10, EX_DAY - 5),
+            fill("a", Buy, 5, EX_DAY - 4),
+        ];
+        assert_eq!(part_of(dec!(-10), &net_short), dec!(0));
+        // Manual short 10 + strategy buy 12 => net long 2, booked cash +4 => capped at booked cash.
+        let net_long = [
+            fill("b", Sell, 10, EX_DAY - 5),
+            fill("a", Buy, 12, EX_DAY - 4),
+        ];
+        assert_eq!(part_of(dec!(4), &net_long), dec!(4));
+        // Manual short 10 + strategy buy 5 + manual cover 10 => net long 5, booked cash +10 => strategy gets 0.
+        let covered = [
+            fill("b", Sell, 10, EX_DAY - 5),
+            fill("a", Buy, 5, EX_DAY - 4),
+            fill("b", Buy, 10, EX_DAY - 3),
+        ];
+        assert_eq!(part_of(dec!(10), &covered), dec!(0));
     }
 }
