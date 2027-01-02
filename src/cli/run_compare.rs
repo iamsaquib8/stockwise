@@ -9,7 +9,7 @@ use crate::cli::error::bail_invalid;
 use crate::cli::pause::{PAUSED, Pause, Pauses};
 use crate::cli::report::short;
 use crate::cli::run_log::{self, Past, Seen};
-use crate::cli::{OutputFormat, account, bhavcopy, csv_escape, history, paper, runtime};
+use crate::cli::{OutputFormat, account, bhavcopy, csv_escape, figures, history, paper, runtime};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
 use rust_decimal::Decimal;
@@ -284,7 +284,27 @@ async fn comparison(
     }
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
-    let loaded = load(&feed, &vault, &chosen, report).await?;
+    let mut loaded = load(&feed, &vault, &chosen, report).await?;
+    let spec = chosen.last().settings.spec()?;
+    if !spec.figure_names()?.is_empty() {
+        let frame = chosen.frame()?;
+        let own = figures::Own::needed_by([&spec])?;
+        let edgar = figures::edgar(cfg.sec_contact.as_deref())?;
+        let sources = figures::Sources {
+            feed: &feed,
+            edgar: edgar.as_ref(),
+            own: &own,
+            cache: figures::cache(),
+            now_ns: history::now_ns(),
+        };
+        let shares = loaded
+            .prices
+            .iter()
+            .map(|p| (&p.id, p.bars.as_slice(), &vault));
+        let (known, about) = figures::load(spec, frame.base(), shares, &sources).await?;
+        loaded.figures = known.figures.as_deref().cloned();
+        loaded.notes.extend(about.warnings());
+    }
     let mut comparison = compare(&chosen, &account, loaded, cfg.currency)?;
     comparison.account = account::label();
     Ok(comparison)
@@ -558,6 +578,8 @@ pub(super) struct Loaded {
     pub(super) references: Vec<Bar>,
     /// Splits since `run` first started.
     pub(super) splits: Vec<Split>,
+    /// Company figures and dividends loaded for strategies that look at them.
+    pub(super) figures: Option<stockwise_engine::Figures>,
     pub(super) notes: Vec<String>,
 }
 
@@ -1182,11 +1204,15 @@ pub(super) fn compare(
         prices,
         references,
         splits,
+        figures,
         notes: found,
     } = loaded;
     let account = &account.in_new_shares(&splits)?;
     let (settings, frame) = (&chosen.last().settings, chosen.frame()?);
-    let spec = settings.spec()?.with_references(references);
+    let mut spec = settings.spec()?.with_references(references);
+    if let Some(figures) = figures {
+        spec = spec.with_figures(figures);
+    }
     let start_ns = chosen.start_ns();
     let end_ns = chosen.end_ns(frame);
     let compared = |b: &&Bar| {

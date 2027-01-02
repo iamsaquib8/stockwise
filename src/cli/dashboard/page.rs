@@ -21,13 +21,15 @@ const LIMITS: &str =
 pub(super) enum Place {
     Today,
     Holdings,
+    Screens,
     /// One of the holdings.
     Share,
 }
 
-const PLACES: [(Place, &str, &str); 2] = [
+const PLACES: [(Place, &str, &str); 3] = [
     (Place::Today, "./", "Today"),
     (Place::Holdings, "holdings", "Holdings"),
+    (Place::Screens, "screens", "Screens"),
 ];
 
 /// The first page.
@@ -82,7 +84,7 @@ pub(super) fn shell(place: Place, from: &str, view: &View, content: &str) -> Str
          <dialog id=\"finder\" aria-label=\"Find\"><input type=\"search\" aria-label=\"Find a share or a view\" \
          placeholder=\"A share or a view\"><ul>{found}</ul><p hidden>Nothing fits.</p></dialog>\n\
          <dialog id=\"keys\" aria-label=\"Keys\"><h2>Keys</h2><dl class=\"facts\">\
-         <dt><kbd>1</kbd> <kbd>2</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
+         <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>open a view</dd><dt><kbd>/</kbd></dt><dd>find a share</dd>\
          <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>move down and up, <kbd>Enter</kbd> opens</dd>\
          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>shorter or longer period of a share</dd>\
          <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>read a chart that has the focus</dd>\

@@ -36,6 +36,7 @@ fn app(settings: PathBuf, asked: Arc<AtomicUsize>) -> App {
         paper: PathBuf::from("/nonexistent/paper.db"),
         vault: PathBuf::from("/nonexistent/vault"),
         signals: PathBuf::from("/nonexistent/signals.db"),
+        screens_db: PathBuf::from("/nonexistent/screens.db"),
         trades: Ok(PathBuf::from("/nonexistent/holdings")),
         past: Arc::new(|id, now| Box::pin(async move { Ok(share::tests::past(&id, now)) })),
         earn: Arc::new(|_, _, _| Box::pin(async { anyhow::bail!("not asked in this test") })),
