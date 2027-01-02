@@ -241,7 +241,10 @@ impl Account {
         };
         let mut sum = Decimal::ZERO;
         for paid in self.paper_dividends.iter().filter(in_time) {
-            sum += own_part(paid, &self.ledger.fills, |id| own.contains(id))?;
+            let part = own_part(paid, &self.ledger.fills, |id| own.contains(id))?;
+            sum = sum
+                .checked_add(part)
+                .context("the dividends of the paper account are too large")?;
         }
         Ok(sum)
     }
@@ -1373,7 +1376,13 @@ impl Test<'_> {
             &self.account.starting_cash,
             currency,
             self.start_ns,
-        )? - paid_since(&self.account.paper_dividends, currency, self.start_ns)?;
+        )?
+        .checked_sub(paid_since(
+            &self.account.paper_dividends,
+            currency,
+            self.start_ns,
+        )?)
+        .context("the dividends of the paper account are too large")?;
         let initial = Money::new(worth.round_dp(currency.minor_scale()), currency);
         if initial.amount <= Decimal::ZERO {
             bail_invalid!(
@@ -1451,7 +1460,9 @@ impl Test<'_> {
         let closes = last.iter().map(|(id, b)| (id.clone(), b.close)).collect();
         let (value, foreign) = run_value(&own, initial, &closes)?;
         let paid = (self.account).paid_to(&own_ids, currency, self.start_ns, until_ns)?;
-        let value = value + paid;
+        let value = value
+            .checked_add(paid)
+            .context("the dividends of the paper account are too large")?;
         for (id, qty) in foreign {
             notes.push(format!(
                 "`run` also sold {} {} that it had not bought itself. They are not in its return.",

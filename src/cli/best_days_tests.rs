@@ -302,3 +302,21 @@ fn an_old_best_day_loses_the_dividends_of_others_once() {
     assert!(see(dec!(900), 11 * DAY).is_some());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The shares that the limit counts for the strategy are those that get a dividend, also when somebody sells short by hand.
+#[test]
+fn a_short_by_hand_that_was_bought_back_takes_no_dividend_away() {
+    use Side::{Buy, Sell};
+    let now = [("AAPL", dec!(40))];
+    let hand = |side, qty, day: i64| fill("cli-1", "AAPL", side, qty, dec!(50), day * DAY);
+    let fills = [
+        hand(Sell, dec!(10), 4),
+        fill("run-1-a-1", "AAPL", Buy, dec!(5), dec!(50), 5 * DAY),
+        hand(Buy, dec!(10), 6),
+    ];
+    let (start, without) = with_dividends(&fills, &[], &now);
+    // It paid 251, and its 5 shares are still there.
+    assert_eq!(without - start, dec!(-51));
+    let with = with_dividends(&fills, &[paid("AAPL", dec!(10), 10)], &now);
+    assert_eq!(with, (start, without + dec!(10)));
+}
