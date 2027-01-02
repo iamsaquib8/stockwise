@@ -441,6 +441,14 @@ fn three_bars() -> Box<dyn Strategy> {
     spec.build().unwrap()
 }
 
+/// Buys above the highest price of two bars, and sells on a close back below that level.
+fn back_below_the_level() -> Box<dyn Strategy> {
+    let text = "name = \"level\"\nkind = \"rules\"\norder_qty = \"3\"\nentry = [\"close > highest(2)\"]\n\
+                exit = [\"close < highest(2) at entry\"]\n";
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+    spec.build().unwrap()
+}
+
 /// What has to be the same: bar the order filled in, side, size, price and fee.
 type Trade = (i64, Side, Qty, Price, Money);
 
@@ -1159,6 +1167,11 @@ async fn a_restart_goes_on_where_the_run_stopped() {
     let want = backtest_from(three_bars(), &bars, 5);
     assert!(want.len() > 6, "{want:?}");
     stopped_and_started("restart-three", three_bars, &bars, want).await;
+    // So does the level that a position was opened at.
+    let want = backtest(back_below_the_level(), &bars);
+    let sides: Vec<Side> = want.iter().map(|trade| trade.1).collect();
+    assert_eq!(sides, [Side::Buy, Side::Sell, Side::Buy]);
+    stopped_and_started("restart-level", back_below_the_level, &bars, want).await;
 }
 
 async fn stopped_and_started(
@@ -3820,6 +3833,216 @@ fn run_uses_exchange_date_under_new_york_and_sydney_tz() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn warm_up_does_not_give_a_manual_position_an_entry_level() {
+    let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+    let inst: InstrumentId = AAPL.parse().unwrap();
+    let base = us_days(6);
+    let levels = [
+        (100, 99, 100),
+        (100, 99, 100),
+        (100, 99, 100),
+        // Bar 3 triggers an entry signal (102 > highest(2) = 100) during warm-up.
+        (102, 100, 102),
+        // Bar 4 is where a manual buy occurs, closing below 100.
+        (101, 98, 99),
+        // Bar 5 is the live bar after start, still below 100.
+        (99, 97, 98),
+    ];
+    let bars: Vec<Bar> = base
+        .into_iter()
+        .zip(levels)
+        .map(|(mut bar, (high, low, close))| {
+            bar.open = px(close);
+            bar.high = px(high);
+            bar.low = px(low);
+            bar.close = px(close);
+            bar
+        })
+        .collect();
+    let db = Db::new("warm-up-manual-entry");
+    let mut paper = db.open();
+    paper.begin_currency(Currency::USD).unwrap();
+    let marks = BTreeMap::from([(inst.clone(), px(101))]);
+    let manual = OrderIntent::Submit {
+        client_order_id: "cli-manual-1".into(),
+        instrument: inst.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(5)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    let placed = paper
+        .submit_for_next_price(
+            &manual,
+            px(101),
+            Currency::USD,
+            &CostModel::none(),
+            &limits(),
+            &marks,
+            bars[4].open_ts_ns,
+        )
+        .unwrap();
+    assert!(
+        matches!(placed, ExecutionEvent::Accepted { .. }),
+        "{placed:?}"
+    );
+    let tick = MarketEvent::Tick(Tick {
+        instrument: inst,
+        ts_ns: bars[4].open_ts_ns + HOUR_NS,
+        last: px(101),
+        size: Qty::new(dec!(1_000)),
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    });
+    let filled = paper
+        .on_market(&tick, &limits(), &marks, bars[4].open_ts_ns + HOUR_NS)
+        .unwrap();
+    assert_eq!(filled.len(), 1, "{filled:?}");
+    drop(paper);
+
+    let session = Session1::daily(&bars);
+    let _said = session
+        .run(
+            &db,
+            back_below_the_level(),
+            after(&bars, 4),
+            after(&bars, 5),
+        )
+        .await;
+    // Only the manual buy fill exists; no sell was emitted from the discarded warm-up signal.
+    assert_eq!(db.fills().len(), 1);
+    assert_eq!(db.fills()[0].client_order_id, "cli-manual-1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_while_order_waits_past_next_bar_keeps_entry_level() {
+    let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+    let base = us_days(7);
+    let levels = [
+        (100, 99, 100, dec!(1_000)),
+        (100, 99, 100, dec!(1_000)),
+        (100, 99, 100, dec!(1_000)),
+        // Bar 3 triggers Buy (102 > highest(2) = 100).
+        (102, 100, 102, dec!(1_000)),
+        // Bar 4 has no trading (flat, zero volume), so the order stays open past the next bar.
+        (101, 101, 101, Decimal::ZERO),
+        // Bar 5 fills the resting Buy, then closes below the entry level (100).
+        (101, 98, 99, dec!(1_000)),
+        // Bar 6 fills the Sell exit.
+        (99, 97, 98, dec!(1_000)),
+    ];
+    let bars: Vec<Bar> = base
+        .into_iter()
+        .zip(levels)
+        .map(|(mut bar, (high, low, close, volume))| {
+            bar.open = px(if high == 101 && close == 99 {
+                101
+            } else {
+                close
+            });
+            bar.high = px(high);
+            bar.low = px(low);
+            bar.close = px(close);
+            bar.volume = volume;
+            bar
+        })
+        .collect();
+    let db = Db::new("restart-order-waits-open");
+    let session = Session1::daily(&bars);
+    // Stop after bar 4 while the bar-3 order is still open past the intervening bar.
+    let said1 = session
+        .run(
+            &db,
+            back_below_the_level(),
+            after(&bars, 2),
+            after(&bars, 4),
+        )
+        .await;
+    assert!(db.fills().is_empty(), "{said1:#?}");
+    let open = db.open().open_orders().unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(
+        db.open()
+            .order_signals()
+            .unwrap()
+            .get(&open[0].client_order_id),
+        Some(&bars[3].close_ts_ns)
+    );
+
+    // Restart while open; bar 5 fills Buy and closes below 100, bar 6 fills Sell.
+    let said2 = session
+        .run(
+            &db,
+            back_below_the_level(),
+            after(&bars, 4),
+            after(&bars, 6),
+        )
+        .await;
+    let sides: Vec<Side> = db.fills().into_iter().map(|f| f.side).collect();
+    assert_eq!(sides, [Side::Buy, Side::Sell], "{said2:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_after_delayed_fill_keeps_entry_level() {
+    let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+    let base = us_days(8);
+    let levels = [
+        (100, 99, 100, dec!(1_000)),
+        (100, 99, 100, dec!(1_000)),
+        (100, 99, 100, dec!(1_000)),
+        // Bar 3 triggers Buy (102 > highest(2) = 100).
+        (102, 100, 102, dec!(1_000)),
+        // Bar 4 has no trading (flat, zero volume), so the order stays open past bar 4.
+        (101, 101, 101, Decimal::ZERO),
+        // Bar 5 fills the Buy late, still closing above the entry level (100).
+        (101, 100, 101, dec!(1_000)),
+        // Bar 6 closes below the entry level (100), triggering Sell.
+        (100, 98, 99, dec!(1_000)),
+        // Bar 7 fills the Sell exit.
+        (99, 97, 98, dec!(1_000)),
+    ];
+    let bars: Vec<Bar> = base
+        .into_iter()
+        .zip(levels)
+        .map(|(mut bar, (high, low, close, volume))| {
+            bar.open = px(close);
+            bar.high = px(high);
+            bar.low = px(low);
+            bar.close = px(close);
+            bar.volume = volume;
+            bar
+        })
+        .collect();
+    let db = Db::new("restart-delayed-fill");
+    let session = Session1::daily(&bars);
+    // Run through bar 5 so the bar-3 order fills late after bar 4.
+    let said1 = session
+        .run(
+            &db,
+            back_below_the_level(),
+            after(&bars, 2),
+            after(&bars, 5),
+        )
+        .await;
+    assert_eq!(db.fills().len(), 1, "{said1:#?}");
+    assert_eq!(db.fills()[0].side, Side::Buy);
+    assert!(db.fills()[0].ts_ns >= bars[5].open_ts_ns);
+
+    // Restart after the delayed fill; warm-up restores bar 3's entry level (100).
+    let said2 = session
+        .run(
+            &db,
+            back_below_the_level(),
+            after(&bars, 5),
+            after(&bars, 7),
+        )
+        .await;
+    let sides: Vec<Side> = db.fills().into_iter().map(|f| f.side).collect();
+    assert_eq!(sides, [Side::Buy, Side::Sell], "{said2:#?}");
+}
+
 #[tokio::test]
 async fn propose_does_not_mutate_paper_db_anchors_expiry_and_avoids_refused_wording() {
     let db = Db::new("propose-no-mutate");
@@ -4029,6 +4252,73 @@ async fn propose_checks_working_orders_and_uses_staging_cash_without_mutating_pa
         ),
         "expected working order to trigger weight limit rejection, got {:?}",
         p2.risk_verdict
+    );
+}
+
+#[tokio::test]
+async fn submit_keeps_committed_order_when_signal_write_fails() {
+    let db = Db::new("signal-write-fails");
+    let paper_path = db.0.join("paper.db");
+    let mut paper = PaperBackplane::open(&paper_path).unwrap();
+    paper.begin_currency(Currency::USD).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&paper_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS order_signals (
+                client_order_id TEXT PRIMARY KEY,
+                signal_ns       INTEGER NOT NULL
+            );
+            CREATE TRIGGER fail_order_signal_insert
+            BEFORE INSERT ON order_signals
+            BEGIN
+                SELECT RAISE(ABORT, 'signal table locked');
+            END;",
+        )
+        .unwrap();
+    }
+
+    let aapl = inst(AAPL);
+    let px = Price::try_new(dec!(100)).unwrap();
+    let mut broker = RunBroker::new(
+        paper,
+        fixed(limits()),
+        Currency::USD,
+        "run-1".into(),
+        ("level", db.pauses()),
+        false,
+    );
+    broker.trading = true;
+    broker.prices.insert(aapl.clone(), px);
+
+    let intent = OrderIntent::Submit {
+        client_order_id: "ord-1".into(),
+        instrument: aapl,
+        side: Side::Buy,
+        qty: Qty::new(dec!(1)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    let events = broker.submit(&intent, at("2026-12-18T15:00:00Z")).unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        matches!(
+            &events[0],
+            ExecutionEvent::Accepted {
+                client_order_id,
+                ..
+            } if client_order_id == "ord-1"
+        ),
+        "{events:?}"
+    );
+    assert_eq!(broker.paper.open_orders().unwrap().len(), 1);
+    assert!(broker.paper.order_signals().unwrap().is_empty());
+    assert!(
+        broker
+            .risk_notes
+            .iter()
+            .any(|note| note.contains("warning:") && note.contains("signal time")),
+        "{:?}",
+        broker.risk_notes
     );
 }
 

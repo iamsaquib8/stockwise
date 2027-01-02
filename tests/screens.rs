@@ -74,6 +74,7 @@ impl Folder {
             change: None,
             figures: Vec::new(),
             parts: Vec::new(),
+            extension_atr: None,
         };
         let log = ScreenLog::open(&self.0.join("data/screens.db")).unwrap();
         log.add(&SavedScreen {

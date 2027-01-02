@@ -7,3 +7,6 @@ top = 10
 keep = 20
 rank_by = "close / highest(252)"
 hold_if = ["close >= 0.95 * highest(252)"]
+# To leave out what is already far above its 50-day average, use this line instead. It is not the default, because it did
+# not do better in our backtests: see "Breakouts that have run too far" in docs/backtesting.md.
+# hold_if = ["close >= 0.95 * highest(252)", "close < sma(50) + 3 * atr(14)"]

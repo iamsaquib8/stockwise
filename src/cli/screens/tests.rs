@@ -814,7 +814,11 @@ async fn the_table_says_what_is_not_shown_and_the_json_has_all() {
         text.contains("Output of a rule you chose. Not advice."),
         "{text}"
     );
-    assert!(output::human(&found, &rule, true).contains("does not hold"));
+    let whole = output::human(&found, &rule, true);
+    assert!(whole.contains("does not hold"));
+    // Next to the two that are chosen, and not next to the others.
+    assert_eq!(whole.matches("; extension: ").count(), 2, "{whole}");
+    assert!(whole.contains(" ATR above 50-day"), "{whole}");
     let json = output::json(&found);
     assert_eq!(json["screens"][0]["rows"].as_array().unwrap().len(), 30);
     let keys: BTreeSet<&str> = json["screens"][0]
@@ -858,6 +862,7 @@ async fn the_table_says_what_is_not_shown_and_the_json_has_all() {
             "close",
             "day",
             "days_to_sell",
+            "extension_atr",
             "kind",
             "official_close",
             "place",
