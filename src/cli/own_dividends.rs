@@ -1,0 +1,140 @@
+//! Which part of the dividends that a paper account booked belongs to the orders of one strategy. The account books one
+//! amount for each share and day, whoever bought the shares.
+
+use anyhow::{Context, Result};
+use rust_decimal::Decimal;
+use stockwise_engine::PaperDividendRecord;
+use stockwise_types::{Currency, Fill, Side};
+use stockwise_venues::history::DAY_NS;
+
+const TOO_LARGE: &str = "the dividends of the paper account are too large";
+
+/// The dividends in `currency` with an ex-date from `ts_ns` on. The cash of today has all of them in it, so they are
+/// taken out of what the account had before.
+pub(super) fn paid_since(
+    paid: &[PaperDividendRecord],
+    currency: Currency,
+    ts_ns: i64,
+) -> Result<Decimal> {
+    let mut later = (paid.iter()).filter(|d| d.currency == currency && d.ex_ns >= ts_ns);
+    later
+        .try_fold(Decimal::ZERO, |sum, d| sum.checked_add(d.cash))
+        .context(TOO_LARGE)
+}
+
+/// The part of `paid` for the shares that the orders in `own` had bought and still held. `fills` are all of the account.
+///
+/// A strategy sells its own shares first, and somebody else sells those of the strategy last.
+pub(super) fn own_part(
+    paid: &PaperDividendRecord,
+    fills: &[Fill],
+    own: impl Fn(&str) -> bool,
+) -> Result<Decimal> {
+    // As when it was booked: what was bought on the day itself gets nothing, and what was sold then still does.
+    let day_ns = paid.ex_ns.div_euclid(DAY_NS) * DAY_NS;
+    let id = paid.instrument.canonical();
+    let mut before: Vec<&Fill> = (fills.iter())
+        .filter(|f| f.ts_ns < day_ns && f.instrument.canonical() == id)
+        .collect();
+    before.sort_by_key(|f| f.ts_ns);
+    let (mut held, mut all) = (Decimal::ZERO, Decimal::ZERO);
+    for fill in before {
+        let qty = fill.fill_qty.as_decimal();
+        all += fill.side.sign() * qty;
+        held = match (own(&fill.client_order_id), fill.side) {
+            (true, Side::Buy) => held + qty,
+            (true, Side::Sell) => (held - qty).max(Decimal::ZERO),
+            (false, _) => held.min(all.max(Decimal::ZERO)),
+        };
+    }
+    if held <= Decimal::ZERO {
+        return Ok(Decimal::ZERO);
+    }
+    // All of it is the booked amount, to the last digit.
+    if held == all {
+        return Ok(paid.cash);
+    }
+    // By parts, because after a split the fills are in new shares and the booked number is in old ones.
+    let part = paid.cash.checked_mul(held);
+    part.and_then(|part| part.checked_div(all))
+        .context(TOO_LARGE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use stockwise_types::{Money, Price, Qty};
+
+    const EX_DAY: i64 = 20_010;
+
+    /// `a` is the strategy. The day is counted from 1970.
+    fn fill(who: &str, side: Side, qty: i64, day: i64) -> Fill {
+        Fill {
+            client_order_id: who.into(),
+            venue_order_id: "paper".into(),
+            instrument: "AAPL".parse().unwrap(),
+            side,
+            fill_price: Price::try_new(dec!(100)).unwrap(),
+            fill_qty: Qty::new(qty.into()),
+            fee: Money::new(dec!(0), Currency::USD),
+            ts_ns: day * DAY_NS + DAY_NS / 2,
+        }
+    }
+
+    /// The part of `a` in a dividend of 60 for all shares.
+    fn part(fills: &[Fill]) -> Decimal {
+        let paid = PaperDividendRecord {
+            instrument: "AAPL".parse().unwrap(),
+            ex_ns: EX_DAY * DAY_NS + DAY_NS / 2,
+            qty: dec!(1),
+            amount: dec!(60),
+            cash: dec!(60),
+            currency: Currency::USD,
+            booked_ns: EX_DAY * DAY_NS + DAY_NS / 2,
+        };
+        own_part(&paid, fills, |id| id == "a").unwrap()
+    }
+
+    #[test]
+    fn each_holder_gets_the_part_of_its_shares() {
+        use Side::{Buy, Sell};
+        let a = fill("a", Buy, 10, EX_DAY - 5);
+        assert_eq!(part(std::slice::from_ref(&a)), dec!(60));
+        assert_eq!(part(&[a.clone(), fill("b", Buy, 20, EX_DAY - 4)]), dec!(20));
+        assert_eq!(part(&[fill("b", Buy, 20, EX_DAY - 4)]), dec!(0));
+        // On the day itself it is too late to buy, and a sale comes too late to lose it.
+        assert_eq!(part(&[a.clone(), fill("b", Buy, 20, EX_DAY)]), dec!(60));
+        assert_eq!(part(&[a.clone(), fill("a", Sell, 10, EX_DAY)]), dec!(60));
+        assert_eq!(part(&[fill("a", Buy, 10, EX_DAY)]), dec!(0));
+        // Booked late, and of an earlier day.
+        assert_eq!(part(&[fill("a", Sell, 10, EX_DAY - 1), a.clone()]), dec!(0));
+    }
+
+    #[test]
+    fn shares_that_somebody_else_sold_get_nothing() {
+        use Side::{Buy, Sell};
+        let a = fill("a", Buy, 10, EX_DAY - 5);
+        assert_eq!(part(&[a.clone(), fill("b", Sell, 10, EX_DAY - 4)]), dec!(0));
+        // 4 of 10 are gone, and who sold them then bought 4 for itself.
+        let sold = fill("b", Sell, 4, EX_DAY - 4);
+        let again = fill("b", Buy, 4, EX_DAY - 3);
+        assert_eq!(part(&[a.clone(), sold, again]), dec!(36));
+        // Its own shares go first.
+        let both = [
+            a.clone(),
+            fill("b", Buy, 5, EX_DAY - 4),
+            fill("b", Sell, 5, EX_DAY - 3),
+        ];
+        assert_eq!(part(&both), dec!(60));
+        // The strategy sells all that the account holds, and what it buys later is its own again.
+        let all = [
+            fill("b", Buy, 5, EX_DAY - 6),
+            a,
+            fill("a", Sell, 15, EX_DAY - 4),
+            fill("b", Buy, 20, EX_DAY - 3),
+            fill("a", Buy, 10, EX_DAY - 2),
+        ];
+        assert_eq!(part(&all), dec!(20));
+    }
+}
