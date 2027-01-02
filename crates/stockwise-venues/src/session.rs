@@ -59,9 +59,14 @@ impl fmt::Display for Login {
 fn token_field(venue_id: &str) -> Option<&'static str> {
     match venue_id {
         "angel" => Some("jwt_token"),
-        "zerodha" | "upstox" | "dhan" | "fyers" => Some("access_token"),
+        "zerodha" | "groww" | "upstox" | "dhan" | "fyers" => Some("access_token"),
         _ => None,
     }
+}
+
+/// Brokers whose opaque access tokens expire daily at 06:00 IST.
+fn uses_six_am_ist(venue_id: &str) -> bool {
+    matches!(venue_id, "zerodha" | "groww")
 }
 
 fn token(venue_id: &str, credentials: &str) -> Option<Secret> {
@@ -116,7 +121,7 @@ pub fn login(
 ) -> Option<Login> {
     token_field(venue_id)?;
     let expires_at = token(venue_id, credentials).and_then(|token| {
-        if venue_id != "zerodha" {
+        if !uses_six_am_ist(venue_id) {
             return jwt_expiry(token.expose());
         }
         let saved = backend.get(&saved_at_key(venue_id)).ok()??;
@@ -136,8 +141,8 @@ pub fn login(
     Some(Login { state, expires_at })
 }
 
-/// Store `credentials` exactly as given. For Zerodha, whose token does not say when it expires,
-/// the time is recorded in an entry of its own.
+/// Store `credentials` exactly as given. For Zerodha and Groww, whose tokens do not say when
+/// they expire, the time is recorded in an entry of its own.
 pub fn store_credentials(
     venue_id: &str,
     credentials: &str,
@@ -145,7 +150,7 @@ pub fn store_credentials(
     now: DateTime<Utc>,
 ) -> Result<(), SecretError> {
     let key = venue_account_key(venue_id);
-    if venue_id != "zerodha" {
+    if !uses_six_am_ist(venue_id) {
         return backend.set(&key, credentials);
     }
     let new = token(venue_id, credentials);

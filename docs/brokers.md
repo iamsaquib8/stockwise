@@ -16,6 +16,7 @@ experimental.
 | `upstox` | India | Orders, positions, balances | `access_token` |
 | `dhan` | India | Orders, positions, balances | `client_id`, `access_token` |
 | `fyers` | India | Orders, positions, balances | `app_id`, `access_token` |
+| `groww` | India | Experimental (mock-tested only): holdings, positions, margins, quotes (5-level depth), historical candles, `instrument.csv`; library-only order methods; requires Groww Trade API subscription (₹499/mo + GST) | `access_token` |
 | `openalgo` | India | Read only: balances, holdings, positions, order book, quotes; can be the [source of quotes](#quotes-from-your-broker) | `api_key` |
 
 `binance` and `coinbase` provide quotes and bars only. `venue ls` marks them as needing
@@ -35,7 +36,7 @@ endpoint.
 For the Indian brokers it reads your real account. Daily tokens expire; StockWise does not renew
 them.
 
-`venue status` shows whether a saved Zerodha, Angel One, Upstox, Dhan or Fyers login is active, about
+`venue status` shows whether a saved Zerodha, Groww, Angel One, Upstox, Dhan or Fyers login is active, about
 to expire, expired or unknown. It reads what you saved and does not ask the broker, which can end a
 session earlier.
 

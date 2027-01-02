@@ -146,6 +146,11 @@ pub const PLANNED_VENUES: &[VenueDescriptor] = &[
         auth_required: true,
     },
     VenueDescriptor {
+        id: "groww",
+        market: "in",
+        auth_required: true,
+    },
+    VenueDescriptor {
         id: "openalgo",
         market: "in",
         auth_required: true,
@@ -2133,6 +2138,7 @@ mod tests {
                 "upstox",
                 "dhan",
                 "fyers",
+                "groww",
                 "openalgo",
                 "massive",
             ]
