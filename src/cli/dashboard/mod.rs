@@ -11,6 +11,8 @@ mod screens_page;
 mod server;
 mod share;
 mod share_page;
+mod strategies;
+mod strategies_page;
 
 pub(super) use server::open_file;
 
@@ -33,6 +35,7 @@ use stockwise_engine::insights::{Insight, Kind, price, units};
 use stockwise_engine::{PriceList, Proposal};
 use stockwise_types::{Currency, InstrumentId};
 use stockwise_venues::{History, KeylessRouter, MarketFeed, VenueError, YahooFeed};
+use strategies::{Desk, Studied};
 use tokio::sync::Mutex;
 
 pub(super) const DEFAULT_PORT: u16 = 8788;
@@ -45,6 +48,8 @@ const NS_PER_SEC: i64 = 1_000_000_000;
 /// How long the price source may take for the older prices of a share, and for those of all traded shares.
 const PAST_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 const EARNED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
+/// The files of `run` are read again after this long. There is one for each start.
+const DESK_SECS: i64 = 20;
 /// The broker is asked for the holdings at most this often.
 const HELD_SECS: i64 = 60;
 
@@ -60,6 +65,11 @@ type AskPast = Arc<dyn Fn(InstrumentId, i64) -> AskingPast + Send + Sync>;
 type AskingEarned = Pin<Box<dyn Future<Output = Result<Report>> + Send>>;
 /// Works out what the trades in this folder earned, with the price list of the settings.
 type AskEarned = Arc<dyn Fn(PathBuf, PriceList, i64) -> AskingEarned + Send + Sync>;
+type Studying = Pin<Box<dyn Future<Output = Result<Studied>> + Send>>;
+/// Works out the strategies of the paper account at the first path, with the prices saved at the second one.
+type Study = Arc<dyn Fn(WorkspaceConfig, PathBuf, PathBuf, i64) -> Studying + Send + Sync>;
+/// The paper strategies, or why they cannot be read.
+type ReadDesk = Arc<Result<Desk, String>>;
 type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
 
 #[derive(Default)]
@@ -90,6 +100,13 @@ struct App {
     pasts: Mutex<Pasts>,
     earn: AskEarned,
     earned: Mutex<Answer<Report>>,
+    study: Study,
+    /// With the state of the account that the newest request was for.
+    studied: Mutex<(Answer<Studied>, String)>,
+    /// The paper strategies, and when they were read.
+    desk: Mutex<Option<(i64, ReadDesk)>>,
+    /// The paper strategies in the order in which this run first saw them. Addresses have the number, never the name.
+    strategies: std::sync::Mutex<Vec<String>>,
     /// The shares in the order in which this run first saw them. Addresses have the number, never the name.
     numbers: std::sync::Mutex<Vec<InstrumentId>>,
     now: fn() -> i64,
@@ -158,6 +175,17 @@ impl App {
                 })
             }),
             earned: Mutex::new(Answer::default()),
+            study: Arc::new(|cfg, account, vault, now| {
+                Box::pin(async move {
+                    let feed = KeylessRouter::new()?;
+                    let now_ns = now * NS_PER_SEC;
+                    let study = strategies::study(&feed, &cfg, &account, &vault, now_ns);
+                    tokio::time::timeout(EARNED_PATIENCE, study).await?
+                })
+            }),
+            studied: Mutex::default(),
+            desk: Mutex::new(None),
+            strategies: std::sync::Mutex::new(Vec::new()),
             numbers: std::sync::Mutex::new(Vec::new()),
             now: || chrono::Utc::now().timestamp(),
             last: Mutex::new(Last {
@@ -287,6 +315,78 @@ impl App {
                 let charges = app.last.lock().await.cfg.charges;
                 let answer = (app.earn)(folder, charges, now).await;
                 app.earned.lock().await.settle(answer, now, turn);
+            });
+        }
+        told
+    }
+
+    /// The paper strategies as they are on the disk, or why they cannot be read.
+    async fn desk(&self) -> ReadDesk {
+        let now = (self.now)();
+        let mut kept = self.desk.lock().await;
+        if let Some((at, desk)) = &*kept
+            && (0..DESK_SECS).contains(&(now - at))
+        {
+            return Arc::clone(desk);
+        }
+        let account = self.paper.clone();
+        let read = move || strategies::desk(&account, now.saturating_mul(NS_PER_SEC));
+        let read = tokio::task::spawn_blocking(read).await;
+        let mut desk = read.map_or_else(
+            |err| Err(err.to_string()),
+            |read| read.map_err(|err| format!("{err:#}")),
+        );
+        if let Ok(desk) = &mut desk {
+            let mut names = self.strategies.lock().unwrap_or_else(|e| e.into_inner());
+            for one in &mut desk.strategies {
+                let at = names.iter().position(|name| *name == one.name);
+                one.number = 1 + at.unwrap_or_else(|| {
+                    names.push(one.name.clone());
+                    names.len() - 1
+                });
+            }
+        }
+        let desk = Arc::new(desk);
+        *kept = Some((now, Arc::clone(&desk)));
+        desk
+    }
+
+    fn today(&self) -> chrono::NaiveDate {
+        let now = chrono::DateTime::from_timestamp((self.now)(), 0);
+        now.unwrap_or_default().date_naive()
+    }
+
+    /// Whether this run gave `number` to a strategy, which may be gone since.
+    fn knows_strategy(&self, number: usize) -> bool {
+        let names = self.strategies.lock().unwrap_or_else(|e| e.into_inner());
+        (1..=names.len()).contains(&number)
+    }
+
+    /// What the strategies of `desk` did, from what is known, and why it is from before. It is worked out behind the
+    /// page, again after an hour and after each start and trade.
+    async fn studied(
+        self: &Arc<Self>,
+        desk: &Result<Desk, String>,
+    ) -> (Later<Studied>, Option<String>) {
+        let state = match desk {
+            Ok(desk) if !desk.strategies.is_empty() => desk.state(),
+            _ => return (Later::Failed("there is no strategy".into()), None),
+        };
+        let now = (self.now)();
+        let mut studied = self.studied.lock().await;
+        let (answer, of) = &mut *studied;
+        let told = (answer.known.clone(), answer.refresh_error.clone());
+        let changed = *of != state && !(0..PAST_RETRY_SECS).contains(&(now - answer.asked_at));
+        if changed || answer.is_due(now, EARNED_PATIENCE) {
+            let turn = answer.latest_turn + 1;
+            answer.start(now, turn);
+            *of = state;
+            let app = Arc::clone(self);
+            tokio::spawn(async move {
+                let cfg = app.last.lock().await.cfg.clone();
+                let (account, vault) = (app.paper.clone(), app.vault.clone());
+                let found = (app.study)(cfg, account, vault, now).await;
+                app.studied.lock().await.0.settle(found, now, turn);
             });
         }
         told
@@ -604,5 +704,7 @@ pub(super) async fn run(
 
 #[cfg(test)]
 mod made_up;
+#[cfg(test)]
+mod practice;
 #[cfg(test)]
 mod tests;
