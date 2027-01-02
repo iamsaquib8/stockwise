@@ -268,6 +268,18 @@ impl TomlStrategySpec {
                 "after {closed} it {opens} of that symbol for the signals of {bars} bars"
             ));
         }
+        if let Some(days) = self.avoid_earnings_days {
+            also.push(format!(
+                "it opens no new position within {days} trading {} of a known earnings date",
+                if days == 1 { "day" } else { "days" }
+            ));
+        }
+        if let Some(days) = self.exit_before_earnings_days {
+            also.push(format!(
+                "it closes an open position within {days} trading {} of a known earnings date",
+                if days == 1 { "day" } else { "days" }
+            ));
+        }
         if let Some(max) = self.max_positions {
             let first = match &self.rank_by {
                 Some(rank) => format!("the highest {} comes first", rank.trim()),

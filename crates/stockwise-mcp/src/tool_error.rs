@@ -140,6 +140,7 @@ fn engine_code(err: &EngineError) -> &'static str {
         EngineError::Types(_)
         | EngineError::InvalidParameter { .. }
         | EngineError::InvalidStrategySpec(_)
+        | EngineError::InvalidCorporateEvents(_)
         | EngineError::TomlInlineParse(_)
         | EngineError::TomlParse { .. }
         | EngineError::NewerStrategyFile { .. }

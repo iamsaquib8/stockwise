@@ -259,9 +259,18 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let cells: Vec<Vec<Value>> = rows
         .iter()
         .map(|row| {
+            let badge = state.earnings_badge(&row.instrument);
             WATCH_COLUMNS
                 .iter()
-                .map(|col| watch_cell(row, col.name, state.now_ns, &state.holidays))
+                .map(|col| {
+                    watch_cell(
+                        row,
+                        col.name,
+                        state.now_ns,
+                        &state.holidays,
+                        badge.as_deref(),
+                    )
+                })
                 .collect()
         })
         .collect();
@@ -498,6 +507,7 @@ fn watch_cell(
     name: &str,
     now_ns: i64,
     holidays: &stockwise_bus::holidays::ExtraDays,
+    earnings_badge: Option<&str>,
 ) -> Value {
     let muted = Style::default().fg(TEXT_MUTED);
     let dash = || words("—", muted);
@@ -505,7 +515,13 @@ fn watch_cell(
         price.map_or_else(dash, |p| price_value(p.as_decimal(), style))
     };
     match name {
-        "SYMBOL" => words(row.instrument.symbol(), Style::default().fg(Color::White)),
+        "SYMBOL" => match earnings_badge {
+            Some(badge) => words(
+                format!("{} {badge}", row.instrument.symbol()),
+                Style::default().fg(WARN),
+            ),
+            None => words(row.instrument.symbol(), Style::default().fg(Color::White)),
+        },
         "LAST" => price(row.last, Style::default()),
         "STATE" => {
             let label = row.state_label_with(now_ns, holidays);

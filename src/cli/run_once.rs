@@ -93,6 +93,7 @@ pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[Instrument
         max_drawdown_pct: None,
         // What is known of the companies changes each day, and what left the list is no setting.
         figures: None,
+        earnings: None,
         leaving: Vec::new(),
         ..spec.clone()
     };
@@ -149,7 +150,17 @@ fn without(text: &str, fields: &[String]) -> String {
 const SCREEN: &str = "a list that can change";
 
 /// Settings of a strategy file that came after version 0.9.0.
-const SINCE_0_9_0: &[&str] = &["keep", "min_turnover", "figures", "score", "screen", "grid"];
+const SINCE_0_9_0: &[&str] = &[
+    "keep",
+    "min_turnover",
+    "figures",
+    "score",
+    "screen",
+    "avoid_earnings_days",
+    "exit_before_earnings_days",
+    "earnings",
+    "grid",
+];
 
 /// The date of a daily bar at its exchange. Sydney opens on the evening before in UTC.
 fn day_of(id: &InstrumentId, open_ns: i64) -> String {
