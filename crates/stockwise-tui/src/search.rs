@@ -45,7 +45,7 @@ impl DeskState {
         };
         if self.tab == DeskTab::Execution {
             // It shows no share.
-            self.tab = DeskTab::Watchlist;
+            self.focus(DeskTab::Watchlist);
         }
         self.search = Some(SearchLine {
             typed: String::new(),
@@ -415,7 +415,7 @@ mod tests {
             "{screen}"
         );
         // It is found like the others now.
-        press(&mut state, KeyCode::Tab);
+        press(&mut state, KeyCode::Char(']'));
         typed(&mut state, "/sbi");
         assert_eq!(at(&state), "2 SBIN.NS");
 

@@ -197,7 +197,7 @@ impl DeskState {
 
     /// The share whose splits have to be known for the marks, and the day of its first trade.
     pub(crate) fn wants_splits(&self) -> Option<(InstrumentId, i64)> {
-        if !self.own_marks || self.hide_marks || self.tab != crate::DeskTab::Chart {
+        if !self.own_marks || self.hide_marks || !self.shows(crate::DeskTab::Chart) {
             return None;
         }
         let id = self.selected_instrument()?;

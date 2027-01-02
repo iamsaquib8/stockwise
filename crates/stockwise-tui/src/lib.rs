@@ -5,6 +5,7 @@ mod auto;
 mod feeds;
 mod fit;
 mod marks;
+mod panes;
 pub mod runner;
 mod search;
 mod split;
@@ -257,6 +258,7 @@ mod tests {
                         assert!(rendered.contains("Paper Cash"));
                         assert!(rendered.contains("RiskGate"));
                     }
+                    DeskTab::Signal => unreachable!("it has no number"),
                     DeskTab::Queue => {
                         assert!(rendered.contains("Approval Queue"));
                     }
@@ -336,11 +338,11 @@ mod tests {
         state.handle_key(key(KeyCode::Char('k')));
         assert_eq!(state.selected_row, 0);
 
-        // Group cycling Tab / BackTab
-        let _ = state.handle_key(key(KeyCode::Tab));
+        // Group cycling ] / [
+        let _ = state.handle_key(key(KeyCode::Char(']')));
         assert_eq!(state.active_group, 1);
         assert_eq!(state.selected_row, 0);
-        let _ = state.handle_key(key(KeyCode::BackTab));
+        let _ = state.handle_key(key(KeyCode::Char('[')));
         assert_eq!(state.active_group, 0);
 
         // Sort cycling
@@ -461,14 +463,14 @@ mod tests {
         let mut state = DeskState::new(Vec::new(), Currency::USD, 1_000);
         state.account = Some("trend-following".into());
         for tab in DeskTab::ALL {
-            state.tab = tab;
+            state.set_tab(tab);
             for width in [80, 160] {
                 let screen = render_text(&state, width, 24);
                 let header = screen.lines().next().unwrap();
                 assert!(header.contains("PAPER: trend"), "{width}: {header:?}");
             }
         }
-        state.tab = DeskTab::Execution;
+        state.set_tab(DeskTab::Execution);
         let screen = render_text(&state, 120, 30);
         assert!(
             screen.contains("Paper Cash, account trend-following"),

@@ -101,7 +101,7 @@ holdings = true
 ```
 
 `watch --portfolio`, `dashboard` and the desk then also show the holdings that OpenAlgo reports, in a part of their own
-that names OpenAlgo. On the desk that is the last group (`Tab` through the groups), read once when the desk opens.
+that names OpenAlgo. On the desk that is the group called "OpenAlgo" (`]` goes through the lists), read once when the desk opens.
 
 - **They are not your own holdings.** They are not in the totals of the holdings you typed or imported, do not replace
   them and are not saved. If you have the same shares in both, you see them twice, apart.
