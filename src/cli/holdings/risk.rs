@@ -9,7 +9,6 @@ use super::{folder, read_json};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::portfolio;
-use crate::cli::statusbar;
 use crate::cli::{OutputFormat, csv_escape};
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
@@ -20,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use stockwise_engine::risk_radar::{
-    CurrencyRisk, HoldingInput, MIN_OVERLAP_RETURNS, RiskReport, RiskThresholds, SectorInfo,
-    benchmark_for_currency, daily_closes_from_bars, evaluate_risk,
+    BreachKind, CurrencyRisk, HoldingInput, MIN_OVERLAP_RETURNS, RiskReport, RiskThresholds,
+    SectorInfo, benchmark_for_currency, daily_closes_from_bars, evaluate_risk,
 };
-use stockwise_types::{Currency, InstrumentId, Position};
+use stockwise_types::{Bar, Currency, InstrumentId, Position};
 use stockwise_vault::{SegmentKind, Vault};
 
 /// Filename for the local cached sector metadata inside the holdings settings directory.
@@ -63,7 +62,7 @@ pub(crate) struct CachedSector {
 /// Resolve sector metadata map from (lowest to highest priority):
 /// 1. Local cache (`holdings/sector_cache.json`)
 /// 2. User CSV in settings folder (`holdings/sectors.csv`)
-/// 3. `[sectors]` table in `stockwise.toml` / `config.toml`
+/// 3. `[sectors]` table in `stockwise.toml` (or `config.toml` in your settings folder)
 /// 4. Explicit `--sectors-file` CSV override
 pub(crate) fn load_sectors(
     holdings_dir: Option<&Path>,
@@ -73,8 +72,8 @@ pub(crate) fn load_sectors(
     let mut map: BTreeMap<String, SectorInfo> = BTreeMap::new();
 
     if let Some(dir) = holdings_dir {
-        let cache_path = dir.join(SECTOR_CACHE);
-        if let Ok(Some(cached)) = read_json::<BTreeMap<String, CachedSector>>(&cache_path) {
+        let sector_cache_file = dir.join(SECTOR_CACHE);
+        if let Ok(Some(cached)) = read_json::<BTreeMap<String, CachedSector>>(&sector_cache_file) {
             for (sym, entry) in cached {
                 map.insert(
                     sym.trim().to_ascii_uppercase(),
@@ -107,28 +106,42 @@ pub(crate) fn load_sectors(
 }
 
 /// Parse a `symbol,sector[,industry]` CSV file (header row optional).
+///
+/// Strips an optional UTF-8 BOM, skips blank and `#` comment lines, and delegates field parsing
+/// to the RFC 4180 CSV parser in `holdings::table` so quoted commas and doubled quotes work.
 fn read_sectors_csv(path: &Path) -> Result<BTreeMap<String, SectorInfo>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read sector CSV `{}`", path.display()))?;
+    let body: String = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if body.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let tables = match super::table::parse(body.as_bytes()) {
+        Ok(tables) => tables,
+        Err(why) => bail_invalid!("cannot parse sector CSV `{}`: {why}", path.display()),
+    };
+    let rows = tables.into_iter().next().unwrap_or_default();
     let mut out = BTreeMap::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for (idx, row) in rows.iter().enumerate() {
+        if row.cells.len() < 2 {
             continue;
         }
-        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let sym_raw = parts[0].trim_matches('"');
-        let sector_raw = parts[1].trim_matches('"');
+        let sym_raw = row.cell(0);
+        let sector_raw = row.cell(1);
         if idx == 0 && sym_raw.eq_ignore_ascii_case("symbol") {
             continue;
         }
-        let industry = parts
-            .get(2)
-            .map(|s| s.trim_matches('"').trim().to_string())
-            .filter(|s| !s.is_empty());
+        let industry = Some(row.cell(2))
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         if !sym_raw.is_empty() && !sector_raw.is_empty() {
             out.insert(
                 sym_raw.to_ascii_uppercase(),
@@ -139,27 +152,86 @@ fn read_sectors_csv(path: &Path) -> Result<BTreeMap<String, SectorInfo>> {
     Ok(out)
 }
 
+/// Daily closes (`f64` for beta/correlation), exact latest closes (`Decimal` for valuation),
+/// and any warnings about damaged vault months or unreadable series.
+#[derive(Debug, Default)]
+pub(crate) struct VaultData {
+    pub closes: BTreeMap<String, Vec<(NaiveDate, f64)>>,
+    pub last_prices: BTreeMap<String, Decimal>,
+    pub warnings: Vec<String>,
+}
+
+/// Return the exact `Decimal` close of the latest session date in `bars`.
+fn latest_decimal_close(bars: &[Bar]) -> Option<Decimal> {
+    let mut latest: Option<(NaiveDate, Decimal)> = None;
+    for bar in bars {
+        let close = bar.close.as_decimal();
+        if close <= Decimal::ZERO {
+            continue;
+        }
+        let day = stockwise_bus::hours::session_date(&bar.instrument, bar.open_ts_ns);
+        match latest {
+            Some((prev_day, _)) if day < prev_day => {}
+            _ => latest = Some((day, close)),
+        }
+    }
+    latest.map(|(_, close)| close)
+}
+
 /// Read daily close series from the local vault (read-only; never creates a vault).
-pub(crate) fn load_vault_closes(
+pub(crate) fn load_vault_data(
     vault_root: &Path,
     ids: &[InstrumentId],
     currencies: &BTreeSet<Currency>,
-) -> BTreeMap<String, Vec<(NaiveDate, f64)>> {
-    let mut closes = BTreeMap::new();
+) -> VaultData {
+    let mut data = VaultData::default();
     if !vault_root.join("catalog.db").exists() {
-        return closes;
+        return data;
     }
-    let Ok(vault) = Vault::open(vault_root) else {
-        return closes;
+    let vault = match Vault::open(vault_root) {
+        Ok(v) => v,
+        Err(err) => {
+            data.warnings.push(format!(
+                "cannot open vault `{}`: {err}",
+                vault_root.display()
+            ));
+            return data;
+        }
     };
 
-    for id in ids {
-        if let Ok((bars, _)) = vault.read_undamaged(id, SegmentKind::Bars1d) {
-            let series = daily_closes_from_bars(&bars);
-            if !series.is_empty() {
-                let key = id.symbol().to_string();
-                closes.insert(key.clone(), series.clone());
-                closes.insert(id.to_string(), series);
+    let unique_ids: BTreeSet<InstrumentId> = ids.iter().cloned().collect();
+    let mut symbol_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for id in &unique_ids {
+        *symbol_counts.entry(id.symbol().to_string()).or_default() += 1;
+    }
+
+    for id in &unique_ids {
+        match vault.read_undamaged(id, SegmentKind::Bars1d) {
+            Ok((bars, damaged)) => {
+                if !damaged.is_empty() {
+                    data.warnings.push(format!(
+                        "{id}: skipped {} damaged vault month(s)",
+                        damaged.len()
+                    ));
+                }
+                let series = daily_closes_from_bars(&bars);
+                let unambiguous = symbol_counts.get(id.symbol()) == Some(&1);
+                if !series.is_empty() {
+                    if unambiguous {
+                        data.closes.insert(id.symbol().to_string(), series.clone());
+                    }
+                    data.closes.insert(id.to_string(), series);
+                }
+                if let Some(close) = latest_decimal_close(&bars) {
+                    data.last_prices.insert(id.to_string(), close);
+                    if unambiguous {
+                        data.last_prices.insert(id.symbol().to_string(), close);
+                    }
+                }
+            }
+            Err(err) => {
+                data.warnings
+                    .push(format!("{id}: cannot read vault daily bars: {err}"));
             }
         }
     }
@@ -167,39 +239,55 @@ pub(crate) fn load_vault_closes(
     for &curr in currencies {
         if let Some(bench_sym) = benchmark_for_currency(curr)
             && let Ok(bench_id) = bench_sym.parse::<InstrumentId>()
-            && let Ok((bars, _)) = vault.read_undamaged(&bench_id, SegmentKind::Bars1d)
         {
-            let series = daily_closes_from_bars(&bars);
-            if !series.is_empty() {
-                closes.insert(bench_sym.to_string(), series);
+            match vault.read_undamaged(&bench_id, SegmentKind::Bars1d) {
+                Ok((bars, damaged)) => {
+                    if !damaged.is_empty() {
+                        data.warnings.push(format!(
+                            "{bench_sym}: skipped {} damaged vault month(s)",
+                            damaged.len()
+                        ));
+                    }
+                    let series = daily_closes_from_bars(&bars);
+                    if !series.is_empty() {
+                        data.closes.insert(bench_sym.to_string(), series);
+                    }
+                }
+                Err(err) => {
+                    data.warnings.push(format!(
+                        "{bench_sym}: cannot read benchmark daily bars: {err}"
+                    ));
+                }
             }
         }
     }
 
-    closes
+    data
 }
 
-/// Look up sector info for an instrument using exact or bare-symbol matching.
+/// Look up sector info for an instrument, preferring exact full ID over bare symbol.
 pub(crate) fn lookup_sector(
     sectors: &BTreeMap<String, SectorInfo>,
     id: &InstrumentId,
 ) -> Option<SectorInfo> {
     let full = id.to_string().to_ascii_uppercase();
     let sym = id.symbol().to_ascii_uppercase();
-    sectors.get(&sym).or_else(|| sectors.get(&full)).cloned()
+    sectors.get(&full).or_else(|| sectors.get(&sym)).cloned()
 }
 
-/// Build a [`RiskReport`] from held values using the local vault and configured sectors.
+/// Build a [`RiskReport`] from held values using the local vault (if provided) and configured sectors.
 pub(crate) fn report_from_values(
     holdings: &[(InstrumentId, Currency, Decimal)],
     cfg: &WorkspaceConfig,
-    vault_root: &Path,
+    vault_root: Option<&Path>,
     holdings_dir: Option<&Path>,
 ) -> RiskReport {
     let sectors = load_sectors(holdings_dir, &cfg.sectors, None).unwrap_or_default();
     let ids: Vec<InstrumentId> = holdings.iter().map(|(id, _, _)| id.clone()).collect();
     let currencies: BTreeSet<Currency> = holdings.iter().map(|(_, c, _)| *c).collect();
-    let closes = load_vault_closes(vault_root, &ids, &currencies);
+    let closes = vault_root
+        .map(|root| load_vault_data(root, &ids, &currencies).closes)
+        .unwrap_or_default();
     let inputs: Vec<HoldingInput> = holdings
         .iter()
         .map(|(id, curr, value)| HoldingInput {
@@ -240,23 +328,11 @@ fn validate_thresholds(args: &RiskArgs, base: RiskThresholds) -> Result<RiskThre
     })
 }
 
-/// Price each position offline using vault last close, statusbar cache, or average cost fallback.
+/// Price each position offline using exact `Decimal` vault last closes or average cost fallback.
 fn value_positions(
     positions: &[Position],
-    vault_closes: &BTreeMap<String, Vec<(NaiveDate, f64)>>,
+    last_prices: &BTreeMap<String, Decimal>,
 ) -> (Vec<(InstrumentId, Currency, Decimal)>, Vec<String>) {
-    let ids: Vec<InstrumentId> = positions.iter().map(|p| p.instrument.clone()).collect();
-    let cached_rows = statusbar::saved(&statusbar::cache_path(&ids));
-    let mut cached_price: BTreeMap<String, Decimal> = BTreeMap::new();
-    for r in cached_rows {
-        if let Some(last) = r.last {
-            cached_price.insert(r.id.clone(), last);
-            if let Some(inst) = r.instrument() {
-                cached_price.insert(inst.symbol().to_string(), last);
-            }
-        }
-    }
-
     let mut valued = Vec::new();
     let mut cost_fallbacks = Vec::new();
 
@@ -268,13 +344,9 @@ fn value_positions(
         let currency = pos.instrument.quote_currency().unwrap_or(pos.currency);
         let sym = pos.instrument.symbol().to_string();
 
-        let price = vault_closes
-            .get(&sym)
-            .or_else(|| vault_closes.get(&pos.instrument.to_string()))
-            .and_then(|series| series.last())
-            .and_then(|(_, close)| Decimal::from_f64_retain(*close))
-            .or_else(|| cached_price.get(&pos.instrument.to_string()).copied())
-            .or_else(|| cached_price.get(&sym).copied())
+        let price = last_prices
+            .get(&pos.instrument.to_string())
+            .copied()
             .or_else(|| {
                 let cost = pos.checked_avg_unit_cost().ok().flatten()?;
                 cost_fallbacks.push(sym.clone());
@@ -290,6 +362,15 @@ fn value_positions(
     }
 
     (valued, cost_fallbacks)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() > max_chars {
+        let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    } else {
+        text.to_string()
+    }
 }
 
 fn bar(pct: Decimal, width: usize) -> String {
@@ -316,7 +397,7 @@ fn format_human(report: &RiskReport, cost_fallbacks: &[String]) -> String {
 
     if !cost_fallbacks.is_empty() {
         out.push_str(&format!(
-            "\nNote: valued at average cost (no vault bar or cached quote): {}\n",
+            "\nNote: valued at average cost (no vault bar): {}\n",
             cost_fallbacks.join(", ")
         ));
     }
@@ -381,11 +462,7 @@ fn format_currency_human(section: &CurrencyRisk, thresholds: RiskThresholds) -> 
         let rc = h
             .risk_contribution
             .map_or_else(|| "n/a".into(), |v| format!("{v:.3}"));
-        let sector = if h.sector.len() > 20 {
-            format!("{}…", &h.sector[..19])
-        } else {
-            h.sector.clone()
-        };
+        let sector = truncate_chars(&h.sector, 20);
         out.push_str(&format!(
             "{:<14} {:>7.2}%  {:<20} {:>6} {:>6} {:>8}\n",
             h.symbol, h.weight_pct, sector, b, c, rc
@@ -410,25 +487,28 @@ fn format_csv(report: &RiskReport) -> String {
         let breached_syms: BTreeSet<&str> = section
             .breaches
             .iter()
-            .filter(|b| b.kind == stockwise_engine::risk_radar::BreachKind::SingleHolding)
+            .filter(|b| b.kind == BreachKind::SingleHolding)
             .map(|b| b.subject.as_str())
             .collect();
         let breached_sectors: BTreeSet<&str> = section
             .breaches
             .iter()
-            .filter(|b| b.kind == stockwise_engine::risk_radar::BreachKind::Sector)
+            .filter(|b| b.kind == BreachKind::Sector)
             .map(|b| b.subject.as_str())
             .collect();
-        for h in &section.holdings {
-            let breach = match (
-                breached_syms.contains(h.symbol.as_str()),
-                breached_sectors.contains(h.sector.as_str()),
-            ) {
-                (true, true) => "single+sector",
-                (true, false) => "single",
-                (false, true) => "sector",
-                (false, false) => "",
-            };
+        let has_top5_breach = section.breaches.iter().any(|b| b.kind == BreachKind::Top5);
+        for (idx, h) in section.holdings.iter().enumerate() {
+            let mut flags = Vec::with_capacity(3);
+            if breached_syms.contains(h.symbol.as_str()) {
+                flags.push("single");
+            }
+            if breached_sectors.contains(h.sector.as_str()) {
+                flags.push("sector");
+            }
+            if has_top5_breach && idx < 5 {
+                flags.push("top5");
+            }
+            let breach = flags.join("+");
             let row = [
                 h.currency.to_string(),
                 h.symbol.clone(),
@@ -474,8 +554,11 @@ pub(super) fn run(args: &RiskArgs, cfg: &WorkspaceConfig, format: OutputFormat) 
         .map(|p| p.instrument.quote_currency().unwrap_or(p.currency))
         .collect();
     let vault_root = stockwise_vault::Vault::default_dir();
-    let closes = load_vault_closes(&vault_root, &ids, &currencies);
-    let (valued, cost_fallbacks) = value_positions(&positions, &closes);
+    let vault_data = load_vault_data(&vault_root, &ids, &currencies);
+    for warning in &vault_data.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let (valued, cost_fallbacks) = value_positions(&positions, &vault_data.last_prices);
 
     let inputs: Vec<HoldingInput> = valued
         .into_iter()
@@ -488,7 +571,7 @@ pub(super) fn run(args: &RiskArgs, cfg: &WorkspaceConfig, format: OutputFormat) 
         })
         .collect();
 
-    let report = evaluate_risk(&inputs, &closes, thresholds);
+    let report = evaluate_risk(&inputs, &vault_data.closes, thresholds);
 
     match format {
         OutputFormat::Human => println!("{}", format_human(&report, &cost_fallbacks)),
@@ -514,7 +597,7 @@ pub(super) fn run(args: &RiskArgs, cfg: &WorkspaceConfig, format: OutputFormat) 
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
-    use stockwise_types::{Bar, Price};
+    use stockwise_types::{Lot, Price, Qty};
 
     fn make_bar(id: &InstrumentId, day_offset: i64, close: Decimal) -> Bar {
         let base_ns = 1_767_225_600_000_000_000_i64; // 2026-01-01T00:00:00Z
@@ -579,7 +662,8 @@ mod tests {
         let sectors = load_sectors(None, &BTreeMap::new(), Some(&csv_path)).unwrap();
         let mut currs = BTreeSet::new();
         currs.insert(Currency::INR);
-        let closes = load_vault_closes(&vault_dir, &[tcs.clone(), small.clone()], &currs);
+        let vault_data = load_vault_data(&vault_dir, &[tcs.clone(), small.clone()], &currs);
+        assert!(vault_data.warnings.is_empty(), "{:?}", vault_data.warnings);
 
         let inputs = vec![
             HoldingInput {
@@ -598,7 +682,7 @@ mod tests {
             },
         ];
 
-        let report = evaluate_risk(&inputs, &closes, RiskThresholds::default());
+        let report = evaluate_risk(&inputs, &vault_data.closes, RiskThresholds::default());
         assert_eq!(report.by_currency.len(), 1);
         let inr = &report.by_currency[0];
         assert!(inr.portfolio_beta.unwrap() > 1.4);
@@ -610,6 +694,112 @@ mod tests {
         assert!(csv.contains("currency,symbol,value,weight_pct,sector"));
         assert!(csv.contains("TCS.NS"));
         assert!(csv.contains("Unclassified"));
+        assert!(csv.contains("single+sector+top5"), "{csv}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sectors_csv_handles_bom_comments_and_quoted_fields() {
+        let base = std::env::temp_dir().join(format!("sw-risk-csv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let csv_path = base.join("sectors.csv");
+        std::fs::write(
+            &csv_path,
+            "\u{feff}# User sector overrides\n\
+             symbol,sector,industry\n\
+             \"NSE:TCS\",\"Information Technology, Cloud\",\"\"\"Enterprise\"\" IT\"\n\
+             TCS,WrongBareSector\n",
+        )
+        .unwrap();
+
+        let sectors = load_sectors(None, &BTreeMap::new(), Some(&csv_path)).unwrap();
+        let nse_tcs: InstrumentId = "NSE:TCS".parse().unwrap();
+        let looked_up = lookup_sector(&sectors, &nse_tcs).unwrap();
+        assert_eq!(looked_up.sector, "Information Technology, Cloud");
+        assert_eq!(looked_up.industry.as_deref(), Some("\"Enterprise\" IT"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn human_formatting_handles_multibyte_utf8_sector_names_without_panicking() {
+        let utf8_sector = "प्रौद्योगिकी और सूचना सेवाएं";
+        let inputs = vec![HoldingInput {
+            symbol: "TCS.NS".into(),
+            instrument: "TCS.NS".parse().unwrap(),
+            currency: Currency::INR,
+            value: dec!(1000),
+            sector: Some(SectorInfo::new(utf8_sector, None)),
+        }];
+        let report = evaluate_risk(&inputs, &BTreeMap::new(), RiskThresholds::default());
+        let rendered = format_human(&report, &[]);
+        assert!(rendered.contains("TCS.NS"), "{rendered}");
+        assert!(rendered.contains('…'), "{rendered}");
+    }
+
+    #[test]
+    fn exact_decimal_valuation_and_cross_venue_isolation() {
+        let base = std::env::temp_dir().join(format!("sw-risk-dec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let vault_dir = base.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let vault = Vault::open(&vault_dir).unwrap();
+
+        let nse_tcs: InstrumentId = "NSE:TCS".parse().unwrap();
+        let bse_tcs: InstrumentId = "BSE:TCS".parse().unwrap();
+        vault
+            .write_bars(
+                &nse_tcs,
+                SegmentKind::Bars1d,
+                &[make_bar(&nse_tcs, 0, dec!(3999.9999))],
+            )
+            .unwrap();
+        vault
+            .write_bars(
+                &bse_tcs,
+                SegmentKind::Bars1d,
+                &[make_bar(&bse_tcs, 0, dec!(4005.1234))],
+            )
+            .unwrap();
+
+        let currs = BTreeSet::from([Currency::INR]);
+        let data = load_vault_data(&vault_dir, &[nse_tcs.clone(), bse_tcs.clone()], &currs);
+        assert_eq!(data.last_prices.get("NSE:TCS"), Some(&dec!(3999.9999)));
+        assert_eq!(data.last_prices.get("BSE:TCS"), Some(&dec!(4005.1234)));
+        assert_eq!(data.last_prices.get("TCS"), None);
+
+        let positions = vec![
+            Position {
+                instrument: nse_tcs.clone(),
+                currency: Currency::INR,
+                multiplier: Decimal::ONE,
+                lots: vec![Lot {
+                    qty: Qty::new(dec!(1)),
+                    unit_cost: Price::try_new(dec!(1000)).unwrap(),
+                    fee: Decimal::ZERO,
+                    opened_ts_ns: 0,
+                }],
+                realized_pnl: Decimal::ZERO,
+            },
+            Position {
+                instrument: bse_tcs.clone(),
+                currency: Currency::INR,
+                multiplier: Decimal::ONE,
+                lots: vec![Lot {
+                    qty: Qty::new(dec!(1)),
+                    unit_cost: Price::try_new(dec!(1000)).unwrap(),
+                    fee: Decimal::ZERO,
+                    opened_ts_ns: 0,
+                }],
+                realized_pnl: Decimal::ZERO,
+            },
+        ];
+        let (valued, fallbacks) = value_positions(&positions, &data.last_prices);
+        assert!(fallbacks.is_empty());
+        assert_eq!(valued[0].2, dec!(4000.00));
+        assert_eq!(valued[1].2, dec!(4005.12));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

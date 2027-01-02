@@ -311,6 +311,14 @@ fn beta_and_correlation(
     (beta, corr, n)
 }
 
+fn format_breach_pct(raw: Decimal, rounded: Decimal, limit: Decimal) -> String {
+    if rounded <= limit {
+        format!("{}%", raw.round_dp(4).normalize())
+    } else {
+        format!("{rounded:.2}%")
+    }
+}
+
 fn round2(val: Decimal) -> Decimal {
     val.round_dp(2)
 }
@@ -349,14 +357,15 @@ pub fn evaluate_risk(
         let benchmark = benchmark_for_currency(currency);
         let bench_returns = benchmark.and_then(|b| returns_cache.get(b));
 
-        let mut holding_risks = Vec::with_capacity(items.len());
+        let mut holding_risks_with_raw: Vec<(Decimal, HoldingRisk)> =
+            Vec::with_capacity(items.len());
         let mut sector_map: BTreeMap<String, (Decimal, usize, BTreeSet<String>)> = BTreeMap::new();
 
         // For portfolio-level daily return series: (weight_f64, &returns_map)
         let mut weighted_series: Vec<(f64, &BTreeMap<NaiveDate, f64>)> = Vec::new();
 
         for item in &items {
-            let weight_pct = (item.value / total_value) * dec!(100);
+            let raw_weight_pct = (item.value / total_value) * dec!(100);
             let weight_f64 = (item.value / total_value).to_f64().unwrap_or(0.0);
             let sector_name = item
                 .sector
@@ -372,9 +381,9 @@ pub fn evaluate_risk(
             entry.2.insert(item.symbol.clone());
 
             let asset_returns = returns_cache
-                .get(&item.symbol)
-                .or_else(|| returns_cache.get(item.instrument.symbol()))
-                .or_else(|| returns_cache.get(&item.instrument.to_string()));
+                .get(&item.instrument.to_string())
+                .or_else(|| returns_cache.get(&item.symbol))
+                .or_else(|| returns_cache.get(item.instrument.symbol()));
 
             if let Some(ar) = asset_returns {
                 weighted_series.push((weight_f64, ar));
@@ -388,62 +397,66 @@ pub fn evaluate_risk(
             };
             let risk_contribution = beta.map(|b| weight_f64 * b);
 
-            holding_risks.push(HoldingRisk {
-                symbol: item.symbol.clone(),
-                currency,
-                value: item.value,
-                weight_pct: round2(weight_pct),
-                sector: sector_name,
-                industry,
-                benchmark: benchmark.map(String::from),
-                beta,
-                correlation,
-                sample_days,
-                risk_contribution,
-            });
+            holding_risks_with_raw.push((
+                raw_weight_pct,
+                HoldingRisk {
+                    symbol: item.symbol.clone(),
+                    currency,
+                    value: item.value,
+                    weight_pct: round2(raw_weight_pct),
+                    sector: sector_name,
+                    industry,
+                    benchmark: benchmark.map(String::from),
+                    beta,
+                    correlation,
+                    sample_days,
+                    risk_contribution,
+                },
+            ));
         }
 
-        // Sort holdings descending by weight, tie-breaking alphabetically.
-        holding_risks.sort_by(|a, b| {
-            b.weight_pct
-                .cmp(&a.weight_pct)
-                .then_with(|| a.symbol.cmp(&b.symbol))
-        });
+        // Sort holdings descending by unrounded weight, tie-breaking alphabetically.
+        holding_risks_with_raw
+            .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.symbol.cmp(&b.1.symbol)));
 
-        let top5_pct = round2(
-            holding_risks
-                .iter()
-                .take(5)
-                .map(|h| h.weight_pct)
-                .sum::<Decimal>(),
-        );
+        let raw_top5_pct: Decimal = holding_risks_with_raw
+            .iter()
+            .take(5)
+            .map(|(raw, _)| *raw)
+            .sum();
+        let top5_pct = round2(raw_top5_pct);
 
-        // Sector breakdown
-        let mut sectors: Vec<SectorExposure> = sector_map
+        // Sector breakdown (compare unrounded weight against cap before rounding for display).
+        let mut sectors_with_raw: Vec<(Decimal, SectorExposure)> = sector_map
             .into_iter()
             .map(|(sector, (value, count, syms))| {
-                let weight_pct = round2((value / total_value) * dec!(100));
-                let breached = weight_pct > thresholds.max_sector_pct;
-                SectorExposure {
-                    sector,
-                    value,
-                    weight_pct,
-                    count,
-                    symbols: syms.into_iter().collect(),
-                    breached,
-                }
+                let raw_weight_pct = (value / total_value) * dec!(100);
+                let weight_pct = round2(raw_weight_pct);
+                let breached = raw_weight_pct > thresholds.max_sector_pct;
+                (
+                    raw_weight_pct,
+                    SectorExposure {
+                        sector,
+                        value,
+                        weight_pct,
+                        count,
+                        symbols: syms.into_iter().collect(),
+                        breached,
+                    },
+                )
             })
             .collect();
-        sectors.sort_by(|a, b| {
-            b.weight_pct
-                .cmp(&a.weight_pct)
-                .then_with(|| a.sector.cmp(&b.sector))
-        });
+        sectors_with_raw.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.sector.cmp(&b.1.sector)));
 
-        // Cap-breach alerts
+        // Cap-breach alerts (evaluated on unrounded weights).
         let mut breaches = Vec::new();
-        for h in &holding_risks {
-            if h.weight_pct > thresholds.max_single_holding_pct {
+        for (raw_weight_pct, h) in &holding_risks_with_raw {
+            if *raw_weight_pct > thresholds.max_single_holding_pct {
+                let shown = format_breach_pct(
+                    *raw_weight_pct,
+                    h.weight_pct,
+                    thresholds.max_single_holding_pct,
+                );
                 breaches.push(CapBreach {
                     kind: BreachKind::SingleHolding,
                     currency,
@@ -451,14 +464,16 @@ pub fn evaluate_risk(
                     actual_pct: h.weight_pct,
                     limit_pct: thresholds.max_single_holding_pct,
                     message: format!(
-                        "{} is {:.2}% of {} holdings (cap {:.2}%).",
-                        h.symbol, h.weight_pct, currency, thresholds.max_single_holding_pct
+                        "{} is {} of {} holdings (cap {:.2}%).",
+                        h.symbol, shown, currency, thresholds.max_single_holding_pct
                     ),
                 });
             }
         }
-        for s in &sectors {
+        for (raw_weight_pct, s) in &sectors_with_raw {
             if s.breached {
+                let shown =
+                    format_breach_pct(*raw_weight_pct, s.weight_pct, thresholds.max_sector_pct);
                 breaches.push(CapBreach {
                     kind: BreachKind::Sector,
                     currency,
@@ -466,13 +481,15 @@ pub fn evaluate_risk(
                     actual_pct: s.weight_pct,
                     limit_pct: thresholds.max_sector_pct,
                     message: format!(
-                        "Sector {} is {:.2}% of {} holdings (cap {:.2}%).",
-                        s.sector, s.weight_pct, currency, thresholds.max_sector_pct
+                        "Sector {} is {} of {} holdings (cap {:.2}%).",
+                        s.sector, shown, currency, thresholds.max_sector_pct
                     ),
                 });
             }
         }
-        if top5_pct > thresholds.top5_concentration_pct {
+        if raw_top5_pct > thresholds.top5_concentration_pct {
+            let shown =
+                format_breach_pct(raw_top5_pct, top5_pct, thresholds.top5_concentration_pct);
             breaches.push(CapBreach {
                 kind: BreachKind::Top5,
                 currency,
@@ -480,11 +497,15 @@ pub fn evaluate_risk(
                 actual_pct: top5_pct,
                 limit_pct: thresholds.top5_concentration_pct,
                 message: format!(
-                    "Top 5 holdings are {:.2}% of {} holdings (cap {:.2}%).",
-                    top5_pct, currency, thresholds.top5_concentration_pct
+                    "Top 5 holdings are {} of {} holdings (cap {:.2}%).",
+                    shown, currency, thresholds.top5_concentration_pct
                 ),
             });
         }
+
+        let holding_risks: Vec<HoldingRisk> =
+            holding_risks_with_raw.into_iter().map(|(_, h)| h).collect();
+        let sectors: Vec<SectorExposure> = sectors_with_raw.into_iter().map(|(_, s)| s).collect();
 
         // Value-weighted portfolio daily returns on benchmark dates
         let (portfolio_beta, portfolio_correlation, sample_days) = if let Some(br) = bench_returns {
@@ -761,5 +782,125 @@ mod tests {
         assert_eq!(h.beta, None);
         assert_eq!(h.correlation, None);
         assert_eq!(h.sample_days, 3);
+    }
+
+    #[test]
+    fn unrounded_weights_trigger_cap_breaches_even_when_rounded_matches_cap() {
+        let holdings = vec![
+            HoldingInput {
+                symbol: "EDGE".into(),
+                instrument: id("EDGE"),
+                currency: Currency::USD,
+                value: dec!(20004),
+                sector: Some(SectorInfo::new("Tech", None)),
+            },
+            HoldingInput {
+                symbol: "PEER".into(),
+                instrument: id("PEER"),
+                currency: Currency::USD,
+                value: dec!(15000),
+                sector: Some(SectorInfo::new("Tech", None)),
+            },
+            HoldingInput {
+                symbol: "S3".into(),
+                instrument: id("S3"),
+                currency: Currency::USD,
+                value: dec!(10000),
+                sector: Some(SectorInfo::new("Health", None)),
+            },
+            HoldingInput {
+                symbol: "S4".into(),
+                instrument: id("S4"),
+                currency: Currency::USD,
+                value: dec!(10000),
+                sector: Some(SectorInfo::new("Energy", None)),
+            },
+            HoldingInput {
+                symbol: "S5".into(),
+                instrument: id("S5"),
+                currency: Currency::USD,
+                value: dec!(10000),
+                sector: Some(SectorInfo::new("Utilities", None)),
+            },
+            HoldingInput {
+                symbol: "R1".into(),
+                instrument: id("R1"),
+                currency: Currency::USD,
+                value: dec!(8749),
+                sector: Some(SectorInfo::new("Cash", None)),
+            },
+            HoldingInput {
+                symbol: "R2".into(),
+                instrument: id("R2"),
+                currency: Currency::USD,
+                value: dec!(8749),
+                sector: Some(SectorInfo::new("Cash", None)),
+            },
+            HoldingInput {
+                symbol: "R3".into(),
+                instrument: id("R3"),
+                currency: Currency::USD,
+                value: dec!(8749),
+                sector: Some(SectorInfo::new("Cash", None)),
+            },
+            HoldingInput {
+                symbol: "R4".into(),
+                instrument: id("R4"),
+                currency: Currency::USD,
+                value: dec!(8749),
+                sector: Some(SectorInfo::new("Cash", None)),
+            },
+        ];
+
+        let report = evaluate_risk(&holdings, &BTreeMap::new(), RiskThresholds::default());
+        let usd = &report.by_currency[0];
+        // EDGE is 20.004%, Tech is 35.004%, Top 5 is 65.004% (all round to cap at 2dp).
+        assert_eq!(usd.holdings[0].symbol, "EDGE");
+        assert_eq!(usd.holdings[0].weight_pct, dec!(20.00));
+        assert_eq!(usd.top5_pct, dec!(65.00));
+        let edge_breach = usd
+            .breaches
+            .iter()
+            .find(|b| b.kind == BreachKind::SingleHolding && b.subject == "EDGE")
+            .expect("20.004% must breach 20% cap");
+        assert!(edge_breach.message.contains("20.004%"), "{edge_breach:?}");
+
+        let tech_breach = usd
+            .breaches
+            .iter()
+            .find(|b| b.kind == BreachKind::Sector && b.subject == "Tech")
+            .expect("35.004% must breach 35% sector cap");
+        assert!(tech_breach.message.contains("35.004%"), "{tech_breach:?}");
+
+        let top5_breach = usd
+            .breaches
+            .iter()
+            .find(|b| b.kind == BreachKind::Top5)
+            .expect("65.004% must breach 65% top5 cap");
+        assert!(top5_breach.message.contains("65.004%"), "{top5_breach:?}");
+    }
+
+    #[test]
+    fn exact_instrument_id_takes_precedence_over_bare_symbol_in_returns_cache() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let bench_r = vec![0.01, -0.02, 0.015, 0.005, -0.01, 0.02];
+        let full_r: Vec<f64> = bench_r.iter().map(|r| r * 2.0).collect();
+        let bare_r: Vec<f64> = bench_r.iter().map(|r| r * -1.0).collect();
+
+        let mut closes = BTreeMap::new();
+        closes.insert("^NSEI".to_string(), series_from_returns(start, &bench_r));
+        closes.insert("NSE:TCS".to_string(), series_from_returns(start, &full_r));
+        closes.insert("TCS".to_string(), series_from_returns(start, &bare_r));
+
+        let holdings = vec![HoldingInput {
+            symbol: "TCS".into(),
+            instrument: id("NSE:TCS"),
+            currency: Currency::INR,
+            value: dec!(1000),
+            sector: None,
+        }];
+        let report = evaluate_risk(&holdings, &closes, RiskThresholds::default());
+        let beta = report.by_currency[0].holdings[0].beta.unwrap();
+        assert!((beta - 2.0).abs() < 1e-9, "expected beta 2.0, got {beta}");
     }
 }

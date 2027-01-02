@@ -136,8 +136,8 @@ pub enum HoldingsCommand {
     Rebalance(rebalance::RebalanceArgs),
     /// Check concentration cap breaches, sector exposure, and rolling beta/correlation against benchmark indices.
     ///
-    /// Uses local vault daily bars and sector overrides (`[sectors]` in config.toml or `sectors.csv`); never mixes
-    /// currencies silently. Educational output, not financial advice.
+    /// Uses local vault daily bars and sector overrides (`[sectors]` in stockwise.toml or `holdings/sectors.csv`);
+    /// never mixes currencies silently. Educational output, not financial advice.
     #[command(after_help = "Example: stockwise holdings risk --max-single 20 --max-sector 35")]
     Risk(risk::RiskArgs),
 }

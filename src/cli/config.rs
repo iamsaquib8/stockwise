@@ -187,6 +187,15 @@ pub enum ConfigError {
         why: String,
     },
 
+    /// Invalid `[portfolio_risk]` setting (e.g. rolling window too short).
+    #[error("invalid `{field}`: {why}")]
+    InvalidPortfolioRisk {
+        /// Dotted configuration field name.
+        field: String,
+        /// Plain-language reason.
+        why: String,
+    },
+
     /// Risk limit validation failure from `stockwise-types`.
     #[error("invalid risk configuration: {0}")]
     InvalidRiskLimit(#[from] TypesError),
@@ -948,9 +957,9 @@ fn parse_portfolio_risk(
     )?;
     if let Some(days) = raw.rolling_window_days {
         if days < stockwise_engine::risk_radar::MIN_OVERLAP_RETURNS {
-            return Err(ConfigError::InvalidDecimal {
+            return Err(ConfigError::InvalidPortfolioRisk {
                 field: "portfolio_risk.rolling_window_days".to_string(),
-                raw: format!(
+                why: format!(
                     "{days} (must be at least {})",
                     stockwise_engine::risk_radar::MIN_OVERLAP_RETURNS
                 ),
@@ -1753,5 +1762,26 @@ session = true
         }
         // Never a binary float.
         assert!(read("{ INR = 1.5 }").is_err());
+    }
+
+    #[test]
+    fn portfolio_risk_rejects_short_rolling_window_with_typed_error() {
+        let err = WorkspaceConfig::load_from_str("[portfolio_risk]\nrolling_window_days = 3")
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ConfigError::InvalidPortfolioRisk { field, .. }
+                    if field == "portfolio_risk.rolling_window_days"
+            ),
+            "unexpected error: {err:?}"
+        );
+        let ok = WorkspaceConfig::load_from_str(
+            "[portfolio_risk]\nmax_single_holding_pct = \"15\"\nrolling_window_days = 30\n[sectors]\n\"NSE:TCS\" = \"IT\"\n",
+        )
+        .unwrap();
+        assert_eq!(ok.portfolio_risk.max_single_holding_pct, dec!(15));
+        assert_eq!(ok.portfolio_risk.rolling_window_days, 30);
+        assert_eq!(ok.sectors.get("NSE:TCS").map(String::as_str), Some("IT"));
     }
 }

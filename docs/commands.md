@@ -423,7 +423,7 @@ stockwise holdings risk --max-single 20 --max-sector 35
 `^NSEI` (INR) and `^GSPC` (USD) using daily bars saved in the local vault. Thresholds can be set
 in `stockwise.toml` under `[portfolio_risk]` (`max_single_holding_pct`, `max_sector_pct`,
 `top5_concentration_pct`, `rolling_window_days`) and manual sector mappings under `[sectors]`
-or `sectors.csv` in your settings folder (or `--sectors-file`). Unmapped symbols are shown as
+or `holdings/sectors.csv` in your settings folder (or `--sectors-file`). Unmapped symbols are shown as
 `Unclassified`, and currencies are never mixed silently. Supports `--json` and `--csv`.
 
 `import` reads your real shares from the file your broker lets you download, so that you do not have to type

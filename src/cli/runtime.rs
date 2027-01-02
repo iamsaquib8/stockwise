@@ -1104,7 +1104,7 @@ pub(super) fn desk_state(
         state.risk_report = Some(super::holdings::risk::report_from_values(
             &risk_values,
             cfg,
-            &vault_root,
+            Some(&vault_root),
             holdings_dir.as_deref(),
         ));
     }
