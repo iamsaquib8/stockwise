@@ -54,10 +54,8 @@ fn the_lines_to_opt_in_to_load() {
             format!("{:?}", spec.hold_if).contains("3 * atr(14)"),
             "{file}"
         );
-        let symbols: Vec<InstrumentId> = ["AAPL", "MSFT", "JNJ", "JPM"]
-            .iter()
-            .map(|s| s.parse().unwrap())
-            .collect();
+        let symbols: Vec<InstrumentId> =
+            (0..10).map(|n| format!("S{n}").parse().unwrap()).collect();
         spec.with_symbols(&symbols).build().unwrap();
     }
 }
