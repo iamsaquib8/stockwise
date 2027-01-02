@@ -9,6 +9,7 @@ use crate::folders;
 use crate::instrument::InstrumentId;
 use crate::private_fs;
 use serde::{Deserialize, Serialize};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -410,11 +411,35 @@ pub fn changed_at(path: &Path) -> Option<(SystemTime, u64)> {
     Some((about.modified().ok()?, about.len()))
 }
 
-/// Read the lists at `path`, change them with `edit` and save them, unless `edit` fails.
+/// Wait until no other program changes the lists at `path`. Dropping the file, or the end of the program in any
+/// way, lets the next one in. The lock has a file of its own, because saving puts a new file in place of the lists.
+fn lock(path: &Path) -> io::Result<File> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        private_fs::create_dir_all(dir)?;
+    }
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".lock");
+    let beside = PathBuf::from(beside);
+    match private_fs::create_new(&beside) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let file = File::options().write(true).open(&beside)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Read the lists at `path`, change them with `edit` and save them, unless `edit` fails. One program at a time
+/// does this, so that the desk, a command and an AI app do not undo the changes of each other.
 pub fn change<T>(
     path: &Path,
     edit: impl FnOnce(&mut SavedWatchlists) -> Result<T, WatchlistError>,
 ) -> Result<T, WatchlistError> {
+    let _alone = lock(path).map_err(|source| WatchlistError::Io {
+        doing: "lock",
+        path: path.to_path_buf(),
+        source,
+    })?;
     let mut saved = SavedWatchlists::load(path)?;
     let answer = edit(&mut saved)?;
     saved.save(path)?;
@@ -568,6 +593,28 @@ mod tests {
         let err = change(&path, |saved| saved.delete(&[], "nope")).unwrap_err();
         assert!(matches!(err, WatchlistError::NoSuchList { .. }));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn changes_at_the_same_moment_are_all_kept() {
+        let path = scratch("together");
+        change(&path, |saved| saved.create(&[], "ai", Vec::new())).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for n in 0..8 {
+                let (path, start) = (&path, &start);
+                threads.spawn(move || {
+                    start.wait();
+                    for m in 0..10 {
+                        let symbol = id(&format!("S{n}X{m}"));
+                        change(path, |saved| saved.add(&[], "ai", &[symbol])).unwrap();
+                    }
+                });
+            }
+        });
+        let saved = SavedWatchlists::load(&path).unwrap();
+        assert_eq!(saved.lists[0].symbols.len(), 80);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

@@ -57,7 +57,7 @@ pub(super) fn look_at_account(cfg: &WorkspaceConfig) -> Result<(PaperBackplane, 
     Ok((paper, cash))
 }
 
-fn open_account_at(path: &Path, cfg: &WorkspaceConfig) -> Result<PaperBackplane> {
+pub(super) fn open_account_at(path: &Path, cfg: &WorkspaceConfig) -> Result<PaperBackplane> {
     let mut paper = PaperBackplane::open(path)
         .with_context(|| format!("failed to open paper ledger at {}", path.display()))?;
     paper.set_starting_cash(cfg.starting_cash.clone());

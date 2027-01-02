@@ -1,6 +1,7 @@
 //! Stops, a target, an exit after a number of bars and a pause after a sale, which wrap any [`Strategy`],
 //! so every run mode shares one implementation.
 
+use crate::earnings::EarningsBlock;
 use crate::error::EngineError;
 use crate::indicators::AtrState;
 use crate::reason::{Reason, ReasonKind, Reasons};
@@ -382,6 +383,14 @@ impl Strategy for TrailingStopStrategy {
 
     fn held_off(&self, instrument: &InstrumentId) -> Option<HeldOff> {
         self.inner.held_off(instrument)
+    }
+
+    fn blocked_reason(&self, instrument: &InstrumentId) -> Option<String> {
+        self.inner.blocked_reason(instrument)
+    }
+
+    fn earnings_blocks(&self) -> Vec<EarningsBlock> {
+        self.inner.earnings_blocks()
     }
 
     fn warnings(&self) -> Vec<String> {

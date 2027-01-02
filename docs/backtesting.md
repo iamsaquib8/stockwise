@@ -48,6 +48,8 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `take_profit_pct` | all but baskets | Sell when a close is this far or more above the price you paid, such as `"20"` |
 | `exit_after_bars` | all but baskets | Sell after the shares were held for this many bars, such as `10` |
 | `wait_after_exit` | all but baskets | After a sale, ignore the buy signals of this many bars, such as `5` |
+| `avoid_earnings_days` | all but baskets | Suppress new entries within this many trading days of a known earnings date, such as `3` |
+| `exit_before_earnings_days` | all but baskets | Close an open position within this many trading days of a known earnings date, such as `1` |
 | `max_positions`, `rank_by` | all but baskets | Hold [at most so many shares](#how-many-shares-at-once) at once, such as `8` |
 | `side`, `borrow_rate` | all but baskets | `side = "short"` [sells short](#selling-short), at this cost for a year |
 | `max_drawdown_pct` | all | Buy no more once the strategy's money is this many percent [below its best day](#a-limit-on-losses) |
@@ -63,6 +65,13 @@ the entry conditions still hold then, the next bar buys again. Use a cross or `w
   after every sale of the rule, and not after one by hand. With `1`, only the signal of the day of the sale is
   ignored. Sales are never held back. The report says after how many sales a buy was left out, and `signal check`
   how many days are left.
+- **`avoid_earnings_days` and `exit_before_earnings_days` read the local corporate-event calendar** from the
+  cache folder (`corporate_events.json`) merged with any local override files (`corporate_events.toml`,
+  `corporate_events.csv`, `earnings.toml`, or `earnings.csv`) in your settings or data folder. Everything works
+  offline. TOML overrides accept `[[events]]` entries (`symbol`, `date`, optional `kind` and `note`) or an
+  `[earnings]` table mapping symbols to arrays of `YYYY-MM-DD` dates; CSV overrides accept
+  `symbol,date[,kind[,note]]`. When earnings dates are missing for a symbol, `backtest` prints a warning so
+  you know the guardrail did not cover it.
 
 Unknown keys are an error. Ready files are in `examples/strategies/`.
 

@@ -470,6 +470,8 @@ impl App {
             paper: limits::account(&self.paper, &last.cfg, &last.rows, (self.now)()),
             also: limits::wanted(&self.paper),
             loading,
+            vault: Some(&self.vault),
+            holdings_dir: self.trades.as_deref().ok(),
             now: (self.now)(),
         });
         let mut numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
@@ -496,6 +498,56 @@ impl App {
                 age: String::new(),
                 detail: said.clone(),
             }));
+        let queue_path = stockwise_engine::proposal_queue::path_beside(&self.paper);
+        if let Ok(Some(queue)) = stockwise_engine::ProposalQueue::open_read_only(&queue_path) {
+            let now_ns = (self.now)().saturating_mul(NS_PER_SEC);
+            if let Ok(pending) =
+                queue.list_read_only(Some(stockwise_engine::ProposalStatus::Pending), now_ns)
+            {
+                for p in pending {
+                    let fee_detail = format!(
+                        "{} fees={} {} (brokerage={}, stt={}, exchange={}, sebi={}, gst={}, stamp={}, dp={}) | risk: {} | review with `stockwise order queue list`",
+                        p.cost_model,
+                        p.fees,
+                        p.currency.code(),
+                        p.charges.brokerage,
+                        p.charges.stt,
+                        p.charges.exchange,
+                        p.charges.sebi,
+                        p.charges.gst,
+                        p.charges.stamp,
+                        p.charges.dp,
+                        p.risk_verdict.summary(),
+                    );
+                    view.attention.push(Insight {
+                        id: format!("proposal:{}", p.id),
+                        kind: Kind::Look,
+                        fact: format!(
+                            "Pending proposal {}: {} {} {} @ {} {} ({})",
+                            p.id,
+                            p.side_str(),
+                            p.qty,
+                            p.instrument,
+                            p.reference_price,
+                            p.currency.code(),
+                            p.strategy,
+                        ),
+                        compare: p.breakeven_price.map_or_else(String::new, |b| {
+                            format!("break-even {b} {}", p.currency.code())
+                        }),
+                        age: String::new(),
+                        detail: fee_detail,
+                    });
+                }
+            }
+        }
+        #[cfg(feature = "personal")]
+        if let Ok(folder) = &self.trades {
+            let today = holdings::trades::india((self.now)().saturating_mul(NS_PER_SEC));
+            if let Some(note) = holdings::tax::fy_close_note(folder, today) {
+                view.source_notes.push(note);
+            }
+        }
         view
     }
 }

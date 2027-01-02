@@ -87,12 +87,12 @@ any program on your machine can call it.
 
 ## Tools
 
-There are 25 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 19.
+There are 26 tools, grouped here by what they change. With [`--read-only`](#reading-only) there are 20.
 Three more read [your real shares](#your-real-shares), only if you allow it.
 
 | What it does | Tools |
 |---|---|
-| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `find_symbol`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `check_strategy`, `get_paper_fills`, `preview_order`, `list_watchlists` |
+| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `find_symbol`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `check_strategy`, `get_paper_fills`, `list_proposed_orders`, `preview_order`, `list_watchlists` |
 | Changes watchlists | `create_watchlist`, `add_to_watchlist`, `remove_from_watchlist`, `delete_watchlist` |
 | Changes saved price history | `vault_pull`, `run_backtest`, `compare_paper_run`, `get_saved_signals` with `score` |
 | Changes saved price history and the signal log | `check_signals` |

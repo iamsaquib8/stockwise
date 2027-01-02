@@ -1,5 +1,6 @@
 //! Write-once strategy contract shared by historical replay, paper trading, and live execution.
 
+use crate::earnings::EarningsBlock;
 use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
 use crate::loss_limit::LossLimit;
@@ -185,6 +186,17 @@ pub trait Strategy: Send {
     /// `instrument` on its last bar. A wrapper has to pass it on.
     fn held_off(&self, _instrument: &InstrumentId) -> Option<HeldOff> {
         None
+    }
+
+    /// Explicit refusal reason if a guardrail (such as `avoid_earnings_days`) suppressed an entry on
+    /// `instrument`. A wrapper has to pass it on.
+    fn blocked_reason(&self, _instrument: &InstrumentId) -> Option<String> {
+        None
+    }
+
+    /// All entries suppressed by `avoid_earnings_days` during this run. A wrapper has to pass it on.
+    fn earnings_blocks(&self) -> Vec<EarningsBlock> {
+        Vec::new()
     }
 
     /// What the user should know after a run, such as signals that gave no order. Each problem is
