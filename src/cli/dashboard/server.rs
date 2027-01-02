@@ -3,10 +3,13 @@
 //! The holdings files are private to their owner, so the page is too: the address carries a key,
 //! other websites are refused, and nothing here can change anything.
 
+use super::backtests::Opened;
 use super::list::Listed;
 use super::screens::ScreenAsk;
 use super::share::Asked;
-use super::{App, list_page, page, screens_page, share_page, strategies, strategies_page};
+use super::{
+    App, backtests_page, list_page, page, screens_page, share_page, strategies, strategies_page,
+};
 use crate::cli::error::bail_invalid;
 use anyhow::{Context, Result};
 use axum::Router;
@@ -140,7 +143,7 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
     let query = request.uri.query();
     let (mut asked, mut listed, mut screen_ask) =
         (Asked::default(), Listed::default(), ScreenAsk::default());
-    let mut strategy = None;
+    let (mut strategy, mut opened) = (None, Opened::default());
     let understood = match rest {
         "/share" | "/content/share" => query
             .and_then(Asked::parse)
@@ -157,6 +160,9 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
         "/paper" | "/content/paper" => {
             strategy = query.and_then(strategies::parse);
             query.is_none() || strategy.is_some()
+        }
+        "/backtests" | "/content/backtests" => {
+            query.is_none_or(|query| Opened::parse(query).map(|read| opened = read).is_some())
         }
         _ => query.is_none(),
     };
@@ -258,6 +264,32 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
             };
             if whole {
                 html(page::shell(place, &from, &view, &content))
+            } else {
+                html(content)
+            }
+        }
+        "/backtests" | "/content/backtests" => {
+            let whole = rest == "/backtests";
+            let view = if whole {
+                Arc::clone(app).at_once().await
+            } else {
+                app.current().await
+            };
+            let (shelf, known) = app.saved_tests(opened).await;
+            let asked = [opened.first, opened.second];
+            let asked = asked.iter().flatten().count();
+            let lost = shelf.as_ref().is_ok_and(|shelf| shelf.open.len() < asked);
+            let content = match (lost, known) {
+                (false, _) => {
+                    let is_on = app.saves_tests().await;
+                    backtests_page::backtests(&view, &shelf, opened, is_on)
+                }
+                (true, true) => backtests_page::gone(&view),
+                (true, false) => return nothing(),
+            };
+            if whole {
+                let from = format!("content/{}", opened.address());
+                html(page::shell(page::Place::Backtests, &from, &view, &content))
             } else {
                 html(content)
             }

@@ -424,6 +424,10 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
 - **Paper:** each strategy that [`run`](paper.md) has traded with paper money, baskets and screens too, next to its index and with the verdict
   of [`report`](#report). Open one to see its return on each day, how far it is from its backtest, as in [`compare`](#compare),
   and its trades with the reasons, as in `order trades`.
+- **Backtests:** the list of [`tested`](#tested), the newest first. Open one to see its return on each day next to holding and the index,
+  how far it was below its best day, and its return by month, as in `backtest --report`. Put a second one beside it, and both have the
+  same scale. What the check for luck found, and how many settings you tried on these symbols, stands above the charts. The tests of one
+  `--grid` are one line that names no best one.
 
 | Option | Meaning |
 |---|---|
@@ -459,7 +463,7 @@ Opens a page in your browser. It refreshes every 5 seconds while its tab is visi
   your average cost goes away, and your trades show only their day. Percents and prices stay, and
   the arrows beside your gains go away. On Holdings the value over time goes away too, and the list cannot be sorted by an
   amount. Your browser remembers this, and light or dark (`t`).
-- **Keys:** `1` to `4` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
+- **Keys:** `1` to `5` open a view, `/` finds a share, `j` and `k` move, `Enter` opens, `[` and `]` change the period, `←` and
   `→` read a chart, `Esc` goes back, `?` lists them. Without JavaScript all views open and show their charts and tables.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
   start makes a new key, so a bookmark does not work: run the command again. The page cannot place
@@ -822,8 +826,9 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 stockwise tested --symbols AAPL
 ```
 
-Lists the backtests you have made, newest first: the settings, period, costs, return, holding, Sharpe ratio and
-number of trades of each, and the command to run it again. It has no prices and no single trades.
+Lists the backtests you have made, newest first: the settings, period, costs, return, holding, largest fall, Sharpe ratio and
+number of trades of each, what `--cpcv` found, how many settings you tried on the same symbols in an overlapping period, and the
+command to run it again. It has no prices and no single trades. Tests of an older version have no largest fall.
 
 | Option | Meaning |
 |---|---|
@@ -836,7 +841,10 @@ strategy. A new backtest [counts them](backtesting.md#what-you-tested-before).
 
 - **The file is `tested.jsonl`** beside `paper.db`; `stockwise folder` shows where. On Linux and macOS only you can
   read it. Delete it to forget the tests.
-- **To save none**, put `test_log = false` at the top of your settings file. Then nothing is counted either. An AI app has
+- **The curves are in `tested-curves/`** beside it, one small file of about 10 KB for each test: its return, holding and the index on up to
+  about 200 days, and the return by month. The [dashboard](#dashboard) draws them. Delete the folder whenever you like: the list stays.
+  Tests of a `--grid`, older tests and those with Massive prices have none.
+- **To save none**, put `test_log = false` at the top of your settings file. Then nothing is counted either, and no curve is kept. An AI app has
   to be started again to see the change.
 - **A rule from a chat has no command**, because it has no file. Its settings are in the list.
 - **The command names a strategy file, not its contents.** If you changed the file since, the list still shows
@@ -1441,7 +1449,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `figures.json` (company figures of yours), `watchlists.json` (your watchlists), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `figures.json` (company figures of yours), `watchlists.json` (your watchlists), `alerts.db` (alerts that were told), `tested.jsonl` and `tested-curves/` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `best-days.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.

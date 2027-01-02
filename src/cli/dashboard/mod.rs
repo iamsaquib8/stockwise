@@ -1,5 +1,7 @@
 //! `stockwise dashboard`: a private, read-only page about the holdings in `stockwise.toml`.
 
+mod backtests;
+mod backtests_page;
 mod chart;
 mod facts;
 mod limits;
@@ -21,8 +23,9 @@ use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
 use super::returns::{self, Report};
 use super::statusbar::{self, Row};
-use super::{OutputFormat, account, holdings, last_test, load_config, paper};
+use super::{OutputFormat, account, holdings, last_test, load_config, paper, tested};
 use anyhow::Result;
+use backtests::{Numbers, Opened, Shelf};
 use facts::{Sources, View, view, wanted};
 use list::{Earned, Later};
 use rust_decimal::Decimal;
@@ -32,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use stockwise_engine::insights::{Insight, Kind, price, units};
-use stockwise_engine::{PriceList, Proposal};
+use stockwise_engine::{PriceList, Proposal, TestLog};
 use stockwise_types::{Currency, InstrumentId};
 use stockwise_venues::{History, KeylessRouter, MarketFeed, VenueError, YahooFeed};
 use strategies::{Desk, Studied};
@@ -88,6 +91,8 @@ struct App {
     saved: Saved,
     /// Where `backtest` keeps its latest result.
     last_test: PathBuf,
+    /// The list of all backtests, with their curves beside it.
+    tested: TestLog,
     paper: PathBuf,
     /// Where daily prices are saved. Only read, and not made when it is not there.
     vault: PathBuf,
@@ -109,6 +114,8 @@ struct App {
     strategies: std::sync::Mutex<Vec<String>>,
     /// The shares in the order in which this run first saw them. Addresses have the number, never the name.
     numbers: std::sync::Mutex<Vec<InstrumentId>>,
+    /// The same for the saved backtests.
+    tests: Arc<std::sync::Mutex<Numbers>>,
     now: fn() -> i64,
     /// Never held while the network is asked.
     last: Mutex<Last>,
@@ -151,6 +158,7 @@ impl App {
             }),
             saved: Arc::new(|ids| statusbar::saved(&statusbar::cache_path(ids))),
             last_test: last_test::path(),
+            tested: tested::log(),
             paper: paper::db_path(),
             vault: stockwise_vault::Vault::default_dir(),
             signals: super::signals::log_path(),
@@ -187,6 +195,7 @@ impl App {
             desk: Mutex::new(None),
             strategies: std::sync::Mutex::new(Vec::new()),
             numbers: std::sync::Mutex::new(Vec::new()),
+            tests: Arc::default(),
             now: || chrono::Utc::now().timestamp(),
             last: Mutex::new(Last {
                 cfg,
@@ -227,6 +236,26 @@ impl App {
             Ok(loaded) => loaded,
             Err(err) => screens::SavedScreens::Error(err.to_string()),
         }
+    }
+
+    /// The saved backtests with those that are `opened`, or why they cannot be read, and whether this run gave all of
+    /// their numbers.
+    async fn saved_tests(&self, opened: Opened) -> (Result<Shelf, String>, bool) {
+        let (log, numbers) = (self.tested.clone(), Arc::clone(&self.tests));
+        let read = tokio::task::spawn_blocking(move || {
+            let mut numbers = numbers.lock().unwrap_or_else(|e| e.into_inner());
+            let shelf = backtests::read(&log, &mut numbers, opened);
+            let asked = [opened.first, opened.second];
+            let known = asked.iter().flatten().all(|number| numbers.knows(*number));
+            (shelf.map_err(|err| err.to_string()), known)
+        });
+        let read = read.await;
+        read.unwrap_or_else(|err| (Err(err.to_string()), false))
+    }
+
+    /// Whether `backtest` adds new tests to the list.
+    async fn saves_tests(&self) -> bool {
+        self.last.lock().await.cfg.test_log
     }
 
     /// The page of a share in `view`, from what is known. What is not known yet is asked for behind it.

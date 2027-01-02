@@ -92,7 +92,7 @@ fn word(text: &str) -> String {
 }
 
 /// `+1.23%` with its arrow, as the commands round it.
-fn percent(value: f64) -> String {
+pub(super) fn percent(value: f64) -> String {
     let text = format!("{:.2}%", value.abs());
     signed(printed(value), &text)
 }
@@ -106,7 +106,7 @@ pub(super) fn plain(value: f64) -> String {
     format!("{sign}{:.2}%", value.abs())
 }
 
-fn of(value: Option<f64>) -> String {
+pub(super) fn of(value: Option<f64>) -> String {
     value.map_or_else(|| DASH.into(), percent)
 }
 
@@ -357,7 +357,7 @@ fn together(studied: &Studied) -> String {
 }
 
 /// A number beside a chart.
-fn axis(level: f64) -> String {
+pub(super) fn axis(level: f64) -> String {
     let text = format!("{:.2}", level.abs());
     let text = text.trim_end_matches('0').trim_end_matches('.');
     let sign = if level < 0.0 && text != "0" {
@@ -743,7 +743,7 @@ fn market_html(market: &Market, several: bool) -> String {
 }
 
 /// `text` with what is between backticks as code, and each part made safe by `safe`.
-fn code(text: &str, safe: impl Fn(&str) -> String) -> String {
+pub(super) fn code(text: &str, safe: impl Fn(&str) -> String) -> String {
     let parts = text.split('`').enumerate();
     parts
         .map(|(n, part)| match n % 2 {

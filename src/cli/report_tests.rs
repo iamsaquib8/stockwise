@@ -799,14 +799,45 @@ fn a_test_with_prices_of_massive_is_listed_without_results() {
     let folder = std::env::temp_dir().join(format!("sw-listed-{}", std::process::id()));
     let log = stockwise_engine::TestLog::beside(&folder.join("paper.db"));
     let (specs, outputs) = ([run.spec.clone()], [output]);
+    let events = bars("AAPL", 60, wave);
+    let events: Vec<MarketEvent> = events.into_iter().map(MarketEvent::Bar).collect();
     for (now, kept) in [(1, true), (2, false)] {
-        let before =
-            crate::cli::tested::note(&log, &specs, &outputs, &[kept], &run, (0, 16.0), now);
+        let ground = crate::cli::tested::Ground {
+            events: &events,
+            cold: 0,
+            yearly: 16.0,
+            now,
+        };
+        let before = crate::cli::tested::note(&log, &specs, &outputs, &[kept], &run, &ground);
         assert!(before.is_some());
     }
     let saved = log.read().unwrap().entries;
     let has: Vec<_> = saved.iter().map(|e| e.results.is_some()).collect();
     assert_eq!(has, [true, false]);
+    // The curves are those of the report, and there are none of such prices.
+    let curves = log.curves(&saved[0]).unwrap();
+    assert_eq!(log.curves(&saved[1]), None);
+    let (result, held) = (&outputs[0].result, &outputs[0].assessment.buy_and_hold);
+    assert_eq!(curves.days.len(), 60);
+    for (line, pct, fall) in [
+        (
+            &curves.strategy,
+            result.total_return_pct,
+            result.max_drawdown_pct,
+        ),
+        (
+            curves.holding.as_ref().unwrap(),
+            held.total_return_pct,
+            held.max_drawdown_pct,
+        ),
+    ] {
+        assert_eq!((line.return_pct, line.fall_pct), (pct, fall));
+        let end = line.pct.last().unwrap().unwrap();
+        assert!((end - pct).abs() < 0.0001, "{end} {pct}");
+    }
+    assert_eq!(curves.years, outputs[0].breakdown.years);
+    let drawdown = saved[0].results.unwrap().drawdown_pct;
+    assert_eq!(drawdown, Some(result.max_drawdown_pct));
     assert_eq!(saved[0].settings_hash, saved[1].settings_hash);
     let _ = std::fs::remove_dir_all(&folder);
 }

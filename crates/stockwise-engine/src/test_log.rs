@@ -7,11 +7,13 @@ use crate::benchmark::Assessment;
 use crate::replay::{ReplayConfig, ReplayResult, return_moments};
 use crate::sim::FillTiming;
 use crate::stats::deflated_sharpe;
+use crate::test_curves::{self, TestCurves};
 use crate::toml_strategy::TomlStrategySpec;
 use crate::volume::{DEFAULT_MAX_VOLUME_PCT, FillModel};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -149,6 +151,13 @@ pub struct TestResults {
     pub sharpe: Option<f64>,
     /// Closed trades.
     pub trades: usize,
+    /// The largest fall below an earlier high. `None` in older lines, which did not keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawdown_pct: Option<f64>,
+    /// How often the best of the nearby settings did no better than average on other prices, from 0 to 1. `None` when
+    /// that was not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pbo: Option<f64>,
 }
 
 /// One finished test.
@@ -231,6 +240,8 @@ impl TestEntry {
                 hold_pct: bought.then_some(held.total_return_pct),
                 sharpe: result.sharpe,
                 trades: result.trades,
+                drawdown_pct: Some(result.max_drawdown_pct),
+                pbo: None,
             }),
             command: tested.command,
             version: env!("CARGO_PKG_VERSION").into(),
@@ -243,6 +254,29 @@ impl TestEntry {
     pub fn without_results(mut self) -> Self {
         self.results = None;
         self
+    }
+
+    /// The line with what a check for luck found.
+    #[must_use]
+    pub fn with_pbo(mut self, pbo: Option<f64>) -> Self {
+        if let Some(results) = &mut self.results {
+            results.pbo = pbo;
+        }
+        self
+    }
+
+    /// The name of the file with its curves. It is worked out from the line, so nothing in a line can name a file.
+    #[must_use]
+    pub fn key(&self) -> String {
+        let parts = (
+            (self.tested_at, &self.by, &self.strategy),
+            (&self.settings_hash, &self.size, &self.symbols),
+            (&self.from, &self.to, &self.resolution),
+            (&self.charges, self.dividends, &self.initial_cash),
+        );
+        let text = serde_json::to_vec(&parts).unwrap_or_default();
+        let hash = Sha256::digest(text);
+        hash.iter().take(16).map(|b| format!("{b:02x}")).collect()
     }
 
     /// What makes two tests the same try: the rules, the size and the bars. Not the costs, which are no
@@ -282,6 +316,39 @@ pub fn different(entries: &[&TestEntry]) -> usize {
     keys.sort_unstable();
     keys.dedup();
     keys.len()
+}
+
+/// For each of `entries`, how many different settings were tried on its symbols in an overlapping time, its own
+/// included.
+#[must_use]
+pub fn settings_tried(entries: &[TestEntry]) -> Vec<usize> {
+    type Period<'a> = (&'a str, &'a str);
+    // A grid adds hundreds of tests on the same days, so the days are compared and not the tests.
+    let mut tried: BTreeMap<Vec<&str>, BTreeMap<Period<'_>, BTreeSet<_>>> = BTreeMap::new();
+    for entry in entries {
+        let periods = tried.entry(entry.sorted_symbols()).or_default();
+        let tries = periods.entry((&entry.from, &entry.to)).or_default();
+        tries.insert(entry.try_key());
+    }
+    let mut counts: BTreeMap<(&Vec<&str>, Period<'_>), usize> = BTreeMap::new();
+    for (symbols, periods) in &tried {
+        for period in periods.keys() {
+            let meets = |other: &Period<'_>| period.0 <= other.1 && other.0 <= period.1;
+            let meeting = periods.iter().filter(|(other, _)| meets(other));
+            let all: BTreeSet<_> = meeting.flat_map(|(_, tries)| tries).collect();
+            counts.insert((symbols, *period), all.len());
+        }
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let symbols = entry.sorted_symbols();
+            counts
+                .get(&(&symbols, (entry.from.as_str(), entry.to.as_str())))
+                .copied()
+                .unwrap_or(1)
+        })
+        .collect()
 }
 
 /// The tests in a log.
@@ -331,6 +398,40 @@ impl TestLog {
             }
         }
         Ok(saved)
+    }
+
+    /// The folder with the curves of the tests.
+    #[must_use]
+    pub fn curves_dir(&self) -> PathBuf {
+        self.path.with_file_name("tested-curves")
+    }
+
+    /// Keep the `curves` of `entry`, readable only by the owner.
+    pub fn save_curves(&self, entry: &TestEntry, curves: &TestCurves) -> io::Result<()> {
+        let folder = self.curves_dir();
+        private_fs::create_dir_all(&folder)?;
+        let key = entry.key();
+        // Nobody may read one that is half written.
+        let new = folder.join(format!("{key}.{}.tmp", std::process::id()));
+        private_fs::write(&new, &serde_json::to_vec(curves)?)?;
+        std::fs::rename(&new, folder.join(format!("{key}.json")))
+    }
+
+    /// The curves of `entry`. `None` when none are kept, or when they are damaged or from a newer version.
+    #[must_use]
+    pub fn curves(&self, entry: &TestEntry) -> Option<TestCurves> {
+        let path = self.curves_dir().join(format!("{}.json", entry.key()));
+        let curves: TestCurves = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let lines = [
+            Some(&curves.strategy),
+            curves.holding.as_ref(),
+            curves.index.as_ref(),
+        ];
+        let whole = lines
+            .iter()
+            .flatten()
+            .all(|line| line.pct.len() == curves.days.len());
+        (curves.format <= test_curves::FORMAT && whole).then_some(curves)
     }
 
     /// Add `entries`. The file is created if needed, readable only by its owner.
@@ -455,7 +556,9 @@ fn deflated<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_curves::TestCurve;
     use crate::validation::best_of;
+    use chrono::NaiveDate;
 
     struct Folder(PathBuf);
 
@@ -503,6 +606,8 @@ mod tests {
                 hold_pct: None,
                 sharpe: Some(0.5),
                 trades: 3,
+                drawdown_pct: None,
+                pbo: None,
             }),
             command: Some("stockwise backtest quick.toml".into()),
             version: "0.9.0".into(),
@@ -551,6 +656,85 @@ mod tests {
         let saved = log.read().unwrap();
         assert_eq!(saved.entries, [entry("a"), entry("b")]);
         assert_eq!(saved.unreadable, 2);
+    }
+
+    fn curves(days: usize) -> TestCurves {
+        let first: NaiveDate = "2024-01-02".parse().unwrap();
+        let line = TestCurve {
+            name: "quick".into(),
+            return_pct: 1.5,
+            fall_pct: 2.5,
+            pct: vec![Some(1.0); days],
+        };
+        TestCurves {
+            format: test_curves::FORMAT,
+            days: first.iter_days().take(days).collect(),
+            holding: None,
+            index: None,
+            strategy: line,
+            years: Vec::new(),
+            invested_pct: 50.0,
+            no_trades: None,
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_test_finds_its_own_curves_and_no_others() {
+        let folder = Folder::new("curves");
+        let log = folder.log();
+        assert_eq!(log.curves(&entry("a")), None);
+        assert!(!folder.0.exists(), "looking made a folder");
+        log.save_curves(&entry("a"), &curves(3)).unwrap();
+        assert_eq!(log.curves(&entry("a")), Some(curves(3)));
+        assert_eq!(log.curves(&entry("b")), None);
+        let mut later = entry("a");
+        later.tested_at += 1;
+        assert_eq!(log.curves(&later), None);
+        // What a line says cannot lead out of the folder.
+        let mut odd = entry("../../a");
+        odd.strategy = "/etc/passwd".into();
+        assert!(odd.key().len() == 32 && odd.key().bytes().all(|b| b.is_ascii_hexdigit()));
+        // Damaged ones and those of a newer version are not there.
+        let mut short = curves(3);
+        short.days.pop();
+        let mut newer = curves(3);
+        newer.format += 1;
+        for wrong in [short, newer] {
+            log.save_curves(&entry("b"), &wrong).unwrap();
+            assert_eq!(log.curves(&entry("b")), None);
+        }
+        let files: Vec<_> = std::fs::read_dir(log.curves_dir()).unwrap().collect();
+        assert_eq!(files.len(), 2, "nothing half written is left");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = log.curves_dir().join(format!("{}.json", entry("a").key()));
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn settings_tried_on_the_same_symbols_and_days_are_counted_for_each_test() {
+        let mut other_days = entry("c");
+        (other_days.from, other_days.to) = ("2025-01-01".into(), "2025-06-30".into());
+        let mut both = entry("d");
+        both.to = "2025-03-31".into();
+        let mut other_symbol = entry("e");
+        other_symbol.symbols = vec!["JNJ".into()];
+        let mut turned = entry("b");
+        turned.symbols.reverse();
+        let all = [
+            entry("a"),
+            entry("a"),
+            turned,
+            other_days,
+            both,
+            other_symbol,
+        ];
+        assert_eq!(settings_tried(&all), [3, 3, 3, 2, 4, 1]);
+        assert!(settings_tried(&[]).is_empty());
     }
 
     #[test]

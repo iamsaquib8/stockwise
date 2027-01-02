@@ -33,6 +33,7 @@ fn app(settings: PathBuf, asked: Arc<AtomicUsize>) -> App {
         look: Arc::new(|_| Box::pin(async {})),
         saved: Arc::new(|_| Vec::new()),
         last_test: PathBuf::from("/nonexistent/last-backtest.json"),
+        tested: TestLog::beside(Path::new("/nonexistent/paper.db")),
         paper: PathBuf::from("/nonexistent/paper.db"),
         vault: PathBuf::from("/nonexistent/vault"),
         signals: PathBuf::from("/nonexistent/signals.db"),
@@ -571,6 +572,74 @@ async fn ensure_protected(server: &Server, path: &str, word: &str) {
         let site = format!("Sec-Fetch-Site: {site}");
         assert_eq!(server.get(path, &[&site]).await.0, 403, "{path} {site}");
     }
+}
+
+#[tokio::test]
+async fn saved_backtests_have_the_same_protection_and_change_no_file() {
+    use crate::cli::run_compare::tests::contents;
+    let dir = folder("backtests");
+    let log = TestLog::beside(&dir.join("paper.db"));
+    backtests_page::tests::three(&log);
+    let app = App {
+        tested: log.clone(),
+        ..app(settings(&dir), Arc::default())
+    };
+    let listener = server::listen(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let routes = router(Arc::new(app), KEY.into(), port);
+    tokio::spawn(async move { axum::serve(listener, routes).await });
+    let asked = Arc::new(AtomicUsize::new(0));
+    let server = Server { port, asked };
+    let before = contents(&dir);
+    for path in [
+        "/backtests",
+        "/content/backtests",
+        "/backtests?n=1",
+        "/content/backtests?n=1",
+        "/backtests?n=2&m=3",
+        "/content/backtests?n=2&m=3",
+    ] {
+        ensure_protected(&server, path, ">quick").await;
+        let tab = [
+            "Sec-Fetch-Site: cross-site",
+            "Sec-Fetch-Mode: navigate",
+            "Sec-Fetch-Dest: document",
+        ];
+        assert_eq!(server.get(path, &tab).await.0, 403, "{path}");
+    }
+    assert_eq!(contents(&dir), before);
+    for question in [
+        "?",
+        "?n=0",
+        "?n=4",
+        "?n=1&m=4",
+        "?n=1&m=1",
+        "?n=quick",
+        "?n=1&x=1",
+        "?n=../tested.jsonl",
+    ] {
+        for path in ["/backtests", "/content/backtests"] {
+            let (status, answer) = server.get(&format!("{path}{question}"), &[]).await;
+            assert_eq!(status, 404, "{path}{question}");
+            assert!(!answer.contains(">quick"), "{path}{question}");
+        }
+    }
+    // An address never has a name in it.
+    let (_, page) = server.get("/backtests", &[]).await;
+    for address in page.split("href=\"").skip(1) {
+        let address = address.split('"').next().unwrap();
+        assert!(
+            !address.contains("quick") && !address.contains("TCS"),
+            "{address}"
+        );
+    }
+    // A test that was there, and is not now.
+    std::fs::remove_file(log.path()).unwrap();
+    let (status, answer) = server.get("/backtests?n=1", &[]).await;
+    assert_eq!(status, 200);
+    assert!(answer.contains("no longer in your list"), "{answer}");
+    assert_eq!(server.get("/backtests?n=4", &[]).await.0, 404);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// An app whose paper account has one strategy, `cross`. The prices fail as long as `fails` says so.

@@ -231,9 +231,18 @@ async fn a_finished_backtest_leaves_only_prices_and_its_line_in_the_list_of_test
     let left = std::fs::read_dir(&dir.0).unwrap();
     let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
     left.sort();
-    assert_eq!(left, ["tested.jsonl", "vault"]);
+    assert_eq!(left, ["tested-curves", "tested.jsonl", "vault"]);
     let list = std::fs::read_to_string(dir.0.join("tested.jsonl")).unwrap();
     assert_eq!(list.lines().count(), 2, "{list}");
+    let log = TestLog::beside(&dir.0.join("paper.db"));
+    for entry in log.read().unwrap().entries {
+        let curves = log.curves(&entry).expect("each test keeps its curves");
+        let pct = entry.results.unwrap().return_pct;
+        assert_eq!(curves.strategy.return_pct, pct);
+        let end = curves.strategy.pct.last().unwrap().unwrap();
+        assert!((end - pct).abs() < 0.0001, "{end} {pct}");
+        assert!(curves.holding.is_some() && !curves.years.is_empty());
+    }
 }
 
 #[tokio::test]

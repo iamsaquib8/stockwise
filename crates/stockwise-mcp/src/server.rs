@@ -2224,6 +2224,7 @@ async fn tool_run_backtest(
         tested.push(one);
     }
 
+    let mut pbo = None;
     let mut report = if compared {
         let candidates: Vec<Candidate<'_>> = tested
             .iter()
@@ -2266,6 +2267,7 @@ async fn tool_run_backtest(
         let cpcv = cpcv
             .then(|| crate::cpcv::report(names[0], &specs[0], &earlier, &events, &cfg))
             .transpose()?;
+        pbo = cpcv.as_ref().map(|found| found.pbo.pbo);
         report.insert("cpcv".into(), json!(cpcv));
         if let Some(text) = sources[0].text() {
             report.insert("strategy_text".into(), text.into());
@@ -2295,6 +2297,7 @@ async fn tool_run_backtest(
                 monte_carlo: monte_carlo_iters.and_then(|n| u32::try_from(n).ok()),
                 ..TestCommand::default()
             },
+            pbo,
             qty: optional_str(args, "qty"),
         };
         let all = specs.iter().zip(&sources).zip(&tested);

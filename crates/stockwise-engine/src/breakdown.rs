@@ -10,7 +10,7 @@ use crate::sim::FillTiming;
 use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use rust_decimal::prelude::{Signed, ToPrimitive};
 use rust_decimal::{Decimal, RoundingStrategy};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_bus::hours::session_date;
 use stockwise_types::{Bar, Fill, InstrumentId, MarketEvent, Position};
@@ -66,14 +66,14 @@ pub struct ReasonResult {
 }
 
 /// The return of each month of a year, in percent. The months multiply to the year.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct YearReturns {
     pub year: i32,
     pub return_pct: f64,
     pub months: Vec<MonthReturn>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MonthReturn {
     /// 1 to 12.
     pub month: u32,
@@ -390,46 +390,69 @@ fn by_reason(sales: &[Sale]) -> Result<Vec<ReasonResult>, EngineError> {
     Ok(all.into_values().collect())
 }
 
-/// Take the `result` of a test of `ids` on `events` apart.
-pub fn breakdown(
-    result: &ReplayResult,
-    ids: &[InstrumentId],
-    events: &[MarketEvent],
-) -> Result<Breakdown, EngineError> {
-    let mut days: BTreeMap<i64, NaiveDate> = BTreeMap::new();
-    let mut last: BTreeMap<&InstrumentId, Decimal> = BTreeMap::new();
+/// The day of each value of a test, by the time of the value, and whether the bars are of several days.
+///
+/// A saved daily bar can close on the next day, so a value belongs to the day on which its bar opened. That is the
+/// day at the exchange: in Sydney a session opens on the evening before in UTC. A week belongs to the day on which it
+/// closed.
+pub(crate) fn days_of(events: &[MarketEvent]) -> (BTreeMap<i64, NaiveDate>, bool) {
+    let mut days = BTreeMap::new();
     let mut long = false;
-    let mut bars = Vec::with_capacity(events.len());
     for event in events {
         if let MarketEvent::Bar(bar) = event {
-            bars.push(bar);
             let day_ns = if is_long(bar) {
                 bar.close_ts_ns
             } else {
                 bar.open_ts_ns
             };
             days.insert(bar.close_ts_ns, session_date(&bar.instrument, day_ns));
-            last.insert(&bar.instrument, bar.close.as_decimal());
             long |= is_long(bar);
         }
     }
-    // A saved daily bar can close on the next day, so a value belongs to the day on which its bar opened. That is
-    // the day at the exchange: in Sydney a session opens on the evening before in UTC. A week belongs to the day
-    // on which it closed.
-    let curve: Vec<(NaiveDate, Decimal)> = (result.equity_curve.iter())
-        .map(|(ts_ns, value)| {
-            let utc = || DateTime::from_timestamp_nanos(*ts_ns).date_naive();
-            (days.get(ts_ns).copied().unwrap_or_else(utc), *value)
-        })
-        .collect();
+    (days, long)
+}
+
+/// `curve` by the day of each value, with that in UTC for a time that `days` does not have.
+fn by_day(days: &BTreeMap<i64, NaiveDate>, curve: &[(i64, Decimal)]) -> Vec<(NaiveDate, Decimal)> {
+    let day = |ts_ns: &i64| {
+        let utc = || DateTime::from_timestamp_nanos(*ts_ns).date_naive();
+        days.get(ts_ns).copied().unwrap_or_else(utc)
+    };
+    curve.iter().map(|(ts_ns, v)| (day(ts_ns), *v)).collect()
+}
+
+/// The return of each month of a test on `events`, as in [`Breakdown::years`].
+pub(crate) fn months(result: &ReplayResult, events: &[MarketEvent]) -> Vec<YearReturns> {
+    let (days, long) = days_of(events);
+    if long {
+        return Vec::new();
+    }
+    years(
+        result.initial_cash.amount,
+        &by_day(&days, &result.equity_curve),
+    )
+}
+
+/// Take the `result` of a test of `ids` on `events` apart.
+pub fn breakdown(
+    result: &ReplayResult,
+    ids: &[InstrumentId],
+    events: &[MarketEvent],
+) -> Result<Breakdown, EngineError> {
+    let mut last: BTreeMap<&InstrumentId, Decimal> = BTreeMap::new();
+    let mut bars = Vec::with_capacity(events.len());
+    for event in events {
+        if let MarketEvent::Bar(bar) = event {
+            bars.push(bar);
+            last.insert(&bar.instrument, bar.close.as_decimal());
+        }
+    }
+    let (days, _) = days_of(events);
+    let curve = by_day(&days, &result.equity_curve);
     let start = result.initial_cash.amount;
     let sales = sales(result, &bars)?;
     Ok(Breakdown {
-        years: if long {
-            Vec::new()
-        } else {
-            years(start, &curve)
-        },
+        years: months(result, events),
         shares: shares(result, ids, &last)?,
         falls: falls(start, &curve),
         reasons: by_reason(&sales)?,

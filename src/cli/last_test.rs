@@ -67,7 +67,7 @@ fn fact(output: &BacktestOutput, run: &Run, now: i64) -> TestFact {
             let name = stockwise_engine::benchmark::index_name(&i.symbol);
             (name.to_string(), i.total_return_pct)
         }),
-        invested_pct: assessment.exposure.avg_cash_used_pct,
+        invested_pct: Some(assessment.exposure.avg_cash_used_pct),
         // With several symbols the engine still counts falls between two prices of one day.
         falls_pct: hold
             .filter(|_| symbols.len() == 1)
@@ -105,6 +105,17 @@ fn note(output: &BacktestOutput) -> Option<String> {
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
+/// All that the numbers of `output` do not show, for the curves that are kept of it.
+pub(super) fn notes(output: &BacktestOutput) -> Vec<String> {
+    let why = output.assessment.no_trades_reason.as_ref();
+    let warnings = output.assessment.warnings.iter();
+    let warnings = list_note_last(warnings.filter(|w| Some(*w) != why));
+    let missing = output.missing_days.iter();
+    let missing = missing.map(|m| format!("This test has {}.", m.text()));
+    let first = report::not_bought_note(output).into_iter().chain(missing);
+    first.chain(warnings.map(|w| plain(w))).collect()
+}
+
 /// `warnings` with the note that every list of symbols gets at the end: only the first is shown.
 fn list_note_last<'a>(
     warnings: impl Iterator<Item = &'a String> + Clone,
@@ -114,7 +125,7 @@ fn list_note_last<'a>(
 }
 
 /// Engine texts name symbols in full.
-fn plain(text: &str) -> String {
+pub(super) fn plain(text: &str) -> String {
     text.replace("AUTO:", "")
 }
 

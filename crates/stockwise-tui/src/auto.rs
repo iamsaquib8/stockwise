@@ -513,6 +513,7 @@ mod tests {
             close: None,
             official_close: None,
             days_to_sell: None,
+            extension_atr: None,
             source: "yahoo".into(),
             change: None,
             figures: Vec::new(),

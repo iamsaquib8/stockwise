@@ -349,7 +349,7 @@ fn years_table(lines: &[Line<'_>], start: Decimal, run: &Run) -> String {
 }
 
 /// With its sign, so that a gain and a loss differ without any colour.
-fn with_sign(pct: f64) -> String {
+pub(super) fn with_sign(pct: f64) -> String {
     let text = signed(pct);
     if pct > 0.0 && text != "0.00%" {
         format!("+{text}")
@@ -367,21 +367,22 @@ fn money_with_sign(amount: Decimal, currency: Currency) -> String {
     }
 }
 
+pub(super) const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
 fn months_table(output: &BacktestOutput) -> String {
-    const NAMES: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let years = &output.breakdown.years;
     let mut out = String::from(
         "<section><h2>Return by month</h2><div class=\"scroll\"><table class=\"months\"><tr><th class=\"l\">Year</th>",
     );
-    for name in NAMES {
+    for name in MONTHS {
         let _ = write!(out, "<th>{name}</th>");
     }
     out.push_str("<th>Year</th></tr>");
     for year in years {
         let _ = write!(out, "<tr><td class=\"l\">{}</td>", year.year);
-        for month in (1..).take(NAMES.len()) {
+        for month in (1..).take(MONTHS.len()) {
             let found = year.months.iter().find(|m| m.month == month);
             let text = found.map_or_else(String::new, |m| {
                 with_sign(m.return_pct) + if m.whole { "" } else { "*" }
