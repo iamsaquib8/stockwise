@@ -55,7 +55,20 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked --verbose
       - name: Test (all features)
+        if: runner.os == 'Linux'
         run: cargo test --workspace --locked --all-features --verbose
+      # Running a second full workspace test pass on Windows exceeds the
+      # 60-minute limit (Build + Test already take ~42 min). Test only the
+      # personal-gated targets there; Ubuntu runs the full --all-features suite
+      # and the dedicated wasm-plugins job covers that feature.
+      - name: Test (personal feature)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo test --locked --features personal -p stockwise-venues --lib -- amfi
+          cargo test --locked --features personal -p stockwise-mcp --test listing --test symbols
+          cargo test --locked --features personal -p stockwise --bin stockwise -- cli::holdings cli::portfolio::amfi_tests
+          cargo test --locked --features personal -p stockwise --test amfi_personal
       # Colours switch on when output is a terminal (Nix builds run tests
       # under a pty); make sure no test depends on plain output.
       - name: Test with colours forced
