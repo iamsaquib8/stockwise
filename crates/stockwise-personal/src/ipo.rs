@@ -11,8 +11,10 @@ use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use stockwise_types::{Currency, private_fs};
 use thiserror::Error;
 
@@ -50,6 +52,12 @@ pub enum IpoError {
     },
     #[error("IPO store `{path}` is damaged: {source}")]
     CorruptStore {
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("failed to serialize IPO store `{path}`: {source}")]
+    SerializeStore {
         path: String,
         #[source]
         source: serde_json::Error,
@@ -196,6 +204,9 @@ pub struct IpoRecord {
     pub open_date: NaiveDate,
     /// Bidding close date.
     pub close_date: NaiveDate,
+    /// Basis of allotment date, if known. Under SEBI rules, anchor lock-in counts from allotment date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allotment_date: Option<NaiveDate>,
     /// Listing date, if scheduled or completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_date: Option<NaiveDate>,
@@ -212,14 +223,14 @@ pub struct IpoRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_hni_lots: Option<u64>,
     /// Total issue size in currency units (exact `Decimal`).
-    #[serde(default)]
-    pub total_issue_size: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_issue_size: Option<Decimal>,
     /// Fresh issue portion in currency units (exact `Decimal`).
-    #[serde(default)]
-    pub fresh_issue_size: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_issue_size: Option<Decimal>,
     /// Offer-for-sale (OFS) portion in currency units (exact `Decimal`).
-    #[serde(default)]
-    pub ofs_size: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ofs_size: Option<Decimal>,
     /// QIB subscription multiple (x).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qib_subscription: Option<f64>,
@@ -305,24 +316,81 @@ impl IpoRecord {
         if self.close_date < self.open_date {
             return Err(err("close_date must be on or after open_date"));
         }
-        if let Some(listing) = self.listing_date
-            && listing < self.close_date
+        if let Some(allotment) = self.allotment_date
+            && allotment < self.close_date
         {
-            return Err(err("listing_date must be on or after close_date"));
+            return Err(err("allotment_date must be on or after close_date"));
+        }
+        if let Some(listing) = self.listing_date {
+            if listing < self.close_date {
+                return Err(err("listing_date must be on or after close_date"));
+            }
+            if let Some(allotment) = self.allotment_date
+                && listing < allotment
+            {
+                return Err(err("listing_date must be on or after allotment_date"));
+            }
         }
         if self.lot_size == 0 {
             return Err(err("lot_size must be at least 1"));
         }
-        if self.total_issue_size < Decimal::ZERO
-            || self.fresh_issue_size < Decimal::ZERO
-            || self.ofs_size < Decimal::ZERO
-        {
-            return Err(err("issue sizes must be non-negative"));
+        if self.min_hni_lots == Some(0) {
+            return Err(err("min_hni_lots must be at least 1 when specified"));
         }
-        let split_sum = self.fresh_issue_size + self.ofs_size;
-        if self.total_issue_size > Decimal::ZERO && split_sum > Decimal::ZERO {
+        if self.min_retail_investment().is_none() {
+            return Err(err("minimum retail investment overflows Decimal"));
+        }
+        if let Some(price) = self.listing_open_price
+            && price < Decimal::ZERO
+        {
+            return Err(err("listing_open_price must be non-negative"));
+        }
+        if let Some(price) = self.current_price
+            && price < Decimal::ZERO
+        {
+            return Err(err("current_price must be non-negative"));
+        }
+        if let Some(shares) = self.shares_post_issue
+            && shares <= Decimal::ZERO
+        {
+            return Err(err("shares_post_issue must be positive"));
+        }
+        if let Some(anchor) = self.anchor_shares
+            && anchor < Decimal::ZERO
+        {
+            return Err(err("anchor_shares must be non-negative"));
+        }
+        for (label, value) in [
+            ("total_issue_size", self.total_issue_size),
+            ("fresh_issue_size", self.fresh_issue_size),
+            ("ofs_size", self.ofs_size),
+        ] {
+            if let Some(v) = value
+                && v < Decimal::ZERO
+            {
+                return Err(IpoError::InvalidRecord {
+                    id: if self.id.trim().is_empty() {
+                        "<empty>".to_string()
+                    } else {
+                        self.id.clone()
+                    },
+                    reason: format!("{label} must be non-negative"),
+                });
+            }
+        }
+        let fresh = self.fresh_issue_size.unwrap_or(Decimal::ZERO);
+        let ofs = self.ofs_size.unwrap_or(Decimal::ZERO);
+        let split_sum = fresh
+            .checked_add(ofs)
+            .ok_or_else(|| err("fresh_issue_size + ofs_size overflows Decimal"))?;
+        if let Some(total) = self.total_issue_size
+            && total > Decimal::ZERO
+            && split_sum > Decimal::ZERO
+        {
             // Allow tiny rounding drift (0.5%) between RHP headline total and fresh + OFS.
-            let max_allowed = self.total_issue_size * Decimal::new(1005, 3);
+            let max_allowed = total
+                .checked_mul(Decimal::new(1005, 3))
+                .ok_or_else(|| err("total_issue_size overflows Decimal"))?;
             if split_sum > max_allowed {
                 return Err(err("fresh_issue_size + ofs_size exceeds total_issue_size"));
             }
@@ -375,16 +443,32 @@ impl IpoRecord {
         }
     }
 
-    /// Minimum retail investment at the upper price band (`price_band_high * lot_size`).
+    /// Minimum retail application lot count (2 lots for Indian SME boards post-Jul 2025, 1 otherwise).
     #[must_use]
-    pub fn min_retail_investment(&self) -> Decimal {
-        self.price_band_high * Decimal::from(self.lot_size)
+    pub const fn min_retail_lots(&self) -> u64 {
+        if self.market.is_sme() { 2 } else { 1 }
+    }
+
+    /// Minimum retail investment at the upper price band (`price_band_high * lot_size * min_retail_lots`).
+    ///
+    /// Returns `None` if the multiplication overflows `Decimal`.
+    #[must_use]
+    pub fn min_retail_investment(&self) -> Option<Decimal> {
+        let one_lot = self
+            .price_band_high
+            .checked_mul(Decimal::from(self.lot_size))?;
+        one_lot.checked_mul(Decimal::from(self.min_retail_lots()))
     }
 
     /// Minimum HNI / NII investment at the upper price band, if determinable.
+    ///
+    /// Uses checked arithmetic and only applies the SEBI INR 2,00,000 sNII threshold when
+    /// `effective_currency() == Currency::INR`.
     #[must_use]
     pub fn min_hni_investment(&self) -> Option<Decimal> {
-        let one_lot = self.min_retail_investment();
+        let one_lot = self
+            .price_band_high
+            .checked_mul(Decimal::from(self.lot_size))?;
         if one_lot <= Decimal::ZERO {
             return None;
         }
@@ -394,42 +478,54 @@ impl IpoRecord {
             }
             explicit
         } else if self.market.is_sme() {
-            2
-        } else if self.market.is_indian_mainboard() {
-            // Standard SEBI sNII threshold: smallest lot count exceeding INR 2,00,000.
-            let threshold = Decimal::from(200_000u64);
-            let mut n = (threshold / one_lot).floor().to_u64().unwrap_or(0) + 1;
-            if Decimal::from(n) * one_lot <= threshold {
-                n += 1;
+            // Post-Jul 2025 SEBI/NSE SME rule: retail minimum is 2 lots, so HNI/NII starts at 3 lots
+            // (or the smallest lot count exceeding INR 2,00,000 when priced in INR).
+            let min_above_retail = 3u64;
+            if self.effective_currency() == Currency::INR {
+                lots_exceeding_threshold(one_lot, Decimal::from(200_000u64))?.max(min_above_retail)
+            } else {
+                min_above_retail
             }
-            n
+        } else if self.market.is_indian_mainboard() && self.effective_currency() == Currency::INR {
+            // Standard SEBI sNII threshold: smallest lot count exceeding INR 2,00,000.
+            lots_exceeding_threshold(one_lot, Decimal::from(200_000u64))?
         } else {
             return None;
         };
-        Some(one_lot * Decimal::from(lots))
+        one_lot.checked_mul(Decimal::from(lots))
     }
 
     /// Fresh issue percentage of total issue size (`0.0..=100.0`).
+    ///
+    /// Returns `None` when `fresh_issue_size` is omitted or no positive denominator exists.
     #[must_use]
     pub fn fresh_issue_pct(&self) -> Option<f64> {
+        let fresh = self.fresh_issue_size?;
         let denom = self.effective_total_issue_size()?;
-        let pct = (self.fresh_issue_size / denom).to_f64()? * 100.0;
-        Some(pct)
+        let pct = fresh.checked_div(denom)?.to_f64()? * 100.0;
+        pct.is_finite().then_some(pct.clamp(0.0, 100.0))
     }
 
     /// Offer-for-sale (OFS) percentage of total issue size (`0.0..=100.0`).
+    ///
+    /// Returns `None` when `ofs_size` is omitted or no positive denominator exists.
     #[must_use]
     pub fn ofs_pct(&self) -> Option<f64> {
+        let ofs = self.ofs_size?;
         let denom = self.effective_total_issue_size()?;
-        let pct = (self.ofs_size / denom).to_f64()? * 100.0;
-        Some(pct)
+        let pct = ofs.checked_div(denom)?.to_f64()? * 100.0;
+        pct.is_finite().then_some(pct.clamp(0.0, 100.0))
     }
 
     fn effective_total_issue_size(&self) -> Option<Decimal> {
-        if self.total_issue_size > Decimal::ZERO {
-            Some(self.total_issue_size)
+        if let Some(total) = self.total_issue_size
+            && total > Decimal::ZERO
+        {
+            Some(total)
         } else {
-            let sum = self.fresh_issue_size + self.ofs_size;
+            let fresh = self.fresh_issue_size.unwrap_or(Decimal::ZERO);
+            let ofs = self.ofs_size.unwrap_or(Decimal::ZERO);
+            let sum = fresh.checked_add(ofs)?;
             (sum > Decimal::ZERO).then_some(sum)
         }
     }
@@ -446,17 +542,17 @@ impl IpoRecord {
     }
 
     fn valuation_at(&self, price: Decimal) -> ValuationPoint {
-        let market_cap = self.shares_post_issue.map(|s| price * s);
+        let market_cap = self.shares_post_issue.and_then(|s| price.checked_mul(s));
         let pe = self.eps.and_then(|eps| {
             if eps > Decimal::ZERO {
-                (price / eps).to_f64()
+                price.checked_div(eps)?.to_f64().filter(|v| v.is_finite())
             } else {
                 None
             }
         });
         let pb = self.book_value_per_share.and_then(|bvps| {
             if bvps > Decimal::ZERO {
-                (price / bvps).to_f64()
+                price.checked_div(bvps)?.to_f64().filter(|v| v.is_finite())
             } else {
                 None
             }
@@ -470,14 +566,22 @@ impl IpoRecord {
     }
 
     /// 30-day and 90-day anchor lock-in schedule relative to `today`.
+    ///
+    /// Under SEBI rules, anchor lock-in counts from `allotment_date`. When `allotment_date` is
+    /// omitted, `listing_date` is used as a fallback and `allotment_date_estimated` is set to `true`.
     #[must_use]
     pub fn lockin_schedule(&self, today: NaiveDate) -> Option<LockInSchedule> {
         if !self.anchor_allocated {
             return None;
         }
-        let listing = self.listing_date?;
-        let day30 = listing + Duration::days(ANCHOR_LOCKIN_30D);
-        let day90 = listing + Duration::days(ANCHOR_LOCKIN_90D);
+        let (basis_date, allotment_date_estimated) = match (self.allotment_date, self.listing_date)
+        {
+            (Some(allotment), _) => (allotment, false),
+            (None, Some(listing)) => (listing, true),
+            (None, None) => return None,
+        };
+        let day30 = basis_date.checked_add_signed(Duration::days(ANCHOR_LOCKIN_30D))?;
+        let day90 = basis_date.checked_add_signed(Duration::days(ANCHOR_LOCKIN_90D))?;
         let day30_days_remaining = (day30 - today).num_days();
         let day90_days_remaining = (day90 - today).num_days();
         let alert = if (0..=15).contains(&day30_days_remaining) {
@@ -488,7 +592,7 @@ impl IpoRecord {
             LockInAlert::Upcoming90d {
                 days: day90_days_remaining,
             }
-        } else if day30_days_remaining == -1 || (-7..0).contains(&day30_days_remaining) {
+        } else if (-7..0).contains(&day30_days_remaining) {
             LockInAlert::Recent30dExpiry
         } else if (-7..0).contains(&day90_days_remaining) {
             LockInAlert::Recent90dExpiry
@@ -498,7 +602,10 @@ impl IpoRecord {
             LockInAlert::Scheduled
         };
         Some(LockInSchedule {
-            listing_date: listing,
+            basis_date,
+            allotment_date: self.allotment_date,
+            listing_date: self.listing_date,
+            allotment_date_estimated,
             day30_expiry: day30,
             day90_expiry: day90,
             day30_days_remaining,
@@ -532,11 +639,14 @@ impl IpoRecord {
             );
         }
         if self.market.is_sme() {
+            let min_lots = self.min_retail_lots();
+            let ticket = self
+                .min_retail_investment()
+                .map(|v| format!("{} {}", self.effective_currency().code(), v.round_dp(2)))
+                .unwrap_or_else(|| "unavailable".to_string());
             facts.push(format!(
-                "SME board issue: minimum lot size is {} shares ({} {} at upper band), which carries higher ticket size and typically lower secondary-market liquidity.",
+                "SME board issue: minimum retail application is {min_lots} lots of {} shares ({ticket} at upper band), which carries higher ticket size and typically lower secondary-market liquidity.",
                 self.lot_size,
-                self.effective_currency().code(),
-                self.min_retail_investment().round_dp(2)
             ));
         }
         if let Some(cmp) = peer_comparison {
@@ -567,21 +677,39 @@ impl IpoRecord {
             );
         }
         if let Some(lockin) = self.lockin_schedule(today) {
+            let basis_note = if lockin.allotment_date_estimated {
+                " [estimated from listing date; allotment date not provided]"
+            } else {
+                ""
+            };
             if lockin.day30_days_remaining >= 0 {
                 facts.push(format!(
-                    "30-day anchor lock-in (50% of anchor shares) expires on {} ({} day(s) from {today}).",
+                    "30-day anchor lock-in (50% of anchor shares) expires on {} ({} day(s) from {today}){basis_note}.",
                     lockin.day30_expiry, lockin.day30_days_remaining
                 ));
             }
             if lockin.day90_days_remaining >= 0 {
                 facts.push(format!(
-                    "90-day anchor lock-in (remaining anchor shares) expires on {} ({} day(s) from {today}).",
+                    "90-day anchor lock-in (remaining anchor shares) expires on {} ({} day(s) from {today}){basis_note}.",
                     lockin.day90_expiry, lockin.day90_days_remaining
                 ));
             }
         }
         facts
     }
+}
+
+/// Smallest integer lot count whose total value strictly exceeds `threshold`.
+fn lots_exceeding_threshold(one_lot: Decimal, threshold: Decimal) -> Option<u64> {
+    if one_lot <= Decimal::ZERO {
+        return None;
+    }
+    let ratio = threshold.checked_div(one_lot)?;
+    let mut n = ratio.floor().to_u64()?.checked_add(1)?;
+    if Decimal::from(n).checked_mul(one_lot)? <= threshold {
+        n = n.checked_add(1)?;
+    }
+    Some(n)
 }
 
 /// Valuation metrics at a single price point.
@@ -657,7 +785,17 @@ impl LockInAlert {
 /// 30-day (50% anchor) and 90-day (remaining anchor) lock-in dates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockInSchedule {
-    pub listing_date: NaiveDate,
+    /// Anchor lock-in basis date (`allotment_date` when known, else `listing_date`).
+    pub basis_date: NaiveDate,
+    /// Explicit basis of allotment date, when provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allotment_date: Option<NaiveDate>,
+    /// Listing date, when provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_date: Option<NaiveDate>,
+    /// True when `allotment_date` was omitted and `listing_date` was used as an estimate.
+    #[serde(default)]
+    pub allotment_date_estimated: bool,
     pub day30_expiry: NaiveDate,
     pub day90_expiry: NaiveDate,
     pub day30_days_remaining: i64,
@@ -669,9 +807,10 @@ impl LockInSchedule {
     /// Whether `today` falls within `window_days` before either expiry date (inclusive).
     #[must_use]
     pub fn in_guardrail_window(&self, window_days: u32, today: NaiveDate) -> bool {
-        let _ = today;
-        let w = window_days as i64;
-        (0..=w).contains(&self.day30_days_remaining) || (0..=w).contains(&self.day90_days_remaining)
+        let w = i64::from(window_days);
+        let d30 = (self.day30_expiry - today).num_days();
+        let d90 = (self.day90_expiry - today).num_days();
+        (0..=w).contains(&d30) || (0..=w).contains(&d90)
     }
 }
 
@@ -802,7 +941,8 @@ pub struct IpoAnalysis {
     pub market: Market,
     pub currency: Currency,
     pub status: IpoStatus,
-    pub min_retail_investment: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_retail_investment: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_hni_investment: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -852,7 +992,8 @@ pub struct PostListingEntry {
     pub market: Market,
     pub currency: Currency,
     pub listing_date: NaiveDate,
-    pub issue_price: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_price: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listing_open_price: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -880,11 +1021,15 @@ pub fn post_listing_radar(
             if listing_date > today {
                 return None;
             }
-            let issue_price = rec.issue_price.unwrap_or(rec.price_band_high);
+            let issue_price = rec.issue_price;
             let pct_change = |price: Decimal| {
-                if issue_price > Decimal::ZERO {
-                    ((price / issue_price) - Decimal::ONE)
+                let base = issue_price?;
+                if base > Decimal::ZERO {
+                    price
+                        .checked_div(base)?
+                        .checked_sub(Decimal::ONE)?
                         .to_f64()
+                        .filter(|x| x.is_finite())
                         .map(|x| x * 100.0)
                 } else {
                     None
@@ -960,25 +1105,61 @@ impl IpoStore {
                 supported: STORE_FORMAT,
             });
         }
+        for (key, rec) in &store.records {
+            if key != &rec.id {
+                return Err(IpoError::InvalidRecord {
+                    id: key.clone(),
+                    reason: format!("record key `{key}` does not match record id `{}`", rec.id),
+                });
+            }
+            rec.validate()?;
+        }
         Ok(store)
     }
 
-    /// Persist store to `path` using private file permissions.
+    /// Persist store to `path` atomically using private file permissions.
     pub fn save(&self, path: &Path) -> Result<(), IpoError> {
-        if let Some(parent) = path.parent() {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent != Path::new(".") {
             private_fs::create_dir_all(parent).map_err(|source| IpoError::Io {
                 path: parent.display().to_string(),
                 source,
             })?;
         }
-        let body = serde_json::to_vec_pretty(self).map_err(|source| IpoError::CorruptStore {
+        let body = serde_json::to_vec_pretty(self).map_err(|source| IpoError::SerializeStore {
             path: path.display().to_string(),
             source,
         })?;
-        private_fs::write(path, &body).map_err(|source| IpoError::Io {
-            path: path.display().to_string(),
-            source,
-        })
+
+        let (tmp_path, mut file) = create_unique_temp(path)?;
+        let write_result = (|| -> std::io::Result<()> {
+            file.write_all(&body)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(source) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(IpoError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            });
+        }
+        if let Err(source) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(IpoError::Io {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 
     /// Validate and insert or update records by `id`. Returns `(added, updated)`.
@@ -1033,19 +1214,54 @@ pub fn parse_toml(text: &str) -> Result<Vec<IpoRecord>, IpoError> {
     Ok(file.ipos)
 }
 
+fn create_unique_temp(target: &Path) -> Result<(PathBuf, std::fs::File), IpoError> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ipos.json");
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{name}.{pid}.{seq}.tmp"));
+        match private_fs::create_new(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(IpoError::Io {
+                    path: tmp.display().to_string(),
+                    source,
+                });
+            }
+        }
+    }
+    Err(IpoError::Io {
+        path: target.display().to_string(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file",
+        ),
+    })
+}
+
 /// Parse IPO records from a CSV string with a header row.
+///
+/// Strips an optional leading UTF-8 BOM, supports RFC-4180 quoted fields (including multiline
+/// quoted values and escaped `""`), and rejects unclosed quotes with the starting line number.
 pub fn parse_csv(text: &str) -> Result<Vec<IpoRecord>, IpoError> {
-    let mut lines = text
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty());
-    let Some((_, header_line)) = lines.next() else {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut rows = parse_csv_rows(text)?.into_iter();
+    let Some((_, header_cells)) = rows.next() else {
         return Err(IpoError::Csv {
             line: 1,
             reason: "empty CSV file".to_string(),
         });
     };
-    let headers: Vec<String> = split_csv_row(header_line)
+    let headers: Vec<String> = header_cells
         .into_iter()
         .map(|h| h.trim().to_ascii_lowercase())
         .collect();
@@ -1070,9 +1286,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<IpoRecord>, IpoError> {
     }
 
     let mut out = Vec::new();
-    for (idx, raw) in lines {
-        let line_no = idx + 1;
-        let cells = split_csv_row(raw);
+    for (line_no, cells) in rows {
         let get = |name: &str| -> Option<&str> {
             let pos = col(name)?;
             cells.get(pos).map(|s| s.trim()).filter(|s| !s.is_empty())
@@ -1185,15 +1399,16 @@ pub fn parse_csv(text: &str) -> Result<Vec<IpoRecord>, IpoError> {
             currency,
             open_date,
             close_date,
+            allotment_date: parse_date("allotment_date")?,
             listing_date: parse_date("listing_date")?,
             price_band_low,
             price_band_high,
             issue_price: parse_dec("issue_price")?,
             lot_size,
             min_hni_lots,
-            total_issue_size: parse_dec("total_issue_size")?.unwrap_or(Decimal::ZERO),
-            fresh_issue_size: parse_dec("fresh_issue_size")?.unwrap_or(Decimal::ZERO),
-            ofs_size: parse_dec("ofs_size")?.unwrap_or(Decimal::ZERO),
+            total_issue_size: parse_dec("total_issue_size")?,
+            fresh_issue_size: parse_dec("fresh_issue_size")?,
+            ofs_size: parse_dec("ofs_size")?,
             qib_subscription: parse_f64("qib_subscription")?,
             nii_subscription: parse_f64("nii_subscription")?,
             retail_subscription: parse_f64("retail_subscription")?,
@@ -1210,18 +1425,25 @@ pub fn parse_csv(text: &str) -> Result<Vec<IpoRecord>, IpoError> {
             peers,
             notes: get("notes").map(String::from),
         };
-        rec.validate()?;
+        rec.validate().map_err(|e| IpoError::Csv {
+            line: line_no,
+            reason: e.to_string(),
+        })?;
         out.push(rec);
     }
     Ok(out)
 }
 
-/// Minimal RFC-4180 CSV row splitter supporting quoted fields and escaped `""`.
-fn split_csv_row(line: &str) -> Vec<String> {
-    let mut cells = Vec::new();
+/// RFC-4180 CSV parser supporting quoted multiline fields, escaped `""`, CRLF/LF, and blank-line skipping.
+fn parse_csv_rows(text: &str) -> Result<Vec<(usize, Vec<String>)>, IpoError> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+    let mut line_no: usize = 1;
+    let mut row_start_line: usize = 1;
+    let mut chars = text.chars().peekable();
+
     while let Some(c) = chars.next() {
         match c {
             '"' if in_quotes => {
@@ -1232,15 +1454,45 @@ fn split_csv_row(line: &str) -> Vec<String> {
                     in_quotes = false;
                 }
             }
-            '"' if cur.is_empty() => in_quotes = true,
+            '"' if cur.is_empty() => {
+                in_quotes = true;
+            }
             ',' if !in_quotes => {
-                cells.push(std::mem::take(&mut cur));
+                row.push(std::mem::take(&mut cur));
+            }
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if in_quotes {
+                    cur.push('\n');
+                    line_no += 1;
+                } else {
+                    if !row.is_empty() || !cur.trim().is_empty() {
+                        row.push(std::mem::take(&mut cur));
+                        rows.push((row_start_line, std::mem::take(&mut row)));
+                    } else {
+                        cur.clear();
+                    }
+                    line_no += 1;
+                    row_start_line = line_no;
+                }
             }
             other => cur.push(other),
         }
     }
-    cells.push(cur);
-    cells
+
+    if in_quotes {
+        return Err(IpoError::Csv {
+            line: row_start_line,
+            reason: "unclosed quoted field".to_string(),
+        });
+    }
+    if !row.is_empty() || !cur.trim().is_empty() {
+        row.push(cur);
+        rows.push((row_start_line, row));
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -1258,15 +1510,16 @@ mod tests {
             currency: Some(Currency::INR),
             open_date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             close_date: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            allotment_date: None,
             listing_date: Some(NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()),
             price_band_low: dec!(480),
             price_band_high: dec!(500),
             issue_price: Some(dec!(500)),
             lot_size: 30,
             min_hni_lots: None,
-            total_issue_size: dec!(1000000000),
-            fresh_issue_size: dec!(250000000),
-            ofs_size: dec!(750000000),
+            total_issue_size: Some(dec!(1000000000)),
+            fresh_issue_size: Some(dec!(250000000)),
+            ofs_size: Some(dec!(750000000)),
             qib_subscription: Some(12.5),
             nii_subscription: Some(8.2),
             retail_subscription: Some(4.1),
@@ -1288,11 +1541,37 @@ mod tests {
     #[test]
     fn ofs_and_fresh_issue_split_and_investment_math() {
         let ipo = sample_mainboard();
-        assert_eq!(ipo.min_retail_investment(), dec!(15000));
+        assert_eq!(ipo.min_retail_investment(), Some(dec!(15000)));
         // Mainboard sNII > 2,00,000 => ceil(200001 / 15000) = 14 lots => 210,000.
         assert_eq!(ipo.min_hni_investment(), Some(dec!(210000)));
         assert!((ipo.fresh_issue_pct().unwrap() - 25.0).abs() < 1e-9);
         assert!((ipo.ofs_pct().unwrap() - 75.0).abs() < 1e-9);
+
+        // Non-INR currency on mainboard must not apply INR 200,000 sNII threshold.
+        let mut usd_mainboard = sample_mainboard();
+        usd_mainboard.currency = Some(Currency::USD);
+        assert_eq!(usd_mainboard.min_hni_investment(), None);
+
+        // Tolerance drift slightly above 100% must clamp to 100.0%.
+        let mut drift = sample_mainboard();
+        drift.total_issue_size = Some(dec!(1000));
+        drift.fresh_issue_size = Some(dec!(1004));
+        drift.ofs_size = Some(dec!(0));
+        drift.validate().unwrap();
+        assert_eq!(drift.fresh_issue_pct(), Some(100.0));
+
+        // Omitted fresh_issue_size must NOT emit "100% offer for sale".
+        let mut omitted_fresh = sample_mainboard();
+        omitted_fresh.fresh_issue_size = None;
+        omitted_fresh.ofs_size = Some(dec!(1000000000));
+        assert_eq!(omitted_fresh.fresh_issue_pct(), None);
+        let facts =
+            omitted_fresh.structural_facts(NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(), None);
+        assert!(
+            !facts
+                .iter()
+                .any(|f| f.to_ascii_lowercase().contains("100% offer for sale"))
+        );
     }
 
     #[test]
@@ -1349,6 +1628,11 @@ mod tests {
         let ipo = sample_mainboard();
         let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
         let sched = ipo.lockin_schedule(today).unwrap();
+        assert!(sched.allotment_date_estimated);
+        assert_eq!(
+            sched.basis_date,
+            NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()
+        );
         assert_eq!(
             sched.day30_expiry,
             NaiveDate::from_ymd_opt(2027, 1, 7).unwrap()
@@ -1361,6 +1645,32 @@ mod tests {
         assert_eq!(sched.alert, LockInAlert::Upcoming30d { days: 6 });
         assert!(sched.in_guardrail_window(7, today));
         assert!(!sched.in_guardrail_window(3, today));
+
+        // Verify in_guardrail_window recomputes against the supplied `today`, not stale fields.
+        let later = NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
+        assert!(sched.in_guardrail_window(3, later));
+        let past = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        assert!(!sched.in_guardrail_window(30, past));
+
+        // Explicit allotment_date distinct from listing_date must drive SEBI anchor lock-in.
+        let mut with_allotment = sample_mainboard();
+        with_allotment.allotment_date = Some(NaiveDate::from_ymd_opt(2026, 12, 5).unwrap());
+        with_allotment.listing_date = Some(NaiveDate::from_ymd_opt(2026, 12, 9).unwrap());
+        let sched_allot = with_allotment.lockin_schedule(today).unwrap();
+        assert!(!sched_allot.allotment_date_estimated);
+        assert_eq!(
+            sched_allot.basis_date,
+            NaiveDate::from_ymd_opt(2026, 12, 5).unwrap()
+        );
+        assert_eq!(
+            sched_allot.day30_expiry,
+            NaiveDate::from_ymd_opt(2027, 1, 4).unwrap()
+        );
+        assert_eq!(
+            sched_allot.day90_expiry,
+            NaiveDate::from_ymd_opt(2027, 3, 5).unwrap()
+        );
+        assert_eq!(sched_allot.day30_days_remaining, 3);
     }
 
     #[test]
@@ -1373,6 +1683,7 @@ market = "nse_sme"
 sector = "Industrials"
 open_date = "2026-12-10"
 close_date = "2026-12-12"
+allotment_date = "2026-12-15"
 listing_date = "2026-12-17"
 price_band_low = "115"
 price_band_high = "120"
@@ -1383,18 +1694,26 @@ ofs_size = "0"
 "#;
         let parsed = parse_toml(toml_text).unwrap();
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].min_retail_investment(), dec!(144000));
-        assert_eq!(parsed[0].min_hni_investment(), Some(dec!(288000)));
+        // Post-Jul 2025 NSE SME rule: minimum retail is 2 lots (2 * 144,000 = 288,000);
+        // HNI starts at 3 lots (3 * 144,000 = 432,000).
+        assert_eq!(parsed[0].min_retail_lots(), 2);
+        assert_eq!(parsed[0].min_retail_investment(), Some(dec!(288000)));
+        assert_eq!(parsed[0].min_hni_investment(), Some(dec!(432000)));
+        assert_eq!(
+            parsed[0].allotment_date,
+            NaiveDate::from_ymd_opt(2026, 12, 15)
+        );
 
-        let csv_text = "\
-id,name,market,open_date,close_date,listing_date,price_band_low,price_band_high,lot_size,total_issue_size,fresh_issue_size,ofs_size,peers
-acme-us-2026,\"Acme Cloud, Inc.\",us,2026-12-15,2026-12-16,2026-12-17,18.5,20.0,1,200000000,150000000,50000000,MSFT;GOOGL
+        let csv_text = "\u{feff}\
+id,name,market,open_date,close_date,allotment_date,listing_date,price_band_low,price_band_high,lot_size,total_issue_size,fresh_issue_size,ofs_size,peers,notes
+acme-us-2026,\"Acme Cloud, Inc.\",us,2026-12-15,2026-12-16,2026-12-16,2026-12-17,18.5,20.0,1,200000000,150000000,50000000,MSFT;GOOGL,\"line one\nline two\"
 ";
         let parsed_csv = parse_csv(csv_text).unwrap();
         assert_eq!(parsed_csv.len(), 1);
         assert_eq!(parsed_csv[0].name, "Acme Cloud, Inc.");
         assert_eq!(parsed_csv[0].effective_currency(), Currency::USD);
         assert_eq!(parsed_csv[0].peers, vec!["MSFT", "GOOGL"]);
+        assert_eq!(parsed_csv[0].notes.as_deref(), Some("line one\nline two"));
         assert!((parsed_csv[0].ofs_pct().unwrap() - 25.0).abs() < 1e-9);
     }
 
@@ -1404,9 +1723,64 @@ acme-us-2026,\"Acme Cloud, Inc.\",us,2026-12-15,2026-12-16,2026-12-17,18.5,20.0,
         ipo.price_band_high = dec!(400);
         assert!(ipo.validate().is_err());
 
+        let mut bad_open = sample_mainboard();
+        bad_open.listing_open_price = Some(dec!(-1));
+        assert!(bad_open.validate().is_err());
+
+        let mut bad_cur = sample_mainboard();
+        bad_cur.current_price = Some(dec!(-5));
+        assert!(bad_cur.validate().is_err());
+
+        let mut bad_shares = sample_mainboard();
+        bad_shares.shares_post_issue = Some(Decimal::ZERO);
+        assert!(bad_shares.validate().is_err());
+
+        let mut bad_anchor = sample_mainboard();
+        bad_anchor.anchor_shares = Some(dec!(-10));
+        assert!(bad_anchor.validate().is_err());
+
+        let mut bad_hni = sample_mainboard();
+        bad_hni.min_hni_lots = Some(0);
+        assert!(bad_hni.validate().is_err());
+
+        let mut bad_allot = sample_mainboard();
+        bad_allot.allotment_date = Some(NaiveDate::from_ymd_opt(2026, 12, 2).unwrap());
+        assert!(bad_allot.validate().is_err());
+
+        let mut bad_allot_after_list = sample_mainboard();
+        bad_allot_after_list.allotment_date = Some(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap());
+        assert!(bad_allot_after_list.validate().is_err());
+
+        // Decimal overflow in validation must return Err, never panic.
+        let mut overflow_ipo = sample_mainboard();
+        overflow_ipo.price_band_high = Decimal::MAX;
+        overflow_ipo.lot_size = 2;
+        assert!(overflow_ipo.validate().is_err());
+        assert_eq!(overflow_ipo.min_retail_investment(), None);
+
+        // Tiny lot price that overflows u64 in min_hni_investment returns None, never wraps.
+        let mut tiny_lot = sample_mainboard();
+        tiny_lot.price_band_low = Decimal::new(1, 20);
+        tiny_lot.price_band_high = Decimal::new(1, 20);
+        tiny_lot.lot_size = 1;
+        assert_eq!(tiny_lot.min_hni_investment(), None);
+
         let bad_csv = "id,name,market,open_date,close_date,price_band_low,price_band_high,lot_size\na,b,mars,2026-12-01,2026-12-02,10,12,1\n";
         let err = parse_csv(bad_csv).unwrap_err();
         assert!(err.to_string().contains("line 2"));
+
+        // Validation failure in CSV must preserve line context.
+        let bad_band_csv = "id,name,market,open_date,close_date,price_band_low,price_band_high,lot_size\na,b,nse_mainboard,2026-12-01,2026-12-02,50,40,1\n";
+        let err = parse_csv(bad_band_csv).unwrap_err();
+        assert!(matches!(err, IpoError::Csv { line: 2, .. }), "got: {err:?}");
+
+        // Unclosed quote must return a clear CSV error.
+        let unclosed_csv = "id,name,market,open_date,close_date,price_band_low,price_band_high,lot_size\na,\"unclosed,nse_mainboard,2026-12-01,2026-12-02,10,12,1\n";
+        let err = parse_csv(unclosed_csv).unwrap_err();
+        assert!(
+            err.to_string().contains("unclosed quoted field"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -1414,18 +1788,26 @@ acme-us-2026,\"Acme Cloud, Inc.\",us,2026-12-15,2026-12-16,2026-12-17,18.5,20.0,
         let mut older = sample_mainboard();
         older.id = "older".into();
         older.listing_date = Some(NaiveDate::from_ymd_opt(2026, 11, 1).unwrap());
+        let mut no_issue = sample_mainboard();
+        no_issue.id = "no-issue".into();
+        no_issue.issue_price = None;
+        no_issue.listing_date = Some(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap());
         let newer = sample_mainboard();
         let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
-        let radar = post_listing_radar(&[older, newer], today, Some(7));
-        assert_eq!(radar.len(), 2);
-        assert_eq!(radar[0].id, "acme-tech-2026");
-        assert!((radar[0].listing_gain_pct.unwrap() - 15.0).abs() < 1e-6);
-        assert!((radar[0].current_vs_issue_pct.unwrap() - 8.0).abs() < 1e-6);
-        assert!(radar[0].in_guardrail_window);
+        let radar = post_listing_radar(&[older, no_issue, newer], today, Some(7));
+        assert_eq!(radar.len(), 3);
+        assert_eq!(radar[0].id, "no-issue");
+        assert_eq!(radar[0].issue_price, None);
+        assert_eq!(radar[0].listing_gain_pct, None);
+        assert_eq!(radar[0].current_vs_issue_pct, None);
+        assert_eq!(radar[1].id, "acme-tech-2026");
+        assert!((radar[1].listing_gain_pct.unwrap() - 15.0).abs() < 1e-6);
+        assert!((radar[1].current_vs_issue_pct.unwrap() - 8.0).abs() < 1e-6);
+        assert!(radar[1].in_guardrail_window);
     }
 
     #[test]
-    fn store_persists_and_upserts() {
+    fn store_persists_validates_and_upserts_atomically() {
         let dir = std::env::temp_dir().join(format!("stockwise-ipo-store-{}", std::process::id()));
         let path = dir.join("ipos.json");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1434,8 +1816,28 @@ acme-us-2026,\"Acme Cloud, Inc.\",us,2026-12-15,2026-12-16,2026-12-17,18.5,20.0,
         assert_eq!(store.upsert_many(vec![sample_mainboard()]).unwrap(), (1, 0));
         assert_eq!(store.upsert_many(vec![sample_mainboard()]).unwrap(), (0, 1));
         store.save(&path).unwrap();
+        // No leftover temp files after atomic save.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["ipos.json"]);
         let reopened = IpoStore::open(&path).unwrap();
         assert!(reopened.get("acme-tech-2026").is_some());
+
+        // IpoStore::open must reject invalid stored records.
+        let mut bad = sample_mainboard();
+        bad.lot_size = 0;
+        let bad_json = serde_json::json!({
+            "format": STORE_FORMAT,
+            "records": { "acme-tech-2026": bad }
+        });
+        std::fs::write(&path, serde_json::to_vec(&bad_json).unwrap()).unwrap();
+        assert!(matches!(
+            IpoStore::open(&path),
+            Err(IpoError::InvalidRecord { .. })
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

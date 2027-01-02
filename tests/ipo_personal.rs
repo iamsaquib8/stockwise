@@ -166,5 +166,128 @@ peers = ["TCS.NS", "INFY.NS"]
     let err_json: serde_json::Value = serde_json::from_slice(&missing_out.stderr).unwrap();
     assert_eq!(err_json["error"]["code"], "invalid_input");
 
+    // `ipo show --csv` shares the single-row schema with `ipo list --csv`.
+    let show_csv_out = Command::new(bin)
+        .args(["ipo", "show", "acme-tech-2026", "--csv"])
+        .env("STOCKWISE_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(show_csv_out.status.success());
+    assert_eq!(show_csv_out.stdout, csv.as_bytes());
+
+    // USD minimum lot value must keep cents in human list output (not round to whole dollars).
+    let us_toml = data.join("us_ipos.toml");
+    std::fs::write(
+        &us_toml,
+        r#"
+[[ipos]]
+id = "us-cents-2026"
+name = "US Cents Inc"
+market = "us"
+open_date = "2026-12-01"
+close_date = "2026-12-02"
+price_band_low = "18.00"
+price_band_high = "18.50"
+lot_size = 1
+"#,
+    )
+    .unwrap();
+    let import_us = Command::new(bin)
+        .args(["ipo", "import", us_toml.to_str().unwrap()])
+        .env("STOCKWISE_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(import_us.status.success());
+    let list_us = Command::new(bin)
+        .args(["ipo", "list", "--market", "us"])
+        .env("STOCKWISE_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(list_us.status.success());
+    let list_us_text = String::from_utf8(list_us.stdout).unwrap();
+    assert!(list_us_text.contains("18.50"), "got:\n{list_us_text}");
+
+    // `ipo show` must not print `0` for total_issue_size when omitted.
+    let show_us = Command::new(bin)
+        .args(["ipo", "show", "us-cents-2026"])
+        .env("STOCKWISE_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(show_us.status.success());
+    let show_us_text = String::from_utf8(show_us.stdout).unwrap();
+    assert!(
+        !show_us_text.contains("Issue size:"),
+        "got:\n{show_us_text}"
+    );
+
+    // Corrupt store file must NOT be reported as invalid_input.
+    std::fs::write(data.join("ipos.json"), b"{not json").unwrap();
+    let corrupt_out = Command::new(bin)
+        .args(["ipo", "list", "--json"])
+        .env("STOCKWISE_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(!corrupt_out.status.success());
+    let corrupt_json: serde_json::Value = serde_json::from_slice(&corrupt_out.stderr).unwrap();
+    assert_ne!(corrupt_json["error"]["code"], "invalid_input");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn ipo_analyze_does_not_cross_match_exchange_suffix() {
+    let data = temp_data_dir("peer-exchange");
+    let toml_file = data.join("ipos.toml");
+    std::fs::write(
+        &toml_file,
+        r#"
+[[ipos]]
+id = "cross-ex-2026"
+name = "Cross Ex Ltd"
+market = "nse_mainboard"
+open_date = "2026-12-01"
+close_date = "2026-12-03"
+price_band_low = "95"
+price_band_high = "100"
+lot_size = 150
+peers = ["FOO.NS"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("figures.json"),
+        serde_json::json!({
+            "format": 1,
+            "shares": {
+                "FOO.BO": {
+                    "industry": "Other",
+                    "entries": [{
+                        "published": "2026-10-15",
+                        "source": "test.csv",
+                        "figures": { "earnings_yield": "0.05" }
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_stockwise");
+    assert!(
+        Command::new(bin)
+            .args(["ipo", "import", toml_file.to_str().unwrap()])
+            .env("STOCKWISE_DATA_DIR", &data)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = Command::new(bin)
+        .args(["ipo", "analyze", "cross-ex-2026", "--json"])
+        .env("STOCKWISE_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json["peer_comparison"].is_null(), "got: {json}");
     let _ = std::fs::remove_dir_all(&data);
 }

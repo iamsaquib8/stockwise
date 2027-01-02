@@ -29,13 +29,22 @@ stockwise ipo analyze acme-tech-2026 --peer TCS.NS,INFY.NS --avoid-lockin-days 3
 ```
 
 All commands support global `--json` and `--csv` output and return coded
-`invalid_input` errors via `bail_invalid!` when input is invalid or an IPO ID
-is missing.
+`invalid_input` errors when user input is invalid or an IPO ID is missing.
+Storage I/O errors preserve their underlying `io` / `not_found` codes.
+
+`stockwise ipo show <id> --csv` outputs a single row using the same column
+schema as `stockwise ipo list --csv`:
+`id,name,market,status,currency,open_date,close_date,listing_date,price_band_low,price_band_high,lot_size,min_retail_investment,fresh_issue_pct,ofs_pct,qib_sub,nii_sub,retail_sub,total_sub,lockin_30d,lockin_90d`.
+
+For Indian SME boards (post-July 2025 SEBI rule), minimum retail investment
+reflects 2 lots. For anchor lock-in schedules, 30-day and 90-day expiries count
+from `allotment_date` when provided, or fall back to `listing_date` (marked as
+estimated) when `allotment_date` is omitted.
 
 ## Storage
 
-Imported records are stored in `ipos.json` inside StockWise's data folder
-(`STOCKWISE_DATA_DIR` moves it automatically).
+Imported records are stored atomically in `ipos.json` inside StockWise's data
+folder (`STOCKWISE_DATA_DIR` moves it automatically).
 
 ## Post-Listing & Anchor Lock-In Radar
 

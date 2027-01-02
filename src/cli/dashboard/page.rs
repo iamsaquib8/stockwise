@@ -157,6 +157,10 @@ fn ipo_radar() -> String {
     let mut rows = String::new();
     for entry in entries.iter().take(10) {
         let label = entry.symbol.as_deref().unwrap_or(&entry.id);
+        let issue = entry
+            .issue_price
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
         let open = entry
             .listing_open_price
             .map(|p| p.to_string())
@@ -182,7 +186,7 @@ fn ipo_radar() -> String {
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             esc(label),
             esc(&entry.listing_date.to_string()),
-            esc(&entry.issue_price.to_string()),
+            esc(&issue),
             esc(&open),
             esc(&current),
             esc(&lockin),

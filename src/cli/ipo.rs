@@ -9,11 +9,13 @@ use crate::cli::{OutputFormat, account, csv_escape};
 use anyhow::{Context, Result};
 use chrono::{Local, NaiveDate};
 use clap::Subcommand;
+use rust_decimal::Decimal;
 use std::path::{Path, PathBuf};
 use stockwise_personal::ipo::{
     self, FACTUAL_DISCLAIMER, IpoAnalysis, IpoRecord, IpoStatus, IpoStore, Market,
     PeerFundamentals, PostListingEntry,
 };
+use stockwise_types::{Currency, InstrumentId};
 
 /// Subcommands under `stockwise ipo`.
 #[derive(Debug, Clone, Subcommand)]
@@ -134,10 +136,7 @@ pub(super) fn run(action: &IpoCommand, format: OutputFormat) -> Result<()> {
 }
 
 fn load_store(path: &Path) -> Result<IpoStore> {
-    match IpoStore::open(path) {
-        Ok(s) => Ok(s),
-        Err(e) => bail_invalid!("{e}"),
-    }
+    Ok(IpoStore::open(path)?)
 }
 
 fn run_import(
@@ -181,7 +180,7 @@ fn run_import(
         Ok(counts) => counts,
         Err(e) => bail_invalid!("{e}"),
     };
-    store.save(store_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    store.save(store_path)?;
 
     match out_format {
         OutputFormat::Json => {
@@ -241,18 +240,13 @@ fn load_peers(rec: &IpoRecord, cli_peers: &[String]) -> Result<Vec<PeerFundament
         let Some(latest) = share.entries.iter().rev().find(|e| !e.fund) else {
             continue;
         };
-        let sym_upper = id.symbol().to_ascii_uppercase();
-        let full_upper = id.to_string().to_ascii_uppercase();
-        if ipo_sym.as_deref() == Some(sym_upper.as_str())
-            || ipo_sym.as_deref() == Some(full_upper.as_str())
+        if let Some(self_sym) = ipo_sym.as_deref()
+            && peer_matches(id, self_sym)
         {
             continue;
         }
         let matched = if !wanted.is_empty() {
-            wanted.iter().any(|w| {
-                let w_base = w.split('.').next().unwrap_or(w);
-                sym_upper == *w || full_upper == *w || sym_upper == w_base
-            })
+            wanted.iter().any(|w| peer_matches(id, w))
         } else if let (Some(sector), Some(ind)) = (&rec.sector, &share.industry) {
             sector.trim().eq_ignore_ascii_case(ind.trim())
         } else {
@@ -268,6 +262,23 @@ fn load_peers(rec: &IpoRecord, cli_peers: &[String]) -> Result<Vec<PeerFundament
     }
     out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     Ok(out)
+}
+
+/// Match a `figures.json` instrument id against a requested ticker without silently crossing exchanges.
+fn peer_matches(id: &InstrumentId, wanted: &str) -> bool {
+    let sym = id.symbol().to_ascii_uppercase();
+    let full = id.to_string().to_ascii_uppercase();
+    if sym == wanted || full == wanted {
+        return true;
+    }
+    let venue = id.venue().to_ascii_uppercase();
+    if let Some(base) = wanted.strip_suffix(".NS") {
+        return matches!(venue.as_str(), "NSE" | "NSE_EQ") && sym == base;
+    }
+    if let Some(base) = wanted.strip_suffix(".BO") {
+        return matches!(venue.as_str(), "BSE" | "BSE_EQ") && sym == base;
+    }
+    false
 }
 
 fn emit_list(
@@ -338,7 +349,9 @@ fn emit_list(
                     r.price_band_low,
                     r.price_band_high,
                     r.lot_size,
-                    r.min_retail_investment(),
+                    r.min_retail_investment()
+                        .map(|v| v.to_string())
+                        .unwrap_or_default(),
                     r.fresh_issue_pct()
                         .map(|v| format!("{v:.2}"))
                         .unwrap_or_default(),
@@ -395,6 +408,16 @@ fn emit_list(
                     })
                     .map(|s| format!(" [{}]", s.alert.label()))
                     .unwrap_or_default();
+                let min_lot = r
+                    .min_retail_investment()
+                    .map(|v| {
+                        if r.effective_currency() == Currency::INR {
+                            v.round_dp(0).to_string()
+                        } else {
+                            format!("{:.2}", v.round_dp(2))
+                        }
+                    })
+                    .unwrap_or_else(|| "-".into());
                 println!(
                     "{:<20} {:<14} {:<9} {:<10} {:<12} {:>10} {:>7} {:>7}{}",
                     r.id,
@@ -402,7 +425,7 @@ fn emit_list(
                     r.status(day),
                     r.open_date,
                     band,
-                    r.min_retail_investment().round_dp(0),
+                    min_lot,
                     ofs,
                     sub,
                     lockin_note,
@@ -443,31 +466,60 @@ fn emit_show(rec: &IpoRecord, day: NaiveDate, format: OutputFormat) -> Result<()
                 println!("Sector:       {sector}");
             }
             println!(
-                "Dates:        open {}  close {}  listing {}",
+                "Dates:        open {}  close {}  allotment {}  listing {}",
                 rec.open_date,
                 rec.close_date,
+                rec.allotment_date
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "-".into()),
                 rec.listing_date
                     .map(|d| d.to_string())
                     .unwrap_or_else(|| "-".into())
             );
+            let min_retail = rec
+                .min_retail_investment()
+                .map(|v| format!("{} {v}", rec.effective_currency().code()))
+                .unwrap_or_else(|| "-".into());
             println!(
-                "Price band:   {} {} - {}  (lot: {}, min retail: {} {})",
+                "Price band:   {} {} - {}  (lot: {}, min retail: {min_retail})",
                 rec.effective_currency().code(),
                 rec.price_band_low,
                 rec.price_band_high,
                 rec.lot_size,
-                rec.effective_currency().code(),
-                rec.min_retail_investment(),
             );
             if let Some(hni) = rec.min_hni_investment() {
                 println!("Min HNI:      {} {hni}", rec.effective_currency().code());
             }
-            if let (Some(fresh), Some(ofs)) = (rec.fresh_issue_pct(), rec.ofs_pct()) {
-                println!(
-                    "Issue size:   {} {}  (fresh {fresh:.1}% / OFS {ofs:.1}%)",
+            match (
+                rec.total_issue_size.filter(|t| *t > Decimal::ZERO),
+                rec.fresh_issue_pct(),
+                rec.ofs_pct(),
+            ) {
+                (Some(total), Some(fresh), Some(ofs)) => println!(
+                    "Issue size:   {} {total}  (fresh {fresh:.1}% / OFS {ofs:.1}%)",
                     rec.effective_currency().code(),
-                    rec.total_issue_size
-                );
+                ),
+                (Some(total), Some(fresh), None) => println!(
+                    "Issue size:   {} {total}  (fresh {fresh:.1}%)",
+                    rec.effective_currency().code(),
+                ),
+                (Some(total), None, Some(ofs)) => println!(
+                    "Issue size:   {} {total}  (OFS {ofs:.1}%)",
+                    rec.effective_currency().code(),
+                ),
+                (Some(total), None, None) => {
+                    println!("Issue size:   {} {total}", rec.effective_currency().code(),)
+                }
+                (None, Some(fresh), Some(ofs)) => {
+                    println!("Issue split:  fresh {fresh:.1}% / OFS {ofs:.1}%");
+                }
+                (None, Some(fresh), None) => {
+                    println!("Issue split:  fresh {fresh:.1}%");
+                }
+                (None, None, Some(ofs)) => {
+                    println!("Issue split:  OFS {ofs:.1}%");
+                }
+                (None, None, None) => {}
             }
             if rec.qib_subscription.is_some()
                 || rec.nii_subscription.is_some()
@@ -485,8 +537,13 @@ fn emit_show(rec: &IpoRecord, day: NaiveDate, format: OutputFormat) -> Result<()
                 );
             }
             if let Some(sched) = lockin {
+                let basis = if sched.allotment_date_estimated {
+                    " [estimated from listing date]"
+                } else {
+                    ""
+                };
                 println!(
-                    "Anchor lock-in: 30d {} ({}d)  90d {} ({}d)  [{}]",
+                    "Anchor lock-in: 30d {} ({}d)  90d {} ({}d)  [{}]{basis}",
                     sched.day30_expiry,
                     sched.day30_days_remaining,
                     sched.day90_expiry,
@@ -581,8 +638,13 @@ fn emit_analysis(report: &IpoAnalysis, format: OutputFormat) -> Result<()> {
                     report.currency.code()
                 );
             }
-            if let (Some(fresh), Some(ofs)) = (report.fresh_issue_pct, report.ofs_pct) {
-                println!("Issue split: fresh {fresh:.1}% / OFS {ofs:.1}%");
+            match (report.fresh_issue_pct, report.ofs_pct) {
+                (Some(fresh), Some(ofs)) => {
+                    println!("Issue split: fresh {fresh:.1}% / OFS {ofs:.1}%");
+                }
+                (Some(fresh), None) => println!("Issue split: fresh {fresh:.1}%"),
+                (None, Some(ofs)) => println!("Issue split: OFS {ofs:.1}%"),
+                (None, None) => {}
             }
             if let Some(cmp) = &report.peer_comparison {
                 println!(
