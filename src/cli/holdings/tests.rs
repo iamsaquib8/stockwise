@@ -116,7 +116,16 @@ fn file(day: &str, rows: &str) -> String {
 async fn import(feed: &YahooFeed, folder: &Folder, text: &str) -> Result<Found> {
     let cfg = WorkspaceConfig::default();
     let path = folder.file(text);
-    look(feed, &folder.saved(), &cfg, Broker::Groww, &path, &[]).await
+    look(
+        feed,
+        &folder.saved(),
+        &cfg,
+        Broker::Groww,
+        &path,
+        &[],
+        &PasswordArgs::default(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -218,9 +227,17 @@ async fn imported_shares_join_the_typed_ones_and_each_counts_once() {
     )
     .unwrap();
     let path = folder.file(&file("20-10-2026", ROWS));
-    let found = look(&feed, &folder.saved(), &cfg, Broker::Groww, &path, &[])
-        .await
-        .unwrap();
+    let found = look(
+        &feed,
+        &folder.saved(),
+        &cfg,
+        Broker::Groww,
+        &path,
+        &[],
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(found.typed, ["ASIANPAINT.NS"]);
     assert!(preview(&found).contains("Both are counted"));
     folder.save(&found.new);
@@ -252,22 +269,46 @@ async fn a_typed_match_settles_a_share_and_is_remembered() {
     let cfg = WorkspaceConfig::default();
     let mine = |isin: &str| [(isin.to_string(), "MADEUP.BO".to_string())];
     let matches = mine("INE000A00005");
-    let found = look(&feed, &folder.saved(), &cfg, Broker::Groww, &path, &matches)
-        .await
-        .unwrap();
+    let found = look(
+        &feed,
+        &folder.saved(),
+        &cfg,
+        Broker::Groww,
+        &path,
+        &matches,
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
     assert!(found.new.left_out.is_empty());
     assert_eq!(found.new.holdings[2].symbol, "MADEUP.BO");
     asked.lock().unwrap().clear();
-    let again = look(&feed, &folder.saved(), &cfg, Broker::Groww, &path, &[])
-        .await
-        .unwrap();
+    let again = look(
+        &feed,
+        &folder.saved(),
+        &cfg,
+        Broker::Groww,
+        &path,
+        &[],
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(again.new, found.new);
     assert!(asked.lock().unwrap().is_empty());
 
     let other = mine("INE000A00013");
-    let err = look(&feed, &folder.saved(), &cfg, Broker::Groww, &path, &other)
-        .await
-        .unwrap_err();
+    let err = look(
+        &feed,
+        &folder.saved(),
+        &cfg,
+        Broker::Groww,
+        &path,
+        &other,
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("not in the file"), "{err}");
 }
 
@@ -473,9 +514,17 @@ async fn zerodhas_shares_are_matched_by_their_symbol_and_join_those_of_groww() {
     std::fs::remove_file(folder.saved().join(SYMBOLS)).unwrap();
     let path = folder.file(text);
     let cfg = WorkspaceConfig::default();
-    let found = look(&feed, &folder.saved(), &cfg, Broker::Zerodha, &path, &[])
-        .await
-        .unwrap();
+    let found = look(
+        &feed,
+        &folder.saved(),
+        &cfg,
+        Broker::Zerodha,
+        &path,
+        &[],
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
     let [held] = found.new.holdings.as_slice() else {
         panic!("{:?}", found.new)
     };
@@ -531,6 +580,7 @@ async fn csv_holdings_remembers_isin_symbol_on_save_not_preview() {
         Broker::Csv,
         &holdings_file,
         &[],
+        &PasswordArgs::default(),
     )
     .await
     .unwrap();
@@ -565,9 +615,17 @@ async fn a_csv_share_with_a_known_isin_gets_the_symbol_that_is_known_for_it() {
     std::fs::write(&known, r#"{"INE000A00099":"NEWNAME.NS"}"#).unwrap();
     let cfg = WorkspaceConfig::default();
     let file = folder.file("isin,symbol,quantity,average_price\nINE000A00099,OLDNAME.NS,10,3500\n");
-    let found = look(&feed, &folder.saved(), &cfg, Broker::Csv, &file, &[])
-        .await
-        .unwrap();
+    let found = look(
+        &feed,
+        &folder.saved(),
+        &cfg,
+        Broker::Csv,
+        &file,
+        &[],
+        &PasswordArgs::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(found.new.holdings[0].symbol, "NEWNAME.NS");
     save(&folder.saved(), &found).unwrap();
     assert!(asked.lock().unwrap().is_empty());
