@@ -31,6 +31,7 @@ mod paper_trades;
 mod pause;
 mod portfolio;
 mod practice_order;
+mod queue;
 mod quotes;
 mod real_for_ai;
 mod record;
@@ -541,7 +542,7 @@ pub enum Command {
         strategy: Option<String>,
         /// Trade nothing. Show whether each paper strategy is still alive, or only the one named.
         #[arg(long, conflicts_with_all = [
-            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "wait", "headless",
+            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "wait", "propose", "headless",
         ])]
         status: bool,
         /// Trade with paper money (the default).
@@ -573,6 +574,10 @@ pub enum Command {
         /// `10m`. Default: `1h`. Exit code 3 then says that some shares were decided on and others had no price.
         #[arg(long, value_name = "DURATION", requires = "once", value_parser = run::parse_wait)]
         wait: Option<std::time::Duration>,
+        /// Stage proposed orders in the local approval queue (`stockwise order queue`) with
+        /// estimated broker charges and risk-gate verdicts instead of filling automatically.
+        #[arg(long, conflicts_with = "live")]
+        propose: bool,
         /// Deprecated: has no effect and will be removed.
         #[arg(long)]
         headless: bool,
@@ -915,6 +920,13 @@ pub enum OrderCommand {
     /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
     #[command(after_help = "Example: stockwise order check")]
     Check,
+    /// Inspect, approve, or reject staged proposals from `stockwise run --propose`.
+    #[command(after_help = "Example: stockwise order queue list --status pending")]
+    Queue {
+        /// Queue operation.
+        #[command(subcommand)]
+        action: queue::QueueCommand,
+    },
     /// Send an order that an AI app prepared to your Alpaca practice account (no real money).
     ///
     /// Shows the order and your account, then asks you to type a code. Without an ID it lists the
@@ -1339,6 +1351,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             live,
             once,
             wait,
+            propose,
             ..
         }) => {
             let strategy = strategy.as_deref().unwrap_or_default();
@@ -1371,6 +1384,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     size.as_deref(),
                     resolution,
                     run::Wait::of(*once, *wait),
+                    *propose,
                     format,
                 )
                 .await;
@@ -1481,6 +1495,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             OrderCommand::Account { action } => account::run(action, &cfg, format),
             OrderCommand::Check => kite_order::run(&cfg, format).await,
+            OrderCommand::Queue { action } => queue::execute(&cfg, action, format),
             OrderCommand::Confirm { id } => {
                 practice_order::run(&cfg, cli.config.as_deref(), id.as_deref(), format).await
             }

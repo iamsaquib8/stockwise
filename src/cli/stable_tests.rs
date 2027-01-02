@@ -92,6 +92,9 @@ const EXCLUDED_COMMANDS: &[&str] = &[
     "screen score",
     "screen figures import",
     "screen figures list",
+    "order queue list",
+    "order queue approve",
+    "order queue reject",
     "watchlist ls",
     "watchlist create",
     "watchlist add",
@@ -105,7 +108,7 @@ const EXCLUDED_COMMANDS: &[&str] = &[
 const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     ("vault pull", "--source= --market="),
     ("backtest", "--source= --grid= --max-pbo="),
-    ("run", "--live --yes-live --headless"),
+    ("run", "--live --yes-live --headless --propose"),
 ];
 
 /// The options of every command.

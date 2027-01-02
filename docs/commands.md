@@ -1153,6 +1153,11 @@ effect and is [deprecated](stability.md#how-changes-are-announced).
 
 `--resolution` takes the same [bar sizes](backtesting.md#bar-sizes) as `backtest`. `--once` needs `1d`.
 
+`--propose` (including `run --once --propose`) runs the same signal, sizing, cost, and risk-gate pipeline,
+then stages proposed orders in the local approval queue (`approval_queue.db` beside `paper.db`) instead of
+submitting them automatically. Review and act on them with `stockwise order queue list`, `approve`, or
+`reject`, or in the `Queue` tab (`5`) of `stockwise tui`.
+
 ## pause and resume
 
 ```bash
@@ -1209,6 +1214,9 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 | `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
 | `stockwise order rename <OLD> <NEW>` | Moves a share to its new symbol, after you agree. `--yes` does not ask. See [New symbols](paper.md#new-symbols) |
 | `stockwise order account new <NAME>` | Makes a paper account of its own, for `--account`. See [An account for each strategy](paper.md#an-account-for-each-strategy) |
+| `stockwise order queue list` | `--status pending\|approving\|approved\|rejected\|expired`. Lists staged proposals from `run --propose` with charges and risk-gate verdicts (supports `--json`, `--csv`) |
+| `stockwise order queue approve <ID>` | Approves a pending, risk-allowed proposal and submits it to the paper account |
+| `stockwise order queue reject <ID>` | `--reason <TEXT>`. Dismisses a pending proposal |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
 | `stockwise order confirm [ID]` | Shows an order that an AI app prepared and sends it to your [Alpaca practice account](brokers.md#your-alpaca-practice-account) after you type a code. Without an ID it lists the waiting ones |
 
