@@ -21,7 +21,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use stockwise_engine::returns::plain_name;
 use stockwise_engine::{TestLog, copy_database};
-use stockwise_types::{InstrumentId, private_fs, watchlists};
+use stockwise_types::{InstrumentId, desk_look, private_fs, watchlists};
 use stockwise_vault::{Catalog, SegmentKind, copy_segments};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -309,6 +309,9 @@ impl Draft {
         let lists = places.signals.with_file_name(watchlists::FILE_NAME);
         let lists = self.file(&lists, Path::new(watchlists::FILE_NAME))?;
         self.add("watchlists", usize::from(lists));
+        let look = places.signals.with_file_name(desk_look::FILE_NAME);
+        let look = self.file(&look, Path::new(desk_look::FILE_NAME))?;
+        self.add("desk_look", usize::from(look));
         let log = TestLog::beside(&places.account);
         let log = self.file(log.path(), Path::new("tested.jsonl"))?;
         self.add("tested", usize::from(log));
@@ -497,6 +500,7 @@ fn human(report: &Report) -> String {
             "alert_notes" => ("alerts that were told", ""),
             "holdings" => ("imported holdings and trades", "files"),
             "watchlists" => ("watchlists", ""),
+            "desk_look" => ("the look of the desk", ""),
             "tested" => ("list of your backtests", ""),
             "reports" => ("reports", "files"),
             "settings" => ("settings", ""),

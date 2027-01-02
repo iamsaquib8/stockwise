@@ -71,13 +71,19 @@ quotes once instead.
 
 | Key | Action |
 |---|---|
+| `:`, `Ctrl+K` | [Commands](#commands-on-the-desk): type what you want to do |
+| `?` | All keys, those of the pane with the focus first |
 | `1` … `5` | The desk, the chart, the order book and the paper account on the whole screen, [approval queue](paper.md#semi-auto-approval-queue-run---propose) |
 | `←` `→` | Previous or next tab |
 | `[` `]` | Previous or next list |
 | `Tab` / `Shift+Tab` | Next or previous [pane](#panes) |
 | `H` `J` `K` `L` | The pane on the left, below, above, on the right |
 | `z` | The pane with the focus on the whole screen, or all panes again. `Esc` goes back too |
+| `<` `>` | The list narrower or wider |
+| `-` `+` | The panes below the chart lower or higher |
+| `=` | All panes in their [usual sizes](#sizes-and-what-the-desk-remembers) |
 | `j` `k`, arrows | Move |
+| `g` `G` | First or last row |
 | `/` | [Find a share](#find-a-share) by typing |
 | `w` | Manage [watchlists](#watchlist) (`c` create, `a` add symbol, `r` rename, `d` delete group, `x` remove symbol, `n` note, `<`/`>` move) |
 | `d` | Take the selected symbol out of its watchlist, after a question |
@@ -85,7 +91,7 @@ quotes once instead.
 | `W` | [Two lists side by side](#two-lists-side-by-side), or one again |
 | `Enter` | The chart of the selected symbol on the whole screen |
 | `s` | Change sort order |
-| `o` | Paper order ticket (`Esc` closes it). Needs a live price |
+| `o`, `b` | Paper order ticket (`Esc` closes it). Needs a live price |
 | `m` | While the chart is shown: [mark your buys and sells](#buys-and-sells-on-the-chart), or not |
 | `a` | Switch between your holdings (typed `[[lots]]` and [imported](#holdings) ones) and the paper account; they are never added together |
 | `!` | Halt or allow new trades (the kill switch) |
@@ -111,6 +117,27 @@ With at least 100 columns and 24 rows the desk shows several panes, all for the 
 - Only what is on the screen is asked for. A bright border and a `>` mark the focus.
 
 *Changed since 0.9.0:* `Tab` changed the list and `[` `]` the tab. Lists are `[` `]` now, and tabs are `1` to `5` or the arrows.
+
+### Sizes, and what the desk remembers
+
+`<` and `>` move the edge beside the list, `-` and `+` the one below the chart. No pane gets too small to read. `=` gives all
+panes their usual sizes and ends the zoom. Sizes are saved as a part of the window, so they fit a larger or a smaller one too.
+
+The desk opens as you closed it: with these sizes, the same pane and the zoom. This is in `desk.json` in
+[the data folder](#folder). Your settings file is not changed. If the file is damaged, the desk says so and has its usual
+look, and the next change replaces the file. To start afresh, close the desk and delete it.
+
+The line above the keys says what happened last: green when something was done, red when it failed or trading is halted,
+yellow for what to look at, and gray for the answer to a key.
+
+### Commands on the desk
+
+Press `:` or `Ctrl+K` and type a few letters of what you want: `coins` opens your list "Coins", `rename` renames the one on
+screen, `book` opens the order book. The arrows choose, `Enter` does it, `Esc` closes the line. Every command shows its key, so
+you can learn it on the way. No command places an order: the one for an order only opens the paper ticket.
+
+The bottom line shows the keys that work now, as many as there is room for, and at the end how prices arrive: `● live`, `○ polled`,
+or how many symbols have no current price.
 
 ### Buys and sells on the chart
 
@@ -1441,7 +1468,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `figures.json` (company figures of yours), `watchlists.json` (your watchlists), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `screens.db` (saved screens), `figures.json` (company figures of yours), `watchlists.json` (your watchlists), `desk.json` (the look of the desk), `alerts.db` (alerts that were told), `tested.jsonl` (your backtests), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `paused.json`, `best-days.json`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.

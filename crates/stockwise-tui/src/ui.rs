@@ -6,6 +6,7 @@ use crate::marks::{Mark, Marks};
 use crate::panes::Arrangement;
 use crate::search::SearchLine;
 use crate::split::SPLIT_WIDTH;
+use crate::status::Tone;
 use crate::totals::Total;
 use crate::watchlists::WatchlistPrompt;
 use rust_decimal::Decimal;
@@ -25,6 +26,7 @@ use ratatui::widgets::{
     Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Wrap,
 };
 
+mod overlay;
 mod small;
 
 const BG_BAR: Color = Color::Rgb(18, 22, 28);
@@ -78,7 +80,13 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         (None, Some(prompt)) => draw_watchlist_prompt(frame, chunks[2], prompt),
         (None, None) => draw_status(frame, chunks[2], state),
     }
-    draw_footer(frame, chunks[3], state, !alone);
+    draw_footer(frame, chunks[3], state);
+    if let Some(palette) = &state.palette {
+        overlay::draw_palette(frame, area, state, palette);
+    }
+    if let Some(line) = state.help {
+        overlay::draw_help(frame, area, state, line);
+    }
 
     if let Some(ticket) = &state.order_ticket {
         let size = state.size_line();
@@ -144,22 +152,28 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState, open: DeskT
 
 /// The last thing that happened, on a line of its own so that it is never cut off by tabs.
 fn draw_status(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
-    let color = if state.halted_by().is_some() {
-        DOWN
-    } else {
-        WARN
+    let width = usize::from(area.width);
+    let note = state.persistent_note.as_deref();
+    let said = Some(state.status_line.as_str()).filter(|said| !said.is_empty());
+    let color = match state.tone() {
+        Tone::Plain => TEXT_MUTED,
+        Tone::Good => UP,
+        Tone::Warning => WARN,
+        Tone::Bad => DOWN,
     };
-    let line = match (
-        state.status_line.is_empty(),
-        state.persistent_note.as_deref(),
-    ) {
-        (true, Some(note)) => format!(" {note}"),
-        (false, Some(note)) => format!(" {} | {note}", state.status_line),
-        (_, None) => format!(" {}", state.status_line),
+    let said_text = said.map_or(String::new(), |said| truncate(&format!(" {said}"), width));
+    let room = width.saturating_sub(said_text.chars().count());
+    let gap = if said.is_some() { " | " } else { " " };
+    let note_text = match note {
+        // Less than a word of it says nothing.
+        Some(note) if room > 10 => truncate(&format!("{gap}{note}"), room),
+        _ => String::new(),
     };
-    let text = truncate(&line, usize::from(area.width));
-    let status = Paragraph::new(text).style(Style::default().fg(color));
-    frame.render_widget(status, area);
+    let line = Line::from(vec![
+        Span::styled(said_text, Style::default().fg(color)),
+        Span::styled(note_text, Style::default().fg(WARN)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 /// The line that a share is searched with, and what it found.
@@ -210,51 +224,61 @@ fn draw_watchlist_prompt(frame: &mut Frame<'_>, area: Rect, prompt: &WatchlistPr
     frame.render_widget(line, area);
 }
 
-fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState, panes: bool) {
-    // The longest that fits is shown, so that no key is cut off.
-    let texts: &[&str] = if state.search.is_some() {
-        &[" Enter Stay there   Esc Go back   Every letter goes into the line above"]
+/// The keys that work now, as many as have room, and how the prices arrive. What matters least goes first.
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+    let muted = Style::default().fg(TEXT_MUTED);
+    let bold = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let bar = Style::default().bg(BG_BAR);
+    let said = if state.help.is_some() {
+        " j k Go on and back   Any other key closes the help"
+    } else if state.palette.is_some() {
+        " Enter Do it   ↑ ↓ Choose   Esc Close   Every letter goes into the line above"
+    } else if state.search.is_some() {
+        " Enter Stay there   Esc Go back   Every letter goes into the line above"
     } else if state.watchlist_prompt.is_some() {
-        &[" Enter Confirm   Esc Cancel   Use the keys shown above"]
-    } else if panes && state.tab == DeskTab::Chart {
-        &[
-            " 1-5 Tabs  Tab Pane  z Zoom  m Marks  a Paper/Own  j/k Move  / Find  n Note  o Order  ! Halt  r Refresh  q Quit",
-            " 1-5 Tabs  Tab Pane  z Zoom  m Marks  a Paper/Own  j/k Move  / Find  o Order  ! Halt  q Quit",
-        ]
-    } else if panes && state.split.is_some() {
-        &[
-            " 1-5 Tabs  Tab Pane  z Zoom  [ ] List  W One List  w Lists  j/k Move  / Find  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
-            " 1-5 Tabs Tab Pane z Zoom [ ] List W One w Lists / Find n Note s Sort o Order ! Halt q Quit",
-        ]
-    } else if panes {
-        &[
-            " 1-5 Tabs  Tab Pane  z Zoom  [ ] List  W Two Lists  w Lists  a Account  j/k Move  / Find  d Remove  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
-            " 1-5 Tabs  Tab Pane  z Zoom  [ ] List  W Two  w Lists  j/k Move  / Find  n Note  s Sort  o Order  ! Halt  q Quit",
-            " 1-5 Tabs Tab Pane z Zoom [ ] List W Two w Lists / Find n Note s Sort o Order ! Halt q Quit",
-        ]
-    } else if state.zoomed && area.width >= 100 && frame.area().height >= 24 {
-        &[
-            " 1-5 Tabs  z All Panes  Tab Pane  [ ] List  j/k Move  / Find  n Note  o Order  ! Halt  q Quit",
-        ]
-    } else if state.tab == DeskTab::Chart {
-        &[" 1-5 Tabs m Marks a Paper/Own j/k / Find w Lists o Order ! Halt r Load q Quit"]
-    } else if state.split.is_some() && state.tab == DeskTab::Watchlist {
-        &[
-            " 1-5 Tabs  H/L Left/Right List  Tab Pane  [ ] List  W One List  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Halt  q Quit",
-            " 1-5 Tabs H/L Side [ ] List W One / Find w Lists s Sort o Order ! Halt q Quit",
-        ]
+        " Enter Confirm   Esc Cancel   Use the keys shown above"
     } else {
-        &[
-            " 1-5 Tabs  Tab Pane  [ ] List  W Two Lists  a Account  j/k Move  / Find  w Lists  d Remove  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
-            " 1-5 Tabs  Tab Pane  [ ] List  W Two  a Account  / Find  w Lists  s Sort  o Order  ! Halt  q Quit",
-            " 1-5 Tabs Tab Pane [ ] List a Acct / Find w Lists s Sort o Order ! Halt q Quit",
-        ]
+        ""
     };
-    let fits = |text: &&&str| text.chars().count() <= usize::from(area.width);
-    let text = texts.iter().find(fits).or(texts.last());
-    let footer = Paragraph::new(text.copied().unwrap_or_default())
-        .style(Style::default().fg(TEXT_MUTED).bg(BG_BAR));
-    frame.render_widget(footer, area);
+    if !said.is_empty() {
+        let line = Line::styled(said, muted);
+        frame.render_widget(Paragraph::new(line).style(bar), area);
+        return;
+    }
+    let room = crate::panes::has_room((area.width, frame.area().height));
+    let keys = crate::keys::KEYS.iter();
+    let keys = keys.filter(|key| key.rank > 0 && state.works(key) && (room || key.keys != "z"));
+    let mut parts: Vec<(u8, Vec<Span<'static>>)> = keys
+        .map(|key| {
+            // The way back from one pane to all is no small matter.
+            let rank = if key.keys == "z" && state.zoomed {
+                10
+            } else {
+                key.rank
+            };
+            let name = format!(" {}", state.short_name(key));
+            let spans = vec![
+                Span::raw(" "),
+                Span::styled(key.keys, bold),
+                Span::styled(name, muted),
+            ];
+            (rank, [spans, vec![Span::raw(" ")]].concat())
+        })
+        .collect();
+    if let Some((mark, text)) = crate::status::feed_health(state) {
+        let color = match mark {
+            '●' => UP,
+            '✕' => DOWN,
+            _ => TEXT_MUTED,
+        };
+        let border = Span::styled("│ ", Style::default().fg(BORDER_MUTED));
+        let health = Span::styled(format!("{mark} {text}"), Style::default().fg(color));
+        parts.push((5, vec![border, health, Span::raw(" ")]));
+    }
+    let notice = "(Educational — see DISCLAIMER.md)";
+    parts.push((4, vec![Span::styled(notice, muted)]));
+    let line = fit::line(parts, area.width);
+    frame.render_widget(Paragraph::new(line).style(bar), area);
 }
 
 /// The list, or two of them, below the totals. `pane` is their place beside the chart.
@@ -2288,6 +2312,35 @@ mod tests {
     }
 
     #[test]
+    fn a_message_has_the_color_of_its_kind_and_the_note_beside_it_stays_yellow() {
+        let color_at = |state: &DeskState, text: &str| {
+            let backend = ratatui::backend::TestBackend::new(120, 30);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|frame| draw(frame, state)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let row = buffer.area.height - 2;
+            let line: String = (0..120).map(|x| buffer[(x, row)].symbol()).collect();
+            let at = line.find(text).unwrap_or_else(|| panic!("{text}: {line}"));
+            buffer[(u16::try_from(at).unwrap(), row)].fg
+        };
+        let mut state = large_losses();
+        state.persistent_note = Some("Lock-in ends".into());
+        for (tone, color) in [
+            (Tone::Plain, TEXT_MUTED),
+            (Tone::Good, UP),
+            (Tone::Warning, WARN),
+            (Tone::Bad, DOWN),
+        ] {
+            state.say(tone, "Said this".into());
+            assert_eq!(color_at(&state, "Said this"), color);
+            assert_eq!(color_at(&state, "Lock-in"), WARN);
+            // A kind belongs to one message, not to the next.
+            state.status_line = "Something else".into();
+            assert_eq!(color_at(&state, "Something else"), WARN);
+        }
+    }
+
+    #[test]
     fn no_width_shows_part_of_a_number_as_if_it_were_all_of_it() {
         let mut state = large_losses();
         for tab in DeskTab::ALL {
@@ -2303,7 +2356,13 @@ mod tests {
                     allowed.extend((1..=20).map(|w| fit::number(&full, value, w)));
                 }
             }
-            for width in 40..=120 {
+            let sizes = [None, Some(0), Some(100)];
+            let sizes = sizes.into_iter().flat_map(|a| sizes.map(|b| (a, b)));
+            for (width, sizes) in (40..=130).flat_map(|w| sizes.clone().map(move |s| (w, s))) {
+                if width < 100 && sizes != (None, None) {
+                    continue;
+                }
+                (state.list_percent, state.lower_percent) = sizes;
                 let screen = render_text(&state, width, 24);
                 for word in numbers(&screen) {
                     let cut = word.strip_suffix('…');

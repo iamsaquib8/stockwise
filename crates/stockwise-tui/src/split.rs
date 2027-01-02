@@ -2,6 +2,7 @@
 //! tickets and the chart follow it; this module keeps the other one.
 
 use crate::app::{DeskCommand, DeskState, DeskTab, SortOrder, WatchRow};
+use crate::status::Tone;
 use stockwise_types::InstrumentId;
 
 /// Narrower desks show only the list with the focus.
@@ -31,7 +32,7 @@ impl DeskState {
         if self.split.is_some() {
             if !hidden {
                 self.split = None;
-                self.status_line = "One list".into();
+                self.say(Tone::Plain, "One list".into());
             }
             return;
         }
@@ -49,7 +50,10 @@ impl DeskState {
             sort: self.sort,
             on_left: false,
         });
-        self.status_line = "Two lists: Tab goes from one to the other, W shows one".into();
+        self.say(
+            Tone::Plain,
+            "Two lists: Tab goes from one to the other, W shows one".into(),
+        );
     }
 
     /// Give the left or the right list the focus. Returns the symbol there when it is another one.
@@ -402,7 +406,7 @@ mod tests {
                 for width in [80, 100, 120, 140, 170] {
                     let screen = render_text(&state, width, 24);
                     let last = screen.trim_end_matches('\n').lines().last().unwrap();
-                    let whole = last.contains("q Quit") && last.contains("1-5 Tabs");
+                    let whole = last.contains("q Quit") && last.contains(": Commands");
                     assert!(whole, "{tab:?} {width}: {last}");
                 }
             }

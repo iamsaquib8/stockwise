@@ -1,10 +1,12 @@
 //! Pure application state, sorting, exact `Decimal` P&L helpers, and key handling for the TUI desk.
 
 use crate::auto::{Answers, Auto, AutoKind};
+use crate::keys::Palette;
 use crate::marks::ChartTrade;
 use crate::panes::Arrangement;
 use crate::search::SearchLine;
 use crate::split::OtherList;
+use crate::status::Tone;
 use crate::totals::{FxRates, Totals, comparable_values};
 use crate::watchlists::{WatchlistAction, WatchlistPrompt};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -548,6 +550,9 @@ pub struct DeskState {
     pub(crate) zoomed: bool,
     /// The pane below the chart that had the focus last.
     pub(crate) last_lower: DeskTab,
+    /// How much of the window the list and the panes below the chart have, in percent, where the user chose it.
+    pub(crate) list_percent: Option<u16>,
+    pub(crate) lower_percent: Option<u16>,
     /// Columns and rows of the window, for the keys and for what has to be fetched.
     pub size: (u16, u16),
     /// Index into `groups` for the active watchlist group.
@@ -574,6 +579,8 @@ pub struct DeskState {
     pub risk_report: Option<stockwise_engine::risk_radar::RiskReport>,
     /// Short status/feedback message displayed in the header and execution panel.
     pub status_line: String,
+    /// What kind of message the one named here is. Any other text in `status_line` is a warning.
+    pub(crate) toned: Option<(Tone, String)>,
     /// Persistent startup/radar note shown alongside `status_line` without being overwritten by transient updates.
     pub persistent_note: Option<String>,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
@@ -658,6 +665,10 @@ pub struct DeskState {
     pub proposal_prompt: Option<ProposalPrompt>,
     /// The in-TUI watchlist manager bar, while it is open.
     pub watchlist_prompt: Option<WatchlistPrompt>,
+    /// The commands, while they are open. Then every letter goes into them.
+    pub(crate) palette: Option<Palette>,
+    /// The line of the help on top, while that is open.
+    pub(crate) help: Option<usize>,
     /// The list beside the active one, while two are shown.
     pub split: Option<OtherList>,
     /// Signal for the runner event loop to exit cleanly.
@@ -672,6 +683,8 @@ impl DeskState {
             tab: DeskTab::Watchlist,
             zoomed: false,
             last_lower: DeskTab::Signal,
+            list_percent: None,
+            lower_percent: None,
             size: (0, 0),
             active_group: 0,
             groups,
@@ -685,6 +698,7 @@ impl DeskState {
             risk_limits: None,
             risk_report: None,
             status_line: String::new(),
+            toned: None,
             persistent_note: None,
             last_updated: None,
             notes: BTreeMap::new(),
@@ -725,6 +739,8 @@ impl DeskState {
             selected_proposal: 0,
             proposal_prompt: None,
             watchlist_prompt: None,
+            palette: None,
+            help: None,
             split: None,
             should_quit: false,
             upcoming_dividends: Vec::new(),
@@ -856,7 +872,7 @@ impl DeskState {
         if !switched_pane {
             self.select(selected.as_ref());
         }
-        self.status_line = format!("Showing: {}", self.account().label());
+        self.say(Tone::Plain, format!("Showing: {}", self.account().label()));
         let now = self.selected_instrument();
         now.filter(|id| Some(id) != selected.as_ref())
             .map(DeskCommand::SelectInstrument)
@@ -1222,10 +1238,14 @@ impl DeskState {
     /// Toggle the emergency kill switch and return its new armed state.
     pub fn toggle_kill_switch(&mut self) -> bool {
         self.kill_switch_armed = !self.kill_switch_armed;
-        self.status_line = match self.halted_by() {
-            Some(by) => format!("Trading: halted by {by}. Orders that add risk are blocked"),
-            None => "Trading: allowed (paper)".into(),
+        let (tone, said) = match self.halted_by() {
+            Some(by) => (
+                Tone::Bad,
+                format!("Trading: halted by {by}. Orders that add risk are blocked"),
+            ),
+            None => (Tone::Good, "Trading: allowed (paper)".into()),
         };
+        self.say(tone, said);
         self.kill_switch_armed
     }
 
@@ -1294,10 +1314,13 @@ impl DeskState {
             return;
         }
         if action == ProposalAction::Approve && !p.risk_verdict.is_allowed() {
-            self.status_line = format!(
-                "{} cannot be approved: risk gate {}",
-                p.id,
-                p.risk_verdict.summary()
+            self.say(
+                Tone::Bad,
+                format!(
+                    "{} cannot be approved: risk gate {}",
+                    p.id,
+                    p.risk_verdict.summary()
+                ),
             );
             return;
         }
@@ -1351,7 +1374,7 @@ impl DeskState {
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.proposal_prompt = None;
-                    self.status_line = "Cancelled".into();
+                    self.say(Tone::Plain, "Cancelled".into());
                     None
                 }
                 _ => None,
@@ -1359,6 +1382,13 @@ impl DeskState {
         }
         // Whoever goes on is not moved to the share when the answer comes.
         self.looking_for = None;
+        if self.help.is_some() {
+            self.handle_help_key(key);
+            return None;
+        }
+        if self.palette.is_some() {
+            return self.handle_palette_key(key);
+        }
         if self.search.is_some() {
             return self.handle_search_key(key);
         }
@@ -1368,7 +1398,38 @@ impl DeskState {
         // What was said about the last key does not belong to this one.
         self.status_line.clear();
 
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            // With Ctrl no letter is the key of the desk that it is alone.
+            if key.code == KeyCode::Char('k') {
+                self.palette = Some(Palette::default());
+            }
+            return None;
+        }
+
         match key.code {
+            KeyCode::Char(':') => {
+                self.palette = Some(Palette::default());
+                None
+            }
+            KeyCode::Char('?') => {
+                self.help = Some(0);
+                None
+            }
+            KeyCode::Char(key @ ('g' | 'G')) => {
+                let all = isize::MAX;
+                let by = if key == 'g' { -all } else { all };
+                if self.tab == DeskTab::Queue {
+                    let last = self.proposals.len().saturating_sub(1);
+                    self.selected_proposal = if key == 'g' { 0 } else { last };
+                    return None;
+                }
+                let prev = self.selected_row;
+                self.move_selection(by);
+                let moved = self.selected_row != prev;
+                self.selected_instrument()
+                    .filter(|_| moved)
+                    .map(DeskCommand::SelectInstrument)
+            }
             KeyCode::Char('q') | KeyCode::Char('Q') => {
                 self.should_quit = true;
                 None
@@ -1429,10 +1490,19 @@ impl DeskState {
                 self.toggle_zoom();
                 None
             }
+            KeyCode::Char(key @ ('<' | '>' | '-' | '+')) if self.tab != DeskTab::Queue => {
+                self.resize(key);
+                None
+            }
+            KeyCode::Char('=') if self.tab != DeskTab::Queue => {
+                self.reset_sizes();
+                None
+            }
             KeyCode::Esc => {
                 self.zoomed = false;
                 None
             }
+            KeyCode::Char('[' | ']') if self.tab == DeskTab::Queue => None,
             KeyCode::Char(']') => {
                 self.next_group();
                 self.selected_instrument()
@@ -1465,7 +1535,7 @@ impl DeskState {
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.cycle_sort();
-                self.status_line = format!("Sorted by {}", self.sort.label());
+                self.say(Tone::Plain, format!("Sorted by {}", self.sort.label()));
                 None
             }
             KeyCode::Char('a') | KeyCode::Char('A') if self.tab == DeskTab::Chart => {
@@ -1477,7 +1547,7 @@ impl DeskState {
                 self.toggle_marks();
                 None
             }
-            KeyCode::Char('o') | KeyCode::Char('O') => {
+            KeyCode::Char('o' | 'O' | 'b') => {
                 self.open_order_ticket();
                 None
             }
@@ -1506,7 +1576,7 @@ impl DeskState {
                 Some(DeskCommand::KillSwitchToggled(armed))
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
-                self.status_line = "Asked for fresh prices".into();
+                self.say(Tone::Plain, "Asked for fresh prices".into());
                 Some(DeskCommand::RefreshNow)
             }
             KeyCode::Enter if self.tab == DeskTab::Watchlist => {

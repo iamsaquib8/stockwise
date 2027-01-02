@@ -120,12 +120,12 @@ These are **not in 0.9.0**. The first group is on `main` and works if you [build
 - **A fuller dashboard**, with every holding, its price history, your own trades on it, your saved screens, and each paper strategy next to its index ([dashboard](docs/commands.md#dashboard))
 - **More about your shares:** concentration and sectors with `holdings risk`, [income from dividends](docs/commands.md#passive-income--yield) with `holdings income`, and the trades that would reach [weights you choose](docs/commands.md#what-it-takes-to-reach-your-weights) with `holdings rebalance`
 - **Orders you approve first.** `run --propose` puts paper orders in a [queue](docs/paper.md#semi-auto-approval-queue-run---propose) until you say yes
-- **A desk with panes:** chart, order book, paper account and your saved signals [beside the list](docs/commands.md#panes)
+- **A desk with panes:** chart, order book, paper account and your saved signals [beside the list](docs/commands.md#panes), with [commands you type](docs/commands.md#commands-on-the-desk) and `?` for all keys. Panes have [the sizes you give them](docs/commands.md#sizes-and-what-the-desk-remembers), and the desk opens as you closed it
 - **Watchlists you can edit** from the desk, the command line or an AI app ([`watchlist`](docs/commands.md#watchlist)), and [two of them side by side](docs/commands.md#two-lists-side-by-side) on the desk. Your holdings, paper positions, signals and newest screen are [lists of their own](docs/commands.md#lists-that-fill-themselves), and each symbol can have [a note of yours](docs/commands.md#notes-on-symbols)
 - **Guards for breakouts**, as a choice: do not buy a price that ran far ahead, and leave a breakout that failed ([rules](docs/backtesting.md#breakouts-that-have-run-too-far))
 - **Many settings in one test**, with a check for luck ([`backtest --grid`](docs/backtesting.md#parameter-grid-search---grid)), and **a pause around earnings days**
 
-Planned for the desk: an overview, a command palette and themes ([plan](https://github.com/iamsaquib8/stockwise/issues/733)).
+Planned for the desk: an overview, privacy mode and themes ([plan](https://github.com/iamsaquib8/stockwise/issues/733)).
 
 Some features for Indian investors are experiments that only a special build has: [tax lots](docs/personal.md) and an [IPO tracker](docs/personal/ipo.md) today, and in review [mutual fund prices from AMFI](https://github.com/iamsaquib8/stockwise/pull/719). Longer plans are in the [roadmap](ROADMAP.md).
 

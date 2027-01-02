@@ -21,7 +21,7 @@ in any release, and the changelog will say so.
 | `screens.db` (saved screens) | A newer StockWise opens a file written since 1.0, converting it if needed. A saved screen never changes | The tables inside. Use `screen list --json`, whose keys are [documented](commands.md#saved-screens) |
 | `alerts.db` (alerts told) | A newer StockWise opens a file written since 1.0, converting it if needed | The tables inside. Use `alert check`, not SQL |
 | `tested.jsonl` (your backtests) | A newer StockWise reads a list written since 1.0 | The keys inside. Use `tested --json`. A line that cannot be read is left out, with a warning |
-| `holdings/*.json`, `holdings/*-trades.json`, `paused.json`, `best-days.json`, `figures.json`, `watchlists.json` | A newer StockWise reads files written since 1.0 | The keys inside. Use `holdings`, `pause`, `resume` and `watchlist`, not the files directly |
+| `holdings/*.json`, `holdings/*-trades.json`, `paused.json`, `best-days.json`, `figures.json`, `watchlists.json`, `desk.json` | A newer StockWise reads files written since 1.0 | The keys inside. Use `holdings`, `pause`, `resume` and `watchlist`, not the files directly |
 | TOML strategy files | A file that works keeps loading and means the same | New optional settings. An older StockWise refuses a file that uses them |
 | `stockwise.toml` | Same as strategy files | Same as strategy files |
 | MCP (`stockwise mcp`) | Tool names, resource URIs and URI templates, their arguments, and existing result fields | New tools, resources, arguments and fields; descriptions and error text, but not the error `code`; the bundled agent skills |
@@ -67,6 +67,7 @@ unchanged, with a message to update** (except `tested.jsonl`, which leaves out l
 | `alerts.db` | SQLite's `user_version` | No alert was checked yet |
 | `paper.db` | SQLite's `user_version`, already higher than 1 | [Converted after a copy is saved](paper.md#going-back-to-an-older-version) |
 | `watchlists.json` | `format_version` in the JSON object: 2 with [notes](commands.md#notes-on-symbols), 1 without | Read as format 1 |
+| `desk.json` | `format_version` in the JSON object | Read as format 1 |
 | `holdings/*.json`, `holdings/*-trades.json`, `paused.json`, `best-days.json` | `format` in the JSON object | Refused as unreadable |
 
 The output does not carry its number. Many commands print a list or one line for each event, where a number has

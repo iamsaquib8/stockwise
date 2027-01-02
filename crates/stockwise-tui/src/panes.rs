@@ -23,11 +23,16 @@ pub(crate) enum Arrangement {
     Wide,
 }
 
+/// Whether a window of this size can show several panes.
+pub(crate) const fn has_room((width, height): (u16, u16)) -> bool {
+    width >= LEAST_WIDTH && height >= LEAST_HEIGHT
+}
+
 impl DeskState {
     /// What a window of this size shows.
-    pub(crate) fn arrangement(&self, (width, height): (u16, u16)) -> Arrangement {
-        let small = width < LEAST_WIDTH || height < LEAST_HEIGHT;
-        if small || self.zoomed || self.tab == DeskTab::Queue {
+    pub(crate) fn arrangement(&self, size: (u16, u16)) -> Arrangement {
+        let (width, _) = size;
+        if !has_room(size) || self.zoomed || self.tab == DeskTab::Queue {
             Arrangement::Single
         } else if width < WIDE {
             Arrangement::Normal
@@ -121,8 +126,7 @@ impl DeskState {
         if self.tab == DeskTab::Queue {
             return;
         }
-        let (width, height) = self.size;
-        if !self.zoomed && (width < LEAST_WIDTH || height < LEAST_HEIGHT) {
+        if !self.zoomed && !has_room(self.size) {
             self.status_line = format!(
                 "This window shows one pane at a time. Several need {LEAST_WIDTH} columns and {LEAST_HEIGHT} rows"
             );
@@ -415,7 +419,7 @@ mod tests {
                 let screen = drawn(&state);
                 let last = screen.trim_end().lines().last().unwrap();
                 assert!(
-                    last.contains("z All Panes") && last.contains("q Quit"),
+                    last.contains("z All panes") && last.contains("q Quit"),
                     "{last}"
                 );
                 // The account is that of all symbols.
@@ -428,7 +432,7 @@ mod tests {
         // A small window has no other panes to go back to.
         let mut state = full((80, 24));
         keys(&mut state, "2");
-        assert!(!drawn(&state).contains("All Panes"));
+        assert!(!drawn(&state).contains("All panes"));
     }
 
     #[test]
@@ -475,6 +479,47 @@ mod tests {
         );
         assert!(screen.contains("SMA(20)"), "{screen}");
         assert_eq!(screen.matches('▸').count(), 1, "{screen}");
+    }
+
+    #[test]
+    fn an_order_that_waits_shows_every_price_it_has() {
+        use stockwise_engine::OpenOrder;
+        use stockwise_types::{OrderType, Side, TimeInForce};
+        let [stop, limit] = [dec!(112.50), dec!(111.75)].map(px);
+        for (order_type, texts) in [
+            (OrderType::Market, &["waits: BUY 2"][..]),
+            (OrderType::Limit { price: limit }, &["111.75"]),
+            (OrderType::Stop { trigger: stop }, &["stop 112.50"]),
+            (
+                OrderType::StopLimit {
+                    trigger: stop,
+                    limit,
+                },
+                &["stop 112.50", "limit 111.75"],
+            ),
+        ] {
+            for size in [(120, 30), (160, 40), (110, 30)] {
+                let mut state = full(size);
+                state.focus(DeskTab::Execution);
+                state.waiting_orders = vec![OpenOrder {
+                    client_order_id: "one".into(),
+                    instrument: id("AAA.NS"),
+                    side: Side::Buy,
+                    qty: Qty::new(dec!(2)),
+                    order_type,
+                    tif: TimeInForce::Gtc,
+                    placed_ns: 1,
+                    by_volume: None,
+                }];
+                let screen = drawn(&state).to_uppercase();
+                for text in texts {
+                    assert!(
+                        screen.contains(&text.to_uppercase()),
+                        "{text} {size:?}:\n{screen}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

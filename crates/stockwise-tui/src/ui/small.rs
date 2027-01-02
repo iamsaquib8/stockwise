@@ -22,16 +22,12 @@ fn frame_of(title: &str, focused: bool) -> Block<'static> {
 /// All panes that `shape` has room for.
 pub(super) fn draw_panes(frame: &mut Frame<'_>, area: Rect, state: &DeskState, shape: Arrangement) {
     let wide = shape == Arrangement::Wide;
-    let list = if wide {
-        (area.width * 2 / 5).max(50)
-    } else {
-        area.width / 2
-    };
+    let list = state.list_width(area.width, shape);
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Length(list), Constraint::Min(0)])
         .split(area);
-    let below = (area.height * 7 / 20).max(9);
+    let below = state.lower_height(frame.area().height);
     let right = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(below)])
@@ -104,6 +100,21 @@ fn draw_book(frame: &mut Frame<'_>, area: Rect, state: &DeskState, focused: bool
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// `parts` in lines of at most `width` cells. A part stays whole, so that no price is apart from its name.
+fn wrapped(parts: &[String], width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for part in parts {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + part.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(part);
+            }
+            _ => lines.push(truncate(part, width)),
+        }
+    }
+    lines
+}
+
 /// What the paper account has of the symbol, and the limits for its next order.
 fn draw_paper(frame: &mut Frame<'_>, area: Rect, state: &DeskState, focused: bool) {
     let title = match &state.account {
@@ -161,17 +172,25 @@ fn draw_paper(frame: &mut Frame<'_>, area: Rect, state: &DeskState, focused: boo
     } else {
         lines.push(Line::styled("Nothing held", muted));
     }
+    let price_of = |price: &Price| fmt_price(price.as_decimal());
     for order in state.waiting_orders.iter().filter(|o| o.instrument == *id) {
-        let at = match &order.order_type {
-            OrderType::Limit { price } => format!(" at {}", fmt_price(price.as_decimal())),
-            _ => String::new(),
-        };
         let qty = fmt_qty(order.qty.as_decimal());
-        let text = format!("waits: {} {qty}{at}", order.side);
-        lines.push(Line::styled(
-            truncate(&text, width),
-            Style::default().fg(WARN),
-        ));
+        let mut parts = vec![format!("waits: {} {qty}", order.side)];
+        match &order.order_type {
+            OrderType::Market => {}
+            OrderType::Limit { price } => parts.push(format!("at {}", price_of(price))),
+            OrderType::Stop { trigger } => parts.push(format!("stop {}", price_of(trigger))),
+            OrderType::StopLimit { trigger, limit } => {
+                parts.push(format!("stop {}", price_of(trigger)));
+                parts.push(format!("limit {}", price_of(limit)));
+            }
+        }
+        // A price that is cut off could be read as another one, so a long order goes on in the next line.
+        lines.extend(
+            wrapped(&parts, width)
+                .into_iter()
+                .map(|line| Line::styled(line, Style::default().fg(WARN))),
+        );
     }
     let cash = state
         .paper_cash
