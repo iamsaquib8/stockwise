@@ -5,6 +5,7 @@
 
 mod decrypt;
 mod groww;
+mod income;
 pub(super) mod isin;
 mod own;
 mod rebalance;
@@ -154,6 +155,21 @@ pub enum HoldingsCommand {
     /// gives no advice.
     #[command(after_help = "Example: stockwise holdings rebalance --max-weight 20%")]
     Rebalance(rebalance::RebalanceArgs),
+    /// Show trailing 12-month dividends, yield-on-cost, current yield, and upcoming ex-dividend dates.
+    ///
+    /// Uses your imported holdings and typed `[[lots]]`, separated by currency.
+    #[command(after_help = "Example: stockwise holdings income --overrides distributions.toml")]
+    Income {
+        /// Optional CSV or TOML file with distribution overrides (e.g. Indian REIT/InvIT payouts split into dividend, interest, and capital return).
+        #[arg(long, value_name = "FILE")]
+        overrides: Option<PathBuf>,
+        /// Reference date (`YYYY-MM-DD`) for the trailing 12-month window. Default: today (UTC).
+        #[arg(long, value_name = "DATE")]
+        as_of: Option<String>,
+        /// Days ahead to look for upcoming ex-dividend dates.
+        #[arg(long, default_value_t = 90)]
+        days_ahead: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -738,6 +754,20 @@ pub(super) async fn run(
             return super::returns::run(&folder()?, from, to, *daily, charges, format).await;
         }
         HoldingsCommand::Rebalance(args) => return rebalance::run(args, cfg, format).await,
+        HoldingsCommand::Income {
+            overrides,
+            as_of,
+            days_ahead,
+        } => {
+            return income::run(
+                cfg,
+                overrides.as_deref(),
+                as_of.as_deref(),
+                *days_ahead,
+                format,
+            )
+            .await;
+        }
     };
     let folder = folder()?;
     let found = look(

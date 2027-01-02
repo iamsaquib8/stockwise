@@ -444,6 +444,7 @@ stockwise holdings trades tradebook.csv --broker zerodha
 stockwise holdings trades trades.csv --broker csv
 stockwise holdings returns
 stockwise holdings rebalance --max-weight 20%
+stockwise holdings income --overrides distributions.toml
 ```
 
 `import` reads your real shares from the file your broker lets you download, so that you do not have to type
@@ -607,6 +608,27 @@ With `--daily`, `--json` also has `days`, and `index_profit` for each share: wha
 prints one row for each day. A day has `day`, `value`, `index_value`, `growth_pct` and `index_growth_pct`. Growth is what one
 rupee that was in from the first day became, in percent, so money that you put in or take out does not change it. A day on which
 a price is missing is left out.
+
+### Passive income & yield
+
+```bash
+stockwise holdings income
+stockwise holdings income --overrides distributions.toml
+stockwise holdings income --as-of 2026-12-31 --days-ahead 90
+```
+
+`holdings income` reports trailing 12-month (TTM) dividends and distributions, yield-on-cost (from imported holdings
+and typed `[[lots]]` cost basis), current yield, monthly payout breakdown, and upcoming ex-dividend dates, separated
+by currency. All cash amounts and payouts use exact `Decimal` math; only yield ratios use `f64`.
+
+| Option | Meaning |
+|---|---|
+| `--overrides <FILE>` | CSV or TOML file with distribution overrides (e.g. Indian REIT/InvIT payouts split into `dividend`, `interest`, and `capital_return`). Auto-loads `distributions.toml` or `distributions.csv` from the holdings folder when present |
+| `--as-of <DATE>` | Reference date (`YYYY-MM-DD`) for the trailing 12-month window. Default: today (UTC) |
+| `--days-ahead <DAYS>` | Days ahead to include in the upcoming ex-dividend calendar. Default: `90` |
+
+When OpenAlgo is configured in `stockwise.toml`, `holdings income` falls back to OpenAlgo automatically if Yahoo
+Finance quotes for `.NS` / `.BO` REITs or InvITs are stale (older than 3 days) or fail.
 
 ### What it takes to reach your weights
 

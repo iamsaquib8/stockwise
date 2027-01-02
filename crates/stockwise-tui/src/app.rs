@@ -555,6 +555,8 @@ pub struct DeskState {
     pub paper_positions: Vec<Position>,
     /// Paper orders waiting for a price, whose symbols need live quotes too.
     pub waiting_orders: Vec<OpenOrder>,
+    /// Upcoming ex-dividend dates formatted for display in the desk header/footer.
+    pub upcoming_dividends: Vec<String>,
     /// The last split of each share that was booked when the holdings on screen were read.
     pub(crate) known_splits: BTreeMap<InstrumentId, (i64, SplitRatio)>,
     /// Holdings the user declared with `[[lots]]`, shown instead of the paper positions.
@@ -655,6 +657,7 @@ impl DeskState {
             found_group: None,
             watchlist_prompt: None,
             should_quit: false,
+            upcoming_dividends: Vec::new(),
         }
     }
 
