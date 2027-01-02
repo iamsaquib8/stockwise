@@ -13,7 +13,7 @@ use crate::volume::{DEFAULT_MAX_VOLUME_PCT, FillModel};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -322,34 +322,33 @@ pub fn different(entries: &[&TestEntry]) -> usize {
 /// included.
 #[must_use]
 pub fn settings_tried(entries: &[TestEntry]) -> Vec<usize> {
-    let mut together: BTreeMap<Vec<&str>, Vec<usize>> = BTreeMap::new();
-    for (n, entry) in entries.iter().enumerate() {
-        together.entry(entry.sorted_symbols()).or_default().push(n);
+    type Period<'a> = (&'a str, &'a str);
+    // A grid adds hundreds of tests on the same days, so the days are compared and not the tests.
+    let mut tried: BTreeMap<Vec<&str>, BTreeMap<Period<'_>, BTreeSet<_>>> = BTreeMap::new();
+    for entry in entries {
+        let periods = tried.entry(entry.sorted_symbols()).or_default();
+        let tries = periods.entry((&entry.from, &entry.to)).or_default();
+        tries.insert(entry.try_key());
     }
-    let mut out = vec![0; entries.len()];
-    for group in together.values() {
-        // A grid adds hundreds of lines, so each try gets a number that is quick to compare.
-        let mut numbers = BTreeMap::new();
-        let tries: Vec<usize> = (group.iter())
-            .map(|n| {
-                let next = numbers.len();
-                *numbers.entry(entries[*n].try_key()).or_insert(next)
-            })
-            .collect();
-        let mut seen = vec![usize::MAX; numbers.len()];
-        for n in group {
-            let one = &entries[*n];
-            for (other, number) in group.iter().zip(&tries) {
-                let other = &entries[*other];
-                let meets = one.from <= other.to && other.from <= one.to;
-                if meets && seen[*number] != *n {
-                    seen[*number] = *n;
-                    out[*n] += 1;
-                }
-            }
+    let mut counts: BTreeMap<(&Vec<&str>, Period<'_>), usize> = BTreeMap::new();
+    for (symbols, periods) in &tried {
+        for period in periods.keys() {
+            let meets = |other: &Period<'_>| period.0 <= other.1 && other.0 <= period.1;
+            let meeting = periods.iter().filter(|(other, _)| meets(other));
+            let all: BTreeSet<_> = meeting.flat_map(|(_, tries)| tries).collect();
+            counts.insert((symbols, *period), all.len());
         }
     }
-    out
+    entries
+        .iter()
+        .map(|entry| {
+            let symbols = entry.sorted_symbols();
+            counts
+                .get(&(&symbols, (entry.from.as_str(), entry.to.as_str())))
+                .copied()
+                .unwrap_or(1)
+        })
+        .collect()
 }
 
 /// The tests in a log.

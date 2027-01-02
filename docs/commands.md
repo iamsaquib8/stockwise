@@ -803,7 +803,7 @@ strategy. A new backtest [counts them](backtesting.md#what-you-tested-before).
 
 - **The file is `tested.jsonl`** beside `paper.db`; `stockwise folder` shows where. On Linux and macOS only you can
   read it. Delete it to forget the tests.
-- **The curves are in `tested-curves/`** beside it, one small file of about 20 KB for each test: its return, holding and the index on up to
+- **The curves are in `tested-curves/`** beside it, one small file of about 10 KB for each test: its return, holding and the index on up to
   about 200 days, and the return by month. The [dashboard](#dashboard) draws them. Delete the folder whenever you like: the list stays.
   Tests of a `--grid`, older tests and those with Massive prices have none.
 - **To save none**, put `test_log = false` at the top of your settings file. Then nothing is counted either, and no curve is kept. An AI app has
