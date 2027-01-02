@@ -1661,6 +1661,24 @@ pub(crate) fn fmt_utc_hms(ts_ns: i64) -> String {
     format!("{h:02}:{m:02}:{s:02}Z")
 }
 
+fn fit_money_cell(amount: rust_decimal::Decimal, currency: &str, width: usize) -> String {
+    let full = format!("{amount} {currency}");
+    if full.chars().count() <= width {
+        return full;
+    }
+    let suffix_len = currency.chars().count() + 1;
+    if let Some(num_width) = width.checked_sub(suffix_len)
+        && num_width > 0
+    {
+        let num = crate::fit::number(&amount.to_string(), amount, num_width);
+        let text = format!("{num} {currency}");
+        if text.chars().count() <= width {
+            return text;
+        }
+    }
+    crate::fit::truncate(&full, width)
+}
+
 fn draw_queue_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -1675,8 +1693,7 @@ fn draw_queue_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let rows: Vec<Row<'_>> = state
         .proposals
         .iter()
-        .enumerate()
-        .map(|(idx, p)| {
+        .map(|p| {
             let status_color = match p.status {
                 stockwise_engine::ProposalStatus::Pending => WARN,
                 stockwise_engine::ProposalStatus::Approving => ACCENT,
@@ -1689,22 +1706,20 @@ fn draw_queue_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             } else {
                 DOWN
             };
-            let row = Row::new([
+            let qty_cell = crate::fit::number(&p.qty.to_string(), p.qty, 8);
+            let price_cell = fit_money_cell(p.reference_price, p.currency.code(), 14);
+            let fees_cell = fit_money_cell(p.fees, p.currency.code(), 12);
+            Row::new([
                 Cell::from(p.id.clone()),
                 Cell::from(p.status.as_str()).style(Style::default().fg(status_color)),
                 Cell::from(p.strategy.clone()),
                 Cell::from(p.side_str()),
-                Cell::from(p.qty.to_string()),
+                Cell::from(qty_cell),
                 Cell::from(p.instrument.to_string()),
-                Cell::from(format!("{} {}", p.reference_price, p.currency.code())),
-                Cell::from(format!("{} {}", p.fees, p.currency.code())),
+                Cell::from(price_cell),
+                Cell::from(fees_cell),
                 Cell::from(p.risk_verdict.summary()).style(Style::default().fg(risk_color)),
-            ]);
-            if idx == state.selected_proposal {
-                row.style(Style::default().bg(ROW_SELECTED_BG))
-            } else {
-                row
-            }
+            ])
         })
         .collect();
 
@@ -1724,13 +1739,20 @@ fn draw_queue_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         " Approval Queue ({} total) — [a] Approve  [x] Reject  [j/k] Select ",
         state.proposals.len()
     );
-    let table = Table::new(rows, widths).header(header).block(
-        Block::default()
-            .title(title)
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(BORDER_MUTED)),
-    );
-    frame.render_widget(table, chunks[0]);
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BORDER_MUTED)),
+        )
+        .row_highlight_style(Style::default().bg(ROW_SELECTED_BG));
+    let mut table_state = TableState::default();
+    if !state.proposals.is_empty() {
+        table_state.select(Some(state.selected_proposal.min(state.proposals.len() - 1)));
+    }
+    frame.render_stateful_widget(table, chunks[0], &mut table_state);
 
     let detail_text = match state.proposals.get(state.selected_proposal) {
         Some(p) => {

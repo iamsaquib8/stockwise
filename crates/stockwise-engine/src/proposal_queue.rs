@@ -10,10 +10,11 @@ use crate::error::EngineError;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
-use stockwise_types::{Currency, InstrumentId, OrderType, Side, private_fs};
+use stockwise_types::{Currency, InstrumentId, OrderType, QuoteUnit, Side, private_fs};
 
 /// Default file name of the SQLite approval queue database.
 pub const QUEUE_FILE: &str = "approval_queue.db";
@@ -26,33 +27,51 @@ const FORMAT: i64 = 1;
 
 const SCHEMA: &str = "
 CREATE TABLE proposals (
-    seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    id                  TEXT NOT NULL UNIQUE,
-    strategy            TEXT NOT NULL,
-    instrument          TEXT NOT NULL,
-    side                TEXT NOT NULL,
-    qty                 TEXT NOT NULL,
-    reference_price     TEXT NOT NULL,
-    currency            TEXT NOT NULL,
-    order_type_json     TEXT NOT NULL,
-    cost_model          TEXT NOT NULL,
-    charges_json        TEXT NOT NULL,
-    fees                TEXT NOT NULL,
-    exit_fees           TEXT NOT NULL,
-    breakeven_price     TEXT,
-    risk_verdict_json   TEXT NOT NULL,
-    rationale           TEXT NOT NULL,
-    status              TEXT NOT NULL,
-    created_ns          INTEGER NOT NULL,
-    expires_ns          INTEGER NOT NULL,
-    decided_ns          INTEGER,
-    decision_reason     TEXT,
-    execution_order_id  TEXT
+    seq                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                   TEXT NOT NULL UNIQUE,
+    strategy             TEXT NOT NULL,
+    instrument           TEXT NOT NULL,
+    canonical_instrument TEXT,
+    quote_unit           TEXT,
+    side                 TEXT NOT NULL,
+    qty                  TEXT NOT NULL,
+    reference_price      TEXT NOT NULL,
+    currency             TEXT NOT NULL,
+    order_type_json      TEXT NOT NULL,
+    cost_model           TEXT NOT NULL,
+    charges_json         TEXT NOT NULL,
+    fees                 TEXT NOT NULL,
+    exit_fees            TEXT NOT NULL,
+    breakeven_price      TEXT,
+    risk_verdict_json    TEXT NOT NULL,
+    rationale            TEXT NOT NULL,
+    status               TEXT NOT NULL,
+    created_ns           INTEGER NOT NULL,
+    expires_ns           INTEGER NOT NULL,
+    decided_ns           INTEGER,
+    decision_reason      TEXT,
+    execution_order_id   TEXT,
+    approval_attempt     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_proposals_status ON proposals(status, expires_ns);
 CREATE INDEX idx_proposals_dedup ON proposals(status, strategy, instrument, side, qty, order_type_json);
+CREATE INDEX idx_proposals_canonical_dedup ON proposals(status, strategy, canonical_instrument, side, qty, order_type_json);
 PRAGMA user_version = 1;
 ";
+
+const SELECT_COLUMNS_EXTENDED: &str =
+    "id, strategy, instrument, side, qty, reference_price, currency,
+                        order_type_json, cost_model, charges_json, fees, exit_fees,
+                        breakeven_price, risk_verdict_json, rationale, status,
+                        created_ns, expires_ns, decided_ns, decision_reason, execution_order_id,
+                        quote_unit, approval_attempt";
+
+const SELECT_COLUMNS_LEGACY: &str =
+    "id, strategy, instrument, side, qty, reference_price, currency,
+                        order_type_json, cost_model, charges_json, fees, exit_fees,
+                        breakeven_price, risk_verdict_json, rationale, status,
+                        created_ns, expires_ns, decided_ns, decision_reason, execution_order_id,
+                        NULL, 0";
 
 /// Lifecycle state of a staged order proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,8 +109,15 @@ impl std::fmt::Display for ProposalStatus {
     }
 }
 
+/// Error returned when parsing an unrecognized [`ProposalStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "unknown proposal status `{0}` (expected pending, approving, approved, rejected, or expired)"
+)]
+pub struct ParseProposalStatusError(pub String);
+
 impl FromStr for ProposalStatus {
-    type Err = String;
+    type Err = ParseProposalStatusError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -100,9 +126,7 @@ impl FromStr for ProposalStatus {
             "approved" => Ok(Self::Approved),
             "rejected" => Ok(Self::Rejected),
             "expired" => Ok(Self::Expired),
-            other => Err(format!(
-                "unknown proposal status `{other}` (expected pending, approving, approved, rejected, or expired)"
-            )),
+            other => Err(ParseProposalStatusError(other.to_string())),
         }
     }
 }
@@ -179,6 +203,10 @@ pub struct Proposal {
     pub decision_reason: Option<String>,
     /// Order ID created on the paper account when approved.
     pub execution_order_id: Option<String>,
+    /// Retry counter incremented only after a definite refusal/cancellation so retries get a fresh
+    /// `client_order_id` instead of colliding with a persisted refused order.
+    #[serde(default)]
+    pub approval_attempt: u32,
 }
 
 impl Proposal {
@@ -186,6 +214,16 @@ impl Proposal {
     #[must_use]
     pub const fn side_str(&self) -> &'static str {
         side_to_str(self.side)
+    }
+
+    /// Deterministic paper `client_order_id` for the current approval attempt.
+    #[must_use]
+    pub fn client_order_id(&self) -> String {
+        if self.approval_attempt == 0 {
+            format!("queue-{}", self.id)
+        } else {
+            format!("queue-{}-a{}", self.id, self.approval_attempt)
+        }
     }
 }
 
@@ -234,6 +272,7 @@ pub fn path_beside(paper_db: &Path) -> PathBuf {
 /// Persistent SQLite-backed approval queue.
 pub struct ProposalQueue {
     conn: Connection,
+    has_extended_cols: bool,
 }
 
 impl ProposalQueue {
@@ -254,8 +293,13 @@ impl ProposalQueue {
                 tx.execute_batch(SCHEMA)?;
             }
             tx.commit()?;
+        } else {
+            ensure_migrated(&mut conn)?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            has_extended_cols: true,
+        })
     }
 
     /// Open an existing approval queue strictly read-only. Returns `Ok(None)` if the file does
@@ -269,14 +313,30 @@ impl ProposalQueue {
         if user_version(&conn)? < FORMAT {
             return Ok(None);
         }
-        Ok(Some(Self { conn }))
+        let cols = table_columns(&conn)?;
+        let has_extended_cols = cols.contains("quote_unit") && cols.contains("approval_attempt");
+        Ok(Some(Self {
+            conn,
+            has_extended_cols,
+        }))
     }
 
     /// Open an in-memory approval queue (for unit tests).
     pub fn open_in_memory() -> Result<Self, EngineError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            has_extended_cols: true,
+        })
+    }
+
+    fn select_columns(&self) -> &'static str {
+        if self.has_extended_cols {
+            SELECT_COLUMNS_EXTENDED
+        } else {
+            SELECT_COLUMNS_LEGACY
+        }
     }
 
     /// Mark all pending proposals with `expires_ns <= now_ns` as `expired`.
@@ -326,33 +386,66 @@ impl ProposalQueue {
         let side_str = side_to_str(new.side);
         let qty_str = new.qty.normalize().to_string();
         let inst_str = new.instrument.to_string();
+        let canonical_str = new.instrument.canonical().to_string();
+        let quote_unit_str = new.instrument.unit().map(QuoteUnit::code);
 
-        if let Some(existing) = tx
-            .query_row(
-                "SELECT id, strategy, instrument, side, qty, reference_price, currency,
-                        order_type_json, cost_model, charges_json, fees, exit_fees,
-                        breakeven_price, risk_verdict_json, rationale, status,
-                        created_ns, expires_ns, decided_ns, decision_reason, execution_order_id
+        let matches = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {SELECT_COLUMNS_EXTENDED}
                  FROM proposals
                  WHERE status = 'pending'
                    AND strategy = ?1
-                   AND instrument = ?2
-                   AND side = ?3
-                   AND qty = ?4
-                   AND order_type_json = ?5
-                 ORDER BY seq DESC
-                 LIMIT 1",
+                   AND COALESCE(canonical_instrument, instrument) = ?2
+                   AND COALESCE(quote_unit, '') = COALESCE(?3, '')
+                   AND side = ?4
+                   AND qty = ?5
+                   AND order_type_json = ?6
+                 ORDER BY seq DESC"
+            ))?;
+            let rows = stmt.query_map(
                 params![
                     &new.strategy,
-                    &inst_str,
+                    &canonical_str,
+                    quote_unit_str,
                     side_str,
                     &qty_str,
-                    &order_type_json
+                    &order_type_json,
                 ],
                 row_to_proposal,
-            )
-            .optional()?
-        {
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        if new.risk_verdict.is_allowed() {
+            if let Some(existing) = matches.into_iter().find(|p| p.risk_verdict.is_allowed()) {
+                tx.commit()?;
+                return Ok(StageOutcome::Duplicate(existing));
+            }
+            // Supersede stale pending risk-rejected proposals with matching terms so a newly
+            // allowed proposal is never hidden behind or alongside a blocked one.
+            tx.execute(
+                "UPDATE proposals
+                 SET status = 'expired',
+                     decided_ns = ?1,
+                     decision_reason = 'superseded by risk-allowed proposal'
+                 WHERE status = 'pending'
+                   AND strategy = ?2
+                   AND COALESCE(canonical_instrument, instrument) = ?3
+                   AND COALESCE(quote_unit, '') = COALESCE(?4, '')
+                   AND side = ?5
+                   AND qty = ?6
+                   AND order_type_json = ?7",
+                params![
+                    new.created_ns,
+                    &new.strategy,
+                    &canonical_str,
+                    quote_unit_str,
+                    side_str,
+                    &qty_str,
+                    &order_type_json,
+                ],
+            )?;
+        } else if let Some(existing) = matches.into_iter().next() {
             tx.commit()?;
             return Ok(StageOutcome::Duplicate(existing));
         }
@@ -377,15 +470,17 @@ impl ProposalQueue {
 
         tx.execute(
             "INSERT INTO proposals (
-                id, strategy, instrument, side, qty, reference_price, currency,
+                id, strategy, instrument, canonical_instrument, quote_unit, side, qty, reference_price, currency,
                 order_type_json, cost_model, charges_json, fees, exit_fees,
                 breakeven_price, risk_verdict_json, rationale, status,
-                created_ns, expires_ns
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'pending', ?16, ?17)",
+                created_ns, expires_ns, approval_attempt
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'pending', ?18, ?19, 0)",
             params![
                 temp_id,
                 new.strategy,
                 inst_str,
+                canonical_str,
+                quote_unit_str,
                 side_str,
                 qty_str,
                 ref_price_str,
@@ -432,6 +527,7 @@ impl ProposalQueue {
             decided_ns: None,
             decision_reason: None,
             execution_order_id: None,
+            approval_attempt: 0,
         }))
     }
 
@@ -452,14 +548,12 @@ impl ProposalQueue {
         status: Option<ProposalStatus>,
         now_ns: i64,
     ) -> Result<Vec<Proposal>, EngineError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, strategy, instrument, side, qty, reference_price, currency,
-                    order_type_json, cost_model, charges_json, fees, exit_fees,
-                    breakeven_price, risk_verdict_json, rationale, status,
-                    created_ns, expires_ns, decided_ns, decision_reason, execution_order_id
+        let cols = self.select_columns();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {cols}
              FROM proposals
-             ORDER BY seq DESC",
-        )?;
+             ORDER BY seq DESC"
+        ))?;
         let rows = stmt.query_map([], row_to_proposal)?;
         let mut out = Vec::new();
         for row in rows {
@@ -478,15 +572,15 @@ impl ProposalQueue {
 
     /// Fetch a single proposal by ID without mutating storage.
     pub fn get_read_only(&self, id: &str, now_ns: i64) -> Result<Option<Proposal>, EngineError> {
+        let cols = self.select_columns();
         let mut proposal = self
             .conn
             .query_row(
-                "SELECT id, strategy, instrument, side, qty, reference_price, currency,
-                        order_type_json, cost_model, charges_json, fees, exit_fees,
-                        breakeven_price, risk_verdict_json, rationale, status,
-                        created_ns, expires_ns, decided_ns, decision_reason, execution_order_id
-                 FROM proposals
-                 WHERE id = ?1",
+                &format!(
+                    "SELECT {cols}
+                     FROM proposals
+                     WHERE id = ?1"
+                ),
                 params![id],
                 row_to_proposal,
             )
@@ -521,12 +615,11 @@ impl ProposalQueue {
         )?;
         let Some(mut p) = tx
             .query_row(
-                "SELECT id, strategy, instrument, side, qty, reference_price, currency,
-                        order_type_json, cost_model, charges_json, fees, exit_fees,
-                        breakeven_price, risk_verdict_json, rationale, status,
-                        created_ns, expires_ns, decided_ns, decision_reason, execution_order_id
-                 FROM proposals
-                 WHERE id = ?1",
+                &format!(
+                    "SELECT {SELECT_COLUMNS_EXTENDED}
+                     FROM proposals
+                     WHERE id = ?1"
+                ),
                 params![id],
                 row_to_proposal,
             )
@@ -579,12 +672,11 @@ impl ProposalQueue {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(mut p) = tx
             .query_row(
-                "SELECT id, strategy, instrument, side, qty, reference_price, currency,
-                        order_type_json, cost_model, charges_json, fees, exit_fees,
-                        breakeven_price, risk_verdict_json, rationale, status,
-                        created_ns, expires_ns, decided_ns, decision_reason, execution_order_id
-                 FROM proposals
-                 WHERE id = ?1",
+                &format!(
+                    "SELECT {SELECT_COLUMNS_EXTENDED}
+                     FROM proposals
+                     WHERE id = ?1"
+                ),
                 params![id],
                 row_to_proposal,
             )
@@ -618,18 +710,50 @@ impl ProposalQueue {
     /// Revert an `approving` proposal back to `pending` when submission failed or was rejected
     /// before creating an order, recording the optional failure reason for inspection.
     pub fn abort_approval(&mut self, id: &str, reason: Option<String>) -> Result<(), EngineError> {
+        self.release_approval(id, reason, false)
+    }
+
+    /// Revert an `approving` proposal back to `pending` and increment `approval_attempt` after a
+    /// definite refusal or cancellation persisted by the paper account, so a subsequent retry uses
+    /// a fresh `client_order_id`.
+    pub fn abort_approval_and_advance(
+        &mut self,
+        id: &str,
+        reason: Option<String>,
+    ) -> Result<(), EngineError> {
+        self.release_approval(id, reason, true)
+    }
+
+    fn release_approval(
+        &mut self,
+        id: &str,
+        reason: Option<String>,
+        advance_attempt: bool,
+    ) -> Result<(), EngineError> {
         let reason_text = reason.filter(|r| !r.trim().is_empty());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE proposals
-             SET status = 'pending',
-                 decided_ns = NULL,
-                 decision_reason = ?1
-             WHERE id = ?2 AND status = 'approving'",
-            params![&reason_text, id],
-        )?;
+        if advance_attempt {
+            tx.execute(
+                "UPDATE proposals
+                 SET status = 'pending',
+                     decided_ns = NULL,
+                     decision_reason = ?1,
+                     approval_attempt = approval_attempt + 1
+                 WHERE id = ?2 AND status = 'approving'",
+                params![&reason_text, id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE proposals
+                 SET status = 'pending',
+                     decided_ns = NULL,
+                     decision_reason = ?1
+                 WHERE id = ?2 AND status = 'approving'",
+                params![&reason_text, id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -654,12 +778,11 @@ impl ProposalQueue {
         )?;
         let Some(mut p) = tx
             .query_row(
-                "SELECT id, strategy, instrument, side, qty, reference_price, currency,
-                        order_type_json, cost_model, charges_json, fees, exit_fees,
-                        breakeven_price, risk_verdict_json, rationale, status,
-                        created_ns, expires_ns, decided_ns, decision_reason, execution_order_id
-                 FROM proposals
-                 WHERE id = ?1",
+                &format!(
+                    "SELECT {SELECT_COLUMNS_EXTENDED}
+                     FROM proposals
+                     WHERE id = ?1"
+                ),
                 params![id],
                 row_to_proposal,
             )
@@ -716,12 +839,11 @@ impl ProposalQueue {
         )?;
         let Some(mut p) = tx
             .query_row(
-                "SELECT id, strategy, instrument, side, qty, reference_price, currency,
-                        order_type_json, cost_model, charges_json, fees, exit_fees,
-                        breakeven_price, risk_verdict_json, rationale, status,
-                        created_ns, expires_ns, decided_ns, decision_reason, execution_order_id
-                 FROM proposals
-                 WHERE id = ?1",
+                &format!(
+                    "SELECT {SELECT_COLUMNS_EXTENDED}
+                     FROM proposals
+                     WHERE id = ?1"
+                ),
                 params![id],
                 row_to_proposal,
             )
@@ -764,6 +886,58 @@ impl ProposalQueue {
 
 fn user_version(conn: &Connection) -> Result<i64, EngineError> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+fn table_columns(conn: &Connection) -> Result<HashSet<String>, EngineError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(proposals)")?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    Ok(names)
+}
+
+fn ensure_migrated(conn: &mut Connection) -> Result<(), EngineError> {
+    let cols = table_columns(conn)?;
+    let needs_quote_unit = !cols.contains("quote_unit");
+    let needs_canonical = !cols.contains("canonical_instrument");
+    let needs_attempt = !cols.contains("approval_attempt");
+    if !needs_quote_unit && !needs_canonical && !needs_attempt {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let cols = table_columns(&tx)?;
+    if !cols.contains("quote_unit") {
+        tx.execute_batch("ALTER TABLE proposals ADD COLUMN quote_unit TEXT;")?;
+    }
+    if !cols.contains("canonical_instrument") {
+        tx.execute_batch("ALTER TABLE proposals ADD COLUMN canonical_instrument TEXT;")?;
+    }
+    if !cols.contains("approval_attempt") {
+        tx.execute_batch(
+            "ALTER TABLE proposals ADD COLUMN approval_attempt INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    let pending_backfill: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT seq, instrument FROM proposals WHERE canonical_instrument IS NULL OR canonical_instrument = ''",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (seq, raw_inst) in pending_backfill {
+        let canonical = InstrumentId::from_str(&raw_inst)
+            .map(|id| id.canonical().to_string())
+            .unwrap_or(raw_inst);
+        tx.execute(
+            "UPDATE proposals SET canonical_instrument = ?1 WHERE seq = ?2",
+            params![canonical, seq],
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_proposals_canonical_dedup ON proposals(status, strategy, canonical_instrument, side, qty, order_type_json);",
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 const fn side_to_str(side: Side) -> &'static str {
@@ -823,13 +997,31 @@ fn row_to_proposal(row: &rusqlite::Row<'_>) -> Result<Proposal, rusqlite::Error>
     let rationale: String = row.get(14)?;
     let status_raw: String = row.get(15)?;
     let status = ProposalStatus::from_str(&status_raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, e.into())
+        rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::new(e))
     })?;
     let created_ns: i64 = row.get(16)?;
     let expires_ns: i64 = row.get(17)?;
     let decided_ns: Option<i64> = row.get(18)?;
     let decision_reason: Option<String> = row.get(19)?;
     let execution_order_id: Option<String> = row.get(20)?;
+    let quote_unit_raw: Option<String> = row.get(21)?;
+    let instrument = match quote_unit_raw {
+        Some(code) => {
+            let unit = QuoteUnit::from_feed(&code).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    21,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            instrument.with_unit(unit)
+        }
+        None => instrument,
+    };
+    let approval_attempt_raw: i64 = row.get(22)?;
+    let approval_attempt = u32::try_from(approval_attempt_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(22, rusqlite::types::Type::Integer, Box::new(e))
+    })?;
 
     Ok(Proposal {
         id,
@@ -853,6 +1045,7 @@ fn row_to_proposal(row: &rusqlite::Row<'_>) -> Result<Proposal, rusqlite::Error>
         decided_ns,
         decision_reason,
         execution_order_id,
+        approval_attempt,
     })
 }
 
@@ -1027,5 +1220,201 @@ mod tests {
         assert!(err.to_string().contains("approved"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quote_unit_round_trips_and_distinguishes_dedup_keys() {
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-queue-unit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(QUEUE_FILE);
+        let gbp_minor = QuoteUnit::from_feed("GBp").unwrap();
+        let gbp_major = QuoteUnit::from_feed("GBP").unwrap();
+
+        {
+            let mut q = ProposalQueue::open(&path).unwrap();
+            let mut pence = sample(1_000, 10_000);
+            pence.instrument = "LSE:VOD"
+                .parse::<InstrumentId>()
+                .unwrap()
+                .with_unit(gbp_minor);
+            pence.currency = Currency::GBP;
+            let StageOutcome::Staged(p1) = q.stage(pence).unwrap() else {
+                panic!("expected staged pence");
+            };
+            assert_eq!(p1.instrument.unit(), Some(gbp_minor));
+
+            let mut pounds = sample(1_100, 10_000);
+            pounds.instrument = "LSE:VOD"
+                .parse::<InstrumentId>()
+                .unwrap()
+                .with_unit(gbp_major);
+            pounds.currency = Currency::GBP;
+            let StageOutcome::Staged(p2) = q.stage(pounds).unwrap() else {
+                panic!("expected GBP not to be suppressed by GBp");
+            };
+            assert_eq!(p2.instrument.unit(), Some(gbp_major));
+        }
+
+        let ro = ProposalQueue::open_read_only(&path).unwrap().unwrap();
+        let items = ro.list_read_only(None, 2_000).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].instrument.unit(), Some(gbp_major));
+        assert_eq!(items[1].instrument.unit(), Some(gbp_minor));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_dedup_and_rejected_does_not_suppress_allowed() {
+        let mut q = ProposalQueue::open_in_memory().unwrap();
+
+        let mut nasdaq = sample(1_000, 10_000);
+        nasdaq.instrument = "NASDAQ:AAPL".parse().unwrap();
+        nasdaq.currency = Currency::USD;
+        let StageOutcome::Staged(p1) = q.stage(nasdaq).unwrap() else {
+            panic!("expected staged");
+        };
+
+        let mut auto = sample(1_100, 10_000);
+        auto.instrument = "AUTO:AAPL".parse().unwrap();
+        auto.currency = Currency::USD;
+        assert!(matches!(q.stage(auto).unwrap(), StageOutcome::Duplicate(p) if p.id == p1.id));
+
+        // A pending risk-rejected proposal must not suppress a newly allowed proposal with the same terms.
+        let mut rejected = sample(2_000, 10_000);
+        rejected.instrument = "NSE:TCS".parse().unwrap();
+        rejected.risk_verdict = RiskVerdict::Rejected {
+            reason: "limit hit".into(),
+        };
+        let StageOutcome::Staged(r1) = q.stage(rejected).unwrap() else {
+            panic!("expected rejected staged");
+        };
+
+        let mut allowed = sample(2_100, 10_000);
+        allowed.instrument = "AUTO:TCS.NS".parse().unwrap();
+        let StageOutcome::Staged(a1) = q.stage(allowed).unwrap() else {
+            panic!("expected allowed proposal to replace rejected one");
+        };
+        assert_ne!(a1.id, r1.id);
+        assert_eq!(a1.risk_verdict, RiskVerdict::Allowed);
+        let old = q.get_read_only(&r1.id, 2_200).unwrap().unwrap();
+        assert_eq!(old.status, ProposalStatus::Expired);
+        assert_eq!(
+            old.decision_reason.as_deref(),
+            Some("superseded by risk-allowed proposal")
+        );
+    }
+
+    #[test]
+    fn abort_approval_and_advance_increments_attempt_id_only_on_refusal() {
+        let mut q = ProposalQueue::open_in_memory().unwrap();
+        let StageOutcome::Staged(p) = q.stage(sample(1_000, 10_000)).unwrap() else {
+            panic!("expected staged");
+        };
+        assert_eq!(p.approval_attempt, 0);
+        assert_eq!(p.client_order_id(), "queue-prop-1");
+
+        // Regular abort preserves attempt 0.
+        q.begin_approval(&p.id, 1_100).unwrap();
+        q.abort_approval(&p.id, Some("transient io".into()))
+            .unwrap();
+        let after_abort = q.get_read_only(&p.id, 1_101).unwrap().unwrap();
+        assert_eq!(after_abort.approval_attempt, 0);
+        assert_eq!(after_abort.client_order_id(), "queue-prop-1");
+
+        // Definite refusal advances attempt to 1.
+        q.begin_approval(&p.id, 1_200).unwrap();
+        q.abort_approval_and_advance(&p.id, Some("kill switch".into()))
+            .unwrap();
+        let after_refusal = q.get_read_only(&p.id, 1_201).unwrap().unwrap();
+        assert_eq!(after_refusal.approval_attempt, 1);
+        assert_eq!(after_refusal.client_order_id(), "queue-prop-1-a1");
+    }
+
+    #[test]
+    fn legacy_schema_migrates_in_place_and_reads_safely_read_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-queue-migrate-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(QUEUE_FILE);
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE proposals (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    strategy TEXT NOT NULL,
+                    instrument TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    qty TEXT NOT NULL,
+                    reference_price TEXT NOT NULL,
+                    currency TEXT NOT NULL,
+                    order_type_json TEXT NOT NULL,
+                    cost_model TEXT NOT NULL,
+                    charges_json TEXT NOT NULL,
+                    fees TEXT NOT NULL,
+                    exit_fees TEXT NOT NULL,
+                    breakeven_price TEXT,
+                    risk_verdict_json TEXT NOT NULL,
+                    rationale TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_ns INTEGER NOT NULL,
+                    expires_ns INTEGER NOT NULL,
+                    decided_ns INTEGER,
+                    decision_reason TEXT,
+                    execution_order_id TEXT
+                );
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            let s = sample(1_000, 10_000);
+            conn.execute(
+                "INSERT INTO proposals (
+                    id, strategy, instrument, side, qty, reference_price, currency,
+                    order_type_json, cost_model, charges_json, fees, exit_fees,
+                    breakeven_price, risk_verdict_json, rationale, status,
+                    created_ns, expires_ns
+                ) VALUES (
+                    'prop-1', ?1, 'NASDAQ:AAPL', 'buy', '10', '1500', 'USD',
+                    ?2, 'us-zero', ?3, '0', '0',
+                    '1500', ?4, 'old row', 'pending', 1000, 11000
+                )",
+                params![
+                    s.strategy,
+                    serde_json::to_string(&s.order_type).unwrap(),
+                    serde_json::to_string(&s.charges).unwrap(),
+                    serde_json::to_string(&s.risk_verdict).unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Read-only works even before migration.
+        let ro_before = ProposalQueue::open_read_only(&path).unwrap().unwrap();
+        let before_items = ro_before.list_read_only(None, 2_000).unwrap();
+        assert_eq!(before_items.len(), 1);
+        assert_eq!(before_items[0].approval_attempt, 0);
+        drop(ro_before);
+
+        // Opening rw migrates and backfills canonical_instrument so AUTO:AAPL deduplicates.
+        let mut rw = ProposalQueue::open(&path).unwrap();
+        let mut auto = sample(2_000, 10_000);
+        auto.instrument = "AUTO:AAPL".parse().unwrap();
+        auto.currency = Currency::USD;
+        assert!(matches!(rw.stage(auto).unwrap(), StageOutcome::Duplicate(p) if p.id == "prop-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_proposal_status_returns_typed_error() {
+        let err = ProposalStatus::from_str("unknown-state").unwrap_err();
+        assert_eq!(err, ParseProposalStatusError("unknown-state".into()));
+        assert!(err.to_string().contains("unknown-state"));
     }
 }

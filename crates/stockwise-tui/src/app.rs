@@ -1121,6 +1121,20 @@ impl DeskState {
         marks
     }
 
+    /// Build a mark-price map containing only usable current watchlist quotes.
+    #[must_use]
+    pub fn current_marks_map(&self) -> BTreeMap<InstrumentId, Price> {
+        let mut marks = BTreeMap::new();
+        for row in self.rows() {
+            if row.is_current()
+                && let Some(last) = row.last
+            {
+                marks.insert(row.instrument.clone(), last);
+            }
+        }
+        marks
+    }
+
     /// When the prices in [`Self::marks_map`] were made, and what their day began at.
     pub fn quote_dates(&self) -> BTreeMap<InstrumentId, QuoteDate> {
         let date = |row: &WatchRow| QuoteDate {

@@ -1212,7 +1212,7 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 | `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
 | `stockwise order rename <OLD> <NEW>` | Moves a share to its new symbol, after you agree. `--yes` does not ask. See [New symbols](paper.md#new-symbols) |
 | `stockwise order account new <NAME>` | Makes a paper account of its own, for `--account`. See [An account for each strategy](paper.md#an-account-for-each-strategy) |
-| `stockwise order queue list` | `--status pending|approved|rejected|expired`. Lists staged proposals from `run --propose` with charges and risk-gate verdicts (supports `--json`, `--csv`) |
+| `stockwise order queue list` | `--status pending\|approving\|approved\|rejected\|expired`. Lists staged proposals from `run --propose` with charges and risk-gate verdicts (supports `--json`, `--csv`) |
 | `stockwise order queue approve <ID>` | Approves a pending, risk-allowed proposal and submits it to the paper account |
 | `stockwise order queue reject <ID>` | `--reason <TEXT>`. Dismisses a pending proposal |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |

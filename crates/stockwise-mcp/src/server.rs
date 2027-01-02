@@ -2549,7 +2549,7 @@ fn tool_list_proposed_orders(
     let status = match optional_str(args, "status") {
         Some(raw) => Some(
             raw.parse::<stockwise_engine::ProposalStatus>()
-                .map_err(ToolError::invalid)?,
+                .map_err(|e| ToolError::invalid(e.to_string()))?,
         ),
         None => None,
     };

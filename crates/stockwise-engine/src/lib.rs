@@ -89,8 +89,8 @@ pub use paper_notes::{LONGEST_NOTE, OrderNote, clean_note};
 pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};
 pub use paper_trades::{RoundTrip, TripState};
 pub use proposal_queue::{
-    DEFAULT_TTL_NS, NewProposal, Proposal, ProposalQueue, ProposalStatus, QUEUE_FILE, RiskVerdict,
-    StageOutcome,
+    DEFAULT_TTL_NS, NewProposal, ParseProposalStatusError, Proposal, ProposalQueue, ProposalStatus,
+    QUEUE_FILE, RiskVerdict, StageOutcome,
 };
 pub use reason::{Reason, ReasonKind, Reasons};
 pub use rebalance::{BasketChoice, Chosen, Every, RebalanceStrategy, Weights};

@@ -136,6 +136,10 @@ fn approve(
     approve_at(cfg, path, &paper::db_path(), id, now_ns, format)
 }
 
+fn is_live_paper_status(status: &str) -> bool {
+    matches!(status, "open" | "accepted" | "filled" | "partially_filled")
+}
+
 fn approve_at(
     cfg: &WorkspaceConfig,
     path: &std::path::Path,
@@ -146,9 +150,34 @@ fn approve_at(
 ) -> Result<()> {
     let mut queue = ProposalQueue::open(path)
         .with_context(|| format!("failed to open approval queue at {}", path.display()))?;
-    let proposal = queue
-        .begin_approval(id, now_ns)
-        .map_err(|e| map_queue_error(e, id))?;
+    let proposal = match queue.begin_approval(id, now_ns) {
+        Ok(p) => p,
+        Err(e) => {
+            if matches!(e, EngineError::InvalidParameter { .. })
+                && let Ok(Some(existing)) = queue.get_read_only(id, now_ns)
+                && existing.status == ProposalStatus::Approving
+            {
+                let cid = existing.client_order_id();
+                let account = paper::open_account_at(paper_db, cfg)?;
+                match account.order_status(&cid)? {
+                    Some(st) if is_live_paper_status(&st) => {
+                        let approved = queue
+                            .finish_approval(id, now_ns, Some(cid))
+                            .map_err(|err| map_queue_error(err, id))?;
+                        return print_approved(&approved, None, format);
+                    }
+                    Some(st) if matches!(st.as_str(), "rejected" | "cancelled") => {
+                        let msg =
+                            format!("previous attempt {cid} was {st}; released `{id}` for retry");
+                        let _ = queue.abort_approval_and_advance(id, Some(msg.clone()));
+                        bail_rejected!("{msg}");
+                    }
+                    _ => {}
+                }
+            }
+            return Err(map_queue_error(e, id));
+        }
+    };
 
     let ref_price = match Price::try_new(proposal.reference_price) {
         Ok(price) => price,
@@ -158,7 +187,7 @@ fn approve_at(
                 .with_context(|| format!("invalid reference price {}", proposal.reference_price));
         }
     };
-    let client_order_id = format!("queue-{id}");
+    let client_order_id = proposal.client_order_id();
     let intent = OrderIntent::Submit {
         client_order_id: client_order_id.clone(),
         instrument: proposal.instrument.clone(),
@@ -202,21 +231,59 @@ fn approve_at(
     let event = match submit_res {
         Ok(ev) => ev,
         Err(e) => {
-            let _ = queue.abort_approval(id, Some(format!("{e:#}")));
+            let existing_status = paper::open_account_at(paper_db, cfg)
+                .and_then(|acc| Ok(acc.order_status(&client_order_id)?));
+            match existing_status {
+                Ok(Some(st)) if is_live_paper_status(&st) => {
+                    let approved = queue
+                        .finish_approval(id, now_ns, Some(client_order_id))
+                        .map_err(|err| map_queue_error(err, id))?;
+                    return print_approved(&approved, None, format);
+                }
+                Ok(Some(st)) if matches!(st.as_str(), "rejected" | "cancelled") => {
+                    let _ = queue.abort_approval_and_advance(id, Some(format!("{e:#}")));
+                }
+                _ => {
+                    let _ = queue.abort_approval(id, Some(format!("{e:#}")));
+                }
+            }
             return Err(e);
         }
     };
 
-    let (exec_id, rejected_reason) = match &event {
+    let (exec_id, rejected_reason, cancelled) = match &event {
         ExecutionEvent::Accepted {
             client_order_id, ..
-        } => (Some(client_order_id.clone()), None),
-        ExecutionEvent::Filled(fill) => (Some(fill.client_order_id.clone()), None),
-        ExecutionEvent::Rejected { reason, .. } => (None, Some(reason.clone())),
-        ExecutionEvent::Cancelled { .. } => (None, Some("order was cancelled".into())),
+        } => (Some(client_order_id.clone()), None, false),
+        ExecutionEvent::Filled(fill) => (Some(fill.client_order_id.clone()), None, false),
+        ExecutionEvent::Rejected { reason, .. } => (None, Some(reason.clone()), false),
+        ExecutionEvent::Cancelled { .. } => (None, Some("order was cancelled".into()), true),
     };
     if let Some(reason) = rejected_reason {
-        let _ = queue.abort_approval(id, Some(format!("paper account rejected: {reason}")));
+        if cancelled {
+            let _ = queue.abort_approval_and_advance(id, Some(format!("paper account: {reason}")));
+        } else {
+            let existing_status = paper::open_account_at(paper_db, cfg)
+                .and_then(|acc| Ok(acc.order_status(&client_order_id)?));
+            match existing_status {
+                Ok(Some(st)) if is_live_paper_status(&st) => {
+                    let approved = queue
+                        .finish_approval(id, now_ns, Some(client_order_id))
+                        .map_err(|err| map_queue_error(err, id))?;
+                    return print_approved(&approved, Some(&event), format);
+                }
+                Ok(Some(_)) => {
+                    let _ = queue.abort_approval_and_advance(
+                        id,
+                        Some(format!("paper account rejected: {reason}")),
+                    );
+                }
+                _ => {
+                    let _ =
+                        queue.abort_approval(id, Some(format!("paper account rejected: {reason}")));
+                }
+            }
+        }
         bail_rejected!("paper account rejected proposal `{id}`: {reason}");
     }
 
@@ -224,6 +291,14 @@ fn approve_at(
         .finish_approval(id, now_ns, exec_id)
         .map_err(|e| map_queue_error(e, id))?;
 
+    print_approved(&approved, Some(&event), format)
+}
+
+fn print_approved(
+    approved: &Proposal,
+    event: Option<&ExecutionEvent>,
+    format: OutputFormat,
+) -> Result<()> {
     match format {
         OutputFormat::Json => {
             println!(
@@ -425,6 +500,62 @@ mod tests {
         assert_eq!(stored.status, ProposalStatus::Pending);
         assert!(stored.execution_order_id.is_none());
         assert!(stored.decision_reason.is_some());
+        assert_eq!(stored.approval_attempt, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approve_retries_with_new_attempt_id_after_refusal() {
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-cli-queue-retry-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = WorkspaceConfig::default();
+        cfg.risk.kill_switch_armed = true;
+        let paper_db = dir.join("paper.db");
+        let qpath = stockwise_engine::proposal_queue::path_beside(&paper_db);
+        let now_ns = WallClock::new().now_ns();
+
+        let mut buy = sell_proposal(now_ns);
+        buy.side = Side::Buy;
+        let mut queue = ProposalQueue::open(&qpath).unwrap();
+        let StageOutcome::Staged(p) = queue.stage(buy).unwrap() else {
+            panic!("expected staged");
+        };
+        drop(queue);
+
+        let err = approve_at(
+            &cfg,
+            &qpath,
+            &paper_db,
+            &p.id,
+            now_ns + 1,
+            OutputFormat::Human,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("kill switch"), "{err:#}");
+
+        cfg.risk.kill_switch_armed = false;
+        approve_at(
+            &cfg,
+            &qpath,
+            &paper_db,
+            &p.id,
+            now_ns + 2,
+            OutputFormat::Human,
+        )
+        .unwrap();
+
+        let ro = ProposalQueue::open_read_only(&qpath).unwrap().unwrap();
+        let stored = ro.get_read_only(&p.id, now_ns + 3).unwrap().unwrap();
+        assert_eq!(stored.status, ProposalStatus::Approved);
+        assert_eq!(
+            stored.execution_order_id.as_deref(),
+            Some("queue-prop-1-a1")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
