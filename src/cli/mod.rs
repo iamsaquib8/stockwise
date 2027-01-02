@@ -26,6 +26,7 @@ mod openalgo;
 mod orders;
 mod output;
 mod own;
+mod own_dividends;
 mod paper;
 mod paper_trades;
 mod pause;
