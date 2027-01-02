@@ -151,6 +151,7 @@ const SCREEN: &str = "a list that can change";
 
 /// Settings of a strategy file that came after version 0.9.0.
 const SINCE_0_9_0: &[&str] = &[
+    "max_extension_atr",
     "keep",
     "min_turnover",
     "figures",

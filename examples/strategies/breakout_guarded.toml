@@ -1,0 +1,19 @@
+# Breakout with guards: buy near the start of a move, out of a quiet range, and sell quickly when it fails.
+# `breakout.toml` is the plain version. In our backtests these guards lost less on each bad trade and fell less, but they also
+# earned less, because they leave out many good breakouts. So they are a choice and not the default. Compare both on your own list:
+#   stockwise backtest examples/strategies/breakout.toml examples/strategies/breakout_guarded.toml --symbols AAPL,MSFT,JPM
+name = "breakout_guarded"
+kind = "rules"
+size = "25%"
+entry = [
+  "close > highest(55)",
+  # Half as much again as the average of the last 20 days, today included.
+  "volume > 1.5 * avg_volume(20)",
+  # Do not chase: not far above the 50-day average, and not far past the level that was broken. An ATR is the average range of a day.
+  "close < sma(50) + 3 * atr(14)",
+  "close < highest(55) + 1 * atr(14)",
+  # A tight base: the 20 days before moved little. `[1]` leaves the day of the breakout out of the measure.
+  "highest(20) - lowest(20) < 4 * atr(50)[1]",
+]
+# The second one is the failed breakout: a close back below the level that was broken, as it was on the day of the signal.
+exit = [{ any_of = ["close < lowest(20)", "close < highest(55) at entry"] }]

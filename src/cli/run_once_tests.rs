@@ -833,6 +833,10 @@ fn a_file_without_new_settings_is_known_by_the_text_that_0_9_0_wrote() {
     let old = OF_0_9_0.concat();
     assert_eq!(label(text), old);
     assert_ne!(label(&format!("{text}\nkeep=3")), old);
+    let breakout = "name='b'\nkind='breakout'\nsize='25%'";
+    let plain = label(breakout);
+    assert!(!plain.contains("max_extension_atr"), "{plain}");
+    assert_ne!(label(&format!("{breakout}\nmax_extension_atr=3.0")), plain);
     // The same words in a name are no setting.
     let name = r#"a "b" keep: None, c"#;
     let named = text.replace("name='b'", &format!("name='{name}'"));

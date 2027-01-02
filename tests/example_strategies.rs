@@ -39,6 +39,27 @@ fn every_example_strategy_loads() {
     assert!(loaded > 0, "no strategy files in {}", dir.display());
 }
 
+/// A basket file can offer another `hold_if` in a comment. It has to work as it stands there.
+#[test]
+fn the_lines_to_opt_in_to_load() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/strategies");
+    for file in ["momentum_basket.toml", "screen_near_high.toml"] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        let plain = text.lines().filter(|line| !line.starts_with("hold_if"));
+        let chosen: Vec<&str> = plain
+            .map(|line| line.strip_prefix("# hold_if").map_or(line, |_| &line[2..]))
+            .collect();
+        let spec = stockwise_engine::TomlStrategySpec::from_toml(&chosen.join("\n")).unwrap();
+        assert!(
+            format!("{:?}", spec.hold_if).contains("3 * atr(14)"),
+            "{file}"
+        );
+        let symbols: Vec<InstrumentId> =
+            (0..10).map(|n| format!("S{n}").parse().unwrap()).collect();
+        spec.with_symbols(&symbols).build().unwrap();
+    }
+}
+
 /// The sample portfolio is a settings file, and unknown keys are refused.
 #[test]
 fn the_sample_portfolio_loads() {

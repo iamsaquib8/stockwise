@@ -273,6 +273,7 @@ impl TomlStrategySpec {
             ("oversold", self.oversold.is_some()),
             ("overbought", self.overbought.is_some()),
             ("lookback", self.lookback.is_some()),
+            ("max_extension_atr", self.max_extension_atr.is_some()),
             ("trailing_stop_pct", self.trailing_stop_pct.is_some()),
             ("atr_stop_mult", self.atr_stop_mult.is_some()),
             ("atr_period", self.atr_period.is_some()),
@@ -1321,5 +1322,22 @@ rank_by = "score"
                     .all(|(_, w)| *w > Decimal::ZERO && *w < Decimal::ONE_HUNDRED)
             );
         }
+    }
+
+    #[test]
+    fn rebalance_rejects_max_extension_atr() {
+        let spec = TomlStrategySpec::from_toml(
+            r#"
+name = "r"
+kind = "rebalance"
+every = "month"
+max_extension_atr = 3.0
+[weights]
+AAPL = "100%"
+"#,
+        )
+        .unwrap();
+        let err = spec.check_rebalance_fields().unwrap_err().to_string();
+        assert!(err.contains("max_extension_atr"), "{err}");
     }
 }
