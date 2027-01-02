@@ -1,9 +1,12 @@
-//! Experimental opt-in personal portfolio helpers for StockWise.
+//! Opt-in experimental personal-portfolio utilities for StockWise.
 //!
-//! Everything in this crate is strictly **educational lot math and awareness** — not tax filing,
-//! legal, or financial advice. Always verify holding periods, exemptions, rates, and charges
-//! with a qualified tax professional.
+//! Everything here is gated behind `--features personal` in the root `stockwise` binary and is
+//! strictly **educational lot math, factual tracking, and awareness** — not tax filing, legal, or
+//! financial advice (no tips, price targets, apply/avoid recommendations, or unverified grey market
+//! claims). Always verify holding periods, exemptions, rates, and charges with a qualified tax
+//! professional.
 
+pub mod ipo;
 pub mod tax_lots;
 
 pub use tax_lots::{

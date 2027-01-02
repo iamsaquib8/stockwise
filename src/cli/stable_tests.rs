@@ -88,6 +88,14 @@ const EXCLUDED_COMMANDS: &[&str] = &[
     #[cfg(feature = "personal")]
     "holdings tax",
     "holdings income",
+    #[cfg(feature = "personal")]
+    "ipo list",
+    #[cfg(feature = "personal")]
+    "ipo show",
+    #[cfg(feature = "personal")]
+    "ipo analyze",
+    #[cfg(feature = "personal")]
+    "ipo import",
     "screen check",
     "screen list",
     "screen score",

@@ -559,6 +559,8 @@ pub struct DeskState {
     pub risk_report: Option<stockwise_engine::risk_radar::RiskReport>,
     /// Short status/feedback message displayed in the header and execution panel.
     pub status_line: String,
+    /// Persistent startup/radar note shown alongside `status_line` without being overwritten by transient updates.
+    pub persistent_note: Option<String>,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
     pub last_updated: Option<String>,
     /// Rows for paper positions in symbols that no group lists, so that they are priced too.
@@ -663,6 +665,7 @@ impl DeskState {
             risk_limits: None,
             risk_report: None,
             status_line: String::new(),
+            persistent_note: None,
             last_updated: None,
             unlisted: Vec::new(),
             account: None,

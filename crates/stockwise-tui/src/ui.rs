@@ -46,6 +46,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
             Constraint::Min(0),
             Constraint::Length(u16::from(
                 !state.status_line.is_empty()
+                    || state.persistent_note.is_some()
                     || state.search.is_some()
                     || state.watchlist_prompt.is_some(),
             )),
@@ -139,7 +140,15 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     } else {
         WARN
     };
-    let text = truncate(&format!(" {}", state.status_line), usize::from(area.width));
+    let line = match (
+        state.status_line.is_empty(),
+        state.persistent_note.as_deref(),
+    ) {
+        (true, Some(note)) => format!(" {note}"),
+        (false, Some(note)) => format!(" {} | {note}", state.status_line),
+        (_, None) => format!(" {}", state.status_line),
+    };
+    let text = truncate(&line, usize::from(area.width));
     let status = Paragraph::new(text).style(Style::default().fg(color));
     frame.render_widget(status, area);
 }
