@@ -567,6 +567,8 @@ struct Session1 {
     charges: PriceList,
     /// User-added holidays and special sessions for tests.
     holidays: ExtraDays,
+    /// Ask in the approval queue, in an account without cash if the value says so.
+    propose: Option<bool>,
     /// What `compare` would find.
     kept: std::cell::RefCell<Vec<Line>>,
 }
@@ -614,6 +616,7 @@ impl Session1 {
             meanwhile: None,
             charges: PriceList::default(),
             holidays: ExtraDays::default(),
+            propose: None,
             kept: Default::default(),
         }
     }
@@ -708,9 +711,11 @@ impl Session1 {
             *bars = self.built(std::mem::take(bars), from_ns);
         }
         let mut account = db.open();
-        account
-            .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
-            .unwrap();
+        if self.propose != Some(true) {
+            account
+                .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
+                .unwrap();
+        }
         let folder = db.0.join("run-days");
         let days = if self.once {
             Days::claim(&folder, strategy.name(), &symbols).unwrap()
@@ -760,7 +765,9 @@ impl Session1 {
             once,
             charges: self.charges,
             basket: self.basket,
-            propose_queue: None,
+            propose_queue: self
+                .propose
+                .map(|_| stockwise_engine::proposal_queue::path_beside(&db.0.join("paper.db"))),
             starting_cash: StartingCash::default(),
             screen: self.screen.as_ref().map(|(spec, listed)| {
                 let cash = stockwise_types::StartingCash::default();
@@ -3982,3 +3989,6 @@ mod renamed_meanwhile;
 
 #[path = "run_loop_compare_tests.rs"]
 mod compared;
+
+#[path = "run_propose_tests.rs"]
+mod propose_tests;
