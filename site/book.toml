@@ -28,3 +28,7 @@ no-section-label = true
 
 [output.html.search]
 enable = true
+
+# Old entries name commands that are gone, and they filled the results.
+[output.html.search.chapter]
+"changelog.md" = { enable = false }
