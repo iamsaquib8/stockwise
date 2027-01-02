@@ -1,9 +1,13 @@
-# Sample settings for the recording in demo.tape. The holdings are made up.
+# Sample settings for the recordings in this folder. The holdings, and the trades in demo-trades.csv, are made up.
 currency = "USD"
 
 [[groups]]
 name = "Shares"
 watch = ["AAPL", "NVDA", "MSFT", "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "^GSPC", "^NSEI"]
+
+[[groups]]
+name = "Crypto"
+watch = ["BTC-USD", "ETH-USD", "SOL-USD"]
 
 [[lots]]
 symbol = "AAPL"
@@ -18,4 +22,4 @@ unit_cost = "120"
 [[lots]]
 symbol = "RELIANCE.NS"
 qty = "100"
-unit_cost = "1200"
+unit_cost = "1226"
