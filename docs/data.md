@@ -255,7 +255,7 @@ downloaded stay in the vault folder.
 
 Opt-in builds compiled with `cargo build --features personal` (off in default public releases) can
 track Indian mutual funds using AMFI's official, zero-key daily `NAVAll.txt` feed
-(`https://www.amfiindia.com/spages/NAVAll.txt`).
+(`https://portal.amfiindia.com/spages/NAVAll.txt`).
 
 - **Symbols and ISINs**: Use `AMFI:<scheme_code>` (for example `AMFI:120503`) or let `holdings import`
   resolve `INF...` mutual fund ISINs automatically from the local AMFI catalog.

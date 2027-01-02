@@ -30,6 +30,7 @@ fn order_and_run_reject_amfi_symbols_as_invalid() {
     for args in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
             .args(args)
+            .current_dir(&data)
             .env("STOCKWISE_DATA_DIR", &data)
             .output()
             .expect("run stockwise");

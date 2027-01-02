@@ -217,6 +217,12 @@ impl KeylessRouter {
     /// Trading hours of a share, fund or index, from Yahoo.
     pub async fn fetch_listing(&self, instrument: &InstrumentId) -> Result<Listing, VenueError> {
         ensure_supported(instrument)?;
+        #[cfg(feature = "personal")]
+        if instrument.is_amfi_fund() {
+            return Err(VenueError::Unsupported(format!(
+                "`{instrument}` is an AMFI mutual fund (daily NAV only); exchange trading hours are not supported"
+            )));
+        }
         listing::fetch(self.yahoo.base_url(), instrument).await
     }
 
@@ -233,7 +239,7 @@ impl KeylessRouter {
     }
 
     /// Search Yahoo Finance (and AMFI when `personal` is enabled), returning any non-fatal
-    /// warning when Yahoo failed but AMFI still returned matching schemes.
+    /// warning when one feed failed but the other still returned a usable answer.
     pub async fn search_symbols_with_note(
         &self,
         query: &str,
@@ -241,15 +247,38 @@ impl KeylessRouter {
         #[cfg(feature = "personal")]
         if let Some(amfi) = &self.amfi {
             let (yahoo_res, amfi_res) = tokio::join!(
-                self.yahoo.search_matches(query),
+                tokio::time::timeout(YAHOO_SEARCH_TIMEOUT, self.yahoo.search_matches(query)),
                 tokio::time::timeout(AMFI_SEARCH_TIMEOUT, amfi.search_matches(query)),
             );
-            let mf_hits = amfi_res.ok().and_then(Result::ok).unwrap_or_default();
+            let yahoo_res = yahoo_res.unwrap_or_else(|_| {
+                Err(VenueError::Timeout("Yahoo Finance search timed out".into()))
+            });
+            let (mf_hits, amfi_note) = match amfi_res {
+                Ok(Ok(hits)) => (hits, None),
+                Ok(Err(err)) => (
+                    Vec::new(),
+                    Some(format!(
+                        "AMFI mutual fund search failed ({err}); showing Yahoo Finance results only."
+                    )),
+                ),
+                Err(_) => (
+                    Vec::new(),
+                    Some(
+                        "AMFI mutual fund search timed out; showing Yahoo Finance results only."
+                            .to_string(),
+                    ),
+                ),
+            };
+            let prefer_amfi = search_prefers_amfi(query);
             return match yahoo_res {
                 Ok(yahoo_hits) => {
-                    let combined =
-                        merge_search_matches(yahoo_hits, mf_hits, search_prefers_amfi(query));
-                    Ok((combined, None))
+                    let note = if yahoo_hits.is_empty() || prefer_amfi {
+                        amfi_note
+                    } else {
+                        None
+                    };
+                    let combined = merge_search_matches(yahoo_hits, mf_hits, prefer_amfi);
+                    Ok((combined, note))
                 }
                 Err(yahoo_err) if !mf_hits.is_empty() => {
                     let note = match &yahoo_err {
@@ -410,9 +439,11 @@ impl MarketFeed for KeylessRouter {
     }
 }
 
-/// Time budget for best-effort AMFI search so a stalled fetch never exhausts MCP's 4s limit.
+/// Time budgets for concurrent search branches so neither stalls past MCP's 4s limit.
 #[cfg(feature = "personal")]
-const AMFI_SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
+const YAHOO_SEARCH_TIMEOUT: Duration = Duration::from_millis(2_500);
+#[cfg(feature = "personal")]
+const AMFI_SEARCH_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 /// Whether `query` looks targeted at an AMFI mutual fund scheme rather than a listed equity.
 #[cfg(feature = "personal")]
@@ -582,5 +613,26 @@ Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Net A
             .await
             .unwrap_err();
         assert!(matches!(err, VenueError::Http(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn amfi_error_is_surfaced_when_yahoo_returns_empty_and_listing_short_circuits() {
+        let yahoo_url = mock_server("200 OK", r#"{"quotes":[]}"#).await;
+        let amfi_url = mock_server("500 Internal Server Error", "").await;
+        let router = KeylessRouter::from_feeds(
+            BinanceFeed::with_base_url(&yahoo_url).unwrap(),
+            CoinbaseFeed::with_base_url(&yahoo_url).unwrap(),
+            YahooFeed::with_base_url(&yahoo_url).unwrap(),
+        )
+        .with_amfi(AmfiFeed::with_url(format!("{amfi_url}/NAVAll.txt")).unwrap());
+
+        let (hits, note) = router.search_symbols_with_note("axis").await.unwrap();
+        assert!(hits.is_empty());
+        let note = note.expect("AMFI failure must be surfaced when Yahoo returns empty");
+        assert!(note.contains("AMFI mutual fund search failed"), "{note}");
+
+        let id: InstrumentId = "AMFI:120503".parse().unwrap();
+        let err = router.fetch_listing(&id).await.unwrap_err();
+        assert!(matches!(err, VenueError::Unsupported(_)), "{err}");
     }
 }

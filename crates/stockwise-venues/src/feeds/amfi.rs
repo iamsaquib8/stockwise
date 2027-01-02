@@ -5,10 +5,10 @@
 //! ~23:00 IST (17:30 UTC). All NAVs use exact [`Decimal`] arithmetic.
 
 use crate::feeds::yahoo::SearchMatch;
-use crate::http::{DEFAULT_TIMEOUT_SECS, build_http_client};
+use crate::http::{DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, read_checked_body};
 use crate::traits::{MarketFeed, VenueError};
 use async_trait::async_trait;
-use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -29,7 +29,7 @@ pub const AMFI_VENUE: &str = "AMFI";
 pub const AMFI_ID: &str = "amfi";
 
 /// Official AMFI daily NAV text endpoint.
-pub const AMFI_NAV_URL: &str = "https://www.amfiindia.com/spages/NAVAll.txt";
+pub const AMFI_NAV_URL: &str = "https://portal.amfiindia.com/spages/NAVAll.txt";
 
 /// Relative cache filename inside `folders::cache_dir()`.
 const CACHE_FILE: &str = "amfi-nav.json";
@@ -38,10 +38,11 @@ const CACHE_FILE: &str = "amfi-nav.json";
 const PUBLISH_UTC_HOUR: u32 = 17;
 const PUBLISH_UTC_MIN: u32 = 30;
 const SECS_PER_DAY: i64 = 86_400;
+const UNPUBLISHED_RETRY_SECS: i64 = 15 * 60;
 const NS_PER_SEC: i64 = 1_000_000_000;
 
-/// Schema version for the local AMFI cache file.
-const CACHE_FORMAT: u32 = 1;
+/// Schema version for the local AMFI cache file (v2 adds 8-column `plan` / `option` fields).
+const CACHE_FORMAT: u32 = 2;
 
 /// Monotonic counter ensuring temp cache files stay unique even within the same nanosecond.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -70,6 +71,12 @@ pub struct AmfiScheme {
     pub isin_reinvest: Option<String>,
     /// Full scheme name as published by AMFI.
     pub scheme_name: String,
+    /// Plan label from the 8-column AMFI layout (e.g. `"Direct Plan"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Option label from the 8-column AMFI layout (e.g. `"Growth Option"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
     /// Exact daily Net Asset Value in INR.
     pub nav: Decimal,
     /// Date of this NAV as published by AMFI.
@@ -89,23 +96,58 @@ impl AmfiScheme {
         format!("{AMFI_VENUE}:{}", self.scheme_code)
     }
 
-    /// Whether this scheme name looks like a Direct Plan Growth or IDCW scheme.
+    /// Human-readable display name combining `scheme_name`, `plan`, and `option` when distinct.
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        let mut out = self.scheme_name.clone();
+        let lower = out.to_ascii_lowercase();
+        for part in [self.plan.as_deref(), self.option.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !lower.contains(&trimmed.to_ascii_lowercase()) {
+                out.push_str(" - ");
+                out.push_str(trimmed);
+            }
+        }
+        out
+    }
+
+    /// Whether this scheme looks like a Direct Plan scheme.
     #[must_use]
     pub fn is_direct(&self) -> bool {
-        self.scheme_name.to_ascii_lowercase().contains("direct")
+        self.plan
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().contains("direct"))
+            || self.scheme_name.to_ascii_lowercase().contains("direct")
     }
 
-    /// Whether this scheme name looks like a Growth option.
+    /// Whether this scheme looks like a Growth option.
     #[must_use]
     pub fn is_growth(&self) -> bool {
-        self.scheme_name.to_ascii_lowercase().contains("growth")
+        self.option
+            .as_deref()
+            .is_some_and(|o| o.to_ascii_lowercase().contains("growth"))
+            || self.scheme_name.to_ascii_lowercase().contains("growth")
     }
 
-    /// Whether this scheme name looks like an IDCW (dividend) option.
+    /// Whether this scheme looks like an IDCW (dividend) option.
     #[must_use]
     pub fn is_idcw(&self) -> bool {
-        let lower = self.scheme_name.to_ascii_lowercase();
-        lower.contains("idcw") || lower.contains("dividend")
+        let has_idcw = |s: &str| {
+            let lower = s.to_ascii_lowercase();
+            lower.contains("idcw") || lower.contains("dividend")
+        };
+        self.option.as_deref().is_some_and(has_idcw) || has_idcw(&self.scheme_name)
+    }
+
+    /// Whether this scheme belongs to an ETF category (exchange-traded, routed to Yahoo).
+    #[must_use]
+    pub fn is_etf_category(&self) -> bool {
+        self.category
+            .as_deref()
+            .is_some_and(|c| c.to_ascii_uppercase().contains("ETF"))
     }
 
     /// Timestamp in nanoseconds corresponding to `self.date` at ~23:00 IST (17:30 UTC).
@@ -161,6 +203,10 @@ impl AmfiCatalog {
     }
 
     /// Update `self.prev_navs` using an earlier cached catalog so day's change works across days.
+    ///
+    /// Only records an older observation as `prev_nav` when its date is the immediately preceding
+    /// publication day (1 calendar day on Tue-Fri, or Fri-Sun -> Mon), never across arbitrary
+    /// multi-day gaps.
     pub fn carry_forward_prev_navs(&mut self, previous: &Self) {
         let old_by_code: BTreeMap<&str, &AmfiScheme> = previous
             .schemes
@@ -169,7 +215,7 @@ impl AmfiCatalog {
             .collect();
         for scheme in &self.schemes {
             if let Some(old) = old_by_code.get(scheme.scheme_code.as_str()) {
-                if scheme.date > old.date {
+                if is_prev_nav_date(old.date, scheme.date) {
                     self.prev_navs.insert(
                         scheme.scheme_code.clone(),
                         PrevNav {
@@ -177,11 +223,16 @@ impl AmfiCatalog {
                             date: old.date,
                         },
                     );
-                } else if let Some(prev) = previous.prev_navs.get(&scheme.scheme_code) {
+                } else if old.date == scheme.date
+                    && let Some(prev) = previous.prev_navs.get(&scheme.scheme_code)
+                    && is_prev_nav_date(prev.date, scheme.date)
+                {
                     self.prev_navs
                         .insert(scheme.scheme_code.clone(), prev.clone());
                 }
-            } else if let Some(prev) = previous.prev_navs.get(&scheme.scheme_code) {
+            } else if let Some(prev) = previous.prev_navs.get(&scheme.scheme_code)
+                && is_prev_nav_date(prev.date, scheme.date)
+            {
                 self.prev_navs
                     .insert(scheme.scheme_code.clone(), prev.clone());
             }
@@ -229,11 +280,22 @@ impl AmfiCatalog {
 
     /// Whether the catalog is stale as of Unix timestamp `now` (seconds).
     ///
-    /// Returns `true` if `fetched_at` is at least 24 hours old, or if a newer 23:00 IST
-    /// (17:30 UTC) publication window has elapsed since `fetched_at`.
+    /// Returns `true` if `fetched_at` is at least 24 hours old, if a newer 23:00 IST
+    /// (17:30 UTC) publication window has elapsed since `fetched_at`, or if the latest NAV date
+    /// still lags the latest weekday publication date and at least 15 minutes have elapsed.
     #[must_use]
     pub fn is_stale(&self, now: i64) -> bool {
-        is_stale(self.fetched_at, now)
+        if is_stale(self.fetched_at, now) {
+            return true;
+        }
+        if now - self.fetched_at >= UNPUBLISHED_RETRY_SECS
+            && let Some(latest) = self.latest_date()
+            && let Some(expected) = last_weekday_publish_date(now)
+            && latest < expected
+        {
+            return true;
+        }
+        false
     }
 
     /// Search schemes matching all whitespace-separated words in `query`.
@@ -253,7 +315,7 @@ impl AmfiCatalog {
             .schemes
             .iter()
             .filter(|s| {
-                let name = s.scheme_name.to_ascii_lowercase();
+                let name = s.display_name().to_ascii_lowercase();
                 let code = s.scheme_code.to_ascii_lowercase();
                 let isin_g = s.isin_growth.as_deref().unwrap_or("").to_ascii_lowercase();
                 let isin_r = s
@@ -291,6 +353,28 @@ pub fn is_stale(fetched_at: i64, now: i64) -> bool {
         return true;
     }
     last_publish_ts(now) > fetched_at
+}
+
+/// Whether `prev` is the immediately preceding publication day before `current`.
+///
+/// Allows 1 calendar day on Tue-Fri, or Fri-Sun (1..=3 days) before Monday; rejects arbitrary
+/// multi-day gaps such as Monday -> Thursday.
+fn is_prev_nav_date(prev: NaiveDate, current: NaiveDate) -> bool {
+    let gap = (current - prev).num_days();
+    match current.weekday() {
+        Weekday::Mon => (1..=3).contains(&gap),
+        _ => gap == 1,
+    }
+}
+
+/// Most recent weekday date whose 17:30 UTC (23:00 IST) publication window has elapsed.
+fn last_weekday_publish_date(now: i64) -> Option<NaiveDate> {
+    let pub_ts = last_publish_ts(now);
+    let mut date = Utc.timestamp_opt(pub_ts, 0).single()?.date_naive();
+    while matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
+        date = date.pred_opt()?;
+    }
+    Some(date)
 }
 
 /// Most recent 17:30 UTC (23:00 IST) publication timestamp at or before `now`.
@@ -383,8 +467,74 @@ fn parse_amfi_date(raw: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(raw.trim(), "%d-%b-%Y").ok()
 }
 
+/// Normalize an optional text cell (e.g. plan/option) from AMFI `NAVAll.txt`.
+fn clean_opt(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("N.A.") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Column positions detected from an AMFI `NAVAll.txt` header row.
+#[derive(Debug, Clone, Copy)]
+struct NavColumns {
+    isin_growth: usize,
+    isin_reinvest: usize,
+    scheme_name: usize,
+    plan: Option<usize>,
+    option: Option<usize>,
+    nav: usize,
+    date: usize,
+}
+
+impl NavColumns {
+    const SIX: Self = Self {
+        isin_growth: 1,
+        isin_reinvest: 2,
+        scheme_name: 3,
+        plan: None,
+        option: None,
+        nav: 4,
+        date: 5,
+    };
+
+    const EIGHT: Self = Self {
+        isin_growth: 1,
+        isin_reinvest: 2,
+        scheme_name: 3,
+        plan: Some(4),
+        option: Some(5),
+        nav: 6,
+        date: 7,
+    };
+
+    fn from_header(cols: &[&str]) -> Option<Self> {
+        let headers: Vec<String> = cols.iter().map(|c| c.trim().to_ascii_lowercase()).collect();
+        let find = |pred: &dyn Fn(&str) -> bool| headers.iter().position(|h| pred(h));
+        let nav = find(&|h| h.contains("net asset value"))?;
+        let date = find(&|h| h == "date")?;
+        let scheme_name = find(&|h| h.contains("scheme name"))?;
+        let isin_growth = find(&|h| h.contains("isin") && h.contains("growth")).unwrap_or(1);
+        let isin_reinvest = find(&|h| h.contains("isin") && h.contains("reinvest")).unwrap_or(2);
+        let plan = find(&|h| h == "plan");
+        let option = find(&|h| h == "option");
+        Some(Self {
+            isin_growth,
+            isin_reinvest,
+            scheme_name,
+            plan,
+            option,
+            nav,
+            date,
+        })
+    }
+}
+
 /// Parse AMFI's official semicolon-delimited `NAVAll.txt` response into [`AmfiScheme`] rows.
 ///
+/// Supports both the live 8-column layout (`Scheme Code;...;Plan;Option;Net Asset Value;Date`)
+/// and the legacy 6-column layout, detecting columns from the header row when present.
 /// Cleanly handles headers, blank lines, CRLF line endings, category/AMC section titles,
 /// missing ISINs (`"-"`), and `"N.A."` or non-positive NAVs.
 #[must_use]
@@ -392,6 +542,7 @@ pub fn parse_nav_all(text: &str) -> Vec<AmfiScheme> {
     let mut schemes = Vec::new();
     let mut category: Option<String> = None;
     let mut fund_house: Option<String> = None;
+    let mut layout: Option<NavColumns> = None;
 
     for raw_line in text.lines() {
         let line = raw_line.trim_matches('\r').trim();
@@ -412,30 +563,47 @@ pub fn parse_nav_all(text: &str) -> Vec<AmfiScheme> {
             continue;
         }
 
-        let mut fields = line.split(';');
-        let Some(code_raw) = fields.next() else {
+        let fields: Vec<&str> = line.split(';').collect();
+        let Some(code_raw) = fields.first() else {
             continue;
         };
         let code = code_raw.trim();
-        // Skip header row ("Scheme Code;...") or non-numeric codes.
+        if code.eq_ignore_ascii_case("scheme code") {
+            layout = NavColumns::from_header(&fields);
+            continue;
+        }
+        // Skip non-numeric codes.
         if !is_valid_scheme_code(code) {
             continue;
         }
-        let Some(isin_growth_raw) = fields.next() else {
+        let cols = layout.unwrap_or(if fields.len() >= 8 {
+            NavColumns::EIGHT
+        } else {
+            NavColumns::SIX
+        });
+        let Some(&isin_growth_raw) = fields.get(cols.isin_growth) else {
             continue;
         };
-        let Some(isin_reinvest_raw) = fields.next() else {
+        let Some(&isin_reinvest_raw) = fields.get(cols.isin_reinvest) else {
             continue;
         };
-        let Some(name_raw) = fields.next() else {
+        let Some(&name_raw) = fields.get(cols.scheme_name) else {
             continue;
         };
-        let Some(nav_raw) = fields.next() else {
+        let Some(&nav_raw) = fields.get(cols.nav) else {
             continue;
         };
-        let Some(date_raw) = fields.next() else {
+        let Some(&date_raw) = fields.get(cols.date) else {
             continue;
         };
+        let plan = cols
+            .plan
+            .and_then(|idx| fields.get(idx))
+            .and_then(|v| clean_opt(v));
+        let option = cols
+            .option
+            .and_then(|idx| fields.get(idx))
+            .and_then(|v| clean_opt(v));
 
         let scheme_name = name_raw.trim();
         if scheme_name.is_empty() {
@@ -453,6 +621,8 @@ pub fn parse_nav_all(text: &str) -> Vec<AmfiScheme> {
             isin_growth: clean_isin(isin_growth_raw),
             isin_reinvest: clean_isin(isin_reinvest_raw),
             scheme_name: scheme_name.to_string(),
+            plan,
+            option,
             nav,
             date,
             category: category.clone(),
@@ -560,22 +730,13 @@ impl AmfiFeed {
 
     /// Fetch raw `NAVAll.txt` content from the configured URL.
     async fn fetch_raw(&self) -> Result<String, VenueError> {
-        let resp = self.client.get(&self.url).send().await.map_err(|e| {
-            if e.is_timeout() {
-                VenueError::Timeout(format!("AMFI request timed out: {e}"))
-            } else {
-                VenueError::Disconnected(format!("AMFI request failed: {e}"))
-            }
-        })?;
-        if !resp.status().is_success() {
-            return Err(VenueError::Http(format!(
-                "AMFI returned HTTP {}",
-                resp.status()
-            )));
-        }
-        resp.text()
+        let resp = self
+            .client
+            .get(&self.url)
+            .send()
             .await
-            .map_err(|e| VenueError::Http(format!("failed to read AMFI response body: {e}")))
+            .map_err(|e| map_reqwest_error(AMFI_ID, e))?;
+        read_checked_body(AMFI_ID, resp).await
     }
 
     /// Search AMFI mutual fund schemes, prioritizing Direct Growth and Direct IDCW options.
@@ -588,7 +749,7 @@ impl AmfiFeed {
             .into_iter()
             .map(|s| SearchMatch {
                 symbol: s.symbol(),
-                name: Some(s.scheme_name.clone()),
+                name: Some(s.display_name()),
                 exchange: Some(AMFI_VENUE.to_string()),
                 currency: Some("INR".to_string()),
             })
@@ -629,6 +790,7 @@ impl MarketFeed for AmfiFeed {
             .map_err(|e| VenueError::Parse(format!("invalid AMFI NAV for `{key}`: {e}")))?;
         let prev = catalog
             .prev_nav(&scheme.scheme_code)
+            .filter(|p| is_prev_nav_date(p.date, scheme.date))
             .and_then(|p| Price::try_new(p.nav).ok());
         let unit = QuoteUnit::from_feed("INR")
             .map_err(|e| VenueError::Parse(format!("invalid INR quote unit: {e}")))?;
@@ -793,7 +955,118 @@ UTI Mutual Fund\r\n\
         // Same-date scheme should not invent a prev NAV
         assert!(day2.prev_nav("120502").is_none());
 
+        // Multi-day gap (Monday -> Thursday) must not be treated as previous daily NAV.
+        let monday_text = SAMPLE_NAV_ALL.replace("105.4321;31-Dec-2026", "110.0000;04-Jan-2027");
+        let monday = AmfiCatalog::new(200_000, parse_nav_all(&monday_text));
+        let thursday_text = SAMPLE_NAV_ALL.replace("105.4321;31-Dec-2026", "112.0000;07-Jan-2027");
+        let mut thursday = AmfiCatalog::new(500_000, parse_nav_all(&thursday_text));
+        thursday.carry_forward_prev_navs(&monday);
+        assert!(
+            thursday.prev_nav("120503").is_none(),
+            "Monday->Thursday gap must not become prev_nav"
+        );
+
+        // Weekend gap (Friday -> Monday) is adjacent.
+        let friday_text = SAMPLE_NAV_ALL.replace("105.4321;31-Dec-2026", "108.0000;01-Jan-2027");
+        let friday = AmfiCatalog::new(150_000, parse_nav_all(&friday_text));
+        let mut next_monday = AmfiCatalog::new(250_000, parse_nav_all(&monday_text));
+        next_monday.carry_forward_prev_navs(&friday);
+        assert_eq!(
+            next_monday.prev_nav("120503").map(|p| p.nav),
+            Some(dec!(108.0000))
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_live_eight_column_nav_all_layout() {
+        const LIVE_EIGHT_COL: &str = "\
+Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date\r\n\
+\r\n\
+Open Ended Schemes(Solution Oriented Scheme - Children's Fund)\r\n\
+\r\n\
+Axis Mutual Fund\r\n\
+135762;INF846K01WO1;-;Axis Children's Fund;Direct Plan;Growth Option;31.3281;01-Jan-2027\r\n\
+135763;INF846K01WP8;-;Axis Children's Fund;Regular Plan;IDCW Option;28.5000;01-Jan-2027\r\n\
+\r\n\
+Open Ended Schemes(Other Scheme - ETFs)\r\n\
+\r\n\
+Nippon India Mutual Fund\r\n\
+140084;INF204KB14I2;-;Nippon India ETF Nifty 50 BeES;-;-;265.1200;01-Jan-2027\r\n";
+
+        let schemes = parse_nav_all(LIVE_EIGHT_COL);
+        assert_eq!(schemes.len(), 3);
+
+        let direct = &schemes[0];
+        assert_eq!(direct.scheme_code, "135762");
+        assert_eq!(direct.isin_growth.as_deref(), Some("INF846K01WO1"));
+        assert_eq!(direct.scheme_name, "Axis Children's Fund");
+        assert_eq!(direct.plan.as_deref(), Some("Direct Plan"));
+        assert_eq!(direct.option.as_deref(), Some("Growth Option"));
+        assert_eq!(direct.nav, dec!(31.3281));
+        assert!(direct.is_direct());
+        assert!(direct.is_growth());
+        assert!(!direct.is_idcw());
+        assert!(!direct.is_etf_category());
+
+        let regular = &schemes[1];
+        assert!(!regular.is_direct());
+        assert!(regular.is_idcw());
+
+        let etf = &schemes[2];
+        assert!(etf.is_etf_category());
+
+        let catalog = AmfiCatalog::new(1000, schemes);
+        let hits = catalog.search("axis direct growth", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].scheme_code, "135762");
+        assert_eq!(
+            hits[0].display_name(),
+            "Axis Children's Fund - Direct Plan - Growth Option"
+        );
+    }
+
+    #[test]
+    fn unpublished_weekday_nav_retries_after_short_backoff() {
+        let schemes = parse_nav_all(SAMPLE_NAV_ALL); // latest date: 2026-12-31 (Thu)
+        // 2027-01-01 18:00 UTC (Fri, after 23:00 IST publish)
+        let fri_after = Utc
+            .with_ymd_and_hms(2027, 1, 1, 18, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let catalog = AmfiCatalog::new(fri_after, schemes);
+        assert!(!catalog.is_stale(fri_after + 60));
+        assert!(catalog.is_stale(fri_after + UNPUBLISHED_RETRY_SECS));
+    }
+
+    #[tokio::test]
+    async fn fetch_raw_returns_rate_limited_with_retry_after() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let feed = AmfiFeed::with_url(format!("http://{addr}/NAVAll.txt")).expect("feed");
+        let err = feed.catalog(1000).await.unwrap_err();
+        match err {
+            VenueError::RateLimited {
+                venue,
+                retry_after_ms,
+            } => {
+                assert_eq!(venue, AMFI_ID);
+                assert_eq!(retry_after_ms, Some(42_000));
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        server.abort();
     }
 
     #[test]

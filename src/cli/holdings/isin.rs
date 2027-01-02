@@ -161,14 +161,28 @@ enum AmfiState {
     Failed(String),
 }
 
-/// Whether an `INF...` row looks like an exchange-listed ETF rather than an AMFI mutual fund.
+/// Whether an `INF...` row clearly looks like an unlisted AMFI mutual fund rather than an
+/// exchange-traded ETF (so we avoid leaking MF ISINs to Yahoo when AMFI is unreachable, while
+/// still letting ambiguous or ETF-like holdings such as `NIFTYBEES` fall back to Yahoo).
 #[cfg(feature = "personal")]
-fn looks_like_etf(share: &Share<'_>) -> bool {
-    share.symbol.is_some_and(|s| !s.trim().is_empty())
-        || share
-            .name
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| w.eq_ignore_ascii_case("ETF") || w.eq_ignore_ascii_case("BEES"))
+fn is_unlisted_mutual_fund(share: &Share<'_>) -> bool {
+    if share.symbol.is_some_and(|s| !s.trim().is_empty()) {
+        return false;
+    }
+    let upper = share.name.to_ascii_uppercase();
+    if upper.contains("ETF") || upper.contains("BEES") || upper.contains("EXCHANGE TRADED") {
+        return false;
+    }
+    [
+        "DIRECT",
+        "REGULAR",
+        "IDCW",
+        "DIVIDEND",
+        "ELSS",
+        "MUTUAL FUND",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
 }
 
 /// The symbols of `shares`. What the user `chose` counts before anything else, then
@@ -226,7 +240,9 @@ async fn resolve_inner(
                     }
                     match &amfi_state {
                         AmfiState::Loaded(catalog) => {
-                            if let Some(scheme) = catalog.by_isin(isin) {
+                            if let Some(scheme) = catalog.by_isin(isin)
+                                && !scheme.is_etf_category()
+                            {
                                 let sym = scheme.symbol();
                                 answered.push((isin, sym.clone()));
                                 symbols.insert(isin.to_string(), Ok(sym));
@@ -234,7 +250,7 @@ async fn resolve_inner(
                             }
                         }
                         AmfiState::Failed(err) => {
-                            if !looks_like_etf(share) {
+                            if is_unlisted_mutual_fund(share) {
                                 symbols.insert(
                                     isin.to_string(),
                                     Err(format!(
@@ -454,7 +470,7 @@ mod tests {
             },
             Share {
                 isin: "INF204KB14I2",
-                name: "NIPPON INDIA ETF NIFTY BEES",
+                name: "NIFTYBEES",
                 symbol: None,
             },
         ];
@@ -485,6 +501,75 @@ mod tests {
                 .contains("AMFI")
         );
         assert_eq!(resolved["INF204KB14I2"].as_deref(), Ok("NIFTYBEES.NS"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "personal")]
+    #[tokio::test]
+    async fn loaded_amfi_catalog_skips_etf_category_and_routes_to_yahoo() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn serve(body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0_u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        const AMFI_WITH_ETF: &str = "\
+Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date\r\n\
+Open Ended Schemes(Other Scheme - ETFs)\r\n\
+140084;INF204KB14I2;-;Nippon India ETF Nifty 50 BeES;-;-;265.1200;01-Jan-2027\r\n\
+Open Ended Schemes(Equity Scheme - ELSS)\r\n\
+120503;INF846K01EW2;-;Axis ELSS Tax Saver Fund;Direct Plan;Growth Option;105.4321;01-Jan-2027\r\n";
+
+        let amfi_url = serve(AMFI_WITH_ETF).await;
+        let yahoo_url = serve(
+            r#"{"quotes":[{"symbol":"NIFTYBEES.NS","quoteType":"EQUITY","longname":"Nippon India ETF Nifty 50 BeES"}]}"#,
+        )
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("stockwise-isin-etf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let symbols_path = dir.join("symbols.json");
+
+        let yahoo = YahooFeed::with_base_url(yahoo_url).unwrap();
+        let amfi = stockwise_venues::AmfiFeed::with_url(format!("{amfi_url}/NAVAll.txt")).unwrap();
+        let shares = [
+            Share {
+                isin: "INF204KB14I2",
+                name: "NIPPON INDIA ETF NIFTY BEES",
+                symbol: None,
+            },
+            Share {
+                isin: "INF846K01EW2",
+                name: "Axis ELSS Tax Saver Direct Growth",
+                symbol: None,
+            },
+        ];
+
+        let resolved = resolve_inner(&yahoo, Some(&amfi), &symbols_path, &shares, &[])
+            .await
+            .unwrap();
+        assert_eq!(resolved["INF204KB14I2"].as_deref(), Ok("NIFTYBEES.NS"));
+        assert_eq!(resolved["INF846K01EW2"].as_deref(), Ok("AMFI:120503"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
