@@ -173,6 +173,9 @@ fn apply_at(
             text,
             clear,
         } => {
+            if symbol.as_ref().is_some_and(|s| s.trim().is_empty()) {
+                bail_invalid!("the symbol is empty");
+            }
             let ids = parse_symbols(symbol.as_slice())?;
             let id = ids.first();
             if let (Some(id), true) = (id, *clear || !text.is_empty()) {
@@ -637,6 +640,10 @@ mod tests {
             assert_eq!(super::super::error::error_code(&err), "invalid_input");
         }
         assert_eq!(saved().len(), 1);
+        for (text, clear) in [(None, true), (Some("x"), false), (None, false)] {
+            let err = note(Some(" "), text, clear).unwrap_err();
+            assert_eq!(super::super::error::error_code(&err), "invalid_input");
+        }
         note(Some("TCS.NS"), None, true).unwrap();
         assert!(saved().is_empty());
 

@@ -431,7 +431,7 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, state: &DeskState, list: &ListPa
             detail = format!("{why} · {detail}");
         }
         if let Some(note) = state.notes.get(&row.instrument) {
-            detail = if row.error.is_some() || row.stale {
+            detail = if row.error.is_some() || row.stale || row.last.is_none() {
                 format!("{detail} · Note: {note}")
             } else {
                 format!("Note: {note} · {detail}")

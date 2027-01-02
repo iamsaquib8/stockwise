@@ -509,12 +509,19 @@ mod tests {
         assert_eq!(sent, note("buy below 180, q"));
 
         state.notes.insert(id("AAPL"), "buy below 180".to_string());
+        // A problem with the price comes first, also when there never was one.
         let screen = crate::render_text(&state, 100, 24);
-        assert!(screen.contains("Note: buy below 180"), "{screen}");
-        // A problem with the price comes first.
+        let (waits, said) = (
+            screen.find("waiting for the first"),
+            screen.find("Note: buy"),
+        );
+        assert!(waits.unwrap() < said.unwrap(), "{screen}");
+        state.groups[0].rows[0].last = Some(Price::try_new(dec!(190)).unwrap());
+        let screen = crate::render_text(&state, 100, 24);
+        assert!(screen.contains(" Note: buy below 180 · AAPL"), "{screen}");
         state.groups[0].rows[0].error = Some("no answer".into());
         let screen = crate::render_text(&state, 100, 24);
-        let (problem, said) = (screen.find("AAPL: no answer"), screen.find("Note: buy"));
+        let (problem, said) = (screen.find("old. no answer"), screen.find("Note: buy"));
         assert!(problem.unwrap() < said.unwrap(), "{screen}");
 
         // The old text can be changed, and an empty one forgets the note.

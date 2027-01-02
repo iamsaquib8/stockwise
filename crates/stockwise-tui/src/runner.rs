@@ -944,7 +944,8 @@ pub async fn run_desk(
                 }
                 Some(DeskCommand::Watchlist(action)) => {
                     if let Some(src) = &watchlists {
-                        let outcome = apply_watchlist_action(&mut state, src, action);
+                        let outcome =
+                            apply_watchlist_action(&mut state, src, action, watchlists_stamp);
                         if outcome.saved {
                             watchlists_stamp = stockwise_types::watchlists::changed_at(&src.path);
                         }
@@ -1080,80 +1081,87 @@ fn apply_watchlist_action(
     state: &mut DeskState,
     src: &crate::watchlists::WatchlistSource,
     action: crate::watchlists::WatchlistAction,
+    seen: Option<(std::time::SystemTime, u64)>,
 ) -> WatchlistOutcome {
     use crate::watchlists::{WatchlistAction, shown};
     use stockwise_types::watchlists::{SavedWatchlists, change};
 
+    let mut unseen = false;
     let result: Result<(String, bool), stockwise_types::watchlists::WatchlistError> =
-        change(&src.path, |saved| match action {
-            WatchlistAction::Create { name } => {
-                saved.create(&src.settings, &name, Vec::new())?;
-                Ok((format!("Created watchlist `{name}`"), true))
-            }
-            WatchlistAction::Rename { from, to } => {
-                let old = saved.rename(&src.settings, &from, &to)?;
-                Ok((format!("Renamed `{old}` to `{to}`"), true))
-            }
-            WatchlistAction::Delete { name } => {
-                let removed = saved.delete(&src.settings, &name)?;
-                Ok((
-                    format!(
-                        "Deleted watchlist `{}` ({} symbols)",
-                        removed.name,
-                        removed.symbols.len()
-                    ),
-                    true,
-                ))
-            }
-            WatchlistAction::Shift { name, by } => {
-                let place = saved.shift(&src.settings, &name, by)?;
-                Ok((format!("Moved `{name}` to group {}", place + 1), true))
-            }
-            // No list changes, so the feeds can stay.
-            WatchlistAction::SetNote { symbol, text } => {
-                let before = saved.set_note(&symbol, &text)?;
-                let name = shown(&symbol);
-                let said = match (text.trim().is_empty(), before) {
-                    (false, _) => format!("Saved your note on {name}"),
-                    (true, Some(_)) => format!("Forgot your note on {name}"),
-                    (true, None) => format!("No note on {name}"),
-                };
-                Ok((said, false))
-            }
-            WatchlistAction::AddSymbol { name, symbol } => {
-                let (saved_name, changed) =
-                    saved.add(&src.settings, &name, std::slice::from_ref(&symbol))?;
-                if changed.done.is_empty() {
+        change(&src.path, |saved| {
+            // Nobody else writes now. What another program wrote since the last look is still to be shown.
+            unseen = stockwise_types::watchlists::changed_at(&src.path) != seen;
+            match action {
+                WatchlistAction::Create { name } => {
+                    saved.create(&src.settings, &name, Vec::new())?;
+                    Ok((format!("Created watchlist `{name}`"), true))
+                }
+                WatchlistAction::Rename { from, to } => {
+                    let old = saved.rename(&src.settings, &from, &to)?;
+                    Ok((format!("Renamed `{old}` to `{to}`"), true))
+                }
+                WatchlistAction::Delete { name } => {
+                    let removed = saved.delete(&src.settings, &name)?;
                     Ok((
-                        format!("`{}` is already in `{saved_name}`", shown(&symbol)),
-                        false,
-                    ))
-                } else {
-                    Ok((
-                        format!("Added `{}` to `{saved_name}`", shown(&symbol)),
+                        format!(
+                            "Deleted watchlist `{}` ({} symbols)",
+                            removed.name,
+                            removed.symbols.len()
+                        ),
                         true,
                     ))
                 }
-            }
-            WatchlistAction::RemoveSymbol { name, symbol } => {
-                let (saved_name, changed) =
-                    saved.remove(&src.settings, &name, std::slice::from_ref(&symbol))?;
-                if changed.done.is_empty() {
-                    Ok((
-                        format!("`{}` was not in `{saved_name}`", shown(&symbol)),
-                        false,
-                    ))
-                } else {
-                    Ok((
-                        format!("Removed `{}` from `{saved_name}`", shown(&symbol)),
-                        true,
-                    ))
+                WatchlistAction::Shift { name, by } => {
+                    let place = saved.shift(&src.settings, &name, by)?;
+                    Ok((format!("Moved `{name}` to group {}", place + 1), true))
+                }
+                // No list changes, so the feeds can stay.
+                WatchlistAction::SetNote { symbol, text } => {
+                    let before = saved.set_note(&symbol, &text)?;
+                    let name = shown(&symbol);
+                    let said = match (text.trim().is_empty(), before) {
+                        (false, _) => format!("Saved your note on {name}"),
+                        (true, Some(_)) => format!("Forgot your note on {name}"),
+                        (true, None) => format!("No note on {name}"),
+                    };
+                    Ok((said, false))
+                }
+                WatchlistAction::AddSymbol { name, symbol } => {
+                    let (saved_name, changed) =
+                        saved.add(&src.settings, &name, std::slice::from_ref(&symbol))?;
+                    if changed.done.is_empty() {
+                        Ok((
+                            format!("`{}` is already in `{saved_name}`", shown(&symbol)),
+                            false,
+                        ))
+                    } else {
+                        Ok((
+                            format!("Added `{}` to `{saved_name}`", shown(&symbol)),
+                            true,
+                        ))
+                    }
+                }
+                WatchlistAction::RemoveSymbol { name, symbol } => {
+                    let (saved_name, changed) =
+                        saved.remove(&src.settings, &name, std::slice::from_ref(&symbol))?;
+                    if changed.done.is_empty() {
+                        Ok((
+                            format!("`{}` was not in `{saved_name}`", shown(&symbol)),
+                            false,
+                        ))
+                    } else {
+                        Ok((
+                            format!("Removed `{}` from `{saved_name}`", shown(&symbol)),
+                            true,
+                        ))
+                    }
                 }
             }
         });
 
     match result {
         Ok((msg, modified)) => {
+            let modified = modified || unseen;
             if let Ok(saved) = SavedWatchlists::load(&src.path) {
                 if modified {
                     state.apply_watchlists(saved.merged(&src.settings));
@@ -2764,6 +2772,42 @@ mod tests {
         assert_eq!(orders.refuses(&state, &paper, "AAPL"), None);
         drop((paper, other));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_note_does_not_hide_what_another_program_did_to_the_lists() {
+        use crate::watchlists::{WatchlistAction, WatchlistSource};
+        use stockwise_types::watchlists::{SavedWatchlists, change, changed_at};
+        let dir = std::env::temp_dir().join(format!("stockwise-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let [aapl, nvda]: [InstrumentId; 2] = ["AAPL", "NVDA"].map(|s| s.parse().unwrap());
+        let src = WatchlistSource {
+            path: dir.join("watchlists.json"),
+            settings: Vec::new(),
+        };
+        change(&src.path, |saved| {
+            saved.create(&[], "core", vec![aapl.clone()])
+        })
+        .unwrap();
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 1_000);
+        state.apply_watchlists(SavedWatchlists::load(&src.path).unwrap().lists);
+        let seen = changed_at(&src.path);
+        let note = || WatchlistAction::SetNote {
+            symbol: aapl.clone(),
+            text: "wait".into(),
+        };
+        // Nothing else happened, so the feeds can stay.
+        assert!(!apply_watchlist_action(&mut state, &src, note(), seen).modified);
+
+        let seen = changed_at(&src.path);
+        change(&src.path, |saved| {
+            saved.add(&[], "core", std::slice::from_ref(&nvda))
+        })
+        .unwrap();
+        assert!(apply_watchlist_action(&mut state, &src, note(), seen).modified);
+        assert_eq!(state.groups[0].symbols, [aapl.clone(), nvda]);
+        assert!(state.status_line.contains("Saved your note"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// As if every price on the desk was made at `ts_ns`. A share can be in several lists.
