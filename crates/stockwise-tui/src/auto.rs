@@ -501,6 +501,7 @@ mod tests {
             change: None,
             figures: Vec::new(),
             parts: Vec::new(),
+            extension_atr: None,
         };
         SavedScreen {
             format: 1,
