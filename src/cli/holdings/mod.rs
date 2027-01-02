@@ -427,17 +427,22 @@ impl Found {
     }
 }
 
-fn qualified(h: &groww::Held) -> Option<&str> {
-    h.symbol.as_deref().filter(|s| {
-        if s.ends_with(".NS") || s.ends_with(".BO") {
-            return true;
-        }
-        #[cfg(feature = "personal")]
-        if stockwise_venues::feeds::amfi::parse_amfi_symbol(s).is_some() {
-            return true;
-        }
+fn is_amfi_symbol(s: &str) -> bool {
+    #[cfg(feature = "personal")]
+    {
+        stockwise_venues::feeds::amfi::parse_amfi_symbol(s).is_some()
+    }
+    #[cfg(not(feature = "personal"))]
+    {
+        let _ = s;
         false
-    })
+    }
+}
+
+fn qualified(h: &groww::Held) -> Option<&str> {
+    h.symbol
+        .as_deref()
+        .filter(|s| s.ends_with(".NS") || s.ends_with(".BO") || is_amfi_symbol(s))
 }
 
 async fn look(
