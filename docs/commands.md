@@ -519,6 +519,14 @@ When a source does not answer, the last good price stays, marked with its age: `
 ```bash
 stockwise holdings import holdings.xlsx --broker groww
 stockwise holdings import holdings.csv --broker csv
+stockwise holdings sync --broker zerodha --yes
+```
+
+`holdings sync --broker zerodha` reads delivery holdings from a broker's read-only API (currently `--broker zerodha`),
+shows a preview and exact diff against any saved `holdings/<broker>.json`, and saves atomically on
+confirm (`--yes` or interactive prompt). It never places orders.
+
+```bash
 stockwise holdings trades orders.xlsx --broker groww
 stockwise holdings trades tradebook.csv --broker zerodha
 stockwise holdings trades trades.csv --broker csv
@@ -1314,7 +1322,7 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 | `stockwise order queue list` | `--status pending\|approving\|approved\|rejected\|expired`. Lists staged proposals from `run --propose` with charges and risk-gate verdicts (supports `--json`, `--csv`) |
 | `stockwise order queue approve <ID>` | Approves a pending, risk-allowed proposal and submits it to the paper account |
 | `stockwise order queue reject <ID>` | `--reason <TEXT>`. Dismisses a pending proposal |
-| `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
+| `stockwise order check [--verify-kite]` | Reads an order preview from Zerodha's Kite CLI. `--verify-kite` compares modeled charges against `POST /charges/orders` (read-only). See below |
 | `stockwise order confirm [ID]` | Shows an order that an AI app prepared and sends it to your [Alpaca practice account](brokers.md#your-alpaca-practice-account) after you type a code. Without an ID it lists the waiting ones |
 
 ### Check a Kite order before you send it
@@ -1346,7 +1354,7 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 |---|---|
 | `stockwise venue ls` | List venues, whether credentials are stored, whether a saved login has expired (`login` and `login_expires_at` in JSON and CSV), and which source gives the quotes (`quotes`) |
 | `stockwise venue status [VENUE]` | The same, for one venue |
-| `stockwise venue login <VENUE>` | Read credential JSON from stdin and store it |
+| `stockwise venue login <VENUE> [--exchange]` | Read credential JSON from stdin and store it (`--exchange` exchanges a Zerodha `request_token` for an `access_token`) |
 | `stockwise venue test <VENUE>` | Fetch a quote, or ask the broker for balances |
 
 For `openalgo`, `login` and `test` need the server's address in the settings file, and `test` reads

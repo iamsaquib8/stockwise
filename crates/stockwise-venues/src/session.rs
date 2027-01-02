@@ -85,8 +85,17 @@ fn jwt_expiry(token: &str) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(secs, 0).filter(|_| secs > 0)
 }
 
+/// Kite Connect morning token flush window note (IST).
+pub const ZERODHA_FLUSH_WINDOW: &str = "Kite tokens may flush between 06:00 and 08:30 IST";
+
+/// Optional broker-specific note about daily session flush behaviour.
+#[must_use]
+pub fn flush_note(venue_id: &str) -> Option<&'static str> {
+    (venue_id == "zerodha").then_some(ZERODHA_FLUSH_WINDOW)
+}
+
 /// Kite access tokens end at 06:00 IST. The first one after the token was saved is the latest
-/// it can last.
+/// it can last. (Zerodha may flush tokens during the 06:00–08:30 IST morning window.)
 fn next_six_am_ist(saved: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let six = NaiveTime::from_hms_opt(6, 0, 0)?;
     let local = saved.with_timezone(&IST).naive_local();

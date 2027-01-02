@@ -1122,7 +1122,70 @@ pub fn run_venue_login(
     session::store_credentials(&id, trimmed, &kr, chrono::Utc::now())
         .context("failed storing credentials in OS keyring")?;
     println!("stored credentials for `{id}` in {}", kr.name());
+    if let Some(note) = session::flush_note(&id) {
+        println!("{note}.");
+    }
     Ok(())
+}
+
+/// Exchange a Zerodha Kite `request_token` (JSON read from stdin, never argv) for a daily
+/// `access_token` and save `{api_key, access_token, api_secret}` + `:saved_at` in the OS keyring.
+pub async fn run_venue_login_exchange(venue_id: &str, format: OutputFormat) -> Result<()> {
+    let id = venue_id.trim().to_ascii_lowercase();
+    if id != "zerodha" {
+        bail_invalid!("`--exchange` is only supported for `zerodha`, not `{venue_id}`");
+    }
+    if format != OutputFormat::Json {
+        eprintln!(
+            "Paste JSON {{\"api_key\": \"...\", \"request_token\": \"...\", \"api_secret\": \"...\"}} \
+             then press Ctrl+D (stored in OS keyring):"
+        );
+    }
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .context("failed reading session exchange JSON from stdin")?;
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        bail_invalid!("no credentials provided on stdin");
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|_| anyhow::anyhow!("session exchange input must be valid JSON"))?;
+    let field = |name: &str| {
+        val.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let (Some(api_key), Some(request_token), Some(api_secret)) = (
+        field("api_key"),
+        field("request_token"),
+        field("api_secret"),
+    ) else {
+        bail_invalid!(
+            "expected JSON object with non-empty `api_key`, `request_token`, and `api_secret`"
+        );
+    };
+    let kr = OsKeyring;
+    kr.available().context("OS keyring unavailable")?;
+    let session_data = stockwise_venues::exchange_request_token(api_key, request_token, api_secret)
+        .await
+        .context("failed exchanging Zerodha request token")?;
+    let blob = session_data.to_credential_json();
+    session::store_credentials("zerodha", &blob, &kr, chrono::Utc::now())
+        .context("failed storing credentials in OS keyring")?;
+    let status = crate::cli::CommandStatus {
+        command: "venue",
+        status: "ok",
+        mode: "paper".to_string(),
+        detail: format!(
+            "exchanged and stored Zerodha session in {}. {}",
+            kr.name(),
+            session::ZERODHA_FLUSH_WINDOW
+        ),
+        symbols: vec![],
+    };
+    crate::cli::emit_status(format, &status)
 }
 
 /// Execute `stockwise venue test <VENUE>` probing real feed/keyring connectivity.

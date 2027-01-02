@@ -90,8 +90,19 @@ fn needs_a_value(command: &[&str]) -> bool {
         .output()
         .expect("run stockwise --help");
     let text = String::from_utf8(out.stdout).expect("help is UTF-8");
-    text.lines()
-        .any(|l| l.starts_with("Usage:") && l.contains(" <") && !l.contains("<COMMAND>"))
+    text.lines().any(|l| {
+        if !l.starts_with("Usage:") || l.contains("<COMMAND>") {
+            return false;
+        }
+        let mut prev = "";
+        for tok in l.split_whitespace().skip(1) {
+            if tok.starts_with('<') && !prev.starts_with('-') {
+                return true;
+            }
+            prev = tok;
+        }
+        false
+    })
 }
 
 /// Flags that `stockwise <command> --help` lists as options, and whether each takes a value.

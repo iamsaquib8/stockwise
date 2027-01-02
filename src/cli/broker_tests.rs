@@ -355,6 +355,7 @@ async fn holdings_are_read_only_when_the_settings_turn_them_on() {
     let held = quantities_with(&cfg, &keyring(&url))
         .await
         .unwrap()
+        .1
         .unwrap();
     let want = [("ZZOTHER.BO", dec!(2)), ("ZZTEST.NS", dec!(8))];
     let shown: Vec<_> = held.iter().map(|(id, qty)| (id.symbol(), *qty)).collect();
@@ -366,7 +367,7 @@ async fn held() -> Held {
     let (url, _) = server(openalgo_server).await;
     let quantities = quantities_with(&settings(&url), &keyring(&url)).await;
     let now = Utc::now().timestamp();
-    priced(quantities.unwrap().unwrap(), with_broker(GONE, &url), now).await
+    priced(quantities.unwrap().1.unwrap(), with_broker(GONE, &url), now).await
 }
 
 #[tokio::test]
@@ -395,7 +396,10 @@ async fn holdings_of_the_broker_are_named_and_apart() {
     assert!(text.contains("   80.0% "), "{text}");
 
     let refused = Held {
+        source: "openalgo".into(),
+        name: "OpenAlgo".into(),
         shares: Err("no".into()),
+        overlap_warning: None,
     };
     assert!(refused.table(&Utc).ends_with("Not shown: no."));
     assert_eq!(refused.json()["value"], Value::Null);
@@ -440,4 +444,90 @@ async fn holdings_of_the_broker_are_not_saved_or_added_to_the_users_own() {
     // The settings that turn them on have no lots, and still none.
     let cfg = settings(GONE);
     assert!(cfg.lots.is_empty() && portfolio::declared_positions(&cfg).is_empty());
+}
+
+#[tokio::test]
+async fn zerodha_live_holdings_and_double_counting_guard_work() {
+    let dir = std::env::temp_dir().join(format!("stockwise-z-overlap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("zerodha.json"),
+        json!({ "format": 1, "broker": "zerodha", "as_of": "2027-01-01", "holdings": [], "left_out": [] })
+            .to_string(),
+    )
+    .unwrap();
+
+    let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
+    let banner = zerodha_overlap_banner(&dir, today).unwrap();
+    assert!(
+        banner.contains("as of 2027-01-01, 2 day(s) ago"),
+        "{banner}"
+    );
+    assert!(banner.contains("NOT double-counted"), "{banner}");
+
+    let held = Held {
+        source: "zerodha".into(),
+        name: "Zerodha".into(),
+        shares: Ok(vec![Share {
+            id: "INFY.NS".parse().unwrap(),
+            qty: dec!(10),
+            last: Some(dec!(1500)),
+            prev: Some(dec!(1480)),
+            price: Some(("yahoo".into(), 1_798_000_000 * 1_000_000_000)),
+        }]),
+        overlap_warning: Some(banner.clone()),
+    };
+    let text = held.table(&Utc);
+    assert!(
+        text.contains("Holdings at your broker, from Zerodha"),
+        "{text}"
+    );
+    assert!(text.contains(&banner), "{text}");
+    assert!(text.contains("Read from Zerodha. Not saved"), "{text}");
+    assert_eq!(held.json()["source"], "zerodha");
+    assert_eq!(held.json()["overlap_warning"], banner);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_parses_zerodha_holdings_flag() {
+    let cfg = WorkspaceConfig::load_from_str("[brokers.zerodha]\nholdings = true\n").unwrap();
+    assert!(cfg.zerodha_holdings);
+    assert!(!cfg.broker_holdings);
+}
+
+#[test]
+fn mcp_excludes_zerodha_live_holdings_mf_gtt_and_credentials() {
+    let tools = stockwise_mcp::server::all_tools();
+    for forbidden in [
+        "zerodha",
+        "kite",
+        "mf_holding",
+        "mf_sip",
+        "gtt",
+        "credential",
+        "access_token",
+        "api_secret",
+    ] {
+        for tool in &tools {
+            let name = tool.name.to_ascii_lowercase();
+            assert!(
+                !name.contains(forbidden),
+                "MCP must not expose `{}` (matched `{forbidden}`)",
+                tool.name
+            );
+            if let Some(desc) = &tool.description
+                && forbidden != "credential"
+            {
+                let desc_lower = desc.to_ascii_lowercase();
+                assert!(
+                    !desc_lower.contains(forbidden),
+                    "MCP tool `{}` description must not mention `{forbidden}`",
+                    tool.name
+                );
+            }
+        }
+    }
 }

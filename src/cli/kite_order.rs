@@ -17,7 +17,10 @@ use std::io::{IsTerminal, Read};
 use stockwise_engine::benchmark::group_thousands;
 use stockwise_engine::{Charges, CostModel};
 use stockwise_types::{Currency, InstrumentId, Price, Qty, RiskLimits, Side, Tick};
-use stockwise_venues::{KeylessRouter, MarketFeed};
+use stockwise_venues::{
+    KeylessRouter, MarketFeed, OrderChargeBreakdown, OrderChargeRequest, OsKeyring,
+    ZerodhaCredentials, ZerodhaVenue, load_credentials,
+};
 
 /// A preview is well under 1 KiB.
 const MAX_INPUT_BYTES: u64 = 64 * 1024;
@@ -467,8 +470,59 @@ fn verdict(report: &Report) -> Result<()> {
     Ok(())
 }
 
+/// Exact `Decimal` comparison between StockWise's modeled charges and Zerodha `POST /charges/orders`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct ChargeDrift {
+    pub brokerage_diff: Decimal,
+    pub stt_diff: Decimal,
+    pub exchange_diff: Decimal,
+    pub sebi_diff: Decimal,
+    pub gst_diff: Decimal,
+    pub stamp_diff: Decimal,
+    pub total_diff: Decimal,
+}
+
+impl ChargeDrift {
+    #[must_use]
+    pub(super) fn max_abs(&self) -> Decimal {
+        [
+            self.brokerage_diff,
+            self.stt_diff,
+            self.exchange_diff,
+            self.sebi_diff,
+            self.gst_diff,
+            self.stamp_diff,
+            self.total_diff,
+        ]
+        .into_iter()
+        .map(|d| d.abs())
+        .max()
+        .unwrap_or(Decimal::ZERO)
+    }
+}
+
+/// Compare StockWise's modeled [`Charges`] against a parsed Zerodha [`OrderChargeBreakdown`]
+/// (`kite - expected`).
+#[must_use]
+pub(super) fn compare_kite_charges(expected: &Charges, kite: &OrderChargeBreakdown) -> ChargeDrift {
+    let expected_total = expected.total();
+    ChargeDrift {
+        brokerage_diff: kite.brokerage - expected.brokerage,
+        stt_diff: kite.transaction_tax - expected.stt,
+        exchange_diff: kite.exchange_turnover_charge - expected.exchange,
+        sebi_diff: kite.sebi_turnover_charge - expected.sebi,
+        gst_diff: kite.gst.total - expected.gst,
+        stamp_diff: kite.stamp_duty - expected.stamp,
+        total_diff: kite.total - expected_total,
+    }
+}
+
 /// Execute `stockwise order check`.
-pub(super) async fn run(cfg: &WorkspaceConfig, format: OutputFormat) -> Result<()> {
+pub(super) async fn run(
+    cfg: &WorkspaceConfig,
+    verify_kite: bool,
+    format: OutputFormat,
+) -> Result<()> {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
         bail_invalid!("`order check` reads an order preview from Kite CLI. {EXAMPLE}");
@@ -478,7 +532,52 @@ pub(super) async fn run(cfg: &WorkspaceConfig, format: OutputFormat) -> Result<(
     let now_ns = chrono::Utc::now()
         .timestamp_nanos_opt()
         .context("the clock is out of range")?;
-    let report = check(&cfg.risk, &input, &feed, now_ns).await?;
+    let mut report = check(&cfg.risk, &input, &feed, now_ns).await?;
+    if verify_kite {
+        let creds: ZerodhaCredentials = load_credentials("zerodha", &OsKeyring)
+            .context("`--verify-kite` requires a saved Zerodha login in OS keyring")?;
+        let venue = ZerodhaVenue::new(creds)?;
+        let (exchange, tradingsymbol) = report
+            .symbol
+            .split_once(':')
+            .unwrap_or(("NSE", report.symbol.as_str()));
+        let req = OrderChargeRequest {
+            order_id: "check-1".to_string(),
+            exchange: exchange.to_string(),
+            tradingsymbol: tradingsymbol.to_string(),
+            transaction_type: report.side.to_ascii_uppercase(),
+            variety: "regular".to_string(),
+            product: if report.product == "intraday" {
+                "MIS".to_string()
+            } else {
+                "CNC".to_string()
+            },
+            order_type: if report.limit_price.is_some() {
+                "LIMIT".to_string()
+            } else {
+                "MARKET".to_string()
+            },
+            quantity: report.qty,
+            average_price: report.fill_price,
+        };
+        match venue.order_charges(&[req]).await {
+            Ok(rows) => {
+                if let Some(kite) = rows.first() {
+                    let drift = compare_kite_charges(&report.charges, kite);
+                    report.notes.push(format!(
+                        "Kite charges check: kite total {} vs modeled {} (diff {}, max component diff {})",
+                        money(kite.total),
+                        money(report.charges.total()),
+                        signed_dec(drift.total_diff),
+                        drift.max_abs().round_dp(4),
+                    ));
+                }
+            }
+            Err(e) => report
+                .notes
+                .push(format!("Kite charges check unavailable: {e}")),
+        }
+    }
     match format {
         OutputFormat::Human => println!("{}", human(&report)),
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
@@ -487,6 +586,78 @@ pub(super) async fn run(cfg: &WorkspaceConfig, format: OutputFormat) -> Result<(
     verdict(&report)
 }
 
+fn signed_dec(v: Decimal) -> String {
+    let r = round(v);
+    if r > Decimal::ZERO {
+        format!("+{r}")
+    } else {
+        r.to_string()
+    }
+}
+
 #[cfg(test)]
 #[path = "kite_order_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod charge_drift_tests {
+    use super::*;
+    use stockwise_engine::PriceList;
+    use stockwise_venues::brokers::zerodha::parse_order_charges_response;
+
+    #[test]
+    fn zerodha_price_list_matches_kite_charges_including_bse_2027() {
+        // NSE delivery buy: ₹10,000 turnover
+        let infy: InstrumentId = "NSE:INFY".parse().unwrap();
+        let nse_model = PriceList::Zerodha.for_instrument(&infy);
+        let nse_expected = nse_model.charges(Side::Buy, dec!(10_000));
+        let nse_kite_json = r#"{
+            "status": "success",
+            "data": [{
+                "charges": {
+                    "transaction_tax": 10.00,
+                    "transaction_tax_type": "stt",
+                    "exchange_turnover_charge": 0.307,
+                    "sebi_turnover_charge": 0.01,
+                    "brokerage": 0,
+                    "stamp_duty": 1.50,
+                    "gst": { "igst": 0.05706, "cgst": 0, "sgst": 0, "total": 0.05706 },
+                    "total": 11.87406
+                }
+            }]
+        }"#;
+        let nse_kite = parse_order_charges_response(nse_kite_json).unwrap();
+        let nse_drift = compare_kite_charges(&nse_expected, &nse_kite[0]);
+        assert_eq!(nse_drift.max_abs(), Decimal::ZERO, "{nse_drift:?}");
+
+        // BSE delivery buy on/after 1 Jan 2027 (BSE_2027: 0.003% instead of 0.00375%)
+        let bse_id: InstrumentId = "BSE:RELIANCE".parse().unwrap();
+        let jan_2027_ns = 1_798_741_800_i64 * 1_000_000_000;
+        let bse_before = PriceList::Zerodha
+            .for_instrument(&bse_id)
+            .at(jan_2027_ns - 1);
+        let bse_after = PriceList::Zerodha.for_instrument(&bse_id).at(jan_2027_ns);
+        assert_eq!(bse_before.exchange_pct, dec!(0.00375));
+        assert_eq!(bse_after.exchange_pct, dec!(0.003));
+
+        let bse_expected = bse_after.charges(Side::Buy, dec!(10_000));
+        let bse_kite_json = r#"{
+            "status": "success",
+            "data": [{
+                "charges": {
+                    "transaction_tax": 10.00,
+                    "transaction_tax_type": "stt",
+                    "exchange_turnover_charge": 0.30,
+                    "sebi_turnover_charge": 0.01,
+                    "brokerage": 0,
+                    "stamp_duty": 1.50,
+                    "gst": { "igst": 0.0558, "cgst": 0, "sgst": 0, "total": 0.0558 },
+                    "total": 11.8658
+                }
+            }]
+        }"#;
+        let bse_kite = parse_order_charges_response(bse_kite_json).unwrap();
+        let bse_drift = compare_kite_charges(&bse_expected, &bse_kite[0]);
+        assert_eq!(bse_drift.max_abs(), Decimal::ZERO, "{bse_drift:?}");
+    }
+}

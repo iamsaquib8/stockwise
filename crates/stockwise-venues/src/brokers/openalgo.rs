@@ -7,7 +7,7 @@ use crate::http::{
 use crate::instruments::exchange_and_ticker;
 use crate::secrets::Secret;
 use crate::sources;
-use crate::traits::{ExecutionVenue, VenueError};
+use crate::traits::{BrokerHolding, BrokerPortfolio, ExecutionVenue, VenueError};
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode, Url};
 use rust_decimal::Decimal;
@@ -537,5 +537,33 @@ impl ExecutionVenue for OpenAlgoVenue {
             number(data, "availablecash")?,
             Currency::INR,
         )])
+    }
+}
+
+#[async_trait]
+impl BrokerPortfolio for OpenAlgoVenue {
+    fn id(&self) -> &str {
+        ID
+    }
+
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    async fn fetch_holdings(&self) -> Result<Vec<BrokerHolding>, VenueError> {
+        let rows = self.holdings().await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| BrokerHolding {
+                symbol: row.instrument.symbol().to_string(),
+                exchange: row.instrument.venue().to_string(),
+                isin: None,
+                qty: row.qty,
+                t1_qty: Decimal::ZERO,
+                collateral_qty: Decimal::ZERO,
+                avg_price: None,
+                last_price: None,
+            })
+            .collect())
     }
 }

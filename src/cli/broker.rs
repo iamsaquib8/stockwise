@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 use stockwise_engine::insights::parts_of_whole;
 use stockwise_types::{Currency, InstrumentId};
 use stockwise_venues::brokers::openalgo::{self, OpenAlgoVenue};
-use stockwise_venues::{BrokerQuotes, KeylessRouter, OsKeyring, SecretBackend, VenueError};
+use stockwise_venues::{
+    BrokerPortfolio, BrokerQuotes, KeylessRouter, OsKeyring, SecretBackend, VenueError,
+    ZerodhaCredentials, ZerodhaVenue, load_credentials,
+};
 
 /// How long to wait for the holdings before everything else is shown without them.
 const PATIENCE: Duration = Duration::from_secs(6);
@@ -110,56 +113,143 @@ impl Share {
     }
 }
 
+/// Open the configured Zerodha venue from the keyring, or explain why it is missing.
+fn zerodha_venue(backend: &dyn SecretBackend) -> Result<ZerodhaVenue, String> {
+    let creds: ZerodhaCredentials = load_credentials("zerodha", backend).map_err(|e| match e {
+        VenueError::AuthMissing(_) => {
+            "no login for Zerodha is saved: run `stockwise venue login zerodha --exchange`".into()
+        }
+        VenueError::Secret(err) => {
+            let why = err.to_string();
+            format!(
+                "the login for Zerodha could not be read: {}",
+                why.trim_end_matches('.')
+            )
+        }
+        other => other.to_string(),
+    })?;
+    ZerodhaVenue::new(creds).map_err(|e| e.to_string())
+}
+
+/// If a saved `holdings/zerodha.json` snapshot exists alongside live `[brokers.zerodha] holdings = true`,
+/// return a banner warning explaining both are shown separately with sync age and are NOT double-counted.
+pub(super) fn zerodha_overlap_banner(
+    holdings_dir: &std::path::Path,
+    today: chrono::NaiveDate,
+) -> Option<String> {
+    let path = holdings_dir.join("zerodha.json");
+    let body = std::fs::read(&path).ok()?;
+    let val: Value = serde_json::from_slice(&body).ok()?;
+    let age_text = match val
+        .get("as_of")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+    {
+        Some(as_of) => {
+            let days = (today - as_of).num_days().max(0);
+            format!("as of {as_of}, {days} day(s) ago")
+        }
+        None => "sync date unknown".to_string(),
+    };
+    Some(format!(
+        "Note: saved holdings/zerodha.json ({age_text}) also exists. Live Zerodha holdings and \
+         the saved snapshot are shown separately and are NOT double-counted in totals."
+    ))
+}
+
 /// The holdings that the broker reports, or why they could not be read. Never saved, and never added to
 /// anything of the user's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Held {
+    pub source: String,
+    pub name: String,
     pub shares: Result<Vec<Share>, String>,
+    pub overlap_warning: Option<String>,
 }
 
 /// Shares and how many of each the broker holds. `None` unless the settings turn this on.
 pub(super) async fn quantities(
     cfg: &WorkspaceConfig,
 ) -> Option<Result<Vec<(InstrumentId, Decimal)>, String>> {
-    quantities_with(cfg, &OsKeyring).await
+    quantities_with(cfg, &OsKeyring).await.map(|(_, r)| r)
 }
 
 async fn quantities_with(
     cfg: &WorkspaceConfig,
     backend: &dyn SecretBackend,
-) -> Option<Result<Vec<(InstrumentId, Decimal)>, String>> {
-    if !cfg.broker_holdings {
-        return None;
-    }
-    let server = match server(cfg, backend) {
-        Ok(server) => server,
-        Err(why) => return Some(Err(why)),
-    };
-    let late = |_| Err(VenueError::Timeout(openalgo::ID.into()));
-    let answer = tokio::time::timeout(PATIENCE, server.holdings()).await;
-    Some(match answer.unwrap_or_else(late) {
+) -> Option<(
+    (&'static str, &'static str),
+    Result<Vec<(InstrumentId, Decimal)>, String>,
+)> {
+    let (id, name, portfolio): (&'static str, &'static str, Box<dyn BrokerPortfolio>) =
+        if cfg.broker_holdings {
+            match server(cfg, backend) {
+                Ok(server) => (openalgo::ID, openalgo::NAME, Box::new(server)),
+                Err(why) => return Some(((openalgo::ID, openalgo::NAME), Err(why))),
+            }
+        } else if cfg.zerodha_holdings {
+            match zerodha_venue(backend) {
+                Ok(venue) => ("zerodha", "Zerodha", Box::new(venue)),
+                Err(why) => return Some((("zerodha", "Zerodha"), Err(why))),
+            }
+        } else {
+            return None;
+        };
+    let late = |_| Err(VenueError::Timeout(id.into()));
+    let answer = tokio::time::timeout(PATIENCE, portfolio.fetch_holdings()).await;
+    let res = match answer.unwrap_or_else(late) {
         Ok(rows) => {
             // One share can be there in two products.
             let mut held: BTreeMap<InstrumentId, Decimal> = BTreeMap::new();
             for row in rows {
-                *held.entry(row.instrument.canonical()).or_default() += row.qty;
+                let qty = row.total_qty();
+                if qty.is_zero() {
+                    continue;
+                }
+                if let Ok(instrument) = row.instrument() {
+                    *held.entry(instrument.canonical()).or_default() += qty;
+                }
             }
             held.retain(|_, qty| !qty.is_zero());
             Ok(held.into_iter().collect())
         }
-        Err(error) => Err(openalgo::plain(&error)),
-    })
+        Err(error) if id == openalgo::ID => Err(openalgo::plain(&error)),
+        Err(error) => Err(error.to_string()),
+    };
+    Some(((id, name), res))
 }
 
 /// The holdings with their prices. `None` unless the settings turn this on.
 pub(super) async fn holdings(cfg: &WorkspaceConfig, now: i64) -> Option<Held> {
-    let held = quantities(cfg).await?;
+    let ((id, name), held) = quantities_with(cfg, &OsKeyring).await?;
+    let overlap_warning = if id == "zerodha" {
+        let today = super::holdings::trades::india(now.saturating_mul(1_000_000_000));
+        super::holdings::folder()
+            .ok()
+            .and_then(|dir| zerodha_overlap_banner(&dir, today))
+    } else {
+        None
+    };
     let feed = router(cfg);
     Some(match (held, feed) {
-        (Ok(held), Ok(feed)) => priced(held, feed, now).await,
-        (Err(why), _) => Held { shares: Err(why) },
+        (Ok(held), Ok(feed)) => {
+            let mut h = priced(held, feed, now).await;
+            h.source = id.to_string();
+            h.name = name.to_string();
+            h.overlap_warning = overlap_warning;
+            h
+        }
+        (Err(why), _) => Held {
+            source: id.to_string(),
+            name: name.to_string(),
+            shares: Err(why),
+            overlap_warning,
+        },
         (_, Err(error)) => Held {
+            source: id.to_string(),
+            name: name.to_string(),
             shares: Err(format!("{error:#}")),
+            overlap_warning,
         },
     })
 }
@@ -179,11 +269,14 @@ async fn priced(held: Vec<(InstrumentId, Decimal)>, feed: KeylessRouter, now: i6
         }
     });
     Held {
+        source: openalgo::ID.to_string(),
+        name: openalgo::NAME.to_string(),
         shares: Ok(shares.collect()),
+        overlap_warning: None,
     }
 }
 
-/// Said wherever these holdings are shown.
+/// Said wherever OpenAlgo holdings are shown.
 pub(super) const APART: &str =
     "Read from OpenAlgo. Not saved, and not in the totals of your own holdings";
 
@@ -222,7 +315,15 @@ impl Held {
     where
         Tz::Offset: std::fmt::Display,
     {
-        let mut out = format!("Holdings at your broker, from {}\n", openalgo::NAME);
+        let name = if self.name.is_empty() {
+            openalgo::NAME
+        } else {
+            &self.name
+        };
+        let mut out = format!("Holdings at your broker, from {name}\n");
+        if let Some(banner) = &self.overlap_warning {
+            out += &format!("{banner}\n");
+        }
         let shares = match &self.shares {
             Ok(shares) if shares.is_empty() => return out + "It reports none.",
             Ok(shares) => shares,
@@ -247,8 +348,7 @@ impl Held {
         }
         let (value, day, missing) = self.total();
         out += &format!(
-            "\n\nTotal at {}: value {}  today {}",
-            openalgo::NAME,
+            "\n\nTotal at {name}: value {}  today {}",
             money(Some(value)),
             or_none(day.map(|d| signed(d, 2)))
         );
@@ -258,7 +358,12 @@ impl Held {
         if let Some(prices) = self.prices(tz) {
             out += &format!("\nPrices: {prices}");
         }
-        format!("{out}\n{APART}.")
+        let apart = if name == openalgo::NAME {
+            APART.to_string()
+        } else {
+            format!("Read from {name}. Not saved, and not in the totals of your own holdings")
+        };
+        format!("{out}\n{apart}.")
     }
 
     pub fn json(&self) -> Value {
@@ -281,9 +386,15 @@ impl Held {
             })
             .collect();
         let read = self.shares.is_ok();
+        let source = if self.source.is_empty() {
+            openalgo::ID
+        } else {
+            &self.source
+        };
         json!({
-            "source": openalgo::ID,
+            "source": source,
             "error": self.shares.as_ref().err(),
+            "overlap_warning": self.overlap_warning,
             "currency": Currency::INR.code(),
             "holdings": shares,
             "value": read.then_some(value),
