@@ -48,6 +48,7 @@ pub mod runtime;
 mod screens;
 #[cfg(test)]
 mod second_source_tests;
+mod serve;
 mod signals;
 #[cfg(test)]
 mod stable_tests;
@@ -645,6 +646,25 @@ pub enum Command {
         /// Offer no tool that changes the paper account or prepares an order.
         #[arg(long)]
         read_only: bool,
+    },
+    /// Run the local HTTP gateway with OpenAlgo `/api/v1` compatibility and native `/api/v2` endpoints.
+    #[command(after_help = "Example: stockwise serve --port 5000")]
+    Serve {
+        /// Optional management subcommand (`key`, `status`). Default: start the HTTP server.
+        #[command(subcommand)]
+        action: Option<serve::ServeCommand>,
+        /// Bind host address (loopback by default).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// HTTP listen port.
+        #[arg(long, default_value_t = 5000)]
+        port: u16,
+        /// Execution mode (`analyze`, `propose`, `shadow_live`, or `sandbox`; `live` is refused).
+        #[arg(long, default_value = "analyze")]
+        mode: String,
+        /// Trusted reverse-proxy CIDRs allowed to supply `X-Forwarded-For` (repeatable).
+        #[arg(long = "trust-proxy", value_name = "CIDR")]
+        trust_proxy: Vec<String>,
     },
     /// Show where the paper account, saved prices and settings are.
     #[command(after_help = "Example: stockwise folder")]
@@ -1502,6 +1522,17 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             )
             .await
         }
+        Some(Command::Serve {
+            action: Some(action),
+            ..
+        }) => serve::run_subcommand(action, format),
+        Some(Command::Serve {
+            action: None,
+            host,
+            port,
+            mode,
+            trust_proxy,
+        }) => serve::run_server(&cfg, host, *port, mode, trust_proxy).await,
         Some(Command::Connect { .. } | Command::Folder { .. }) => {
             unreachable!("handled before loading config")
         }

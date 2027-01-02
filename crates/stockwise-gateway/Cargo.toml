@@ -1,0 +1,33 @@
+[package]
+name = "stockwise-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Local HTTP gateway for StockWise with OpenAlgo /api/v1 compatibility and native /api/v2 extensions."
+
+[dependencies]
+stockwise-types = { workspace = true }
+stockwise-bus = { workspace = true }
+stockwise-vault = { workspace = true }
+stockwise-venues = { workspace = true }
+stockwise-engine = { workspace = true }
+
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+getrandom = { workspace = true }
+rusqlite = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+rust_decimal_macros = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

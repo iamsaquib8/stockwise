@@ -1381,3 +1381,21 @@ market's last listed year, StockWise behaves as before and notes once per market
 ended.
 
 Write money and quantities as strings or whole numbers, not decimals such as `1.5`.
+
+## serve
+
+Run the local StockWise HTTP gateway on this computer with OpenAlgo `/api/v1/*` drop-in
+compatibility and native exact-`Decimal` `/api/v2/*` endpoints:
+
+```bash
+stockwise serve key create local
+stockwise serve key list
+stockwise serve --port 5000
+stockwise serve status
+```
+
+- Keys are stored only as SHA-256 hashes in your OS keyring (`read`, `paper`, or `webhook` scopes;
+  pass the scope option to `serve key create`, defaulting to `paper`).
+- Analyzer/Paper mode (`--mode analyze`) is the default; real-money live mode is refused both at
+  startup and over `/api/v1/analyzer/toggle`.
+- `gateway.lock` and `gateway-audit.db` live inside your StockWise data folder (`STOCKWISE_DATA_DIR`).

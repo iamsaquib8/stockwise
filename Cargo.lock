@@ -2912,6 +2912,7 @@ dependencies = [
  "serde_json",
  "stockwise-bus",
  "stockwise-engine",
+ "stockwise-gateway",
  "stockwise-mcp",
  "stockwise-tui",
  "stockwise-types",
@@ -2953,6 +2954,31 @@ dependencies = [
  "thiserror",
  "toml",
  "wasmi",
+]
+
+[[package]]
+name = "stockwise-gateway"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "getrandom 0.4.3",
+ "reqwest",
+ "rusqlite",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stockwise-bus",
+ "stockwise-engine",
+ "stockwise-types",
+ "stockwise-vault",
+ "stockwise-venues",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

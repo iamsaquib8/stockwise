@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Commands with subcommands of their own.
-const GROUPS: [&str; 7] = [
-    "alert", "holdings", "vault", "signal", "screen", "order", "venue",
+const GROUPS: [&str; 8] = [
+    "alert", "holdings", "vault", "signal", "screen", "order", "venue", "serve",
 ];
 
 /// Subcommand names listed by `stockwise [command] --help`.
