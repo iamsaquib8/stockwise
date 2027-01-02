@@ -3,6 +3,7 @@
 use crate::app::{DeskState, DeskTab, OrderTicket, WatchGroupState, WatchRow};
 use crate::fit::{self, Col, truncate};
 use crate::marks::{Mark, Marks};
+use crate::panes::Arrangement;
 use crate::search::SearchLine;
 use crate::split::SPLIT_WIDTH;
 use crate::totals::Total;
@@ -23,6 +24,8 @@ use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Rectangle};
 use ratatui::widgets::{
     Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Wrap,
 };
+
+mod small;
 
 const BG_BAR: Color = Color::Rgb(18, 22, 28);
 const BORDER_MUTED: Color = Color::DarkGray;
@@ -55,14 +58,19 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         ])
         .split(area);
 
-    draw_header(frame, chunks[0], state);
+    let shape = state.arrangement((area.width, area.height));
+    let alone = shape == Arrangement::Single;
+    let open = if alone { state.tab } else { DeskTab::Watchlist };
+    draw_header(frame, chunks[0], state, open);
 
     match state.tab {
-        DeskTab::Watchlist => draw_watchlist_tab(frame, chunks[1], state),
-        DeskTab::Chart => draw_chart_tab(frame, chunks[1], state),
+        _ if !alone => small::draw_panes(frame, chunks[1], state, shape),
+        DeskTab::Watchlist => draw_lists(frame, chunks[1], state, false),
+        DeskTab::Chart => draw_chart_tab(frame, chunks[1], state, false),
         DeskTab::OrderBook => draw_orderbook_tab(frame, chunks[1], state),
         DeskTab::Execution => draw_execution_tab(frame, chunks[1], state),
         DeskTab::Queue => draw_queue_tab(frame, chunks[1], state),
+        DeskTab::Signal => small::draw_signal(frame, chunks[1], state, false, true),
     }
 
     match (&state.search, &state.watchlist_prompt) {
@@ -70,7 +78,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         (None, Some(prompt)) => draw_watchlist_prompt(frame, chunks[2], prompt),
         (None, None) => draw_status(frame, chunks[2], state),
     }
-    draw_footer(frame, chunks[3], state);
+    draw_footer(frame, chunks[3], state, !alone);
 
     if let Some(ticket) = &state.order_ticket {
         let size = state.size_line();
@@ -81,7 +89,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
     }
 }
 
-fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState, open: DeskTab) {
     let brand = Span::styled(
         " StockWise ",
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -90,7 +98,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let mut parts = vec![(7, vec![brand, border("│ ")])];
 
     for tab in DeskTab::ALL {
-        let active = tab == state.tab;
+        let active = tab.number() == open.number();
         let label = format!("[{}] {}", tab.number(), tab.short_label());
         let style = if active {
             Style::default()
@@ -174,30 +182,72 @@ fn draw_search(frame: &mut Frame<'_>, area: Rect, search: &SearchLine, state: &D
 }
 
 fn draw_watchlist_prompt(frame: &mut Frame<'_>, area: Rect, prompt: &WatchlistPrompt) {
-    let text = truncate(&format!(" {}", prompt.label()), usize::from(area.width));
+    let label = format!(" {}", prompt.label());
+    let width = usize::from(area.width);
+    // A Chinese character takes two cells.
+    let cells = |text: &str| Span::raw(text.to_string()).width();
+    let text = if prompt.input.is_empty() || cells(&label) <= width {
+        truncate(&label, width)
+    } else {
+        // The end is where the user types, so the start of what was typed goes.
+        let (head, _) = label.split_at(label.len() - prompt.input.len() - '█'.len_utf8());
+        let head = if cells(head) * 2 > width {
+            truncate(head, width / 2)
+        } else {
+            head.to_string()
+        };
+        let mut room = width.saturating_sub(cells(&head) + 2);
+        let fits = |c: &char| {
+            let left = room.checked_sub(cells(&c.to_string()));
+            room = left.unwrap_or(room);
+            left.is_some()
+        };
+        let end: Vec<char> = prompt.input.chars().rev().take_while(fits).collect();
+        let typed: String = end.into_iter().rev().collect();
+        format!("{head}…{typed}█")
+    };
     let line = Paragraph::new(text).style(Style::default().fg(ACCENT));
     frame.render_widget(line, area);
 }
 
-fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState, panes: bool) {
     // The longest that fits is shown, so that no key is cut off.
     let texts: &[&str] = if state.search.is_some() {
         &[" Enter Stay there   Esc Go back   Every letter goes into the line above"]
     } else if state.watchlist_prompt.is_some() {
         &[" Enter Confirm   Esc Cancel   Use the keys shown above"]
+    } else if panes && state.tab == DeskTab::Chart {
+        &[
+            " 1-5 Tabs  Tab Pane  z Zoom  m Marks  a Paper/Own  j/k Move  / Find  n Note  o Order  ! Halt  r Refresh  q Quit",
+            " 1-5 Tabs  Tab Pane  z Zoom  m Marks  a Paper/Own  j/k Move  / Find  o Order  ! Halt  q Quit",
+        ]
+    } else if panes && state.split.is_some() {
+        &[
+            " 1-5 Tabs  Tab Pane  z Zoom  [ ] List  W One List  w Lists  j/k Move  / Find  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
+            " 1-5 Tabs Tab Pane z Zoom [ ] List W One w Lists / Find n Note s Sort o Order ! Halt q Quit",
+        ]
+    } else if panes {
+        &[
+            " 1-5 Tabs  Tab Pane  z Zoom  [ ] List  W Two Lists  w Lists  a Account  j/k Move  / Find  d Remove  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
+            " 1-5 Tabs  Tab Pane  z Zoom  [ ] List  W Two  w Lists  j/k Move  / Find  n Note  s Sort  o Order  ! Halt  q Quit",
+            " 1-5 Tabs Tab Pane z Zoom [ ] List W Two w Lists / Find n Note s Sort o Order ! Halt q Quit",
+        ]
+    } else if state.zoomed && area.width >= 100 && frame.area().height >= 24 {
+        &[
+            " 1-5 Tabs  z All Panes  Tab Pane  [ ] List  j/k Move  / Find  n Note  o Order  ! Halt  q Quit",
+        ]
     } else if state.tab == DeskTab::Chart {
         &[" 1-5 Tabs m Marks a Paper/Own j/k / Find w Lists o Order ! Halt r Load q Quit"]
     } else if state.split.is_some() && state.tab == DeskTab::Watchlist {
         &[
-            " 1-5 Tabs  H/L Left/Right List  Tab Group  W One List  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Halt  r Refresh  q Quit",
-            " 1-5 Tabs H/L Side Tab Grp W One a Acct / Find w List s Sort o Order ! Halt q Quit",
-            " 1-5 Tabs H/L Side Tab Grp W One / Find w List s Sort o Order ! Halt q Quit",
+            " 1-5 Tabs  H/L Left/Right List  Tab Pane  [ ] List  W One List  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Halt  q Quit",
+            " 1-5 Tabs H/L Side [ ] List W One / Find w Lists s Sort o Order ! Halt q Quit",
         ]
     } else {
         &[
-            " 1-5 Tabs  Tab Group  W Two Lists  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)",
-            " 1-5 Tabs  Tab Group  W Two Lists  a Account  j/k Move  / Find  w Lists  s Sort  o Order  ! Halt  r Refresh  q Quit",
-            " 1-5 Tabs Tab Grp W Two a Acct / Find w List s Sort o Order ! Halt r Load q Quit",
+            " 1-5 Tabs  Tab Pane  [ ] List  W Two Lists  a Account  j/k Move  / Find  w Lists  d Remove  n Note  s Sort  o Order  ! Halt  r Refresh  q Quit",
+            " 1-5 Tabs  Tab Pane  [ ] List  W Two  a Account  / Find  w Lists  s Sort  o Order  ! Halt  q Quit",
+            " 1-5 Tabs Tab Pane [ ] List a Acct / Find w Lists s Sort o Order ! Halt q Quit",
         ]
     };
     let fits = |text: &&&str| text.chars().count() <= usize::from(area.width);
@@ -207,7 +257,8 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     frame.render_widget(footer, area);
 }
 
-fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+/// The list, or two of them, below the totals. `pane` is their place beside the chart.
+fn draw_lists(frame: &mut Frame<'_>, area: Rect, state: &DeskState, pane: bool) {
     let group_name = state
         .active_group_state()
         .map_or("None", |g| g.name.as_str());
@@ -273,7 +324,13 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let inner = area.width.saturating_sub(2);
     let mut lines = vec![fit::line(first, inner)];
     lines.extend(total_lines(state, inner));
-    for note in crate::status::holiday_lines(state) {
+    // Beside the chart the rows are for the lists.
+    let notes = if pane {
+        Vec::new()
+    } else {
+        crate::status::holiday_lines(state)
+    };
+    for note in notes {
         lines.push(Line::from(Span::styled(
             truncate(&format!(" {note}"), usize::from(inner)),
             muted,
@@ -306,18 +363,25 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         row: state.selected_row,
         title,
         focused,
-        half: false,
+        has_cursor: true,
+        half: pane,
     };
+    let has_focus = state.tab == DeskTab::Watchlist;
     let title_of = |index: usize| {
         let group = state.groups.get(index);
         group.map_or_else(|| "None".to_string(), WatchGroupState::title)
     };
     let mine_title = title_of(state.active_group);
     let Some(other) = &state.split else {
-        draw_list(frame, chunks[1], state, &list(mine_title, false));
+        draw_list(
+            frame,
+            chunks[1],
+            state,
+            &list(mine_title, pane && has_focus),
+        );
         return;
     };
-    if area.width < SPLIT_WIDTH {
+    if !pane && area.width < SPLIT_WIDTH {
         let key = if other.on_left { 'H' } else { 'L' };
         let other = state.groups.get(other.group);
         let other = other.map_or("None", |g| g.name.as_str());
@@ -325,8 +389,13 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         draw_list(frame, chunks[1], state, &list(title, true));
         return;
     }
+    // Beside the chart one is above the other: side by side there is no room for a price and its state.
     let sides = Layout::default()
-        .direction(Direction::Horizontal)
+        .direction(if pane {
+            Direction::Vertical
+        } else {
+            Direction::Horizontal
+        })
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(chunks[1]);
     let (mine, its) = if other.on_left {
@@ -336,7 +405,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     };
     let focused = ListPane {
         half: true,
-        ..list(mine_title, true)
+        ..list(mine_title, has_focus)
     };
     draw_list(frame, mine, state, &focused);
     let (rows, row) = state.other_rows(other);
@@ -346,6 +415,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         row,
         title: title_of(other.group),
         focused: false,
+        has_cursor: false,
         half: true,
     };
     draw_list(frame, its, state, &beside);
@@ -358,9 +428,11 @@ struct ListPane<'a> {
     /// The row under the cursor.
     row: usize,
     title: String,
-    /// It is one of two, and the keys go to it.
+    /// It is one of several panes, and has the focus.
     focused: bool,
-    /// It has half of the width.
+    /// Its symbol is the one that all panes show and that the keys move.
+    has_cursor: bool,
+    /// It has about half of the width.
     half: bool,
 }
 
@@ -420,11 +492,18 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, state: &DeskState, list: &ListPa
         if let Some(why) = list.group.and_then(|g| g.why(&row.instrument)) {
             detail = format!("{why} · {detail}");
         }
+        if let Some(note) = state.notes.get(&row.instrument) {
+            detail = if row.error.is_some() || row.stale || row.last.is_none() {
+                format!("{detail} · Note: {note}")
+            } else {
+                format!("Note: {note} · {detail}")
+            };
+        }
         format!(" {} ", truncate(&detail, max))
     });
     let border = if list.focused { ACCENT } else { BORDER_MUTED };
     // Only one list has the cursor that the keys move, and that must be seen without the border too.
-    let (mark, cursor) = if list.half && !list.focused {
+    let (mark, cursor) = if !list.has_cursor {
         ("· ", Style::default())
     } else {
         let bold = Style::default().add_modifier(Modifier::BOLD);
@@ -438,7 +517,8 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, state: &DeskState, list: &ListPa
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(border))
                 .title(format!("{} ", truncate(&title, max)))
-                .title_bottom(detail),
+                // In the colour of the border it could hardly be read.
+                .title_bottom(Line::styled(detail, Style::default().fg(TEXT_MUTED))),
         )
         .row_highlight_style(cursor)
         .highlight_symbol(mark);
@@ -686,15 +766,18 @@ fn watch_cell(
     }
 }
 
-fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState, focused: bool) {
     let marks = state.marks();
+    let edge = if focused { ACCENT } else { BORDER_MUTED };
+    // In a low pane the candles need the rows.
+    let volume_rows = if area.height < 18 { 0 } else { 4 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(4),
             Constraint::Min(6),
             Constraint::Length(u16::from(marks.is_some())),
-            Constraint::Length(4),
+            Constraint::Length(volume_rows),
         ])
         .split(area);
 
@@ -776,8 +859,12 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let info = Paragraph::new(info_lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(BORDER_MUTED))
-            .title(" Chart & Streaming Indicators "),
+            .border_style(Style::default().fg(edge))
+            .title(if focused {
+                " > Chart & Streaming Indicators "
+            } else {
+                " Chart & Streaming Indicators "
+            }),
     );
     frame.render_widget(info, chunks[0]);
 
@@ -789,7 +876,7 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(BORDER_MUTED))
+                    .border_style(Style::default().fg(edge))
                     .title(" OHLC Candles "),
             );
         frame.render_widget(placeholder, chunks[1]);
@@ -800,7 +887,7 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(BORDER_MUTED))
+                    .border_style(Style::default().fg(edge))
                     .title(" Volume "),
             );
         frame.render_widget(empty_vol, chunks[3]);
@@ -827,7 +914,7 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         .block(
             Block::default()
                 .borders(Borders::LEFT | Borders::TOP | Borders::BOTTOM)
-                .border_style(Style::default().fg(BORDER_MUTED)),
+                .border_style(Style::default().fg(edge)),
         );
     frame.render_widget(y_axis, chart_split[0]);
 
@@ -841,7 +928,7 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         .block(
             Block::default()
                 .borders(Borders::RIGHT | Borders::TOP | Borders::BOTTOM)
-                .border_style(Style::default().fg(BORDER_MUTED))
+                .border_style(Style::default().fg(edge))
                 .title(truncate(
                     if matches!(&marks, Some(Ok(marks)) if !marks.days.is_empty()) {
                         " OHLC Candles  [SMA20: yellow  EMA9: cyan]  ▲ buy ▼ sell ◆ both "
@@ -916,7 +1003,7 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         .collect();
     let volume = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER_MUTED))
+        .border_style(Style::default().fg(edge))
         .title(" Volume ");
     let plot = Rect {
         x: chart_split[1].x,
@@ -2206,7 +2293,10 @@ mod tests {
         for tab in DeskTab::ALL {
             state.set_tab(tab);
             // Everything in full, then every way each number may be shortened.
-            let mut allowed = numbers(&render_text(&state, 400, 24));
+            let mut allowed = numbers(&render_text(&state, 400, 60));
+            let mut alone = state.clone();
+            alone.zoomed = true;
+            allowed.extend(numbers(&render_text(&alone, 400, 60)));
             for full in allowed.clone() {
                 let bare = full.trim_start_matches('+').trim_end_matches('%');
                 if let Ok(value) = bare.parse::<Decimal>() {

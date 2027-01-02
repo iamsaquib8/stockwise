@@ -22,8 +22,12 @@ pub struct OtherList {
 impl DeskState {
     /// Show two lists, or one again. The list with the focus stays, and the next one joins it on the right.
     pub(crate) fn toggle_split(&mut self) {
-        let hidden = self.tab != DeskTab::Watchlist;
-        self.set_tab(DeskTab::Watchlist);
+        let hidden = self.tab != DeskTab::Watchlist && !self.shows(DeskTab::Watchlist);
+        if hidden {
+            self.set_tab(DeskTab::Watchlist);
+        } else {
+            self.focus(DeskTab::Watchlist);
+        }
         if self.split.is_some() {
             if !hidden {
                 self.split = None;
@@ -45,8 +49,7 @@ impl DeskState {
             sort: self.sort,
             on_left: false,
         });
-        self.status_line =
-            "Two lists: H and L go to the left and the right one, W shows one".into();
+        self.status_line = "Two lists: Tab goes from one to the other, W shows one".into();
     }
 
     /// Give the left or the right list the focus. Returns the symbol there when it is another one.
@@ -150,12 +153,19 @@ mod tests {
         lines.any(|l| matches!((l.find(left), l.find(right)), (Some(a), Some(b)) if a < b))
     }
 
+    /// The lists on the whole screen, without the other panes.
+    fn lists(state: &DeskState, width: u16, height: u16) -> String {
+        let mut state = state.clone();
+        state.zoomed = true;
+        render_text(&state, width, height)
+    }
+
     #[test]
     fn two_lists_stand_side_by_side_and_one_again() {
         let mut state = desk();
         press(&mut state, 'W');
         for width in [100, 120, 160, 200] {
-            let screen = render_text(&state, width, 30);
+            let screen = lists(&state, width, 30);
             assert!(has_line(&screen, "> India", "Coins"), "{width}:\n{screen}");
             assert!(has_line(&screen, "AAA", "BTC-USD"), "{width}:\n{screen}");
             assert!(screen.contains("PAPER ORDERS"), "{width}:\n{screen}");
@@ -163,17 +173,17 @@ mod tests {
         press(&mut state, 'W');
         assert_eq!(state.split, None);
         assert_eq!(at(&state), "AAA.NS");
-        assert!(!render_text(&state, 120, 30).contains("BTC-USD"));
+        assert!(!lists(&state, 120, 30).contains("BTC-USD"));
     }
 
     #[test]
     fn only_the_list_with_the_focus_has_the_cursor_of_the_keys() {
         let mut state = desk();
         press(&mut state, 'W');
-        let screen = render_text(&state, 120, 30);
+        let screen = lists(&state, 120, 30);
         assert!(has_line(&screen, "▸ AAA", "· BTC-USD"), "{screen}");
         press(&mut state, 'L');
-        let screen = render_text(&state, 120, 30);
+        let screen = lists(&state, 120, 30);
         assert!(has_line(&screen, "· AAA", "▸ BTC-USD"), "{screen}");
         assert_eq!(screen.matches('▸').count(), 1, "{screen}");
     }
@@ -206,7 +216,7 @@ mod tests {
         assert_eq!(press(&mut state, 'L'), None, "it has the focus already");
         press(&mut state, 's');
         assert_eq!(state.sort, SortOrder::ChangePct);
-        state.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        state.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
         assert_eq!(at(&state), "CCC");
 
         press(&mut state, 'H');
@@ -214,7 +224,7 @@ mod tests {
             (at(&state).as_str(), state.sort),
             ("BBB.NS", SortOrder::Custom)
         );
-        let screen = render_text(&state, 120, 30);
+        let screen = lists(&state, 120, 30);
         assert!(has_line(&screen, "> India", "US"), "{screen}");
     }
 
@@ -260,7 +270,7 @@ mod tests {
         let mut state = desk();
         quote(&mut state, "BTC-USD", dec!(100), dec!(120));
         press(&mut state, 'W');
-        let screen = render_text(&state, 100, 30);
+        let screen = lists(&state, 100, 30);
         let heads = screen.lines().find(|l| l.contains("SYMBOL")).unwrap();
         for name in ["SYMBOL", "STATE", "LAST", "CHG%"] {
             assert_eq!(heads.matches(name).count(), 2, "{name}:\n{screen}");
@@ -278,11 +288,11 @@ mod tests {
             list("Coins", "ETH-USD"),
             list("India", "AAA.NS"),
         ]);
-        let screen = render_text(&state, 120, 30);
+        let screen = lists(&state, 120, 30);
         assert!(has_line(&screen, "> India", "Coins"), "{screen}");
 
         state.apply_watchlists(vec![list("US", "CCC"), list("India", "AAA.NS")]);
-        let screen = render_text(&state, 120, 30);
+        let screen = lists(&state, 120, 30);
         assert!(has_line(&screen, "> India", "US"), "{screen}");
 
         state.apply_watchlists(vec![list("India", "AAA.NS")]);
@@ -303,7 +313,7 @@ mod tests {
         state.apply_watchlists(vec![list("India", "INFY.NS")]);
         assert_eq!(state.active_group, 0);
         assert_eq!(state.split.as_ref().unwrap().group, 1);
-        let screen = render_text(&state, 120, 30);
+        let screen = lists(&state, 120, 30);
         assert!(has_line(&screen, "TCS", "INFY"), "{screen}");
 
         // A new saved list inserted before saved "India" shifts it to index 2.
@@ -318,14 +328,14 @@ mod tests {
         state.apply_watchlists(vec![list("India", "INFY.NS")]);
         assert_eq!(state.active_group, 1);
         assert_eq!(state.split.as_ref().unwrap().group, 0);
-        let screen = render_text(&state, 120, 30);
+        let screen = lists(&state, 120, 30);
         assert!(has_line(&screen, "TCS", "INFY"), "{screen}");
     }
 
     #[test]
     fn deleting_the_active_group_moves_the_other_pane_to_a_different_group() {
         let mut state = desk();
-        state.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        state.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
         press(&mut state, 'W');
         press(&mut state, 'L');
         assert_eq!(state.active_group, 2);
@@ -335,7 +345,7 @@ mod tests {
         state.apply_watchlists(vec![list("India", "AAA.NS"), list("Coins", "BTC-USD")]);
         assert_eq!(state.active_group, 1);
         assert_eq!(state.split.as_ref().unwrap().group, 0);
-        let screen = render_text(&state, 120, 30);
+        let screen = lists(&state, 120, 30);
         assert!(has_line(&screen, "India", "> Coins"), "{screen}");
     }
 
