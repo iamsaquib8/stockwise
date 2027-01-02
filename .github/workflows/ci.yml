@@ -54,13 +54,10 @@ jobs:
         run: cargo build --workspace --locked --all-targets --verbose
       - name: Test
         run: cargo test --workspace --locked --verbose
-      - name: Test (all features)
-        if: runner.os == 'Linux'
-        run: cargo test --workspace --locked --all-features --verbose
       # Running a second full workspace test pass on Windows exceeds the
       # 60-minute limit (Build + Test already take ~42 min). Test only the
-      # personal-gated targets there; Ubuntu runs the full --all-features suite
-      # and the dedicated wasm-plugins job covers that feature.
+      # personal-gated targets there; the dedicated test-all-features job runs
+      # the full --all-features suite on Ubuntu and wasm-plugins covers that feature.
       - name: Test (personal feature)
         if: runner.os == 'Windows'
         shell: bash
@@ -77,6 +74,21 @@ jobs:
         env:
           CLICOLOR_FORCE: "1"
         run: cargo test --workspace --locked
+
+  test-all-features:
+    name: test (all features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test (all features)
+        run: cargo test --workspace --locked --all-features --verbose
 
   # Not part of ci-ok: GitHub often has no free Mac and cancels the job, which
   # would block merging without a failed test. A real failure still shows red.
@@ -193,7 +205,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changelog, test, fmt, clippy, msrv, wasm-plugins, installer]
+    needs: [changelog, test, test-all-features, fmt, clippy, msrv, wasm-plugins, installer]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
