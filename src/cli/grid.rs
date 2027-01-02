@@ -128,7 +128,9 @@ pub(super) fn emit(
         let page = html(output, run);
         private_fs::write(path, page.as_bytes())
             .with_context(|| format!("failed to write HTML report to {}", path.display()))?;
-        eprintln!("saved grid report to {}", path.display());
+        if format == OutputFormat::Human {
+            eprintln!("saved grid report to {}", path.display());
+        }
     }
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(output)?),
@@ -180,7 +182,13 @@ pub fn human(output: &GridOutput, run: &Run) -> String {
         );
     }
     if let Some(threshold) = r.max_pbo {
-        let status = if r.rejected { "REJECTED" } else { "PASS" };
+        let status = if r.rejected {
+            "REJECTED"
+        } else if r.pbo.is_none() {
+            "SKIPPED (not evaluated)"
+        } else {
+            "PASS"
+        };
         let _ = writeln!(
             out,
             "Max PBO gate ({:.1}%): {status}{}",
@@ -329,8 +337,15 @@ pub fn html(output: &GridOutput, run: &Run) -> String {
         .pbo
         .as_ref()
         .map_or("n/a".into(), |p| format!("{:.2}", p.median_oos_sharpe));
-    let status_text = if r.rejected { "REJECTED" } else { "PASS" };
-    let status_class = if r.rejected { "bad" } else { "good" };
+    let (status_text, status_class) = if r.rejected {
+        ("REJECTED", "bad")
+    } else if r.max_pbo.is_none() {
+        ("n/a", "soft")
+    } else if r.pbo.is_none() {
+        ("SKIPPED", "soft")
+    } else {
+        ("PASS", "good")
+    };
 
     let mut page = String::new();
     let _ = writeln!(
@@ -458,6 +473,15 @@ pub fn html(output: &GridOutput, run: &Run) -> String {
             before.tries,
             esc(before.note)
         );
+    }
+
+    if !r.notes.is_empty() {
+        let items: String = r
+            .notes
+            .iter()
+            .map(|n| format!("<li>{}</li>", esc(n)))
+            .collect();
+        let _ = writeln!(page, "<section><h2>Notes</h2><ul>{items}</ul></section>");
     }
 
     let _ = writeln!(
@@ -762,5 +786,29 @@ mod tests {
         assert!(h.contains("Luck-adjusted"));
         assert!(h.contains("REJECTED"));
         assert!(h.contains("raw winner differs from luck-adjusted winner"));
+    }
+
+    #[test]
+    fn skipped_cpcv_renders_skipped_instead_of_pass() {
+        let (mut out, run) = sample_output();
+        out.report.pbo = None;
+        out.report.rejected = false;
+        out.report.rejection_reason = None;
+        out.report.max_pbo = Some(0.5);
+        out.report.notes = vec!["CPCV skipped: too few bars.".into()];
+
+        let h = human(&out, &run);
+        assert!(h.contains("SKIPPED (not evaluated)"), "{h}");
+        assert!(!h.contains(": PASS"), "{h}");
+
+        let page = html(&out, &run);
+        assert!(page.contains("SKIPPED"), "{page}");
+        assert!(!page.contains(">PASS<"), "{page}");
+        assert!(page.contains("CPCV skipped: too few bars."), "{page}");
+
+        out.report.max_pbo = None;
+        let page_no_gate = html(&out, &run);
+        assert!(page_no_gate.contains(">n/a<"), "{page_no_gate}");
+        assert!(!page_no_gate.contains(">PASS<"), "{page_no_gate}");
     }
 }

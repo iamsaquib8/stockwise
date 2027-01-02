@@ -11,11 +11,11 @@ use crate::stats::deflated_sharpe;
 use crate::toml_strategy::TomlStrategySpec;
 use crate::validation::{
     CPCV_GROUPS, MIN_CPCV_GROUP_PERIODS, PboResult, average_rank, combinations, cpcv_pbo_purged,
-    group_ranges, percentile_sorted, sharpe_over, test_ranges, train_ranges,
+    group_ranges, sharpe_over, test_ranges, train_ranges,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use stockwise_types::MarketEvent;
 
@@ -307,7 +307,7 @@ pub fn expand_grid(
     }
 
     let mut out: Vec<(TomlStrategySpec, BTreeMap<String, String>)> = Vec::new();
-    let mut seen_labels: Vec<String> = Vec::new();
+    let mut seen_settings: BTreeSet<String> = BTreeSet::new();
     let mut skipped_invalid = 0usize;
 
     for overrides in combos {
@@ -321,11 +321,12 @@ pub fn expand_grid(
             skipped_invalid += 1;
             continue;
         }
-        let label = candidate.params_label();
-        if seen_labels.contains(&label) {
+        // `params_label()` omits `max_drawdown_pct` and `min_trade`, so deduplicate on
+        // the full canonical `test_settings()` string instead.
+        let (key, _) = candidate.test_settings();
+        if !seen_settings.insert(key) {
             continue;
         }
-        seen_labels.push(label);
         out.push((candidate, overrides));
     }
 
@@ -618,9 +619,6 @@ where
                         .iter()
                         .map(|s| sharpe_over(s, &tr) * factor)
                         .collect();
-                    let mut sorted_oos = oos_sr.clone();
-                    sorted_oos.sort_by(f64::total_cmp);
-                    let _med = percentile_sorted(&sorted_oos, 0.5);
                     for i in 0..n_trials {
                         is_sums[i] += is_sr[i];
                         oos_sums[i] += oos_sr[i];
@@ -649,6 +647,8 @@ where
                     }
                 }
                 pbo_opt = Some(pbo);
+            } else {
+                notes.push("CPCV skipped: insufficient valid split data to compute PBO.".into());
             }
         }
     }
@@ -691,6 +691,13 @@ where
                 threshold * 100.0
             )),
         ),
+        (None, Some(threshold)) => {
+            notes.push(format!(
+                "Max PBO gate ({:.1}%) was not evaluated because CPCV was skipped.",
+                threshold * 100.0
+            ));
+            (false, None)
+        }
         _ => (false, None),
     };
 
@@ -733,7 +740,7 @@ where
 
         trials.push(GridTrial {
             index: i,
-            params: spec.params_label(),
+            params: trial_label(spec, &overrides_list[i]),
             param_values: overrides_list[i].clone(),
             total_return_pct: res.total_return_pct,
             max_drawdown_pct: res.max_drawdown_pct,
@@ -797,6 +804,17 @@ where
     };
 
     Ok(GridEvaluation { report, runs })
+}
+
+/// Display label for one grid trial, appending swept keys that `params_label()` omits.
+fn trial_label(spec: &TomlStrategySpec, overrides: &BTreeMap<String, String>) -> String {
+    let mut label = spec.params_label();
+    for key in ["min_trade", "max_drawdown_pct"] {
+        if let Some(val) = overrides.get(key) {
+            label.push_str(&format!(" {key}={}", val.trim()));
+        }
+    }
+    label
 }
 
 #[cfg(test)]
@@ -927,11 +945,44 @@ slow = [20, 30, 40]
         assert!(a.report.trials.iter().all(|t| t.trial_pbo.is_some()));
     }
 
+    fn choppy_events(n: usize) -> Vec<MarketEvent> {
+        let id: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let day_ns = 86_400_i64 * 1_000_000_000;
+        let base_ts = 1_700_000_000_i64 * 1_000_000_000;
+        (0..n)
+            .map(|i| {
+                let t = i as f64;
+                let wave = if (i / 45) % 2 == 0 {
+                    18.0 * (t * 0.14).sin() + 6.0 * (t * 0.43).cos()
+                } else {
+                    14.0 * (t * 0.55).sin() - 10.0 * (t * 0.21).cos()
+                };
+                let px = (100.0 + wave).max(10.0);
+                let d = Decimal::try_from(px).unwrap().round_dp(2);
+                let open = Price::try_new(d).unwrap();
+                let high = Price::try_new(d + dec!(1.0)).unwrap();
+                let low = Price::try_new((d - dec!(1.0)).max(dec!(1.0))).unwrap();
+                let close = open;
+                let ts = base_ts + i as i64 * day_ns;
+                MarketEvent::Bar(Bar {
+                    instrument: id.clone(),
+                    open_ts_ns: ts,
+                    close_ts_ns: ts + day_ns - 1,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: dec!(1_000_000),
+                })
+            })
+            .collect()
+    }
+
     #[test]
     fn max_pbo_flags_and_rejects_overfit_grid() {
         let base = resolve_strategy_spec("sma-cross", Qty::new(dec!(10))).unwrap();
         let grid = GridSpec::parse("fast=5,10,15;slow=25,40,60").unwrap();
-        let events = synthetic_events(220);
+        let events = choppy_events(320);
         let grid_cfg = GridConfig {
             cpcv: true,
             max_pbo: Some(0.0),
@@ -940,11 +991,15 @@ slow = [20, 30, 40]
         };
         let eval =
             run_grid_search(&base, &grid, &[], &events, &cfg(), &grid_cfg, |_, _| {}).unwrap();
-        if eval.report.pbo.as_ref().is_some_and(|p| p.pbo > 0.0) {
-            assert!(eval.report.rejected);
-            assert!(eval.report.rejection_reason.is_some());
-            assert!(eval.report.trials.iter().any(|t| t.pbo_flagged));
-        }
+        let pbo = eval.report.pbo.as_ref().expect("pbo computed");
+        assert!(
+            pbo.pbo > 0.0,
+            "expected synthetic grid PBO > 0.0, got {}",
+            pbo.pbo
+        );
+        assert!(eval.report.rejected);
+        assert!(eval.report.rejection_reason.is_some());
+        assert!(eval.report.trials.iter().any(|t| t.pbo_flagged));
     }
 
     #[test]
@@ -956,13 +1011,77 @@ slow = [20, 30, 40]
         let gcfg = GridConfig::default();
         let s = run_grid_search(&base, &small, &[], &events, &cfg(), &gcfg, |_, _| {}).unwrap();
         let l = run_grid_search(&base, &large, &[], &events, &cfg(), &gcfg, |_, _| {}).unwrap();
-        let s_best_dsr = s.report.trials[s.report.best_raw_index].dsr;
-        let l_best_dsr = l.report.trials[l.report.best_raw_index].dsr;
-        if let (Some(sd), Some(ld)) = (s_best_dsr, l_best_dsr) {
-            assert!(
-                ld <= sd + 1e-6,
-                "expected larger grid DSR ({ld}) <= smaller grid DSR ({sd})"
-            );
-        }
+        let sd = s.report.trials[s.report.best_raw_index]
+            .dsr
+            .expect("small grid best DSR computed");
+        let ld = l.report.trials[l.report.best_raw_index]
+            .dsr
+            .expect("large grid best DSR computed");
+        assert!(
+            ld <= sd + 1e-6,
+            "expected larger grid DSR ({ld}) <= smaller grid DSR ({sd})"
+        );
+    }
+
+    #[test]
+    fn expand_grid_preserves_max_drawdown_pct_and_min_trade_sweeps() {
+        let base = resolve_strategy_spec("sma-cross", Qty::new(dec!(10))).unwrap();
+        let dd_grid = GridSpec::parse("max_drawdown_pct=5,10,15").unwrap();
+        let expanded = expand_grid(&base, &dd_grid, 50).unwrap();
+        assert_eq!(expanded.combinations.len(), 3);
+        let labels: Vec<String> = expanded
+            .combinations
+            .iter()
+            .map(|(s, ov)| trial_label(s, ov))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "fast=10 slow=30 max_drawdown_pct=5",
+                "fast=10 slow=30 max_drawdown_pct=10",
+                "fast=10 slow=30 max_drawdown_pct=15",
+            ]
+        );
+
+        let dup_dd = GridSpec::parse("max_drawdown_pct=5,5.0,10").unwrap();
+        let expanded_dup = expand_grid(&base, &dup_dd, 50).unwrap();
+        assert_eq!(expanded_dup.combinations.len(), 2);
+
+        let reb_toml = r#"
+name = "basket"
+kind = "rebalance"
+every = "month"
+
+[weights]
+"ALPACA:AAPL" = "50%"
+"ALPACA:MSFT" = "50%"
+"#;
+        let reb_base: TomlStrategySpec = toml::from_str(reb_toml).unwrap();
+        let mt_grid = GridSpec::parse("min_trade=0.5%,1%,2%").unwrap();
+        let reb_expanded = expand_grid(&reb_base, &mt_grid, 50).unwrap();
+        assert_eq!(reb_expanded.combinations.len(), 3);
+    }
+
+    #[test]
+    fn short_history_skips_cpcv_and_notes_max_pbo_not_evaluated() {
+        let base = resolve_strategy_spec("sma-cross", Qty::new(dec!(10))).unwrap();
+        let grid = GridSpec::parse("fast=5,10;slow=20,30").unwrap();
+        let events = synthetic_events(60);
+        let grid_cfg = GridConfig {
+            cpcv: true,
+            max_pbo: Some(0.5),
+            max_combinations: DEFAULT_MAX_GRID_COMBINATIONS,
+            walkforward: false,
+        };
+        let eval =
+            run_grid_search(&base, &grid, &[], &events, &cfg(), &grid_cfg, |_, _| {}).unwrap();
+        assert!(eval.report.pbo.is_none());
+        assert!(!eval.report.rejected);
+        assert!(
+            eval.report
+                .notes
+                .iter()
+                .any(|n| n.contains("was not evaluated"))
+        );
     }
 }

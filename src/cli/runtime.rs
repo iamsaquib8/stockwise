@@ -727,8 +727,7 @@ async fn backtest(
     let active_grid = if args.others.is_empty() {
         match &args.grid {
             Some(raw) => Some(
-                stockwise_engine::GridSpec::parse(raw)
-                    .map_err(|e| super::error::CliError::InvalidInput(e.to_string()))?,
+                stockwise_engine::GridSpec::parse(raw).context("invalid `--grid` specification")?,
             ),
             None => specs[0].grid.clone(),
         }
@@ -763,7 +762,7 @@ async fn backtest(
                 }
             },
         )
-        .map_err(|e| super::error::CliError::InvalidInput(e.to_string()))?;
+        .with_context(|| format!("grid search failed for `{}`", base_spec.name))?;
         if format == OutputFormat::Human {
             eprintln!();
         }
@@ -814,6 +813,8 @@ async fn backtest(
             tested_before,
             warnings,
         };
+        // In `--json` mode, stdout carries the single JSON report (with `rejected: true`)
+        // and stderr carries only the `{"error":{"code":"rejected",...}}` object on exit 1.
         super::grid::emit(&output, &run, format, args.report.as_deref())?;
         if output.report.rejected {
             bail_rejected!(
