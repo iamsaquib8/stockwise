@@ -1,0 +1,1 @@
+- `venue login groww` and `venue test groww` add the experimental Groww Trade API v1 connector (`GrowwVenue`, mock-tested only), with read-only holdings, positions, margins, quotes (5-level depth), historical candles, `instrument.csv` parsing, and daily `06:00 IST` session expiry tracking.

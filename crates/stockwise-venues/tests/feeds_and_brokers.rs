@@ -579,6 +579,7 @@ fn venue_catalog_has_all_11_and_open_execution_venue_requires_keyring_auth() {
             "upstox",
             "dhan",
             "fyers",
+            "groww",
             "openalgo",
         ]
     );
@@ -593,7 +594,9 @@ fn venue_catalog_has_all_11_and_open_execution_venue_requires_keyring_auth() {
             "expected AuthMissing({id}), got {err:?}"
         );
     }
-    for id in ["zerodha", "angel", "upstox", "dhan", "fyers", "openalgo"] {
+    for id in [
+        "zerodha", "angel", "upstox", "dhan", "fyers", "groww", "openalgo",
+    ] {
         let err = open_execution_venue(id, &kr, false)
             .err()
             .unwrap_or_else(|| panic!("expected AuthMissing({id}), got Ok"));
