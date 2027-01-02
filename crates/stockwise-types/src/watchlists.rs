@@ -13,8 +13,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 /// The name of the file in the data folder.
 pub const FILE_NAME: &str = "watchlists.json";
@@ -199,31 +198,7 @@ impl SavedWatchlists {
         let mut text = serde_json::to_string_pretty(&out)
             .map_err(|e| io_error("write", io::Error::other(e)))?;
         text.push('\n');
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let (part, mut file) = loop {
-            let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let mut candidate = path.as_os_str().to_owned();
-            candidate.push(format!(".{}.{nonce}.{seq}.part", std::process::id()));
-            let candidate = PathBuf::from(candidate);
-            match private_fs::create_new(&candidate) {
-                Ok(file) => break (candidate, file),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(io_error("write", e)),
-            }
-        };
-        let wrote = io::Write::write_all(&mut file, text.as_bytes()).and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(e) = wrote {
-            let _ = std::fs::remove_file(&part);
-            return Err(io_error("write", e));
-        }
-        std::fs::rename(&part, path).map_err(|e| {
-            let _ = std::fs::remove_file(&part);
-            io_error("write", e)
-        })
+        private_fs::replace(path, text.as_bytes()).map_err(|e| io_error("write", e))
     }
 
     /// The lists to show: the saved ones, then the groups of `settings` that were never copied in.

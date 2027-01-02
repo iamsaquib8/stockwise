@@ -6,6 +6,7 @@ use crate::marks::{Mark, Marks};
 use crate::panes::Arrangement;
 use crate::search::SearchLine;
 use crate::split::SPLIT_WIDTH;
+use crate::status::Tone;
 use crate::totals::Total;
 use crate::watchlists::WatchlistPrompt;
 use rust_decimal::Decimal;
@@ -151,22 +152,28 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState, open: DeskT
 
 /// The last thing that happened, on a line of its own so that it is never cut off by tabs.
 fn draw_status(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
-    let color = if state.halted_by().is_some() {
-        DOWN
-    } else {
-        WARN
+    let width = usize::from(area.width);
+    let note = state.persistent_note.as_deref();
+    let said = Some(state.status_line.as_str()).filter(|said| !said.is_empty());
+    let color = match state.tone() {
+        Tone::Plain => TEXT_MUTED,
+        Tone::Good => UP,
+        Tone::Warning => WARN,
+        Tone::Bad => DOWN,
     };
-    let line = match (
-        state.status_line.is_empty(),
-        state.persistent_note.as_deref(),
-    ) {
-        (true, Some(note)) => format!(" {note}"),
-        (false, Some(note)) => format!(" {} | {note}", state.status_line),
-        (_, None) => format!(" {}", state.status_line),
+    let said_text = said.map_or(String::new(), |said| truncate(&format!(" {said}"), width));
+    let room = width.saturating_sub(said_text.chars().count());
+    let gap = if said.is_some() { " | " } else { " " };
+    let note_text = match note {
+        // Less than a word of it says nothing.
+        Some(note) if room > 10 => truncate(&format!("{gap}{note}"), room),
+        _ => String::new(),
     };
-    let text = truncate(&line, usize::from(area.width));
-    let status = Paragraph::new(text).style(Style::default().fg(color));
-    frame.render_widget(status, area);
+    let line = Line::from(vec![
+        Span::styled(said_text, Style::default().fg(color)),
+        Span::styled(note_text, Style::default().fg(WARN)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 /// The line that a share is searched with, and what it found.
@@ -2305,6 +2312,35 @@ mod tests {
     }
 
     #[test]
+    fn a_message_has_the_color_of_its_kind_and_the_note_beside_it_stays_yellow() {
+        let color_at = |state: &DeskState, text: &str| {
+            let backend = ratatui::backend::TestBackend::new(120, 30);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|frame| draw(frame, state)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let row = buffer.area.height - 2;
+            let line: String = (0..120).map(|x| buffer[(x, row)].symbol()).collect();
+            let at = line.find(text).unwrap_or_else(|| panic!("{text}: {line}"));
+            buffer[(u16::try_from(at).unwrap(), row)].fg
+        };
+        let mut state = large_losses();
+        state.persistent_note = Some("Lock-in ends".into());
+        for (tone, color) in [
+            (Tone::Plain, TEXT_MUTED),
+            (Tone::Good, UP),
+            (Tone::Warning, WARN),
+            (Tone::Bad, DOWN),
+        ] {
+            state.say(tone, "Said this".into());
+            assert_eq!(color_at(&state, "Said this"), color);
+            assert_eq!(color_at(&state, "Lock-in"), WARN);
+            // A kind belongs to one message, not to the next.
+            state.status_line = "Something else".into();
+            assert_eq!(color_at(&state, "Something else"), WARN);
+        }
+    }
+
+    #[test]
     fn no_width_shows_part_of_a_number_as_if_it_were_all_of_it() {
         let mut state = large_losses();
         for tab in DeskTab::ALL {
@@ -2320,7 +2356,13 @@ mod tests {
                     allowed.extend((1..=20).map(|w| fit::number(&full, value, w)));
                 }
             }
-            for width in 40..=120 {
+            let sizes = [None, Some(0), Some(100)];
+            let sizes = sizes.into_iter().flat_map(|a| sizes.map(|b| (a, b)));
+            for (width, sizes) in (40..=130).flat_map(|w| sizes.clone().map(move |s| (w, s))) {
+                if width < 100 && sizes != (None, None) {
+                    continue;
+                }
+                (state.list_percent, state.lower_percent) = sizes;
                 let screen = render_text(&state, width, 24);
                 for word in numbers(&screen) {
                     let cut = word.strip_suffix('…');

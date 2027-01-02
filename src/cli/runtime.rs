@@ -1240,12 +1240,15 @@ pub async fn run_tui(cfg: &WorkspaceConfig, desk: Desk<'_>, changes: Vec<String>
         state,
         router,
         risk,
-        paper_path,
         cfg.starting_cash.clone(),
-        watchlists,
-        stockwise_tui::SavedLogs {
-            signals: super::signals::log_path(),
-            screens: super::screens::log_path(),
+        stockwise_tui::DeskFiles {
+            paper: paper_path,
+            watchlists,
+            logs: stockwise_tui::SavedLogs {
+                signals: super::signals::log_path(),
+                screens: super::screens::log_path(),
+            },
+            look: stockwise_types::desk_look::path(),
         },
     )
     .await

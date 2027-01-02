@@ -3,6 +3,7 @@
 
 use crate::app::{DeskCommand, DeskState, DeskTab, WatchGroupState, WatchRow};
 use crate::auto::GroupKey;
+use crate::status::Tone;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::str::FromStr;
 use stockwise_types::{InstrumentId, Tick};
@@ -150,7 +151,7 @@ impl DeskState {
         self.tab = line.from.tab;
         match InstrumentId::from_str(&line.typed) {
             Ok(id) => {
-                self.status_line = format!("Looking for {}...", id.symbol());
+                self.say(Tone::Plain, format!("Looking for {}...", id.symbol()));
                 self.looking_for = Some(id.clone());
                 Some(DeskCommand::LookUp(id))
             }

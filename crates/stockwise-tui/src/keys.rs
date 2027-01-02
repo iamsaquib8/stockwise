@@ -54,7 +54,7 @@ const fn key(
 }
 
 /// In the order of the bottom line and of the help.
-pub(crate) const KEYS: [Key; 32] = [
+pub(crate) const KEYS: [Key; 35] = [
     key(
         ":",
         "Commands",
@@ -111,6 +111,30 @@ pub(crate) const KEYS: [Key; 32] = [
         At::Desk,
         6,
         Some('z'),
+    ),
+    key(
+        "< >",
+        "",
+        "Make the list narrower or wider",
+        At::Desk,
+        0,
+        None,
+    ),
+    key(
+        "- +",
+        "",
+        "Make the panes below the chart lower or higher",
+        At::Desk,
+        0,
+        None,
+    ),
+    key(
+        "=",
+        "",
+        "Give all panes their usual sizes again",
+        At::Desk,
+        0,
+        Some('='),
     ),
     key(
         "[ ]",

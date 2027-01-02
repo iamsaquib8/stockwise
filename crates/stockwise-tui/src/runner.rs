@@ -3,7 +3,9 @@
 use crate::RestoreGuard;
 use crate::app::{DeskCommand, DeskState, DeskTab};
 use crate::feeds::DeskFeeds;
+use crate::look::SavedLook;
 use crate::marks::ChartTrade;
+use crate::status::Tone;
 use crate::ui;
 use anyhow::{Context, Result};
 use ratatui::crossterm::event::{self, Event};
@@ -775,26 +777,48 @@ fn report_waiting(
     let events = match shown {
         Ok(events) => events,
         Err(e) => {
-            state.status_line = format!("Waiting orders were not checked: {e}");
+            state.say(Tone::Bad, format!("Waiting orders were not checked: {e}"));
             return true;
         }
     };
     let Some(last) = events.last() else {
         return false;
     };
-    state.status_line = match last {
-        ExecutionEvent::Filled(fill) => format!(
-            "WAITING ORDER FILLED: {} {} {} @ {}",
-            fill.side, fill.fill_qty, fill.instrument, fill.fill_price
+    let (tone, said) = match last {
+        ExecutionEvent::Filled(fill) => (
+            Tone::Good,
+            format!(
+                "WAITING ORDER FILLED: {} {} {} @ {}",
+                fill.side, fill.fill_qty, fill.instrument, fill.fill_price
+            ),
         ),
         ExecutionEvent::Rejected {
             client_order_id,
             reason,
-        } => format!("WAITING ORDER REFUSED: {client_order_id}: {reason}"),
-        other => format!("WAITING ORDER ENDED: {}", other.client_order_id()),
+        } => (
+            Tone::Bad,
+            format!("WAITING ORDER REFUSED: {client_order_id}: {reason}"),
+        ),
+        other => (
+            Tone::Warning,
+            format!("WAITING ORDER ENDED: {}", other.client_order_id()),
+        ),
     };
+    state.say(tone, said);
     let _ = sync_paper_state(state, paper);
     true
+}
+
+/// The files that the desk reads and writes.
+pub struct DeskFiles {
+    /// The paper account.
+    pub paper: PathBuf,
+    /// The watchlists, where the desk may change them.
+    pub watchlists: Option<crate::watchlists::WatchlistSource>,
+    /// Saved signals and screens.
+    pub logs: crate::auto::SavedLogs,
+    /// How the desk looked when it was closed.
+    pub look: PathBuf,
 }
 
 /// Launch the interactive tabbed `ratatui` live trading desk against `KeylessRouter` and
@@ -806,11 +830,16 @@ pub async fn run_desk(
     mut state: DeskState,
     router: KeylessRouter,
     mut risk: LiveRisk,
-    paper_db_path: PathBuf,
     starting_cash: StartingCash,
-    watchlists: Option<crate::watchlists::WatchlistSource>,
-    logs: crate::auto::SavedLogs,
+    files: DeskFiles,
 ) -> Result<()> {
+    let DeskFiles {
+        paper: paper_db_path,
+        watchlists,
+        logs,
+        look,
+    } = files;
+    let mut look = SavedLook::open(look, &mut state);
     let mut logs_seen = LogsSeen::default();
     // The command told already when the file cannot be read.
     let saved = watchlists.as_ref().map(|src| {
@@ -908,6 +937,10 @@ pub async fn run_desk(
             dirty |= refresh_paper(&mut state, &mut paper, &paper_db_path, &mut paper_stamp);
             let now = state.now_ns;
             dirty |= refresh_logs(&mut state, &logs, &mut logs_seen, now);
+            if let Some(why) = look.save(&state) {
+                state.say(Tone::Bad, why);
+                dirty = true;
+            }
             limits_read = Instant::now();
         }
         let warnings = notice::take_warnings();
@@ -999,6 +1032,10 @@ pub async fn run_desk(
         }
     }
 
+    if let Some(why) = look.save(&state) {
+        // Held back until the screen is the terminal again.
+        notice::warn(why);
+    }
     Ok(())
 }
 
@@ -1019,7 +1056,7 @@ fn refresh_paper(
             true
         }
         Err(e) => {
-            state.status_line = format!("Could not refresh paper account: {e}");
+            state.say(Tone::Bad, format!("Could not refresh paper account: {e}"));
             true
         }
     }
@@ -1051,7 +1088,7 @@ fn refresh_logs(
     if !due {
         return false;
     }
-    let said = state.status_line.clone();
+    let said = (state.tone(), state.status_line.clone());
     let (dirty, ok) = read_logs(state, logs, now_ns);
     if ok {
         *seen = LogsSeen {
@@ -1062,7 +1099,7 @@ fn refresh_logs(
         seen.failed = Some((stamp, now_ns + LOGS_RETRY_NS));
         if failed.is_some() {
             // It was told when it began.
-            state.status_line = said;
+            state.say(said.0, said.1);
         }
     }
     dirty
@@ -1076,7 +1113,7 @@ fn read_logs(state: &mut DeskState, logs: &crate::auto::SavedLogs, now_ns: i64) 
     if let Some(problem) = problem
         && state.status_line != problem
     {
-        state.status_line = problem;
+        state.say(Tone::Bad, problem);
         told = true;
     }
     (state.set_answers(answers) || told, ok)
@@ -1087,11 +1124,11 @@ fn reload_watchlists(state: &mut DeskState, src: &crate::watchlists::WatchlistSo
         Ok(saved) => {
             state.apply_watchlists(saved.merged(&src.settings));
             state.notes = saved.notes;
-            state.status_line = "Watchlists reloaded".into();
+            state.say(Tone::Plain, "Watchlists reloaded".into());
             true
         }
         Err(err) => {
-            state.status_line = format!("Could not reload watchlists: {err}");
+            state.say(Tone::Bad, format!("Could not reload watchlists: {err}"));
             false
         }
     }
@@ -1204,14 +1241,15 @@ fn apply_watchlist_action(
             }
             // Another program can have changed only a note, and then the feeds can stay.
             let modified = before != lists(state);
-            state.status_line = msg;
+            let tone = if modified { Tone::Good } else { Tone::Plain };
+            state.say(tone, msg);
             WatchlistOutcome {
                 saved: true,
                 modified,
             }
         }
         Err(err) => {
-            state.status_line = format!("Watchlist unchanged: {err}");
+            state.say(Tone::Bad, format!("Watchlist unchanged: {err}"));
             WatchlistOutcome {
                 saved: false,
                 modified: false,
@@ -1300,14 +1338,14 @@ fn approve_proposal(
     let mut queue = match stockwise_engine::ProposalQueue::open(&path) {
         Ok(q) => q,
         Err(e) => {
-            state.status_line = format!("Could not open approval queue: {e}");
+            state.say(Tone::Bad, format!("Could not open approval queue: {e}"));
             return;
         }
     };
     let proposal = match queue.begin_approval(id, now_ns) {
         Ok(p) => p,
         Err(stockwise_engine::EngineError::OrderNotFound(_)) => {
-            state.status_line = format!("Proposal {id} not found");
+            state.say(Tone::Bad, format!("Proposal {id} not found"));
             sync_proposals(state, paper_db_path);
             return;
         }
@@ -1325,9 +1363,9 @@ fn approve_proposal(
                                     format!("Recovered approved {id} -> paper order {cid}");
                             }
                             Err(e) => {
-                                state.status_line = format!(
+                                state.say(Tone::Bad, format!(
                                     "Paper order {cid} already placed, but could not mark {id} approved: {e}"
-                                );
+                                ));
                             }
                         }
                         sync_proposals(state, paper_db_path);
@@ -1337,26 +1375,26 @@ fn approve_proposal(
                         let msg =
                             format!("Previous attempt {cid} was {st}; released {id} for retry");
                         let _ = queue.abort_approval_and_advance(id, Some(msg.clone()));
-                        state.status_line = msg;
+                        state.say(Tone::Bad, msg);
                         sync_proposals(state, paper_db_path);
                         return;
                     }
                     _ => {}
                 }
             }
-            state.status_line = detail;
+            state.say(Tone::Bad, detail);
             sync_proposals(state, paper_db_path);
             return;
         }
         Err(e) => {
-            state.status_line = format!("Could not claim proposal {id}: {e}");
+            state.say(Tone::Bad, format!("Could not claim proposal {id}: {e}"));
             return;
         }
     };
     let Ok(ref_price) = Price::try_new(proposal.reference_price) else {
         let msg = format!("{id} has invalid reference price");
         let _ = queue.abort_approval(id, Some(msg.clone()));
-        state.status_line = msg;
+        state.say(Tone::Bad, msg);
         sync_proposals(state, paper_db_path);
         return;
     };
@@ -1374,7 +1412,7 @@ fn approve_proposal(
         Err(e) => {
             let msg = format!("Paper account error: {e}");
             let _ = queue.abort_approval(id, Some(msg.clone()));
-            state.status_line = msg;
+            state.say(Tone::Bad, msg);
             sync_proposals(state, paper_db_path);
             return;
         }
@@ -1391,7 +1429,7 @@ fn approve_proposal(
         Err(e) => {
             let msg = format!("Paper account error: {e}");
             let _ = queue.abort_approval(id, Some(msg.clone()));
-            state.status_line = msg;
+            state.say(Tone::Bad, msg);
             sync_proposals(state, paper_db_path);
             return;
         }
@@ -1401,7 +1439,7 @@ fn approve_proposal(
     } else if let Err(e) = paper.begin_currency(proposal.currency) {
         let msg = format!("Paper account error: {e}");
         let _ = queue.abort_approval(id, Some(msg.clone()));
-        state.status_line = msg;
+        state.say(Tone::Bad, msg);
         sync_proposals(state, paper_db_path);
         return;
     }
@@ -1434,21 +1472,21 @@ fn approve_proposal(
                                 format!("Approved {id} -> paper order {client_order_id}");
                         }
                         Err(fe) => {
-                            state.status_line = format!(
+                            state.say(Tone::Bad, format!(
                                 "Paper order {client_order_id} placed, but could not mark {id} approved: {fe}"
-                            );
+                            ));
                         }
                     }
                 }
                 Ok(Some(st)) if matches!(st.as_str(), "rejected" | "cancelled") => {
                     let msg = format!("Could not submit {id}: {e}");
                     let _ = queue.abort_approval_and_advance(id, Some(msg.clone()));
-                    state.status_line = msg;
+                    state.say(Tone::Bad, msg);
                 }
                 _ => {
                     let msg = format!("Could not submit {id}: {e}");
                     let _ = queue.abort_approval(id, Some(msg.clone()));
-                    state.status_line = msg;
+                    state.say(Tone::Bad, msg);
                 }
             }
             sync_proposals(state, paper_db_path);
@@ -1471,19 +1509,19 @@ fn approve_proposal(
                                 format!("Recovered approved {id} -> paper order {client_order_id}");
                         }
                         Err(fe) => {
-                            state.status_line = format!(
+                            state.say(Tone::Bad, format!(
                                 "Paper order {client_order_id} placed, but could not mark {id} approved: {fe}"
-                            );
+                            ));
                         }
                     }
                 }
                 Ok(Some(_)) => {
                     let _ = queue.abort_approval_and_advance(id, Some(msg.clone()));
-                    state.status_line = msg;
+                    state.say(Tone::Bad, msg);
                 }
                 _ => {
                     let _ = queue.abort_approval(id, Some(msg.clone()));
-                    state.status_line = msg;
+                    state.say(Tone::Bad, msg);
                 }
             }
             sync_proposals(state, paper_db_path);
@@ -1492,7 +1530,7 @@ fn approve_proposal(
         ExecutionEvent::Cancelled { .. } => {
             let msg = format!("Proposal {id} was cancelled");
             let _ = queue.abort_approval_and_advance(id, Some(msg.clone()));
-            state.status_line = msg;
+            state.say(Tone::Bad, msg);
             sync_proposals(state, paper_db_path);
             return;
         }
@@ -1500,15 +1538,21 @@ fn approve_proposal(
     let _ = sync_paper_state(state, paper);
     match queue.finish_approval(id, now_ns, exec_id.clone()) {
         Ok(_) => {
-            state.status_line = format!(
-                "Approved {id} -> paper order {}",
-                exec_id.as_deref().unwrap_or("-")
+            state.say(
+                Tone::Good,
+                format!(
+                    "Approved {id} -> paper order {}",
+                    exec_id.as_deref().unwrap_or("-")
+                ),
             );
         }
         Err(e) => {
-            state.status_line = format!(
-                "Paper order {} placed, but could not mark {id} approved: {e}",
-                exec_id.as_deref().unwrap_or("-")
+            state.say(
+                Tone::Bad,
+                format!(
+                    "Paper order {} placed, but could not mark {id} approved: {e}",
+                    exec_id.as_deref().unwrap_or("-")
+                ),
             );
         }
     }
@@ -1521,13 +1565,13 @@ fn reject_proposal(state: &mut DeskState, paper_db_path: &std::path::Path, id: &
     let mut queue = match stockwise_engine::ProposalQueue::open(&path) {
         Ok(q) => q,
         Err(e) => {
-            state.status_line = format!("Could not open approval queue: {e}");
+            state.say(Tone::Bad, format!("Could not open approval queue: {e}"));
             return;
         }
     };
     match queue.reject(id, now_ns, Some("rejected in TUI".into())) {
-        Ok(_) => state.status_line = format!("Rejected {id}"),
-        Err(e) => state.status_line = format!("Could not reject {id}: {e}"),
+        Ok(_) => state.say(Tone::Plain, format!("Rejected {id}")),
+        Err(e) => state.say(Tone::Bad, format!("Could not reject {id}: {e}")),
     }
     sync_proposals(state, paper_db_path);
 }
@@ -1550,7 +1594,7 @@ fn submit_with_live_limits(
     if let Some(why) = risk.unknown().filter(|_| !state.kill_switch_armed)
         && state.status_line.starts_with(REJECTED)
     {
-        state.status_line = format!("{REJECTED}{why}");
+        state.say(Tone::Bad, format!("{REJECTED}{why}"));
         set_ticket_error(state, format!("Rejected: {why}"));
     }
 }
@@ -1636,7 +1680,7 @@ fn submit_order(
     let currency = match currency {
         Ok(currency) => currency,
         Err(e) => {
-            state.status_line = e.clone();
+            state.say(Tone::Bad, e.clone());
             set_ticket_error(state, e);
             return;
         }
@@ -1646,7 +1690,7 @@ fn submit_order(
     let reference_price = match state.order_quote(&inst) {
         Ok(price) => price,
         Err(e) => {
-            state.status_line = e.clone();
+            state.say(Tone::Bad, e.clone());
             set_ticket_error(state, e);
             return;
         }
@@ -1669,7 +1713,7 @@ fn submit_order(
             let _ = sync_paper_state(state, paper);
         }
         Err(e) => {
-            state.status_line = format!("No order placed: {e}");
+            state.say(Tone::Bad, format!("No order placed: {e}"));
             set_ticket_error(state, state.status_line.clone());
             return;
         }
@@ -1725,9 +1769,12 @@ fn submit_order(
     }
     match answer {
         Ok(ExecutionEvent::Filled(fill)) => {
-            state.status_line = format!(
-                "PAPER FILLED: {} {} {} @ {}{assumed}",
-                fill.side, fill.fill_qty, fill.instrument, fill.fill_price
+            state.say(
+                Tone::Good,
+                format!(
+                    "PAPER FILLED: {} {} {} @ {}{assumed}",
+                    fill.side, fill.fill_qty, fill.instrument, fill.fill_price
+                ),
             );
             state.order_ticket = None;
             let _ = sync_paper_state(state, paper);
@@ -1758,7 +1805,7 @@ fn submit_order(
         Ok(ExecutionEvent::Rejected { reason, .. }) => {
             // Another program can have changed the account, which may be the reason.
             let _ = sync_paper_state(state, paper);
-            state.status_line = format!("{REJECTED}{reason}");
+            state.say(Tone::Bad, format!("{REJECTED}{reason}"));
             let split = state.order_ticket.as_ref().filter(|t| t.unread_split);
             let go_on = split.map_or(String::new(), |ticket| match ticket.old_prices() {
                 prices if prices.is_empty() => ". Enter to go on".into(),
@@ -1767,13 +1814,13 @@ fn submit_order(
             set_ticket_error(state, format!("Rejected: {reason}{go_on}"));
         }
         Ok(ExecutionEvent::Cancelled { client_order_id }) => {
-            state.status_line = format!("ORDER CANCELLED: {client_order_id}");
+            state.say(Tone::Plain, format!("ORDER CANCELLED: {client_order_id}"));
             state.order_ticket = None;
             let _ = sync_paper_state(state, paper);
         }
         Err(e) => {
             let msg = format!("Paper execution error: {e}");
-            state.status_line = msg.clone();
+            state.say(Tone::Bad, msg.clone());
             set_ticket_error(state, msg);
         }
     }

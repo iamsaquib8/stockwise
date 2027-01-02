@@ -22,16 +22,12 @@ fn frame_of(title: &str, focused: bool) -> Block<'static> {
 /// All panes that `shape` has room for.
 pub(super) fn draw_panes(frame: &mut Frame<'_>, area: Rect, state: &DeskState, shape: Arrangement) {
     let wide = shape == Arrangement::Wide;
-    let list = if wide {
-        (area.width * 2 / 5).max(50)
-    } else {
-        area.width / 2
-    };
+    let list = state.list_width(area.width, shape);
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Length(list), Constraint::Min(0)])
         .split(area);
-    let below = (area.height * 7 / 20).max(9);
+    let below = state.lower_height(frame.area().height);
     let right = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(below)])

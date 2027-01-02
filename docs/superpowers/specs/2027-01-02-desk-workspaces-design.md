@@ -78,6 +78,7 @@ Wide, from 120 columns:
 | `m` | Marks on the chart | Same | |
 | `M` | As `m` | Market: all, India, US, coins | |
 | `z`, `=` | Nothing | Zoom the pane, usual sizes | |
+| `<` `>`, `-` `+` | Nothing | Width of the list, height of the panes below the chart | |
 | `p` | Nothing | Privacy: hide amounts and quantities | |
 | `T` | Nothing | Theme | |
 | `Esc` | Nothing | Leaves the zoom | |

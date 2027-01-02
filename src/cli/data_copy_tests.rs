@@ -149,6 +149,7 @@ fn full(tag: &str) -> Home {
     home.write("data/tested.jsonl", "{}\n");
     home.write("data/watchlists.json", "{}");
     home.write("data/watchlists.json.lock", "");
+    home.write("data/desk.json", "{}");
     home.write("data/paused.json", "{}");
     home.write("data/best-days.json", "{}");
     home.write("data/reports/2026-11.html", "<p>");
@@ -210,6 +211,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
             ("alert_notes", 1),
             ("holdings", 1),
             ("watchlists", 1),
+            ("desk_look", 1),
             ("tested", 1),
             ("reports", 1),
             ("settings", 1),
@@ -234,6 +236,7 @@ fn a_copy_has_everything_that_cannot_be_downloaded_again() {
         "alerts.db",
         "best-days.json",
         "config.toml",
+        "desk.json",
         "holdings/zerodha.json",
         "paper.db",
         "paused.json",

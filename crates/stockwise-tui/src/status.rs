@@ -16,6 +16,33 @@ const QUIET_NS: i64 = 30 * MINUTE_NS;
 /// No session lasts this long, so an older price is from an earlier one.
 const LAST_SESSION_NS: i64 = 8 * 60 * MINUTE_NS;
 
+/// What kind of message the status line has. The words say it too: the color only helps to see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    /// The answer to a key.
+    Plain,
+    /// Something was done.
+    Good,
+    Warning,
+    /// Something failed or is blocked.
+    Bad,
+}
+
+impl DeskState {
+    /// Show `text` in the status line.
+    pub(crate) fn say(&mut self, tone: Tone, text: String) {
+        self.status_line.clone_from(&text);
+        self.toned = Some((tone, text));
+    }
+
+    /// What kind of message the status line has now.
+    pub(crate) fn tone(&self) -> Tone {
+        let toned = self.toned.as_ref();
+        let toned = toned.filter(|(_, text)| *text == self.status_line);
+        toned.map_or(Tone::Warning, |(tone, _)| *tone)
+    }
+}
+
 /// Whether the instrument's market is trading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Market {

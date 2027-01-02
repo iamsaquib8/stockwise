@@ -5,8 +5,9 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Create `dir` and its missing parents owner-only. Directories that already
 /// exist are never changed, because StockWise may not have created them.
@@ -39,6 +40,33 @@ pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
         .truncate(true)
         .open(path)?;
     io::Write::write_all(&mut file, contents)
+}
+
+/// Put a file with `contents` in the place of `path` at once, owner-only: a program that reads it meanwhile sees the
+/// old file or the new one.
+pub fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let (part, mut file) = loop {
+        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let mut candidate = path.as_os_str().to_owned();
+        candidate.push(format!(".{}.{nonce}.{seq}.part", std::process::id()));
+        let candidate = PathBuf::from(candidate);
+        match create_new(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let wrote = io::Write::write_all(&mut file, contents).and_then(|()| file.sync_all());
+    drop(file);
+    let done = wrote.and_then(|()| fs::rename(&part, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    done
 }
 
 /// Add `contents` to the end of `path`, creating it owner-only if needed. The whole text goes in at once,
