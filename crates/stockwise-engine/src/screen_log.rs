@@ -329,21 +329,37 @@ impl ScreenLog {
 
     /// All screens, those of the newest day first.
     pub fn screens(&self) -> Result<Vec<SavedScreen>, EngineError> {
+        Ok(self
+            .screens_with_id()?
+            .into_iter()
+            .map(|(_, screen)| screen)
+            .collect())
+    }
+
+    /// All screens with their stable row IDs, those of the newest day first.
+    pub fn screens_with_id(&self) -> Result<Vec<(i64, SavedScreen)>, EngineError> {
         let mut query = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM screens ORDER BY day DESC, id DESC"
+            "SELECT id, {COLUMNS} FROM screens ORDER BY day DESC, id DESC"
         ))?;
-        let rows = query.query_map([], |row| Ok(read_screen(row)))?;
+        let rows = query.query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            Ok(read_screen_at(row, 1).map(|screen| (id, screen)))
+        })?;
         rows.map(|row| row?).collect()
     }
 }
 
 fn read_screen(row: &Row<'_>) -> Result<SavedScreen, EngineError> {
+    read_screen_at(row, 0)
+}
+
+fn read_screen_at(row: &Row<'_>, offset: usize) -> Result<SavedScreen, EngineError> {
     fn parse<T: std::str::FromStr>(text: &str) -> Result<T, EngineError> {
         text.parse().map_err(|_| unreadable(text))
     }
-    let text = |column| row.get::<_, String>(column);
+    let text = |column| row.get::<_, String>(offset + column);
     let number = |name, column| -> Result<Option<usize>, EngineError> {
-        let found: Option<i64> = row.get(column)?;
+        let found: Option<i64> = row.get(offset + column)?;
         found
             .map(|n| {
                 usize::try_from(n).map_err(|_| unreadable(&format!("{name} {n} is not valid")))
@@ -351,11 +367,11 @@ fn read_screen(row: &Row<'_>) -> Result<SavedScreen, EngineError> {
             .transpose()
     };
     let kind = text(3)?;
-    let amount: Option<String> = row.get(9)?;
+    let amount: Option<String> = row.get(offset + 9)?;
     let list_kind = ListKind::ALL.into_iter().find(|k| k.key() == kind);
     Ok(SavedScreen {
         format: SCREEN_FORMAT,
-        made_at_ns: row.get(0)?,
+        made_at_ns: row.get(offset)?,
         day: parse(&text(1)?)?,
         list: text(2)?,
         list_kind: list_kind.ok_or_else(|| unreadable(&kind))?,

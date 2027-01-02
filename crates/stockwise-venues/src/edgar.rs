@@ -37,6 +37,9 @@ const REVENUE: [&str; 5] = [
     "RevenuesNetOfInterestExpense",
 ];
 const INCOME: [&str; 1] = ["NetIncomeLoss"];
+const OPERATING_INCOME: [&str; 1] = ["OperatingIncomeLoss"];
+const ASSETS: [&str; 1] = ["Assets"];
+const CURRENT_LIABILITIES: [&str; 1] = ["LiabilitiesCurrent"];
 const EQUITY: [&str; 1] = ["StockholdersEquity"];
 /// Long-term debt with the part that is due within a year.
 const DEBT: [&str; 2] = [
@@ -86,6 +89,9 @@ pub struct Report {
     pub net_income: Option<Decimal>,
     pub equity: Option<Decimal>,
     pub debt: Option<Decimal>,
+    /// Operating income of the last four quarters over capital employed (assets minus current liabilities).
+    #[serde(default)]
+    pub roce: Option<Decimal>,
     /// How many shares there were, and on which day. `None` for a company with several classes.
     pub shares: Option<(NaiveDate, Decimal)>,
 }
@@ -445,6 +451,11 @@ fn reports(answer: &Value) -> Vec<Report> {
             .collect()
     };
     let (revenue, income, equity) = (gaap(&REVENUE), gaap(&INCOME), gaap(&EQUITY));
+    let (ebit, assets, current_liab) = (
+        gaap(&OPERATING_INCOME),
+        gaap(&ASSETS),
+        gaap(&CURRENT_LIABILITIES),
+    );
     let (debt, short) = (gaap(&DEBT), gaap(&SHORT_DEBT));
     let parts = gaap(&[DEBT_LATER, DEBT_SOON]);
     let shares = facts(
@@ -456,7 +467,17 @@ fn reports(answer: &Value) -> Vec<Report> {
     // Debt has no say in which period is the newest: one amount of a later day would leave all else of it unknown.
     let of_periods = || [&revenue, &income, &equity].into_iter().flatten().flatten();
     // A correction can change one of them only.
-    let all = [&revenue, &income, &equity, &debt, &short, &parts];
+    let all = [
+        &revenue,
+        &income,
+        &equity,
+        &ebit,
+        &assets,
+        &current_liab,
+        &debt,
+        &short,
+        &parts,
+    ];
     let all = || all.into_iter().flatten().flatten().chain(&shares);
     let mut filings: BTreeMap<NaiveDate, BTreeSet<String>> = BTreeMap::new();
     for fact in all() {
@@ -479,7 +500,14 @@ fn reports(answer: &Value) -> Vec<Report> {
         let at =
             |facts: &[Vec<Fact>]| -> Vec<Known> { facts.iter().map(|f| known(f, filed)).collect() };
         let first = |facts: &[Vec<Fact>]| at(facts).iter().find_map(|k| on_day(k, period_end));
-        let (income, parts) = (at(&income), at(&parts));
+        let (income, ebit, parts) = (at(&income), at(&ebit), at(&parts));
+        let capital_employed = first(&assets)
+            .zip(first(&current_liab))
+            .and_then(|(a, l)| a.checked_sub(l))
+            .filter(|c| *c > Decimal::ZERO);
+        let roce = year_to(&ebit[0], period_end)
+            .zip(capital_employed)
+            .and_then(|(op, cap)| op.checked_div(cap));
         let long = first(&debt)
             .or_else(|| on_day(&parts[0], period_end)?.checked_add(on_day(&parts[1], period_end)?));
         let count = shares
@@ -508,6 +536,7 @@ fn reports(answer: &Value) -> Vec<Report> {
             net_income: year_to(&income[0], period_end),
             equity: first(&equity),
             debt: long.and_then(|long| long.checked_add(first(&short).unwrap_or_default())),
+            roce,
             shares: count.filter(|(_, count)| *count > Decimal::ZERO),
         });
     }
@@ -957,5 +986,37 @@ mod tests {
         let edgar = Edgar::with_base_urls("Jo jo@example.com", &url, &url).unwrap();
         let found = edgar.companies().await.unwrap();
         assert_eq!(found[0].symbol, "CASE");
+    }
+
+    #[test]
+    fn roce_uses_trailing_operating_income_and_positive_capital_employed() {
+        let answer = answer(
+            &[
+                ("NetIncomeLoss", quarters(YEARS)),
+                ("OperatingIncomeLoss", quarters(YEARS)),
+                (
+                    "Assets",
+                    vec![
+                        fact("", "2024-12-31", "2025-01-30", 300.0),
+                        fact("", "2025-06-30", "2025-07-30", 100.0),
+                    ],
+                ),
+                (
+                    "LiabilitiesCurrent",
+                    vec![
+                        fact("", "2024-12-31", "2025-01-30", 40.0),
+                        fact("", "2025-06-30", "2025-07-30", 120.0),
+                    ],
+                ),
+            ],
+            vec![],
+        );
+        let reports = reports(&answer);
+        // Year 2024 EBIT = 52; capital employed = 300 - 40 = 260 -> 0.2.
+        assert_eq!(on(&reports, "2025-01-30").roce, Some(dec!(0.2)));
+        // Negative capital employed (100 - 120 = -20) gives no ROCE.
+        assert_eq!(on(&reports, "2025-07-30").roce, None);
+        // Missing assets/current liabilities gives no ROCE.
+        assert_eq!(on(&reports, "2024-10-30").roce, None);
     }
 }

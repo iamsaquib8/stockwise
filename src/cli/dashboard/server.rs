@@ -4,8 +4,9 @@
 //! other websites are refused, and nothing here can change anything.
 
 use super::list::Listed;
+use super::screens::ScreenAsk;
 use super::share::Asked;
-use super::{App, list_page, page, share_page};
+use super::{App, list_page, page, screens_page, share_page};
 use crate::cli::error::bail_invalid;
 use anyhow::{Context, Result};
 use axum::Router;
@@ -137,7 +138,8 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
     let nothing = || StatusCode::NOT_FOUND.into_response();
     // Only these pages are asked something. It is read into numbers and known words here.
     let query = request.uri.query();
-    let (mut asked, mut listed) = (Asked::default(), Listed::default());
+    let (mut asked, mut listed, mut screen_ask) =
+        (Asked::default(), Listed::default(), ScreenAsk::default());
     let understood = match rest {
         "/share" | "/content/share" => query
             .and_then(Asked::parse)
@@ -146,6 +148,11 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
         "/holdings" | "/content/holdings" => {
             query.is_none_or(|query| Listed::parse(query).map(|read| listed = read).is_some())
         }
+        "/screens" | "/content/screens" => query.is_none_or(|query| {
+            ScreenAsk::parse(query)
+                .map(|read| screen_ask = read)
+                .is_some()
+        }),
         _ => query.is_none(),
     };
     if !understood {
@@ -167,6 +174,22 @@ async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Respon
                 html(page::shell(page::Place::Holdings, &from, &view, &list))
             } else {
                 html(list)
+            }
+        }
+        "/screens" | "/content/screens" => {
+            let whole = rest == "/screens";
+            let view = if whole {
+                Arc::clone(app).at_once().await
+            } else {
+                app.current().await
+            };
+            let saved = app.saved_screens().await;
+            let body = screens_page::screens(&view, &saved, screen_ask);
+            if whole {
+                let from = format!("content/{}", screen_ask.address());
+                html(page::shell(page::Place::Screens, &from, &view, &body))
+            } else {
+                html(body)
             }
         }
         "/share" | "/content/share" => {
