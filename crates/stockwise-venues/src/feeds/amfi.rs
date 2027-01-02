@@ -20,7 +20,7 @@ use std::sync::{Arc, Once};
 use stockwise_types::{
     Bar, InstrumentId, OrderBookL2, Price, Qty, QuoteUnit, SessionState, Tick, folders, private_fs,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 /// Canonical venue prefix for AMFI mutual fund scheme identifiers (e.g. `AMFI:120503`).
 pub const AMFI_VENUE: &str = "AMFI";
@@ -633,13 +633,114 @@ pub fn parse_nav_all(text: &str) -> Vec<AmfiScheme> {
     schemes
 }
 
+/// Cloneable representation of [`VenueError`] shared across coalesced AMFI refresh waiters.
+#[derive(Debug, Clone)]
+enum SharedVenueError {
+    Http(String),
+    NotFound(String),
+    Parse(String),
+    RateLimited {
+        venue: String,
+        retry_after_ms: Option<u64>,
+    },
+    Disconnected(String),
+    Rejected {
+        venue: String,
+        reason: String,
+    },
+    Unsupported(String),
+    Timeout(String),
+    AuthMissing(String),
+    Secret(String),
+}
+
+impl SharedVenueError {
+    fn from_venue_error(err: &VenueError) -> Self {
+        match err {
+            VenueError::Http(s) => Self::Http(s.clone()),
+            VenueError::NotFound(s) => Self::NotFound(s.clone()),
+            VenueError::Parse(s) => Self::Parse(s.clone()),
+            VenueError::RateLimited {
+                venue,
+                retry_after_ms,
+            } => Self::RateLimited {
+                venue: venue.clone(),
+                retry_after_ms: *retry_after_ms,
+            },
+            VenueError::Disconnected(s) => Self::Disconnected(s.clone()),
+            VenueError::Rejected { venue, reason } => Self::Rejected {
+                venue: venue.clone(),
+                reason: reason.clone(),
+            },
+            VenueError::Unsupported(s) => Self::Unsupported(s.clone()),
+            VenueError::Timeout(s) => Self::Timeout(s.clone()),
+            VenueError::AuthMissing(s) => Self::AuthMissing(s.clone()),
+            VenueError::Secret(s) => Self::Secret(s.to_string()),
+        }
+    }
+
+    fn into_venue_error(self) -> VenueError {
+        match self {
+            Self::Http(s) => VenueError::Http(s),
+            Self::NotFound(s) => VenueError::NotFound(s),
+            Self::Parse(s) => VenueError::Parse(s),
+            Self::RateLimited {
+                venue,
+                retry_after_ms,
+            } => VenueError::RateLimited {
+                venue,
+                retry_after_ms,
+            },
+            Self::Disconnected(s) => VenueError::Disconnected(s),
+            Self::Rejected { venue, reason } => VenueError::Rejected { venue, reason },
+            Self::Unsupported(s) => VenueError::Unsupported(s),
+            Self::Timeout(s) => VenueError::Timeout(s),
+            Self::AuthMissing(s) => VenueError::AuthMissing(s),
+            Self::Secret(s) => VenueError::Http(s),
+        }
+    }
+}
+
+type RefreshOutcome = Result<AmfiCatalog, SharedVenueError>;
+
+#[derive(Debug, Default)]
+struct AmfiState {
+    catalog: Option<AmfiCatalog>,
+    next_gen: u64,
+    in_flight: Option<(u64, watch::Receiver<Option<RefreshOutcome>>)>,
+}
+
+async fn wait_refresh(
+    rx: &mut watch::Receiver<Option<RefreshOutcome>>,
+) -> Result<AmfiCatalog, VenueError> {
+    loop {
+        if let Some(outcome) = rx.borrow_and_update().clone() {
+            return outcome.map_err(SharedVenueError::into_venue_error);
+        }
+        if rx.changed().await.is_err() {
+            return Err(VenueError::Http(
+                "AMFI refresh task exited unexpectedly".into(),
+            ));
+        }
+    }
+}
+
+async fn fetch_raw_from(client: &reqwest::Client, url: &str) -> Result<String, VenueError> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| map_reqwest_error(AMFI_ID, e))?;
+    read_checked_body(AMFI_ID, resp).await
+}
+
 /// Zero-key AMFI daily NAV feed with local disk caching.
 #[derive(Debug, Clone)]
 pub struct AmfiFeed {
     client: reqwest::Client,
     url: String,
     cache_path: Option<PathBuf>,
-    memory: Arc<Mutex<Option<AmfiCatalog>>>,
+    state: Arc<Mutex<AmfiState>>,
 }
 
 impl AmfiFeed {
@@ -649,7 +750,7 @@ impl AmfiFeed {
             client: build_http_client(DEFAULT_TIMEOUT_SECS)?,
             url: AMFI_NAV_URL.to_string(),
             cache_path: cache_path(),
-            memory: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(AmfiState::default())),
         })
     }
 
@@ -659,7 +760,7 @@ impl AmfiFeed {
             client: build_http_client(DEFAULT_TIMEOUT_SECS)?,
             url: url.into(),
             cache_path: None,
-            memory: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(AmfiState::default())),
         })
     }
 
@@ -669,7 +770,7 @@ impl AmfiFeed {
             client: build_http_client(DEFAULT_TIMEOUT_SECS)?,
             url: url.into(),
             cache_path: Some(cache_path),
-            memory: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(AmfiState::default())),
         })
     }
 
@@ -679,64 +780,126 @@ impl AmfiFeed {
         &self.url
     }
 
-    /// Return a fresh [`AmfiCatalog`], refreshing from AMFI if the cache is missing or stale.
-    ///
-    /// If the network fetch fails and a stale cached catalog exists, returns the stale catalog
-    /// rather than failing hard.
-    pub async fn catalog(&self, now: i64) -> Result<AmfiCatalog, VenueError> {
-        let mut guard = self.memory.lock().await;
-        if guard.is_none()
+    /// Return `true` if a catalog is already loaded in memory or present on disk.
+    pub async fn has_cached_catalog(&self) -> bool {
+        let mut guard = self.state.lock().await;
+        if guard.catalog.is_none()
             && let Some(path) = &self.cache_path
         {
-            *guard = load_cache(path);
+            guard.catalog = load_cache(path);
         }
-        if let Some(cached) = guard.as_ref()
-            && !cached.is_stale(now)
-        {
-            return Ok(cached.clone());
-        }
-        let stale = guard.clone();
-        drop(guard);
-
-        match self.fetch_raw().await {
-            Ok(body) => {
-                let schemes = parse_nav_all(&body);
-                if schemes.is_empty() {
-                    return stale.ok_or_else(|| {
-                        VenueError::Parse("AMFI NAVAll.txt returned no parseable schemes".into())
-                    });
-                }
-                let mut fresh = AmfiCatalog::new(now, schemes);
-                if let Some(old) = stale.as_ref() {
-                    fresh.carry_forward_prev_navs(old);
-                }
-                if let Some(path) = &self.cache_path
-                    && let Err(err) = save_cache(path, &fresh)
-                {
-                    static WARNED: Once = Once::new();
-                    WARNED.call_once(|| {
-                        eprintln!(
-                            "warning: cannot save AMFI NAV cache to `{}`: {err}",
-                            path.display()
-                        );
-                    });
-                }
-                *self.memory.lock().await = Some(fresh.clone());
-                Ok(fresh)
-            }
-            Err(err) => stale.ok_or(err),
-        }
+        guard.catalog.is_some()
     }
 
-    /// Fetch raw `NAVAll.txt` content from the configured URL.
-    async fn fetch_raw(&self) -> Result<String, VenueError> {
-        let resp = self
-            .client
-            .get(&self.url)
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(AMFI_ID, e))?;
-        read_checked_body(AMFI_ID, resp).await
+    /// Ensure a single shared background refresh task is running when the catalog is missing or
+    /// stale, wait for it, and return both any previously cached catalog and the refresh result.
+    ///
+    /// Because the download runs in a spawned task, a caller that times out drops only its own
+    /// wait handle; the refresh continues and populates the memory and disk cache.
+    async fn refresh_catalog(
+        &self,
+        now: i64,
+    ) -> (Option<AmfiCatalog>, Result<AmfiCatalog, VenueError>) {
+        let (stale, mut rx) = {
+            let mut guard = self.state.lock().await;
+            if guard.catalog.is_none()
+                && let Some(path) = &self.cache_path
+            {
+                guard.catalog = load_cache(path);
+            }
+            if let Some(cached) = guard.catalog.as_ref()
+                && !cached.is_stale(now)
+            {
+                let fresh = cached.clone();
+                return (Some(fresh.clone()), Ok(fresh));
+            }
+            let stale = guard.catalog.clone();
+            if let Some((_, existing_rx)) = guard.in_flight.as_ref() {
+                (stale, existing_rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                let gen_id = guard.next_gen.wrapping_add(1);
+                guard.next_gen = gen_id;
+                guard.in_flight = Some((gen_id, rx.clone()));
+
+                let client = self.client.clone();
+                let url = self.url.clone();
+                let cache_path = self.cache_path.clone();
+                let state = Arc::clone(&self.state);
+                let fallback_old = stale.clone();
+
+                tokio::spawn(async move {
+                    let result = match fetch_raw_from(&client, &url).await {
+                        Ok(body) => {
+                            let schemes = parse_nav_all(&body);
+                            if schemes.is_empty() {
+                                Err(VenueError::Parse(
+                                    "AMFI NAVAll.txt returned no parseable schemes".into(),
+                                ))
+                            } else {
+                                let mut fresh = AmfiCatalog::new(now, schemes);
+                                if let Some(old) = fallback_old.as_ref() {
+                                    fresh.carry_forward_prev_navs(old);
+                                }
+                                if let Some(path) = &cache_path
+                                    && let Err(err) = save_cache(path, &fresh)
+                                {
+                                    static WARNED: Once = Once::new();
+                                    WARNED.call_once(|| {
+                                        eprintln!(
+                                            "warning: cannot save AMFI NAV cache to `{}`: {err}",
+                                            path.display()
+                                        );
+                                    });
+                                }
+                                Ok(fresh)
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+
+                    let outcome = match &result {
+                        Ok(fresh) => Ok(fresh.clone()),
+                        Err(err) => Err(SharedVenueError::from_venue_error(err)),
+                    };
+
+                    {
+                        let mut guard = state.lock().await;
+                        if let Ok(fresh) = result {
+                            guard.catalog = Some(fresh);
+                        }
+                        if guard
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|(active_gen, _)| *active_gen == gen_id)
+                        {
+                            guard.in_flight = None;
+                        }
+                    }
+
+                    let _ = tx.send(Some(outcome));
+                });
+
+                (stale, rx)
+            }
+        };
+
+        let result = wait_refresh(&mut rx).await;
+        (stale, result)
+    }
+
+    /// Return a fresh [`AmfiCatalog`], refreshing from AMFI if the cache is missing or stale.
+    ///
+    /// Concurrent callers share one in-flight background download that survives caller timeouts.
+    /// If the network fetch fails and a stale cached catalog exists, returns the stale catalog
+    /// rather than failing hard (quote calls use [`Self::refresh_catalog`] directly so refresh
+    /// failures still propagate stale status).
+    pub async fn catalog(&self, now: i64) -> Result<AmfiCatalog, VenueError> {
+        let (stale, result) = self.refresh_catalog(now).await;
+        match result {
+            Ok(fresh) => Ok(fresh),
+            Err(err) => stale.ok_or(err),
+        }
     }
 
     /// Search AMFI mutual fund schemes, prioritizing Direct Growth and Direct IDCW options.
@@ -781,7 +944,8 @@ impl MarketFeed for AmfiFeed {
         instrument: &InstrumentId,
     ) -> Result<(Tick, Option<Price>), VenueError> {
         let now = Utc::now().timestamp();
-        let catalog = self.catalog(now).await?;
+        let (_, result) = self.refresh_catalog(now).await;
+        let catalog = result?;
         let key = instrument.symbol();
         let scheme = catalog.resolve(key).ok_or_else(|| {
             VenueError::NotFound(format!("AMFI scheme `{key}` not found in NAVAll.txt"))
@@ -1172,5 +1336,138 @@ Nippon India Mutual Fund\r\n\
         assert_eq!(found[0].currency.as_deref(), Some("INR"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_catalog_requests_coalesce_to_single_download() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SAMPLE_NAV_ALL}",
+                    SAMPLE_NAV_ALL.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let feed = AmfiFeed::with_url(format!("http://{addr}/NAVAll.txt")).expect("feed");
+        let mut tasks = Vec::new();
+        for _ in 0..5 {
+            let f = feed.clone();
+            tasks.push(tokio::spawn(async move { f.catalog(1_000_000).await }));
+        }
+        for t in tasks {
+            let cat = t.await.expect("join").expect("catalog");
+            assert_eq!(cat.schemes.len(), 5);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_quote_returns_error_on_refresh_failure_with_stale_cache() {
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-amfi-stale-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cache = dir.join("amfi-nav.json");
+        let stale = AmfiCatalog::new(1000, parse_nav_all(SAMPLE_NAV_ALL));
+        save_cache(&cache, &stale).expect("save stale");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0_u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let feed = AmfiFeed::with_cache(format!("http://{addr}/NAVAll.txt"), cache).expect("feed");
+        let id: InstrumentId = "AMFI:120503".parse().expect("id");
+        assert!(feed.fetch_quote_with_prev_close(&id).await.is_err());
+
+        // `catalog()` still serves the stale catalog for search/ISIN lookup.
+        let cat = feed
+            .catalog(Utc::now().timestamp())
+            .await
+            .expect("stale ok");
+        assert_eq!(cat.schemes.len(), 5);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dropped_caller_does_not_cancel_in_flight_refresh() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!("stockwise-amfi-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cache = dir.join("amfi-nav.json");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SAMPLE_NAV_ALL}",
+                    SAMPLE_NAV_ALL.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let feed =
+            AmfiFeed::with_cache(format!("http://{addr}/NAVAll.txt"), cache.clone()).expect("feed");
+        let now = Utc::now().timestamp();
+        let timed_out =
+            tokio::time::timeout(std::time::Duration::from_millis(40), feed.catalog(now)).await;
+        assert!(timed_out.is_err(), "first caller should time out");
+
+        // Wait briefly for the detached refresh task to complete and populate the cache.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            load_cache(&cache).is_some(),
+            "background refresh must save cache"
+        );
+        let cat = feed.catalog(now).await.expect("warm catalog");
+        assert_eq!(cat.schemes.len(), 5);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

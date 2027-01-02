@@ -316,9 +316,14 @@ impl KeylessRouter {
     ) -> Result<(Vec<SearchMatch>, Option<String>), VenueError> {
         #[cfg(feature = "personal")]
         if let Some(amfi) = &self.amfi {
+            let amfi_timeout = if amfi.has_cached_catalog().await {
+                AMFI_SEARCH_TIMEOUT
+            } else {
+                AMFI_COLD_SEARCH_TIMEOUT
+            };
             let (yahoo_res, amfi_res) = tokio::join!(
                 tokio::time::timeout(YAHOO_SEARCH_TIMEOUT, self.yahoo.search_matches(query)),
-                tokio::time::timeout(AMFI_SEARCH_TIMEOUT, amfi.search_matches(query)),
+                tokio::time::timeout(amfi_timeout, amfi.search_matches(query)),
             );
             let yahoo_res = yahoo_res.unwrap_or_else(|_| {
                 Err(VenueError::Timeout("Yahoo Finance search timed out".into()))
@@ -524,6 +529,9 @@ impl MarketFeed for KeylessRouter {
 const YAHOO_SEARCH_TIMEOUT: Duration = Duration::from_millis(2_500);
 #[cfg(feature = "personal")]
 const AMFI_SEARCH_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// Longer wait when the AMFI cache is cold so short-lived CLI commands can finish the initial download.
+#[cfg(feature = "personal")]
+const AMFI_COLD_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Whether `query` looks targeted at an AMFI mutual fund scheme rather than a listed equity.
 #[cfg(feature = "personal")]
