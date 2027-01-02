@@ -5,11 +5,13 @@ use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::{OutputFormat, csv_escape, paper};
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::str::FromStr;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{EngineError, Proposal, ProposalQueue, ProposalStatus};
-use stockwise_types::{ExecutionEvent, OrderIntent, Price, Qty, TimeInForce};
+use stockwise_types::{ExecutionEvent, InstrumentId, OrderIntent, Price, Qty, TimeInForce};
+use stockwise_venues::{KeylessRouter, MarketFeed, waiting};
 
 /// Subcommands under `stockwise order queue`.
 #[derive(Debug, Clone, Subcommand)]
@@ -45,7 +47,7 @@ pub(super) fn queue_path() -> PathBuf {
 }
 
 /// Dispatch `stockwise order queue ...`.
-pub(super) fn execute(
+pub(super) async fn execute(
     cfg: &WorkspaceConfig,
     action: &QueueCommand,
     format: OutputFormat,
@@ -54,7 +56,7 @@ pub(super) fn execute(
     let now_ns = WallClock::new().now_ns();
     match action {
         QueueCommand::List { status } => list(&path, status.as_deref(), now_ns, format),
-        QueueCommand::Approve { id } => approve(cfg, &path, id, now_ns, format),
+        QueueCommand::Approve { id } => approve(cfg, &path, id, now_ns, format).await,
         QueueCommand::Reject { id, reason } => reject(&path, id, reason.as_deref(), now_ns, format),
     }
 }
@@ -126,25 +128,68 @@ fn list(
     Ok(())
 }
 
-fn approve(
+async fn approve(
     cfg: &WorkspaceConfig,
     path: &std::path::Path,
     id: &str,
     now_ns: i64,
     format: OutputFormat,
 ) -> Result<()> {
-    approve_at(cfg, path, &paper::db_path(), id, now_ns, format)
+    let (feed, paper_db) = (KeylessRouter::new()?, paper::db_path());
+    approve_priced(&feed, cfg, path, &paper_db, id, now_ns, format).await
+}
+
+/// [`approve_at`] with the prices of the other holdings from `feed`, which an order that adds risk
+/// is judged by.
+async fn approve_priced(
+    feed: &dyn MarketFeed,
+    cfg: &WorkspaceConfig,
+    path: &std::path::Path,
+    paper_db: &std::path::Path,
+    id: &str,
+    now_ns: i64,
+    format: OutputFormat,
+) -> Result<()> {
+    let mut quotes = waiting::Quotes::default();
+    let mut notes = Vec::new();
+    // Asked for before the proposal is claimed: a slow feed must not leave it half approved.
+    let proposal = ProposalQueue::open_read_only(path)?
+        .map(|queue| queue.get_read_only(id, now_ns))
+        .transpose()?
+        .flatten();
+    if let Some(proposal) = proposal.filter(|p| p.status == ProposalStatus::Pending)
+        && paper_db.exists()
+    {
+        let (held, reduces) = {
+            let account = paper::open_account_at(paper_db, cfg)?;
+            let (side, qty) = (proposal.side, Qty::new(proposal.qty));
+            let reduces = paper::only_reduces(&account, &proposal.instrument, side, qty)?;
+            (account.positions()?, reduces)
+        };
+        if !reduces {
+            let own = Price::try_new(proposal.reference_price)?;
+            quotes.prices.insert(proposal.instrument.clone(), own);
+            let currency = proposal.currency;
+            waiting::fetch_marks(feed, &held, currency, now_ns, &mut quotes, &mut notes).await?;
+        }
+    }
+    for note in notes {
+        eprintln!("warning: {note}");
+    }
+    approve_at(cfg, path, paper_db, id, &quotes.prices, now_ns, format)
 }
 
 fn is_live_paper_status(status: &str) -> bool {
     matches!(status, "open" | "accepted" | "filled" | "partially_filled")
 }
 
-fn approve_at(
+/// Approve with `prices` of the holdings.
+pub(super) fn approve_at(
     cfg: &WorkspaceConfig,
     path: &std::path::Path,
     paper_db: &std::path::Path,
     id: &str,
+    prices: &BTreeMap<InstrumentId, Price>,
     now_ns: i64,
     format: OutputFormat,
 ) -> Result<()> {
@@ -200,7 +245,7 @@ fn approve_at(
     let submit_res = (|| -> Result<ExecutionEvent> {
         let mut account = paper::open_account_at(paper_db, cfg)?;
         let positions = account.positions()?;
-        let mut marks = std::collections::BTreeMap::new();
+        let mut marks = prices.clone();
         marks.insert(proposal.instrument.clone(), ref_price);
         if paper::only_reduces(
             &account,
@@ -488,6 +533,7 @@ mod tests {
             &qpath,
             &paper_db,
             &p.id,
+            &BTreeMap::new(),
             now_ns + 1,
             OutputFormat::Human,
         )
@@ -532,6 +578,7 @@ mod tests {
             &qpath,
             &paper_db,
             &p.id,
+            &BTreeMap::new(),
             now_ns + 1,
             OutputFormat::Human,
         )
@@ -544,6 +591,7 @@ mod tests {
             &qpath,
             &paper_db,
             &p.id,
+            &BTreeMap::new(),
             now_ns + 2,
             OutputFormat::Human,
         )
@@ -557,6 +605,97 @@ mod tests {
             Some("queue-prop-1-a1")
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every share costs 110 USD, or nobody answers.
+    struct Feed(bool);
+
+    #[async_trait::async_trait]
+    impl MarketFeed for Feed {
+        fn id(&self) -> &str {
+            "test"
+        }
+
+        async fn fetch_quote(
+            &self,
+            id: &InstrumentId,
+        ) -> Result<stockwise_types::Tick, stockwise_venues::VenueError> {
+            if !self.0 {
+                return Err(stockwise_venues::VenueError::Disconnected("test".into()));
+            }
+            Ok(stockwise_types::Tick {
+                instrument: id.clone(),
+                ts_ns: WallClock::new().now_ns(),
+                last: Price::try_new(dec!(110)).unwrap(),
+                size: Qty::new(dec!(0)),
+                bid: None,
+                ask: None,
+                session: stockwise_types::SessionState::Regular,
+            })
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<stockwise_types::Bar>, stockwise_venues::VenueError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_buy_is_approved_while_another_share_is_held() {
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-cli-queue-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = WorkspaceConfig::default();
+        let paper_db = dir.join("paper.db");
+        let qpath = stockwise_engine::proposal_queue::path_beside(&paper_db);
+        let now_ns = WallClock::new().now_ns();
+        let mut account = paper::open_account_at(&paper_db, &cfg).unwrap();
+        account.begin_currency(Currency::USD).unwrap();
+        account
+            .execute_order(
+                &OrderIntent::Submit {
+                    client_order_id: "held".into(),
+                    instrument: "MSFT".parse().unwrap(),
+                    side: Side::Buy,
+                    qty: Qty::new(dec!(1)),
+                    order_type: OrderType::Market,
+                    tif: TimeInForce::Ioc,
+                },
+                Price::try_new(dec!(100)).unwrap(),
+                Currency::USD,
+                &stockwise_engine::CostModel::none(),
+                &cfg.risk,
+            )
+            .unwrap();
+        assert_eq!(account.positions().unwrap().len(), 1);
+        drop(account);
+        let mut buy = sell_proposal(now_ns);
+        buy.side = Side::Buy;
+        let mut queue = ProposalQueue::open(&qpath).unwrap();
+        queue.stage(buy).unwrap();
+        drop(queue);
+        let approve = async |answers| {
+            let feed = Feed(answers);
+            let format = OutputFormat::Human;
+            approve_priced(&feed, &cfg, &qpath, &paper_db, "prop-1", now_ns + 1, format).await
+        };
+        let status = || {
+            let queue = ProposalQueue::open_read_only(&qpath).unwrap().unwrap();
+            let found = queue.get_read_only("prop-1", now_ns + 2).unwrap();
+            found.unwrap().status
+        };
+        // Without a price of the other share nothing is claimed, so it can be tried again.
+        let why = format!("{:#}", approve(false).await.unwrap_err());
+        assert!(why.contains("MSFT"), "{why}");
+        assert_eq!(status(), ProposalStatus::Pending);
+        approve(true).await.unwrap();
+        assert_eq!(status(), ProposalStatus::Approved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

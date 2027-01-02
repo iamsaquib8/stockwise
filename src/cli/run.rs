@@ -742,6 +742,7 @@ struct Decided {
 fn is_proposal_note(reason: &str) -> bool {
     reason.starts_with("staged for approval as ")
         || reason.starts_with("duplicate pending proposal ")
+        || reason.starts_with("already approved as ")
 }
 
 impl Report<'_> {
@@ -1126,8 +1127,11 @@ struct RunBroker {
     propose_queue: Option<std::path::PathBuf>,
     /// Configured starting cash per currency for read-only staging views under `--propose`.
     staging_cash: StartingCash,
-    /// In-memory ledger snapshot with missing currencies seeded from `staging_cash` so sizing
-    /// under `--propose` never sees zero equity while `paper.db` stays untouched.
+    /// The currencies of the symbols, each of which the strategy needs cash in to size an order.
+    staging_currencies: BTreeSet<Currency>,
+    /// The account with cash from `staging_cash` in the currencies it lacks, so that sizing under
+    /// `--propose` never sees zero equity while `paper.db` stays untouched. Made anew by
+    /// [`RunBroker::refresh_staging`] before the strategy looks at it.
     staging_ledger: Option<PortfolioLedger>,
     /// Clock reading captured just before strategy callbacks so staged proposals anchor expiry
     /// to wall time (or the deterministic test clock) instead of a stale bar close.
@@ -1252,6 +1256,7 @@ impl RunBroker {
             no_money: PortfolioLedger::default(),
             propose_queue: None,
             staging_cash: StartingCash::default(),
+            staging_currencies: BTreeSet::new(),
             staging_ledger: None,
             staged_at_ns: None,
         }
@@ -1697,6 +1702,23 @@ impl RunBroker {
         Ok(answer?)
     }
 
+    /// Take the account as it is now into the strategy's view of it. An approved order fills while
+    /// `run` goes on.
+    fn refresh_staging(&mut self) {
+        let account = self.paper.ledger();
+        let mut missing = self.staging_currencies.iter();
+        let lacks = missing.any(|code| !account.cash.contains_key(code));
+        self.staging_ledger = (self.propose_queue.is_some() && lacks).then(|| {
+            let mut view = account.clone();
+            for currency in &self.staging_currencies {
+                if !view.cash.contains_key(currency) {
+                    view.set_cash(self.staging_cash.of(*currency));
+                }
+            }
+            view
+        });
+    }
+
     fn staging_ledger_for(&self, currency: Currency) -> PortfolioLedger {
         let mut ledger = self.paper.ledger().clone();
         if !ledger.cash.contains_key(&currency) {
@@ -1752,6 +1774,22 @@ impl RunBroker {
                     .ok_or(EngineError::Overflow("working signed exposure"))?;
             }
         }
+        let known = BTreeSet::from([self.name.clone()]);
+        let approved = open_orders.iter().find(|order| {
+            order.instrument == *instrument
+                && order.side == *side
+                && std::mem::discriminant(&order.order_type) == std::mem::discriminant(order_type)
+                && waiting::strategy_of(&order.client_order_id, &known) == Some(self.name.as_str())
+        });
+        if let Some(order) = approved {
+            return Ok(ExecutionEvent::Rejected {
+                client_order_id: client_order_id.clone(),
+                reason: format!(
+                    "already approved as {}, which waits for its price",
+                    order.client_order_id
+                ),
+            });
+        }
         let ledger_view = self.staging_ledger_for(currency);
         let mut gate = stockwise_engine::RiskGate::new(self.risk.gate());
         let risk_verdict = match gate.check_order_with_working(
@@ -1773,7 +1811,7 @@ impl RunBroker {
         let mut queue = stockwise_engine::ProposalQueue::open(queue_path)?;
         let rationale = format!("{} signal on finished bar", self.name);
         let anchor_ns = decided_ns.max(self.staged_at_ns.unwrap_or(decided_ns));
-        let outcome = queue.stage(stockwise_engine::NewProposal {
+        let proposal = stockwise_engine::NewProposal {
             strategy: self.name.clone(),
             instrument: instrument.clone(),
             side: *side,
@@ -1790,7 +1828,8 @@ impl RunBroker {
             rationale,
             created_ns: anchor_ns,
             expires_ns: anchor_ns.saturating_add(stockwise_engine::DEFAULT_TTL_NS),
-        })?;
+        };
+        let outcome = queue.stage_as(proposal, Some(client_order_id.clone()))?;
         let (proposal, duplicate) = match outcome {
             stockwise_engine::StageOutcome::Staged(p) => (p, false),
             stockwise_engine::StageOutcome::Duplicate(p) => (p, true),
@@ -1834,6 +1873,7 @@ impl Broker for RunBroker {
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         self.price(event, now_ns)?;
+        self.refresh_staging();
         if let MarketEvent::Bar(bar) = event {
             // The day whose close was decided on: the last one of a week.
             let day_ns = if is_long(bar) {
@@ -2417,16 +2457,11 @@ impl Runner<'_> {
         }
         self.catch_up().await?;
         if self.broker.propose_queue.is_some() {
-            let mut view = self.broker.paper.ledger().clone();
-            let mut seeded_any = false;
-            for id in &self.settings.symbols {
-                let currency = id.infer_currency(self.settings.fallback);
-                if !view.cash.contains_key(&currency) {
-                    view.set_cash(self.settings.starting_cash.of(currency));
-                    seeded_any = true;
-                }
-            }
-            self.broker.staging_ledger = seeded_any.then_some(view);
+            let symbols = self.settings.symbols.iter();
+            self.broker.staging_currencies = symbols
+                .map(|id| id.infer_currency(self.settings.fallback))
+                .collect();
+            self.broker.refresh_staging();
         }
         if !self.settings.current && self.saved_before_a_split(&history)? {
             self.split = true;
@@ -3468,6 +3503,7 @@ impl Runner<'_> {
         self.broker.after_session = !self.settings.frame.is_intraday();
         let (strategy, broker) = (self.strategy.as_mut(), &mut self.broker);
         broker.staged_at_ns = Some(self.clock.now_ns());
+        broker.refresh_staging();
         if let Err(e) = end_bars(strategy, broker, now_ns, self.clock, &mut self.seq) {
             self.note(format!("warning: the paper account is not available: {e}"));
         }
