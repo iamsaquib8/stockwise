@@ -95,7 +95,7 @@ const EXCLUDED_COMMANDS: &[&str] = &[
 /// Options on stable commands that are intentionally excluded (experimental, deprecated, or hidden).
 const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     ("vault pull", "--source= --market="),
-    ("backtest", "--source="),
+    ("backtest", "--source= --grid= --max-pbo="),
     ("run", "--live --yes-live --headless"),
 ];
 

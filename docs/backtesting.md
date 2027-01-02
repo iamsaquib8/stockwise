@@ -658,6 +658,35 @@ who was in an index in the past, and it has no list of today's members.
 - **A test on paper from today on does not have this fault.** `stockwise run` starts with today's list
   and only sees what comes after it.
 
+## Parameter grid search (`--grid`)
+
+Sweep multiple parameter combinations in parallel without hiding how many tries were made:
+
+```bash
+stockwise backtest sma-cross --symbols AAPL --from 2020-01-01 --grid "fast=10,20,30;slow=50,100,200" --max-pbo 0.5 --report grid.html
+```
+
+Or define a `[grid]` block inside a strategy `.toml` file:
+
+```toml
+name = "sma-grid"
+kind = "sma_cross"
+size = "25%"
+fast = 10
+slow = 50
+
+[grid]
+fast = [10, 20, 30]
+slow = [50, 100, 200]
+```
+
+Every evaluated combination is logged in `stockwise tested`, scored with a **Deflated Sharpe Ratio (DSR)**
+corrected for the full trial count, and evaluated with **CPCV / PBO** across purged and embargoed splits.
+Outputs show **Best raw in-sample** side by side with **Best luck-adjusted / lowest-PBO** so overfitting is
+obvious. Passing `--max-pbo <THRESHOLD>` flags combinations and rejects grids whose PBO exceeds the
+threshold. `--report <file.html>` saves a self-contained offline HTML report with a parameter heatmap and
+ranked table; `--json` and `--csv` emit machine-readable rows for every combination.
+
 ## Current limits
 
 This is the one list of known gaps. The [roadmap](../ROADMAP.md) says what is planned. To see what the
