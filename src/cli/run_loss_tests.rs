@@ -617,3 +617,51 @@ async fn a_dividend_of_others_does_not_delay_the_limit() {
         assert!(evening.contains(&pauses[0].from_ns), "{once}: {said:#?}");
     }
 }
+
+/// On the ex-date the price opens lower by the dividend, and that is no loss.
+#[tokio::test(start_paused = true)]
+async fn a_fall_by_the_dividend_is_no_loss_on_the_same_day() {
+    // 9 shares lose 630, 0.63% of the account, and get 630.
+    let days = flat((0..13).map(|n| if n < 9 { dec!(1000) } else { dec!(930) }));
+    for once in [true, false] {
+        let db = Db::new(&format!("loss-ex-date-{once}"));
+        let mut session = Session1::daily(&days);
+        session.dividends = vec![pays(&days, 9, dec!(70))];
+        let said = all_days(&db, &mut session, once).await;
+        let paid = db.open().recorded_dividends().unwrap();
+        assert_eq!(paid.len(), 1);
+        assert!(
+            told(&said).is_empty(),
+            "once {once}, booked {} hours after the open: {:#?}",
+            (paid[0].booked_ns - paid[0].ex_ns) / HOUR_NS,
+            told(&said)
+        );
+    }
+}
+
+#[test]
+fn dividends_are_asked_for_after_the_open_and_after_the_close() {
+    let due = |id: &str, now: &str| {
+        let due_ns = super::super::dividends_due_ns(&inst(id), at(now));
+        chrono::DateTime::from_timestamp_nanos(due_ns)
+            .format("%d %H:%M")
+            .to_string()
+    };
+    for (id, now, want) in [
+        // Winter in New York: 14:30 to 21:00 in UTC.
+        ("AAPL", "2026-01-14T14:29:00Z", "14 00:00"),
+        ("AAPL", "2026-01-14T14:30:00Z", "14 14:30"),
+        ("AAPL", "2026-01-14T20:59:00Z", "14 14:30"),
+        ("AAPL", "2026-01-14T23:00:00Z", "14 21:00"),
+        // Mumbai: 03:45 to 10:00, and the official close comes later.
+        ("TCS.NS", "2026-01-14T03:44:00Z", "14 00:00"),
+        ("TCS.NS", "2026-01-14T09:00:00Z", "14 03:45"),
+        ("TCS.NS", "2026-01-14T10:10:00Z", "14 10:00"),
+        ("TCS.NS", "2026-01-14T10:31:00Z", "14 10:30"),
+        // Sydney opens on the evening before, and closes with an auction at 16:12.
+        ("BHP.AX", "2026-01-13T22:59:00Z", "13 05:12"),
+        ("BHP.AX", "2026-01-13T23:30:00Z", "13 23:00"),
+    ] {
+        assert_eq!(due(id, now), want, "{id} {now}");
+    }
+}

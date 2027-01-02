@@ -695,6 +695,26 @@ enum Ended {
 }
 
 /// Put before the ids of all orders of the run whose bars were loaded at `loaded_ns`.
+/// The newest time up to `now_ns` from which on a dividend of `id` can be new: the start of the day in UTC, the open, when
+/// the price falls by it, and the close, before anybody looks at what the strategy has lost. Where the hours are not
+/// known, every four hours.
+fn dividends_due_ns(id: &InstrumentId, now_ns: i64) -> i64 {
+    let today = now_ns.div_euclid(DAY_NS);
+    // The day at the exchange can be the one before or after.
+    let sessions: Vec<_> = (today - 1..=today + 1)
+        .filter_map(|day| hours::session_ns(id, day))
+        .collect();
+    if sessions.is_empty() {
+        return now_ns.div_euclid(4 * HOUR_NS) * 4 * HOUR_NS;
+    }
+    let times = sessions.iter().flat_map(|session| {
+        let closed_ns = hours::close_final_ns(id, session.start, session.end);
+        [session.start, session.end, closed_ns]
+    });
+    let past = times.filter(|at_ns| *at_ns <= now_ns).max();
+    past.unwrap_or(i64::MIN).max(today * DAY_NS)
+}
+
 fn order_prefix(loaded_ns: i64) -> String {
     format!("run-{loaded_ns}")
 }
@@ -1829,8 +1849,8 @@ struct Runner<'a> {
     volume_due: BTreeMap<InstrumentId, (i64, u32)>,
     /// A share the strategy trades or looks at was split.
     split: bool,
-    /// UTC day index on which dividends were last checked for each held instrument.
-    dividend_checked_day: BTreeMap<InstrumentId, i64>,
+    /// When the source last answered which dividends each held instrument has paid.
+    dividends_asked_ns: BTreeMap<InstrumentId, i64>,
     /// Days of an instrument that the user knows were left out.
     left_out: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Listed holidays already checked and treated as closed (no regular price found).
@@ -1932,7 +1952,7 @@ async fn run(
         split_retry: BTreeMap::new(),
         volume_due: BTreeMap::new(),
         split: false,
-        dividend_checked_day: BTreeMap::new(),
+        dividends_asked_ns: BTreeMap::new(),
         left_out: BTreeSet::new(),
         holiday_closed: BTreeSet::new(),
         holiday_look_ns: BTreeMap::new(),
@@ -3498,11 +3518,10 @@ impl Runner<'_> {
     }
 
     /// Check held or recently traded non-crypto positions for due ex-date dividends and credit them
-    /// into the paper account (at most once per UTC day per instrument after a successful fetch, and
-    /// each `(instrument, ex_day)` once ever).
+    /// into the paper account. The source is asked a few times a day for each instrument, see [`dividends_due_ns`],
+    /// and each `(instrument, ex_day)` is credited once ever.
     pub(super) async fn credit_due_dividends(&mut self) -> Result<()> {
         let now_ns = self.clock.now_ns();
-        let today = now_ns.div_euclid(86_400 * 1_000_000_000);
         let from_ns = now_ns.saturating_sub(45 * 86_400 * 1_000_000_000);
         let candidates: Vec<(InstrumentId, Currency)> = {
             let ledger = self.broker.paper.ledger();
@@ -3527,7 +3546,9 @@ impl Runner<'_> {
                 .collect()
         };
         for (instrument, currency) in candidates {
-            if self.dividend_checked_day.get(&instrument) == Some(&today) {
+            let due_ns = dividends_due_ns(&instrument, now_ns);
+            let asked = self.dividends_asked_ns.get(&instrument);
+            if asked.is_some_and(|asked_ns| *asked_ns >= due_ns) {
                 continue;
             }
             let Ok((_, dividends)) = self
@@ -3537,7 +3558,7 @@ impl Runner<'_> {
             else {
                 continue;
             };
-            self.dividend_checked_day.insert(instrument.clone(), today);
+            self.dividends_asked_ns.insert(instrument.clone(), now_ns);
             for dividend in &dividends {
                 if let Some(paid) = self
                     .broker

@@ -774,7 +774,8 @@ number counts. There is no limit unless you set one.
 - **It stays paused until you type `stockwise resume`.** Then the best day begins anew, so it can lose 15% again.
 - **It survives restarts.** The best day is in `best-days.json` beside `paper.db`. When that file cannot be read, a
   strategy with a limit buys nothing until it can.
-- **A split that Yahoo names late can look like a loss** and pause the strategy. Check what you hold, then `resume`.
+- **A split or a dividend that Yahoo names late can look like a loss** and pause the strategy. `run` asks for dividends after
+  the open and again after the close, before it looks at the loss. Check what you hold, then `resume`.
 - **A changed number counts from the next start of `run`.** The other limits are read again before each order.
 
 It is one more limit. The kill switch, the daily loss and the order limits are as before.
