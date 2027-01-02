@@ -1229,7 +1229,8 @@ pub(super) fn desk_state(
     let group = |name: &str, ids| stockwise_tui::WatchGroupState::new(name, ids);
     let ids = parse_ids(&default_symbols_or_fallback(symbols))?;
     let configured = cfg.all_watch_symbols();
-    let mut groups = if configured.is_empty() || ids != configured {
+    let typed = configured.is_empty() || ids != configured;
+    let mut groups = if typed {
         vec![group("watch", ids)]
     } else {
         cfg.groups
@@ -1255,6 +1256,7 @@ pub(super) fn desk_state(
     state.risk_limits = Some(cfg.risk);
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
+    state.typed_group = typed.then_some(0);
     state.holidays = cfg.holidays.clone();
     Ok(state)
 }
@@ -1479,6 +1481,40 @@ mod tests {
 
         let typed = desk_state(&cfg, &["TCS.NS".to_string()]).unwrap();
         assert_eq!(typed.groups[0].symbols[0].symbol(), "TCS.NS");
+    }
+
+    #[test]
+    fn symbols_typed_for_the_desk_stay_when_the_watchlists_change() {
+        use stockwise_types::watchlists::Watchlist;
+        let text = "[[groups]]\nname = 'india'\nwatch = ['RELIANCE.NS']\n";
+        let cfg = WorkspaceConfig::load_from_str(text).unwrap();
+        let lists = || {
+            let of = |s: &str| vec![s.parse().unwrap()];
+            // A saved list may have the name that the desk gives to typed symbols.
+            vec![
+                Watchlist::new("india", of("RELIANCE.NS")),
+                Watchlist::new("watch", of("MSFT")),
+            ]
+        };
+        let names = |state: &stockwise_tui::DeskState| -> Vec<String> {
+            state.groups.iter().map(|g| g.name.clone()).collect()
+        };
+        let mut state = desk_state(&cfg, &["TCS.NS".to_string()]).unwrap();
+        for _ in 0..2 {
+            state.apply_watchlists(lists());
+            assert_eq!(names(&state), ["watch", "india", "watch"]);
+            assert_eq!(state.groups[0].symbols[0].symbol(), "TCS.NS");
+            assert_eq!(state.active_group, 0);
+        }
+        // The list that is on screen stays there, not the typed symbols of the same name.
+        state.active_group = 2;
+        state.apply_watchlists(lists());
+        assert_eq!(state.active_group, 2);
+
+        // Without typed symbols the groups are the lists.
+        let mut state = desk_state(&cfg, &["RELIANCE.NS".to_string()]).unwrap();
+        state.apply_watchlists(lists());
+        assert_eq!(names(&state), ["india", "watch"]);
     }
 
     #[test]

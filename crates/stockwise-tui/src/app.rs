@@ -565,6 +565,9 @@ pub struct DeskState {
     pub show_paper: bool,
     /// The group made for declared symbols that no other group lists.
     pub holdings_group: Option<usize>,
+    /// The group with the symbols that the user typed for this desk, or the examples of a new user. It is
+    /// no saved watchlist.
+    pub typed_group: Option<usize>,
     /// The group with the holdings that the user's broker reports.
     pub(crate) broker: Option<BrokerGroup>,
     /// Most recent persisted paper fills (newest first).
@@ -638,6 +641,7 @@ impl DeskState {
             declared_positions: Vec::new(),
             show_paper: false,
             holdings_group: None,
+            typed_group: None,
             broker: None,
             recent_fills: Vec::new(),
             paper_trades: Vec::new(),
