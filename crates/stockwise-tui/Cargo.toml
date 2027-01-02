@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 description = "Zero-friction ratatui live trading terminal and statusbar renderer for StockWise."
 
+[features]
+default = []
+personal = ["stockwise-types/personal", "stockwise-venues/personal"]
+
 [dependencies]
 stockwise-types = { workspace = true }
 stockwise-bus = { workspace = true }

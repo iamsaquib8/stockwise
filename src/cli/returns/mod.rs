@@ -21,7 +21,13 @@ use stockwise_engine::returns::{
     plain_name, sold_out_before,
 };
 use stockwise_types::InstrumentId;
-use stockwise_venues::{MarketFeed, VenueError, YahooFeed};
+#[cfg(not(feature = "personal"))]
+use stockwise_venues::YahooFeed;
+#[cfg(feature = "personal")]
+use stockwise_venues::{
+    AMFI_ID, KeylessRouter, MISSING_WEEKDAYS_LABEL, last_expected_publish_date, missing_weekdays,
+};
+use stockwise_venues::{MarketFeed, VenueError};
 
 /// The index fund that stands for the Nifty 50, because no free source of the index with dividends has terms that
 /// clearly allow this use.
@@ -31,6 +37,19 @@ use stockwise_venues::{MarketFeed, VenueError, YahooFeed};
 /// 2026 and are in the price as well. Both from <https://mf.nipponindiaim.com>.
 pub(super) const FUND: &str = "NIFTYBEES.NS";
 pub(super) const FUND_NAME: &str = "Nippon India ETF Nifty 50 BeES";
+
+/// Metadata for a mutual fund NAV line included in a returns report.
+#[cfg(feature = "personal")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct NavSeriesInfo {
+    pub(super) symbol: String,
+    pub(super) series_kind: &'static str,
+    pub(super) source: &'static str,
+    pub(super) last_date: NaiveDate,
+    pub(super) missing_weekdays: usize,
+    pub(super) missing_label: &'static str,
+    pub(super) trailing_lag_weekdays: usize,
+}
 
 /// The result and what it was made from.
 pub(super) struct Report {
@@ -43,6 +62,9 @@ pub(super) struct Report {
     pub(super) settings_list: Option<PriceList>,
     /// What to know about the prices.
     pub(super) price_notes: Vec<String>,
+    /// Daily NAV series metadata for any AMFI mutual funds in this report.
+    #[cfg(feature = "personal")]
+    pub(super) nav_series: Vec<NavSeriesInfo>,
     /// Whether some prices are missing that may be there the next time.
     pub(super) outage: bool,
 }
@@ -73,6 +95,9 @@ pub(super) struct Prices {
     pub(super) left_out: Vec<LeftOut>,
     /// Shares for which the source has no prices (as opposed to a transient outage).
     missing: BTreeSet<String>,
+    /// Daily NAV series metadata for AMFI mutual funds loaded in this report.
+    #[cfg(feature = "personal")]
+    pub(super) nav_series: Vec<NavSeriesInfo>,
     /// The first failure that can be over the next time. A share that is gone is none.
     pub(super) outage: Option<VenueError>,
 }
@@ -103,6 +128,30 @@ pub(super) async fn load_all(
             Ok(loaded) => {
                 let odd = odd_note(&share, &loaded.odd);
                 out.notes.extend(odd.map(|note| (share.clone(), note)));
+                #[cfg(feature = "personal")]
+                if id.is_amfi_fund() {
+                    let dates: Vec<NaiveDate> = loaded.history.prices.keys().copied().collect();
+                    let expected = last_expected_publish_date(now_ns / 1_000_000_000);
+                    if let Some(cov) = missing_weekdays(&dates, expected) {
+                        out.notes.push((
+                            share.clone(),
+                            format!(
+                                "{id} is a daily NAV line (source: {AMFI_ID}, last date: {}, {}). Equity brokerage/STT estimates are skipped for mutual funds.",
+                                cov.last_date,
+                                cov.format_note()
+                            ),
+                        ));
+                        out.nav_series.push(NavSeriesInfo {
+                            symbol: id.to_string(),
+                            series_kind: "nav_line",
+                            source: AMFI_ID,
+                            last_date: cov.last_date,
+                            missing_weekdays: cov.missing_weekdays,
+                            missing_label: MISSING_WEEKDAYS_LABEL,
+                            trailing_lag_weekdays: cov.trailing_lag_weekdays,
+                        });
+                    }
+                }
                 out.histories.insert(id, loaded.history);
                 out.splits.insert(share, Ok(loaded.splits));
             }
@@ -263,6 +312,8 @@ async fn measured(
         histories,
         splits,
         notes,
+        #[cfg(feature = "personal")]
+        nav_series,
         outage,
         ..
     } = prices;
@@ -347,6 +398,8 @@ async fn measured(
         csv_estimated,
         settings_list: settings_charges.filter(|_| csv_estimated > 0),
         price_notes,
+        #[cfg(feature = "personal")]
+        nav_series,
         outage: outage.is_some(),
     })
 }
@@ -441,6 +494,9 @@ pub(super) async fn run(
         Some(Ok(day)) => Some(day),
         Some(Err(_)) => bail_invalid!("`--to` needs a date such as 2026-12-31"),
     };
+    #[cfg(feature = "personal")]
+    let feed = KeylessRouter::new().context("failed to initialize the price feeds")?;
+    #[cfg(not(feature = "personal"))]
     let feed = YahooFeed::new().context("failed to initialize the price feed")?;
     let now_ns = history::now_ns();
     let report = measured(&feed, folder, (from, to), now_ns, settings_charges, daily).await?;

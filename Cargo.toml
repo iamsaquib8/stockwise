@@ -155,6 +155,7 @@ personal = [
     "dep:stockwise-personal",
     "stockwise-types/personal",
     "stockwise-venues/personal",
+    "stockwise-tui/personal",
     "stockwise-mcp/personal",
 ]
 wasm-plugins = ["stockwise-engine/wasm-plugins"]

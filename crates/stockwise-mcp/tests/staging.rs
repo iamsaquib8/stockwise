@@ -381,3 +381,76 @@ async fn a_link_is_not_followed() {
     std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
     assert!(store.load(&id).is_err());
 }
+
+#[cfg(feature = "personal")]
+#[tokio::test]
+async fn amfi_with_vault_history_is_labeled_nav_line_and_refused_for_orders() {
+    use stockwise_types::{Bar, InstrumentId, QuoteUnit};
+    use stockwise_vault::{SegmentKind, Vault};
+
+    let dir = TempDir::new();
+    let (server, _, ctx) = server(&dir).await;
+    let id: InstrumentId = "AMFI:120503".parse().unwrap();
+    let unit = QuoteUnit::from_feed("INR").unwrap();
+    let ts_ns = |day: i64| day * 86_400 * 1_000_000_000 + 17 * 3600 * 1_000_000_000;
+    // 2026-12-28 (Mon), 2026-12-30 (Wed) -> 1 missing weekday (Tue 29 Dec)
+    let mon: i64 = 20_815;
+    let wed = mon + 2;
+    let vault = Vault::open(&ctx.vault_dir).unwrap();
+    vault
+        .write_bars(
+            &id,
+            SegmentKind::Bars1d,
+            &[
+                Bar {
+                    instrument: id.clone().with_unit(unit),
+                    open_ts_ns: ts_ns(mon),
+                    close_ts_ns: ts_ns(mon),
+                    open: Price::try_new(dec!(100.1234)).unwrap(),
+                    high: Price::try_new(dec!(100.1234)).unwrap(),
+                    low: Price::try_new(dec!(100.1234)).unwrap(),
+                    close: Price::try_new(dec!(100.1234)).unwrap(),
+                    volume: Decimal::ZERO,
+                },
+                Bar {
+                    instrument: id.clone().with_unit(unit),
+                    open_ts_ns: ts_ns(wed),
+                    close_ts_ns: ts_ns(wed),
+                    open: Price::try_new(dec!(105.4321)).unwrap(),
+                    high: Price::try_new(dec!(105.4321)).unwrap(),
+                    low: Price::try_new(dec!(105.4321)).unwrap(),
+                    close: Price::try_new(dec!(105.4321)).unwrap(),
+                    volume: Decimal::ZERO,
+                },
+            ],
+        )
+        .unwrap();
+
+    // `stage_practice_order` refuses AMFI even with vault history present.
+    assert!(
+        call(
+            &server,
+            "stage_practice_order",
+            with("symbol", "AMFI:120503")
+        )
+        .await
+        .is_err()
+    );
+
+    // `get_bars` labels the saved vault series honestly as a daily NAV line.
+    let bars = call(
+        &server,
+        "get_bars",
+        json!({ "symbol": "AMFI:120503", "resolution": "1d", "from": "2026-12-28", "to": "2026-12-30" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bars["series_kind"], "nav_line", "{bars}");
+    assert_eq!(bars["nav_source"], "amfi", "{bars}");
+    assert_eq!(bars["last_date"], "2026-12-30", "{bars}");
+    assert_eq!(bars["missing_weekdays"], 1, "{bars}");
+    assert_eq!(
+        bars["missing_weekdays_label"], "missing weekdays (may include holidays)",
+        "{bars}"
+    );
+}

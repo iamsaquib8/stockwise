@@ -679,6 +679,7 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     );
     frame.render_widget(info, chunks[0]);
 
+    let nav_line = is_nav_line(state);
     if state.bars.is_empty() {
         let placeholder = Paragraph::new(format!("\n{}\n{}", state.bars_note, state.bars_odd))
             .wrap(Wrap { trim: true })
@@ -688,18 +689,30 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(BORDER_MUTED))
-                    .title(" OHLC Candles "),
+                    .title(if nav_line {
+                        " Daily NAV Line "
+                    } else {
+                        " OHLC Candles "
+                    }),
             );
         frame.render_widget(placeholder, chunks[1]);
 
-        let empty_vol = Paragraph::new("No volume data")
+        let (vol_title, vol_msg) = if nav_line {
+            (
+                " NAV Series (no volume) ",
+                "Daily NAV line — mutual funds have no intraday OHLC or traded volume.",
+            )
+        } else {
+            (" Volume ", "No volume data")
+        };
+        let empty_vol = Paragraph::new(vol_msg)
             .alignment(Alignment::Center)
             .style(Style::default().fg(TEXT_MUTED))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(BORDER_MUTED))
-                    .title(" Volume "),
+                    .title(vol_title),
             );
         frame.render_widget(empty_vol, chunks[3]);
         return;
@@ -735,17 +748,21 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let y_lo = min_px - span_y * 0.06;
     let y_hi = max_px + span_y * 0.06;
 
+    let chart_title = if nav_line {
+        " Daily NAV Line (source: amfi)  [SMA20: yellow  EMA9: cyan] "
+    } else if matches!(&marks, Some(Ok(marks)) if !marks.days.is_empty()) {
+        " OHLC Candles  [SMA20: yellow  EMA9: cyan]  ▲ buy ▼ sell ◆ both "
+    } else {
+        " OHLC Candles  [SMA20: yellow  EMA9: cyan] "
+    };
+
     let canvas = Canvas::default()
         .block(
             Block::default()
                 .borders(Borders::RIGHT | Borders::TOP | Borders::BOTTOM)
                 .border_style(Style::default().fg(BORDER_MUTED))
                 .title(truncate(
-                    if matches!(&marks, Some(Ok(marks)) if !marks.days.is_empty()) {
-                        " OHLC Candles  [SMA20: yellow  EMA9: cyan]  ▲ buy ▼ sell ◆ both "
-                    } else {
-                        " OHLC Candles  [SMA20: yellow  EMA9: cyan] "
-                    },
+                    chart_title,
                     usize::from(chart_split[1].width.saturating_sub(1)),
                 ))
                 .title_bottom(truncate(
@@ -757,31 +774,37 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         .x_bounds([-0.5, x_max - 0.5])
         .y_bounds([y_lo, y_hi])
         .paint(|ctx| {
-            for (idx, bar) in bars.iter().enumerate() {
-                let x = idx as f64;
-                let o = bar.open.as_decimal().to_f64().unwrap_or(min_px);
-                let h = bar.high.as_decimal().to_f64().unwrap_or(o);
-                let l = bar.low.as_decimal().to_f64().unwrap_or(o);
-                let c = bar.close.as_decimal().to_f64().unwrap_or(o);
-                let color = if c >= o { UP } else { DOWN };
+            if nav_line {
+                let nav_series: Vec<Option<f64>> =
+                    bars.iter().map(|b| b.close.as_decimal().to_f64()).collect();
+                paint_series(ctx, &nav_series, ACCENT);
+            } else {
+                for (idx, bar) in bars.iter().enumerate() {
+                    let x = idx as f64;
+                    let o = bar.open.as_decimal().to_f64().unwrap_or(min_px);
+                    let h = bar.high.as_decimal().to_f64().unwrap_or(o);
+                    let l = bar.low.as_decimal().to_f64().unwrap_or(o);
+                    let c = bar.close.as_decimal().to_f64().unwrap_or(o);
+                    let color = if c >= o { UP } else { DOWN };
 
-                ctx.draw(&CanvasLine {
-                    x1: x,
-                    y1: l,
-                    x2: x,
-                    y2: h,
-                    color,
-                });
+                    ctx.draw(&CanvasLine {
+                        x1: x,
+                        y1: l,
+                        x2: x,
+                        y2: h,
+                        color,
+                    });
 
-                let body_lo = o.min(c);
-                let body_h = (o - c).abs().max(span_y * 0.015);
-                ctx.draw(&Rectangle {
-                    x: x - 0.25,
-                    y: body_lo,
-                    width: 0.5,
-                    height: body_h,
-                    color,
-                });
+                    let body_lo = o.min(c);
+                    let body_h = (o - c).abs().max(span_y * 0.015);
+                    ctx.draw(&Rectangle {
+                        x: x - 0.25,
+                        y: body_lo,
+                        width: 0.5,
+                        height: body_h,
+                        color,
+                    });
+                }
             }
 
             paint_series(ctx, &indicators.sma_series, WARN);
@@ -799,6 +822,21 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             draw_marks(frame, plot, marks, bars.len(), (y_lo, y_hi));
         }
         draw_marks_line(frame, chunks[2], marks, state.own_marks);
+    }
+
+    if nav_line {
+        let nav_note =
+            Paragraph::new("Daily NAV line — mutual funds have no intraday OHLC or traded volume.")
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(TEXT_MUTED))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(BORDER_MUTED))
+                        .title(" NAV Series (no volume) "),
+                );
+        frame.render_widget(nav_note, chunks[3]);
+        return;
     }
 
     let vol_data: Vec<u64> = bars
@@ -827,6 +865,18 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         .data(&columns)
         .style(Style::default().fg(ACCENT));
     frame.render_widget(sparkline, plot);
+}
+
+#[cfg(feature = "personal")]
+fn is_nav_line(state: &DeskState) -> bool {
+    state
+        .selected_instrument()
+        .is_some_and(|id| id.is_amfi_fund())
+}
+
+#[cfg(not(feature = "personal"))]
+const fn is_nav_line(_state: &DeskState) -> bool {
+    false
 }
 
 /// The column of a plot of `width` cells where the braille canvas draws the middle of candle `place`.

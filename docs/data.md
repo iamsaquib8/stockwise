@@ -264,7 +264,21 @@ track Indian mutual funds using AMFI's official, zero-key daily `NAVAll.txt` fee
   carried forward across refreshes so day's change is shown in `holdings`, `watch --portfolio`, and
   `dashboard`.
 - **Precision and scope**: All NAVs are stored and valued as exact `Decimal` INR values with their NAV
-  date and age shown. Mutual funds are read-only valuation entries: `order` and `run` reject `AMFI:`
-  symbols as invalid input.
+  date and age shown. Mutual funds are read-only valuation entries: `order`, `run`, `fetch_book`, and
+  MCP order preparation reject `AMFI:` symbols even when historical NAVs are cached in the vault.
+- **Historical NAVs**: Past daily NAVs come strictly from AMFI's official
+  `https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx` endpoint, requested in chunks of at
+  most 90 calendar days with polite pacing between requests, plus forward appends from daily
+  `NAVAll.txt`. Rows are saved in the vault's existing `Bars1d` segments (`open = high = low = close =
+  nav`, `volume = 0`, `unit = "INR"`, keeping catalog schema version 1) and never cache errors.
+  - Because mutual funds publish one NAV per day rather than intraday OHLC or volume, charts (`tui`),
+    `holdings returns`, and MCP `get_bars` label `AMFI:` series honestly as a daily NAV line (not OHLC
+    candles) with source, `last_date`, and missing weekdays reported as
+    `missing weekdays (may include holidays)` (plus any trailing weekday lag behind the latest publish
+    window).
+  - `holdings returns` routes `AMFI:` through AMFI and skips equity `PriceList` charge estimation for
+    mutual fund trades.
+  - Note: AMFI's history endpoint historically accepts `mf` (AMC code) and `tp` (scheme type) filters;
+    when no AMC-code mapping is configured, StockWise passes `frmdt`, `todt`, and inferred `tp`.
 - **Search**: When `personal` is enabled, symbol search (`find_symbol`) also searches AMFI schemes and
   prioritizes Direct Plan Growth and IDCW options.

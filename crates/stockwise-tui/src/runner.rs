@@ -100,7 +100,7 @@ impl Detail {
             if state.book.as_ref().is_some_and(|b| b.instrument != *id) {
                 state.book = None;
             }
-            state.bars_note = format!("Loading daily bars for {}...", id.symbol());
+            state.bars_note = nav_or_bars_loading(id);
             state.book_note = format!("Loading the order book for {}...", id.symbol());
             changed = true;
         }
@@ -130,12 +130,12 @@ impl Detail {
                 DetailUpdate::Bars(id, _) | DetailUpdate::Book(id, _)
                     if selected.as_ref() != Some(&id) => {}
                 DetailUpdate::Bars(id, Ok((bars, odd))) => {
-                    state.bars_odd = odd_days(&odd);
-                    state.bars_note = format!("No daily bars for {}.", id.symbol());
+                    state.bars_odd = bars_footer(&id, &bars, &odd);
+                    state.bars_note = nav_or_bars_empty(&id);
                     state.bars = bars;
                 }
                 DetailUpdate::Bars(id, Err(e)) => {
-                    state.bars_note = format!("No daily bars for {}: {e}", id.symbol());
+                    state.bars_note = format!("{}: {e}", nav_or_bars_empty(&id));
                 }
                 DetailUpdate::Book(_, Ok(book)) => state.book = Some(book),
                 DetailUpdate::Book(id, Err(e)) => {
@@ -1639,6 +1639,40 @@ fn odd_days(odd: &[OddBar]) -> String {
     };
     let parts = [part(true, "left out"), part(false, "range widened")];
     parts.into_iter().flatten().collect()
+}
+
+fn nav_or_bars_loading(id: &InstrumentId) -> String {
+    #[cfg(feature = "personal")]
+    if id.is_amfi_fund() {
+        return format!("Loading daily NAV for {}...", id.symbol());
+    }
+    format!("Loading daily bars for {}...", id.symbol())
+}
+
+fn nav_or_bars_empty(id: &InstrumentId) -> String {
+    #[cfg(feature = "personal")]
+    if id.is_amfi_fund() {
+        return format!("No daily NAV for {}.", id.symbol());
+    }
+    format!("No daily bars for {}.", id.symbol())
+}
+
+fn bars_footer(id: &InstrumentId, bars: &[Bar], odd: &[OddBar]) -> String {
+    #[cfg(feature = "personal")]
+    if id.is_amfi_fund() {
+        let now = now_ns() / 1_000_000_000;
+        if let Some(cov) = stockwise_venues::nav_coverage_from_bars(bars, now) {
+            return format!(
+                " source: {}  last: {}  {} ",
+                stockwise_venues::AMFI_ID,
+                cov.last_date,
+                cov.format_note()
+            );
+        }
+        return format!(" source: {} ", stockwise_venues::AMFI_ID);
+    }
+    let _ = (id, bars);
+    odd_days(odd)
 }
 
 async fn fetch_detail(market: &dyn MarketFeed, id: InstrumentId, tab: DeskTab) -> DetailUpdate {

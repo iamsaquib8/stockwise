@@ -33,7 +33,12 @@ pub use brokers::{
 };
 pub use currency::with_currency;
 #[cfg(feature = "personal")]
-pub use feeds::{AMFI_ID, AMFI_NAV_URL, AMFI_VENUE, AmfiCatalog, AmfiFeed, AmfiScheme};
+pub use feeds::{
+    AMFI_HISTORY_URL, AMFI_ID, AMFI_NAV_URL, AMFI_VENUE, AmfiCatalog, AmfiFeed, AmfiScheme,
+    MAX_HISTORY_CHUNK_DAYS, MISSING_WEEKDAYS_LABEL, NavCoverage, NavHistoryStats, NavPoint,
+    ParsedNavHistory, SeriesKind, chunk_date_ranges, last_expected_publish_date, missing_weekdays,
+    nav_coverage_from_bars, nav_series_kind_from_bars, parse_nav_history,
+};
 pub use feeds::{
     BinanceFeed, CoinbaseFeed, IndianListing, KeylessRouter, Listing, LiveConfig, LiveFeed,
     MIN_POLL_INTERVAL, MassiveCredentials, MassiveFeed, SearchMatch, Source, SymbolState,
